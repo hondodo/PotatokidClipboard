@@ -29,10 +29,10 @@ android {
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
-        // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
-        // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
-        // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
-        // flag during build.
+        // versionCode 直接取 pubspec.yaml 的 build 号，所有 ABI 包统一。
+        // 不要用 flutter `--split-per-abi`——它会给分包自动加 versionCode
+        // 偏移（v7a +1000 / arm64 +2000），导致三轨 build 不一致、装通用包的
+        // 设备被反复判「有更新」。普通构建下本 splits 已产出分包且不偏移。
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         // 各 flavor 会覆盖 app_name；这里作为兜底，避免未配置时引用 @string/app_name 失败。
@@ -43,7 +43,7 @@ android {
     // 按 ABI 分包：更新检查（check）会带 abi 参数，服务端下发对应架构的
     // APK——32 位老板子装 universal 会报"安装包损坏"，且分包把设备下载
     // 体积从 ~121MB 降到约三分之一。universal 仅作老客户端（不传 abi）
-    // 的兜底产物。versionCode 由 Flutter 按 ABI 自动加偏移（见 defaultConfig 注释）。
+    // 的兜底产物。所有 ABI 包 versionCode 统一为 pubspec 的 build（见 defaultConfig 注释）。
     splits {
         abi {
             isEnable = true

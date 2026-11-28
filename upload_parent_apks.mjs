@@ -68,9 +68,10 @@ const ARTIFACTS = [
 // （armeabi-v7a +1000 / arm64-v8a +2000 / x86_64 +4000），客户端上报的是
 // APK 实际 versionCode，服务端 track 的 build 必须与之同号。
 // 但偏移会让 universal/v7a/v8a 出现三种 build（如 18/1018/2018），装通用包
-// 的设备会被判「有更新」而反复提示升级分包。screen 系列改用普通构建
+// 的设备会被判「有更新」而反复提示升级分包。screen 与 home 系列都改用普通构建
 // （build.gradle.kts 的 splits 已产出分包，但不加偏移），三轨统一 build。
-const UNIFIED_BUILD = IS_TV && process.env.YUNTU_ABI_OFFSET !== '1';
+// 应急可用 YUNTU_ABI_OFFSET=1 强制回到旧偏移。
+const UNIFIED_BUILD = process.env.YUNTU_ABI_OFFSET !== '1';
 const ABI_BUILD_OFFSET = { 'armeabi-v7a': 1000, 'arm64-v8a': 2000, x86_64: 4000 };
 const buildOf = (abi) => UNIFIED_BUILD ? BUILD : BUILD + (ABI_BUILD_OFFSET[abi] || 0);
 const NOTES = process.env.YUNTU_NOTES
