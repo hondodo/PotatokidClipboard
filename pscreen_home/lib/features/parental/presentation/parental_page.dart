@@ -21,6 +21,7 @@ import 'package:pscreen_home/features/parental/presentation/parental_share_page.
 import 'package:pscreen_home/features/parental/presentation/parental_subpages.dart';
 import 'package:pscreen_home/features/parental/presentation/parental_today_page.dart';
 import 'package:pscreen_home/features/parental/presentation/parental_tv_tab.dart';
+import 'package:pscreen_home/features/parental/presentation/voice_message_page.dart';
 import 'package:pscreen_home/features/update/presentation/update_pill.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_screen/core/utils/app_settings.dart';
@@ -1194,6 +1195,12 @@ class _ParentalPageState extends State<ParentalPage> {
                       actions: <Widget>[
                         // 可用更新胶囊：有更新（下载中/已就绪）时显示，无更新自动隐藏。
                         const AppUpdatePill(compact: true, margin: EdgeInsets.only(right: 8)),
+                        // 语音留言：给小屏设备按住说话 / 试听孩子录音。
+                        IconButton(
+                          tooltip: '语音留言',
+                          icon: const Icon(Icons.mic_none_outlined),
+                          onPressed: () => unawaited(_push(const VoiceMessagePage())),
+                        ),
                         // 今天页：解锁请求入口（原型右上角的 ◎）。
                         if (index == 0)
                           IconButton(

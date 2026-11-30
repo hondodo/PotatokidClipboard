@@ -27,7 +27,8 @@ android {
         applicationId = "potatokid.tools.homecontroller"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        minSdk = flutter.minSdkVersion
+        // record（语音留言录音）要求 minSdk 23；Flutter 默认值低于它时抬到 23。
+        minSdk = maxOf(flutter.minSdkVersion, 23)
         targetSdk = flutter.targetSdkVersion
         // versionCode 直接取 pubspec.yaml 的 build 号，所有 ABI 包统一。
         // 不要用 flutter `--split-per-abi`——它会给分包自动加 versionCode

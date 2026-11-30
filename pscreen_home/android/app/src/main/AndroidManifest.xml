@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- 遥控端：扫码绑定目标电视 -->
     <uses-permission android:name="android.permission.CAMERA"/>
+    <!-- 语音留言：家长端按住说话 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- 应用内更新：无此权限时系统直接拒绝安装（"没有权限安装"）；
          声明后仍需用户在「安装未知应用」页逐应用授权，安装前会显式检查并引导。 -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>

@@ -272,7 +272,7 @@
 
 | 层 | home / tv 现状 | 证据 |
 |---|---|---|
-| ① 可选城市名单 | `weather_cities.txt`（当前 `湛江,广州,佛山`）编译进共享包 `assets/datas/`，同时走 `DataFiles` 优先级链：网络 → 本地缓存 → 包内 assets → `.env` 兜底。**网络地址写死为外网 `http://ptool.w1.luyouxia.net/api/screen/`，不是本地 admin 服务**。tv 启动会 `ensureSynced()` 联网更新名单，home 只读本地/包内、不联网更新 | `packages/pscreen_screen/lib/app/config/data_files.dart:30,39-43,140-177`；`app_constants.dart:30,48`；tv `potatokid_screen/lib/main.dart:86,137`；home `pscreen_home/lib/main.dart:74` |
+| ① 可选城市名单 | `weather_cities.txt`（当前 `湛江,广州,佛山`）编译进共享包 `assets/datas/`，同时走 `DataFiles` 优先级链：网络 → 本地缓存 → 包内 assets → `.env` 兜底。**网络地址写死为外网 `http://8.163.140.176:3000/api/screen/`，不是本地 admin 服务**。tv 启动会 `ensureSynced()` 联网更新名单，home 只读本地/包内、不联网更新 | `packages/pscreen_screen/lib/app/config/data_files.dart:30,39-43,140-177`；`app_constants.dart:30,48`；tv `potatokid_screen/lib/main.dart:86,137`；home `pscreen_home/lib/main.dart:74` |
 | ② 用户选中的城市 | `AppSettings.weatherCity`，**设备本地 SharedPreferences**（键 `app_weather_city_v1`），空串=自动 IP 定位；home 与 tv 共用这份代码定义，但**每台设备各存一份，服务端不存** | `app_settings.dart:31,75,124,184-186,268-277`；home `settings_page.dart:391-397,531-560`；tv `profile_page.dart:102-143,364-371,605-628` + `app_bloc.dart:145-147` |
 | ③ 心知 key / location | 客户端**自带 key 直连心知**，用城市名当 location | `weather_api_service.dart`、`weather_repository_impl.dart:26-31` |
 | admin 现状 | `weather_cities.txt` 被标为 `readonly / editable:false`；**admin 页无任何天气城市编辑入口**，服务端无城市读写专用 API（只有通用只读路由 `/api/screen/:filename`） | `server/programs.js:40,684,797-824`；`server/server.js:984-1019`；`web/admin.html:263` |

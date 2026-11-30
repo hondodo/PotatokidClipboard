@@ -34,6 +34,19 @@
     'select_option', 'number_set', 'brightness', 'next_effect', 'next_option',
   ]);
 
+  // 录音键细分模式：与服务端 ESP_REC_MODES 一一对应。
+  const ESP_REC_MODE_LABELS = [
+    ['record', '录音（试听后发送）'],
+    ['quick', '录音（立即发送）'],
+    ['send', '发送当前录音'],
+    ['delete', '丢弃当前录音'],
+    ['list', '本机录音列表'],
+    ['inbox', '家长留言列表'],
+    ['prev', '列表上一条'],
+    ['next', '列表下一条'],
+    ['play', '播放列表当前条'],
+  ];
+
   function espUid(prefix) {
     return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
   }
@@ -851,6 +864,21 @@
     const screenOnSec = Number((espDevDraft.screen || {}).onSeconds) || 0;
     const volNum = Number(espDevDraft && espDevDraft.volume);
     const voiceVol = Number.isFinite(volNum) ? Math.max(0, Math.min(100, volNum)) : 70;
+    // 单条录音上限（设备级）：10/20/30 秒。
+    const recSecVal = [10, 20, 30].includes(Number(espDevDraft && espDevDraft.recSec))
+      ? Number(espDevDraft.recSec) : 30;
+    // 语音家长（设备级）：admin 与 parent 账号都可被勾选。
+    const voiceParentSet = new Set(Array.isArray(espDevDraft && espDevDraft.voiceParents)
+      ? espDevDraft.voiceParents : []);
+    const voiceParentUsers = ((state.overview && state.overview.users) || [])
+      .filter((user) => user.role === 'parent' || user.role === 'admin');
+    const voiceParentFields = voiceParentUsers.length
+      ? voiceParentUsers.map((user) => `
+          <label class="esp-voice-parent">
+            <input type="checkbox" data-voice-parent="${esc(user.name)}" ${voiceParentSet.has(user.name) ? 'checked' : ''}>
+            <span>${esc(user.displayName || user.name)}</span>
+          </label>`).join('')
+      : '<span class="hint">还没有家长账号，请先在「用户」里创建家长。</span>';
     // 只列出实际用到的槽位（本机已映射 + 各页面按键），没有时给 1~4 方便先起名。
     const usedSlots = new Set();
     (espDevDraft.buttons || []).forEach((item) => {
@@ -938,10 +966,11 @@
             <option value="remote" ${isRemote ? 'selected' : ''}>设备遥控</option>
             <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
             <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
-            <option value="rec" ${isRec ? 'selected' : ''}>录音</option>
+            <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
           </select>
           ${isRemote ? `<select class="esp-remote-target" data-f="remoteTarget" title="${esc(remoteDev ? `本按键控制：${remoteDev.name}` : '本按键要控制的中控/电视')}"><option value="">选择目标设备…</option>${remoteDevOptsFor(btnTarget)}</select>` : ''}
-          ${isRec ? '<span class="esp-scene-hint">长按录音，松开上传</span>'
+          ${isRec ? `<select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_LABELS.map(([value, label]) =>
+            `<option value="${value}" ${(button.recMode || 'record') === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`
             : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
               : `<select data-f="action">${actionOpts}</select>`}
           ${needsHaParam ? `<input data-f="param" class="esp-ha-param" value="${esc(button.param || '')}"
@@ -1129,6 +1158,17 @@
           <input type="range" id="esp-voice-vol" min="0" max="100" step="5" value="${voiceVol}" style="flex:1">
           <span class="hint" id="esp-voice-vol-val">${voiceVol}%</span>
         </div>
+        <div class="esp-field-row"><label>录音时长</label>
+          <select id="esp-voice-recsec">
+            <option value="10" ${recSecVal === 10 ? 'selected' : ''}>最长 10 秒</option>
+            <option value="20" ${recSecVal === 20 ? 'selected' : ''}>最长 20 秒</option>
+            <option value="30" ${recSecVal === 30 ? 'selected' : ''}>最长 30 秒</option>
+          </select>
+        </div>
+        <div class="esp-field-row"><label>语音家长</label>
+          <div class="esp-voice-parents">${voiceParentFields}</div>
+        </div>
+        <p class="hint">语音家长：勾选后，家长端「语音留言」会列出本设备，可按住说话发过来，也能试听本机录音。未勾选则互不可见。录音时长只影响新录音，已有录音不受影响。</p>
         <p class="hint">翻页不需要额外硬件：把任意槽位的行为设为「下一页」即可。<br>
         熄屏需要设备本机设置页填「人体感应 OUT GPIO」：有人时亮屏，人持续在就一直亮，人离开后按这里选的秒数熄屏；熄屏期间只保心跳、不拉页面，唤醒时立刻刷新。</p>
       </div>
@@ -1358,6 +1398,20 @@
         if (label) label.textContent = `${espDevDraft.volume}%`;
       });
     }
+    const recSecInput = $('esp-voice-recsec');
+    if (recSecInput) {
+      recSecInput.addEventListener('change', (event) => {
+        espDevDraft.recSec = Number(event.target.value) || 30;
+      });
+    }
+    host.querySelectorAll('[data-voice-parent]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const name = el.dataset.voiceParent;
+        const set = new Set(Array.isArray(espDevDraft.voiceParents) ? espDevDraft.voiceParents : []);
+        if (el.checked) set.add(name); else set.delete(name);
+        espDevDraft.voiceParents = [...set];
+      });
+    });
     $('esp-add-btn').addEventListener('click', () => {
       page.buttons.push({
         id: espUid('b'), name: '', label: '',
@@ -1409,8 +1463,9 @@
             button.param = '';
             button.entityId = '';
             if (kind === 'rec') {
-              // 录音键：不绑实体/参数，长按/松开由固件本地处理。
-              button.action = 'record';
+              // 语音键：不绑实体/参数，长按/松开/列表由固件本地处理。
+              button.recMode = button.recMode || 'record';
+              button.action = button.recMode;
               if (!button.name || button.name === '切换') button.name = '录音';
             } else if (kind === 'scene') {
               // 默认选第一条手动控制，省掉「切了类型还要再选一次」的空状态。
@@ -1448,13 +1503,18 @@
               if (isSys) button.entityId = '';
               if (!button.name && el.selectedIndex >= 0) button.name = el.options[el.selectedIndex].text;
             }
+          } else if (field === 'recMode') {
+            button.recMode = el.value;
+            button.action = el.value;
+            const labelPair = ESP_REC_MODE_LABELS.find(([value]) => value === el.value);
+            if (!button.name && labelPair) button.name = labelPair[1];
           } else if (field === 'param') {
             button.param = el.value;
           }
           drawEspPreview();
           // 换目标设备后命令表变了，必须重绘整行：否则命令下拉还停在选设备前的空态，
           // 看着像「没拉到数据」，其实 button.action 已经被设成第一条命令了。
-          if (field === 'kind' || field === 'action' || field === 'sceneId' || field === 'remoteTarget') renderEspPageEditor();
+          if (field === 'kind' || field === 'action' || field === 'sceneId' || field === 'remoteTarget' || field === 'recMode') renderEspPageEditor();
         };
         el.addEventListener('change', commit);
         if (field === 'name' || field === 'entity' || field === 'param') el.addEventListener('input', commit);
@@ -1545,17 +1605,37 @@
           ? `槽位 ${file.slot}${slotName ? ` · ${slotName}` : ''}`
           : '未绑定槽位';
         const kb = Math.max(1, Math.round((Number(file.size) || 0) / 1024));
+        const ms = Number(file.ms) || 0;
+        const durText = ms ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} 秒` : '';
         return `<div class="esp-audio-item">
-          <div class="esp-audio-meta"><b>${esc(when)}</b><span>${esc(slotText)} · ${kb} KB</span></div>
+          <div class="esp-audio-meta"><b>${esc(when)}</b><span>${esc(slotText)}${durText ? ` · ${durText}` : ''} · ${kb} KB</span></div>
           <audio controls preload="none" src="${esc(file.url)}"></audio>
           <button class="btn small" type="button" data-speech="${esc(file.name)}">设备播放</button>
+          <button class="btn small danger" type="button" data-delaudio="${esc(file.name)}">删除</button>
         </div>`;
       }).join('');
       box.querySelectorAll('[data-speech]').forEach((btn) => {
         btn.onclick = () => queueEspSpeech(id, btn.getAttribute('data-speech'), btn);
       });
+      box.querySelectorAll('[data-delaudio]').forEach((btn) => {
+        btn.onclick = () => deleteEspAudio(id, btn.getAttribute('data-delaudio'));
+      });
     } catch (error) {
       box.innerHTML = `<span class="hint">加载失败：${esc(error.message)}</span>`;
+    }
+  }
+
+  /** 删除一条录音（软删除）：后台列表、设备列表、家长端都不再显示。 */
+  async function deleteEspAudio(deviceId, name) {
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id || !name) return;
+    if (!window.confirm('删除这条录音？设备与家长端将不再显示。')) return;
+    try {
+      await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/audio/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      toast('已删除', 'success');
+      loadEspAudio(id);
+    } catch (error) {
+      toast('删除失败：' + error.message, 'error');
     }
   }
 
@@ -1903,6 +1983,10 @@
       screen: Object.assign({ onSeconds: 0 }, cfg.screen || {}),
       // 语音播放音量（设备级）：0~100，随心跳下发。
       volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 70,
+      // 单条录音上限（设备级）：10/20/30 秒。
+      recSec: [10, 20, 30].includes(Number(cfg.recSec)) ? Number(cfg.recSec) : 30,
+      // 语音家长（设备级）：家长端语音留言的可见范围。
+      voiceParents: Array.isArray(cfg.voiceParents) ? cfg.voiceParents.slice() : [],
     };
 
     // 从「HA 实体库 → 绑定到 ESP」跳过来：预填成当前页的一个按键。
@@ -1963,6 +2047,10 @@
       screen: { onSeconds: Number((espDevDraft.screen || {}).onSeconds) || 0 },
       // 语音音量（设备级）：随心跳下发。
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
+      // 单条录音上限（设备级）：10/20/30 秒。
+      recSec: [10, 20, 30].includes(Number(espDevDraft.recSec)) ? Number(espDevDraft.recSec) : 30,
+      // 语音家长（设备级）：家长端「语音留言」只显示勾选了当前账号的设备。
+      voiceParents: Array.isArray(espDevDraft.voiceParents) ? espDevDraft.voiceParents.slice() : [],
       pages: espDevDraft.pages.map((page) => ({
         id: page.id,
         name: page.name,
@@ -1995,11 +2083,12 @@
             : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : 'ha',
           sceneId: button.kind === 'scene' ? (button.sceneId || '') : '',
           remoteTarget: button.kind === 'remote' ? (button.remoteTarget || '') : '',
-          action: button.kind === 'rec' ? 'record'
+          action: button.kind === 'rec' ? (button.recMode || 'record')
             : button.kind === 'remote' ? button.action
               : button.kind === 'sys' ? button.action
                 : button.kind === 'scene' ? 'run'
                   : `${button.action}${button.param ? `(${button.param})` : ''}`,
+          recMode: button.kind === 'rec' ? (button.recMode || 'record') : '',
           param: button.param || '',
           entityId: button.kind === 'ha' ? (button.entityId || '') : '',
           slot: typeof button.slot === 'string' ? button.slot : (Number(button.slot) || 0),

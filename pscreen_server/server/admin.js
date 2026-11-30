@@ -89,6 +89,31 @@ const ESP_ACTION_KINDS = new Set([
     'select_option', 'number_set', 'brightness', 'press', 'next_effect', 'next_option',
 ]);
 const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page']);
+// 录音键的细分模式：record=录完试听+倒计时发送；quick=录完立即发送；
+// send/delete=对当前录音发送/丢弃；list/inbox=打开本机录音/家长留言列表；
+// prev/next/play=列表内上一条/下一条/播放。
+const ESP_REC_MODES = new Map([
+    ['record', 'record'],
+    ['quick', 'record_quick'],
+    ['send', 'rec_send'],
+    ['delete', 'rec_delete'],
+    ['list', 'rec_list'],
+    ['inbox', 'rec_inbox'],
+    ['prev', 'rec_prev'],
+    ['next', 'rec_next'],
+    ['play', 'rec_play'],
+]);
+const ESP_REC_NAME = {
+    record: '录音',
+    quick: '录音发送',
+    send: '发送',
+    delete: '删除',
+    list: '录音列表',
+    inbox: '家长留言',
+    prev: '上一条',
+    next: '下一条',
+    play: '播放',
+};
 
 // 433 遥控（接收板串口模式）：每个按键一个 24bit 编码（20 位地址 + 4 位按键码），
 // 后台按「编码 → 动作」维护映射；最近编码只留在内存里，供「学习」时取码。
@@ -552,8 +577,9 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
     // 自动化的按键触发里把动作再抄一遍。sceneId 只做格式校验——场景可能已被
     // 删除，这里丢掉整条按键会让用户的配置静默消失，改由按下时明确报错。
     const isScene = raw.kind === 'scene';
-    // 录音键：长按在设备本地采集，松开后把 WAV 上传到本服务；不绑实体、不执行 HA。
+    // 录音键：长按在设备本地采集；recMode 决定录完是否试听、以及别的键位功能。
     const isRec = raw.kind === 'rec';
+    const recMode = isRec ? (ESP_REC_MODES.get(String(raw.recMode || 'record').trim()) || 'record') : '';
     const sceneId = isScene ? String(raw.sceneId || '').trim() : '';
     if (isScene && !/^[A-Za-z0-9_-]{1,40}$/.test(sceneId)) return null;
     const isSys = !isScene && !isRec && ESP_SYS_ACTIONS.has(rawAction);
@@ -566,7 +592,7 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
     // 动作可能是带参写法 `set_temperature(+0.5)` / `select_option(制冷)`；
     // 拆成 {action, param}，只按动作名做白名单校验，参数原样留给 callHaService。
     const m = rawAction.match(/^([a-z_]+)(?:\(([^)]*)\))?$/i);
-    const action = isRec ? 'record'
+    const action = isRec ? recMode
         : isRemote ? remoteSpec.cmd
             : isSys ? rawAction
                 : isScene ? 'run'
@@ -580,7 +606,7 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
                     || String(raw.param || '').trim().slice(0, 40));
     let id = String(raw.id || '').trim();
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) id = `b${index + 1}`;
-    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || entityId || (isScene ? '手动控制' : (isRec ? '录音' : action));
+    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || entityId || (isScene ? '手动控制' : (isRec ? ESP_REC_NAME[recMode] || '录音' : action));
     // 名称就是屏幕上显示的文字，不再另存「短标签」：底部提示行本来就会按
     // 自己的节拍滚动，放不下时自动走马灯，不需要提前缩成两个字。
     // 旧数据里的 label 可能是被截断的短名，这里统一以完整 name 为准。
@@ -607,6 +633,8 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
         kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : 'ha'))),
         // 只有手动控制按键带该字段；切到别的类型时自然清空，不留脏引用。
         sceneId,
+        // 录音键细分模式（非录音键为空）。
+        recMode,
         // 遥控按键各自的目标设备；非遥控按键不留该字段。
         remoteTarget: isRemote && REMOTE_TARGET_RE.test(String(raw.remoteTarget || '').trim())
             ? String(raw.remoteTarget).trim() : '',
@@ -1487,6 +1515,10 @@ function attachAdmin(app, options = {}) {
             espScreen: normalizeEspScreen(machine.espScreen),
             // 语音播放音量（0~100）：心跳时按 vol= 下发。
             espVolume: normalizeEspVolume(machine.espVolume),
+            // 单条录音上限（秒）：10/20/30，随心跳 recSec= 下发。
+            espRecSec: normalizeEspRecSec(machine.espRecSec),
+            // 语音家长：只允许这些家长给本机发留言 / 看本机录音（ESP 专属，不影响电视 parents）。
+            espVoiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 433 遥控键（设备级，接收板串口模式下学习）：编码 + 显示名，
             // 页面按键用 slot='rf1' 这类 id 引用。
             espRfKeys,
@@ -4150,6 +4182,10 @@ function attachAdmin(app, options = {}) {
                 cfgVer: normalizeEspCfg(machine.espCfg).ver,
                 // 语音播放音量（0~100）：跟心跳一起下发，改完最多 60 秒生效，不重启设备。
                 vol: normalizeEspVolume(machine.espVolume),
+                // 单条录音上限（秒）：10/20/30。
+                recSec: normalizeEspRecSec(machine.espRecSec),
+                // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
+                inbox: espInboxUnreadCount(machine.id),
             },
         };
     }
@@ -4796,6 +4832,33 @@ function attachAdmin(app, options = {}) {
         writeJson(espAudioIndexFile, out);
     }
 
+    // 录音软删除：yuntu 上的文件不一定能立刻删（也可能被别的列表引用），
+    // 用墓碑记录 `${safeId}/${name}` 把它从所有列表里过滤掉即可。
+    const espAudioDeletedFile = path.join(espAudioDir, 'deleted.json');
+
+    function readAudioDeleted() {
+        const raw = readJson(espAudioDeletedFile, {});
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+
+    function writeAudioDeleted(map) {
+        const keys = Object.keys(map)
+            .sort((a, b) => (Number(map[b]) || 0) - (Number(map[a]) || 0))
+            .slice(0, 500);
+        const out = {};
+        for (const key of keys) out[key] = map[key];
+        writeJson(espAudioDeletedFile, out);
+    }
+
+    function isAudioDeleted(safeId, name) {
+        return Boolean(readAudioDeleted()[`${safeId}/${name}`]);
+    }
+
+    /** PCM WAV（16k/16bit/单声道）按数据长度换算时长，老录音也能显示秒数。 */
+    function audioMsFromSize(size) {
+        return Math.max(0, Math.round(((Number(size) || 0) - 44) / 32 * 1000));
+    }
+
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
     function yuntuAudioUrl(fileId) {
         const { enabled, audioEnabled, baseUrl, serviceToken } = readYuntuConfig();
@@ -4893,11 +4956,13 @@ function attachAdmin(app, options = {}) {
     app.get('/api/admin/machines/:id/esp/audio', requireAdmin, async (req, res) => {
         const id = safeDeviceId(req.params.id);
         const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        const deleted = readAudioDeleted();
         const localFiles = () => {
             let names = [];
             try { names = fs.readdirSync(espAudioDir); } catch (_) { names = []; }
             return names
-                .filter((n) => n.startsWith(`${safeId}_`) && ESP_AUDIO_FILE_RE.test(n))
+                .filter((n) => n.startsWith(`${safeId}_`) && ESP_AUDIO_FILE_RE.test(n)
+                    && !deleted[`${safeId}/${n}`])
                 .map((n) => {
                     const rest = n.slice(safeId.length + 1, -4);
                     const [ts, slot] = rest.split('_');
@@ -4908,6 +4973,7 @@ function attachAdmin(app, options = {}) {
                         ts: Number(ts) || 0,
                         slot: Number(slot) || 0,
                         size,
+                        ms: audioMsFromSize(size),
                         url: `/api/admin/esp/audio/${encodeURIComponent(n)}`,
                     };
                 })
@@ -4921,13 +4987,16 @@ function attachAdmin(app, options = {}) {
                 .map((item) => {
                     const name = String(item.name || '');
                     if (!ESP_AUDIO_FILE_RE.test(name)) return null;
+                    if (deleted[`${safeId}/${name}`]) return null;
                     const rest = name.slice(safeId.length + 1, -4);
                     const [ts, slot] = rest.split('_');
+                    const size = Number(item.size) || 0;
                     return {
                         name,
                         ts: Number(ts) || Date.parse(item.createdAt) || 0,
                         slot: Number(slot) || 0,
-                        size: Number(item.size) || 0,
+                        size,
+                        ms: audioMsFromSize(size),
                         url: yuntuAudioUrl(item.id),
                         remote: true,
                     };
@@ -4941,6 +5010,90 @@ function attachAdmin(app, options = {}) {
         if (!files.length) files = localFiles();
         return jsonOk(res, { deviceId: id, files });
     });
+
+    // 后台：删除一条录音（软删除墓碑 + 删本地副本）。yuntu 文件不主动删，
+    // 由墓碑从所有列表过滤，避免误删别的索引仍在引用的同一对象。
+    app.delete('/api/admin/machines/:id/esp/audio/:name', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        const name = String(req.params.name || '');
+        if (!id || !ESP_AUDIO_FILE_RE.test(name)) return jsonFail(res, '录音文件名无效');
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        if (!name.startsWith(`${safeId}_`)) return jsonFail(res, '录音不属于该设备');
+        const deleted = readAudioDeleted();
+        deleted[`${safeId}/${name}`] = nowMs();
+        writeAudioDeleted(deleted);
+        try { fs.unlinkSync(path.join(espAudioDir, name)); } catch (_) { /* 可能已转发到 yuntu */ }
+        return jsonOk(res, { name }, '已删除');
+    });
+
+    // 设备侧：本机录音列表（文本行 name|ts|ms|size|url），供设备上「录音列表」按键浏览/回放。
+    app.get('/api/device/esp/audio/list', async (req, res) => {
+        const id = safeDeviceId(req.query.deviceId);
+        const machine = espMachineOrFail(req, res, id);
+        if (!machine) return undefined;
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        const deleted = readAudioDeleted();
+        let files = [];
+        try {
+            const items = await yuntuListAudio(`esp_audio/${safeId}/`, ESP_AUDIO_KEEP);
+            files = items
+                .map((item) => {
+                    const name = String(item.name || '');
+                    if (!ESP_AUDIO_FILE_RE.test(name)) return null;
+                    if (deleted[`${safeId}/${name}`]) return null;
+                    const size = Number(item.size) || 0;
+                    return {
+                        name,
+                        ts: Number(name.slice(safeId.length + 1).split('_')[0]) || Date.parse(item.createdAt) || 0,
+                        ms: audioMsFromSize(size),
+                        size,
+                        url: yuntuAudioUrl(item.id) || `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`,
+                    };
+                })
+                .filter(Boolean);
+        } catch (_) { /* 回落本地 */ }
+        if (!files.length) {
+            let names = [];
+            try { names = fs.readdirSync(espAudioDir); } catch (_) { names = []; }
+            files = names
+                .filter((n) => n.startsWith(`${safeId}_`) && ESP_AUDIO_FILE_RE.test(n)
+                    && !deleted[`${safeId}/${n}`])
+                .map((n) => {
+                    let size = 0;
+                    try { size = fs.statSync(path.join(espAudioDir, n)).size; } catch (_) { /* 已删除 */ }
+                    return {
+                        name: n,
+                        ts: Number(n.slice(safeId.length + 1).split('_')[0]) || 0,
+                        ms: audioMsFromSize(size),
+                        size,
+                        url: `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(n)}`,
+                    };
+                });
+        }
+        files.sort((a, b) => b.ts - a.ts);
+        files = files.slice(0, 10);
+        if (String(req.query.format || '') === 'text') {
+            const lines = files.map((f) => [f.name, f.ts, f.ms, f.size, f.url].join('|'));
+            return res.type('text/plain; charset=utf-8').send(lines.length ? `${lines.join('\n')}\n` : '');
+        }
+        return jsonOk(res, { files });
+    });
+
+    // 设备侧：下载本机录音（仅允许该设备自己的文件名）。
+    app.get('/api/device/esp/audio/file', (req, res) => {
+        const id = safeDeviceId(req.query.deviceId);
+        const name = String(req.query.name || '');
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        if (!id || !ESP_AUDIO_FILE_RE.test(name) || !name.startsWith(`${safeId}_`)) {
+            return res.status(404).end();
+        }
+        const file = path.join(espAudioDir, name);
+        if (!fs.existsSync(file)) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('audio/wav');
+        return res.sendFile(file);
+    });
+
 
     // 试听：<audio> 同源请求会自动带上后台会话 cookie，直接用 requireAdmin 保护。
     app.get('/api/admin/esp/audio/:name', requireAdmin, (req, res) => {
@@ -5197,11 +5350,291 @@ function attachAdmin(app, options = {}) {
         });
     });
 
+    // ------------------------------------------------------------ 家长语音留言（ESP 收件箱）
+    //
+    // 家长端录一段 WAV 发到某个 ESP 设备；设备随心跳拿到未读条数，播短提示音，
+    // 并在「家长留言」列表里逐条播放、播放后回报已读。
+    const espInboxDir = path.join(datasDir, 'esp_inbox');
+    fs.mkdirSync(espInboxDir, { recursive: true });
+    const espInboxIndexFile = path.join(espInboxDir, 'index.json');
+    const ESP_INBOX_KEEP = 20;                       // 每台设备最多保留条数
+    const ESP_INBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天未读也清理，避免无限堆积
+    const ESP_INBOX_FILE_RE = /^inbox_[a-f0-9]{12}\.wav$/;
+
+    function readInbox() {
+        const raw = readJson(espInboxIndexFile, {});
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+
+    function writeInbox(map) {
+        writeJson(espInboxIndexFile, map);
+    }
+
+    function espInboxListFor(id) {
+        const list = Array.isArray(readInbox()[id]) ? readInbox()[id] : [];
+        const now = nowMs();
+        return list.filter((item) => now - (Number(item.createdAt) || 0) <= ESP_INBOX_TTL_MS);
+    }
+
+    /** 心跳下发用：未读条数（只读，不写盘）。 */
+    function espInboxUnreadCount(id) {
+        return espInboxListFor(id).filter((item) => item.read !== true).length;
+    }
+
+    /** 家长端/语音家长：admin 放行全部 ESP，家长只放行 espVoiceParents 里勾选的设备。 */
+    function voiceAccessAllowed(machine, operator) {
+        if (!machine || !operator) return false;
+        if (operator.role === 'admin') return true;
+        return normalizeEspVoiceParents(machine.espVoiceParents).includes(operator.name);
+    }
+
+    function inboxAudioUrl(deviceId, item) {
+        if (item.fileUrl && /^https?:\/\//i.test(item.fileUrl)) return item.fileUrl;
+        return `/api/device/esp/inbox/file?deviceId=${encodeURIComponent(deviceId)}`
+            + `&id=${encodeURIComponent(item.id)}`;
+    }
+
+    /** admin / 语音家长：当前账号可管理的 ESP 设备列表。 */
+    app.get('/api/admin/voice/devices', requireParentOperator, (req, res) => {
+        const operator = req.adminUser;
+        const machines = readMachines();
+        const devices = [];
+        for (const machine of Object.values(machines)) {
+            if (!isEspMachine(machine)) continue;
+            if (!voiceAccessAllowed(machine, operator)) continue;
+            devices.push({
+                id: machine.id,
+                name: machine.nameSet ? machine.name : (machine.model || 'ESP 小屏'),
+                online: Boolean(machine.lastSeen) && nowMs() - machine.lastSeen <= MACHINE_ONLINE_MS,
+                lastSeen: machine.lastSeen || 0,
+                recSec: normalizeEspRecSec(machine.espRecSec),
+                voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
+                unread: espInboxUnreadCount(machine.id),
+            });
+        }
+        devices.sort((a, b) => (Number(b.online) - Number(a.online)) || a.name.localeCompare(b.name));
+        return jsonOk(res, { devices });
+    });
+
+    /** 家长端：某台 ESP 的近 20 条录音（可试听），含时长。 */
+    app.get('/api/admin/voice/devices/:id/recordings', requireParentOperator, async (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        const machine = id ? readMachines()[id] : null;
+        if (!machine || !isEspMachine(machine)) return jsonFail(res, '设备不存在');
+        if (!voiceAccessAllowed(machine, req.adminUser)) {
+            return jsonFail(res, '没有该设备的语音权限', 403, 403);
+        }
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        const deleted = readAudioDeleted();
+        let files = [];
+        try {
+            const items = await yuntuListAudio(`esp_audio/${safeId}/`, ESP_AUDIO_KEEP);
+            files = items
+                .map((item) => {
+                    const name = String(item.name || '');
+                    if (!ESP_AUDIO_FILE_RE.test(name) || deleted[`${safeId}/${name}`]) return null;
+                    const size = Number(item.size) || 0;
+                    return {
+                        name,
+                        ts: Number(name.slice(safeId.length + 1).split('_')[0]) || Date.parse(item.createdAt) || 0,
+                        ms: audioMsFromSize(size),
+                        size,
+                        url: yuntuAudioUrl(item.id)
+                            || `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`,
+                    };
+                })
+                .filter(Boolean);
+        } catch (_) { /* 回落本地 */ }
+        if (!files.length) {
+            let names = [];
+            try { names = fs.readdirSync(espAudioDir); } catch (_) { names = []; }
+            files = names
+                .filter((n) => n.startsWith(`${safeId}_`) && ESP_AUDIO_FILE_RE.test(n)
+                    && !deleted[`${safeId}/${n}`])
+                .map((n) => {
+                    let size = 0;
+                    try { size = fs.statSync(path.join(espAudioDir, n)).size; } catch (_) { /* 已删除 */ }
+                    return {
+                        name: n,
+                        ts: Number(n.slice(safeId.length + 1).split('_')[0]) || 0,
+                        ms: audioMsFromSize(size),
+                        size,
+                        url: `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(n)}`,
+                    };
+                });
+        }
+        files.sort((a, b) => b.ts - a.ts);
+        return jsonOk(res, { deviceId: id, files: files.slice(0, ESP_AUDIO_KEEP) });
+    });
+
     /**
-     * 执行一个 ESP 按键动作：物理槽位（/esp/press）与 433 遥控键（/esp/rf）
-     * 走同一套逻辑。返回 `{ ok, msg, data, sys }`：sys 有值时固件本地切页，
-     * 不需要把动作再翻译成别的协议。
+     * 家长端：录一段语音发给 ESP 设备。
+     * 支持两种请求体：原始 WAV（Content-Type: audio/wav），或 JSON `{ data: base64 }`
+     * （Flutter DioManager 只能发 JSON，走这条兼容通道）。
+     * 与后台「设备播放」队列不同，这里是持久收件箱：设备可稍后逐条播放并标记已读。
      */
+    app.post('/api/admin/voice/devices/:id/message', requireParentOperator,
+        express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
+        async (req, res) => {
+            const id = safeDeviceId(req.params.id);
+            const machine = id ? readMachines()[id] : null;
+            if (!machine || !isEspMachine(machine)) return jsonFail(res, '设备不存在');
+            if (!voiceAccessAllowed(machine, req.adminUser)) {
+                return jsonFail(res, '没有该设备的语音权限', 403, 403);
+            }
+            let buf = Buffer.isBuffer(req.body) ? req.body : null;
+            if (!buf && req.body && typeof req.body === 'object'
+                && typeof req.body.data === 'string') {
+                try {
+                    buf = Buffer.from(req.body.data, 'base64');
+                } catch (_) {
+                    buf = null;
+                }
+            }
+            if (!buf || buf.length < 200) return jsonFail(res, '语音数据为空或过短');
+            if (buf.length > ESP_AUDIO_MAX_BYTES) return jsonFail(res, '语音文件过大（上限 2MB）');
+            if (buf.slice(0, 4).toString('ascii') !== 'RIFF'
+                || buf.slice(8, 12).toString('ascii') !== 'WAVE') {
+                return jsonFail(res, '只支持 PCM WAV（RIFF/WAVE）');
+            }
+            const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+            const msgId = crypto.randomBytes(6).toString('hex');
+            const file = `inbox_${msgId}.wav`;
+            const localFile = path.join(espInboxDir, file);
+            try {
+                fs.writeFileSync(localFile, buf);
+            } catch (error) {
+                return jsonFail(res, `保存失败：${error.message}`);
+            }
+            let fileUrl = '';
+            if (forward && readYuntuConfig().audioEnabled) {
+                try {
+                    const result = await forward.mirrorAndWait(
+                        localFile, `esp_inbox/${safeId}/${file}`);
+                    if (result && result.id) {
+                        // 与录音一致：签名直链给设备，省掉走隧道的下载时间。
+                        const cfg = readYuntuConfig();
+                        const exp = nowMs() + 7 * 24 * 3600 * 1000;
+                        const sig = crypto.createHmac('sha256', cfg.serviceToken)
+                            .update(`${result.id}.${exp}`).digest('hex').slice(0, 32);
+                        fileUrl = `${cfg.baseUrl}/api/files/${encodeURIComponent(result.id)}/audio?exp=${exp}&sig=${sig}`;
+                        try { fs.rmSync(localFile, { force: true }); } catch (_) { /* 已删 */ }
+                    }
+                } catch (error) {
+                    console.warn('[esp] 留言转发 yuntu 失败，保留本地副本:', error.message);
+                }
+            }
+            const map = readInbox();
+            const list = Array.isArray(map[id]) ? map[id] : [];
+            const operator = req.adminUser;
+            const displayName = usersDisplayName(operator.name);
+            list.push({
+                id: msgId,
+                file: fileUrl ? '' : file,
+                fileUrl,
+                name: displayName || '语音留言',
+                from: operator.name,
+                size: buf.length,
+                createdAt: nowMs(),
+                read: false,
+            });
+            // 超上限先丢最旧的（含本地文件）。
+            while (list.length > ESP_INBOX_KEEP) {
+                const old = list.shift();
+                if (old && ESP_INBOX_FILE_RE.test(old.file || '')) {
+                    try { fs.rmSync(path.join(espInboxDir, old.file), { force: true }); } catch (_) { /* 忽略 */ }
+                }
+            }
+            map[id] = list;
+            writeInbox(map);
+            console.log(`[esp] ${id} 收到家长留言 ${msgId}（${buf.length} 字节，来自 ${operator.name}）`);
+            return jsonOk(res, { id: msgId, size: buf.length, unread: list.filter((it) => !it.read).length }, '已发送');
+        });
+
+    // 设备：收件箱列表（文本行 id|ts|ms|size|read|url），按时间倒序。
+    app.get('/api/device/esp/inbox', (req, res) => {
+        const id = safeDeviceId(req.query.deviceId);
+        const machine = espMachineOrFail(req, res, id);
+        if (!machine) return undefined;
+        const list = espInboxListFor(id).slice().sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+        const items = list.map((item) => ({
+            id: item.id,
+            ts: Number(item.createdAt) || 0,
+            ms: audioMsFromSize(item.size),
+            size: Number(item.size) || 0,
+            read: item.read === true,
+            url: inboxAudioUrl(id, item),
+        }));
+        if (String(req.query.format || '') === 'text') {
+            const lines = items.map((f) => [f.id, f.ts, f.ms, f.size, f.read ? 1 : 0, f.url].join('|'));
+            return res.type('text/plain; charset=utf-8').send(lines.length ? `${lines.join('\n')}\n` : '');
+        }
+        return jsonOk(res, { items, unread: items.filter((item) => !item.read).length });
+    });
+
+    // 设备：下载一条留言。
+    app.get('/api/device/esp/inbox/file', (req, res) => {
+        const id = safeDeviceId(req.query.deviceId);
+        const msgId = String(req.query.id || '');
+        if (!id || !/^[a-f0-9]{12}$/.test(msgId)) return res.status(404).end();
+        const item = espInboxListFor(id).find((it) => it.id === msgId);
+        if (!item || !ESP_INBOX_FILE_RE.test(item.file || '')) return res.status(404).end();
+        const file = path.join(espInboxDir, item.file);
+        if (!fs.existsSync(file)) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('audio/wav');
+        return res.sendFile(file);
+    });
+
+    // 设备：播放完一条留言后标记已读（重复调用幂等）。
+    app.post('/api/device/esp/inbox/read', (req, res) => {
+        const body = req.body || {};
+        const id = safeDeviceId(body.deviceId);
+        const msgId = String(body.id || '');
+        if (!id || !msgId) return jsonFail(res, '参数不完整');
+        const map = readInbox();
+        const item = (map[id] || []).find((it) => it.id === msgId);
+        if (item) {
+            item.read = true;
+            writeInbox(map);
+        }
+        return jsonOk(res, { found: !!item, unread: espInboxUnreadCount(id) });
+    });
+
+    // 家长端：看自己发到这台设备的留言（含已读状态，便于确认设备是否听过）。
+    app.get('/api/admin/voice/devices/:id/messages', requireParentOperator, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        const machine = id ? readMachines()[id] : null;
+        if (!machine || !isEspMachine(machine)) return jsonFail(res, '设备不存在');
+        if (!voiceAccessAllowed(machine, req.adminUser)) {
+            return jsonFail(res, '没有该设备的语音权限', 403, 403);
+        }
+        const list = espInboxListFor(id)
+            .filter((item) => req.adminUser.role === 'admin' || item.from === req.adminUser.name)
+            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+            .map((item) => ({
+                id: item.id,
+                ts: Number(item.createdAt) || 0,
+                ms: audioMsFromSize(item.size),
+                size: Number(item.size) || 0,
+                read: item.read === true,
+                from: item.from || '',
+                url: inboxAudioUrl(id, item),
+            }));
+        return jsonOk(res, { deviceId: id, messages: list });
+    });
+
+    // 家长名展示：优先 displayName，没有就回落账号名。
+    function usersDisplayName(account) {
+        try {
+            const user = listUsers().find((item) => item.name === account);
+            return (user && (user.displayName || user.name)) || account;
+        } catch (_) {
+            return account;
+        }
+    }
+
+
     async function runEspAction(id, pageObj, pageNo, action, source) {
         // 录音键：由设备本地长按采集、松开上传，服务端不执行任何 HA/场景动作。
         // 这里回执成功，兼容还没升级固件、仍按普通按键上报的情况。
@@ -5517,6 +5950,7 @@ function attachAdmin(app, options = {}) {
             `batpin=${cfg.batPin}`,
             `batdiv=${cfg.batDiv}`,
             `npins=${cfg.pins.length}`,
+            `recsec=${normalizeEspRecSec(machine.espRecSec)}`,
         ];
         cfg.pins.forEach((pin, index) => lines.push(`p${index + 1}=${pin}`));
         res.setHeader('Cache-Control', 'no-store');
@@ -5571,6 +6005,17 @@ function attachAdmin(app, options = {}) {
         return Math.max(0, Math.min(100, Math.round(n)));
     }
 
+    /** 单条录音上限：只允许 10/20/30 秒，未配置时 30 秒（16k/16bit 单声道）。 */
+    function normalizeEspRecSec(value) {
+        const n = Math.round(Number(value));
+        return (n === 10 || n === 20 || n === 30) ? n : 30;
+    }
+
+    /** 语音家长账号（ESP 设备专属，与电视的 parents 解耦）：只做格式裁剪，存在性在校验路由里查。 */
+    function normalizeEspVoiceParents(value) {
+        return normalizeStringList(value, MAX_PARENT_ACCOUNTS);
+    }
+
     /** admin 页：读取某台 ESP 设备的页面配置 + 可选设备类型。 */
     app.get('/api/admin/machines/:id/pages', requireAdmin, (req, res) => {
         const machine = espMachineOrFail(req, res, safeDeviceId(req.params.id));
@@ -5587,6 +6032,10 @@ function attachAdmin(app, options = {}) {
             screen: normalizeEspScreen(machine.espScreen),
             // 语音播放音量（0~100）。
             volume: normalizeEspVolume(machine.espVolume),
+            // 单条录音上限（秒）：10/20/30。
+            recSec: normalizeEspRecSec(machine.espRecSec),
+            // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
+            voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             types: deviceTypeService.list(),
         });
     });
@@ -5617,6 +6066,24 @@ function attachAdmin(app, options = {}) {
         // 语音音量（设备级）；没传时保留原值。
         if (body.volume !== undefined) {
             machines[id].espVolume = normalizeEspVolume(body.volume);
+        }
+        // 单条录音上限（设备级）；没传时保留原值。
+        if (body.recSec !== undefined) {
+            machines[id].espRecSec = normalizeEspRecSec(body.recSec);
+        }
+        // 语音家长（设备级）：账号必须存在且为 parent/admin，避免绑定到普通用户。
+        if (body.voiceParents !== undefined) {
+            if (!Array.isArray(body.voiceParents)) return jsonFail(res, 'voiceParents 必须是账号数组');
+            const usersByName = new Map(listUsers().map((user) => [user.name, user]));
+            const requested = normalizeEspVoiceParents(body.voiceParents);
+            for (const name of requested) {
+                const user = usersByName.get(name);
+                if (!user) return jsonFail(res, `家长账号不存在：${name}`);
+                if (user.role !== 'parent' && user.role !== 'admin') {
+                    return jsonFail(res, `账号不是家长角色：${name}`);
+                }
+            }
+            machines[id].espVoiceParents = requested;
         }
         // 迁移落盘：旧字段不再保留，避免下次读取又走迁移分支。
         delete machines[id].espActions;

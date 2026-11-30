@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:pscreen_home/core/server/server_api.dart';
 import 'package:pscreen_home/features/parental/domain/parental_config.dart';
 import 'package:pscreen_home/features/parental/domain/parental_share.dart';
+import 'package:pscreen_home/features/parental/domain/voice_message.dart';
 import 'package:pscreen_screen/app/config/app_constants.dart';
 import 'package:pscreen_screen/core/network/dio_manager.dart';
 import 'package:pscreen_screen/core/network/http_method.dart';
@@ -763,6 +764,80 @@ class ParentalAdminApi {
     final dynamic user = body['user'];
     if (user is Map) return '${user['role'] ?? ''}'.trim();
     return '';
+  }
+
+  // -------------------------------------------------- 语音留言（家长 ⇄ ESP 小屏）
+
+  /// 把服务端返回的相对路径补成绝对地址（播放设备录音 / 留言用）。
+  ///
+  /// 服务端的 `url` 可能是 `/api/device/...` 相对路径，也可能是 yuntu 签名直链；
+  /// 直链原样返回，相对路径按登录服务地址拼接。
+  static String absoluteServerUrl(String raw) {
+    final String value = raw.trim();
+    if (value.isEmpty) return value;
+    if (value.startsWith('http://') || value.startsWith('https://')) return value;
+    final Uri base = Uri.parse(AppConstants.toolsBaseUrl);
+    return base.resolve(value.startsWith('/') ? value : '/$value').toString();
+  }
+
+  /// 当前账号可收发语音的 ESP 设备（admin 可见全部，家长只看被勾选的）。
+  Future<List<VoiceDevice>> fetchVoiceDevices() async {
+    final dynamic data = await DioManager().send(
+      url: _uri('/api/admin/voice/devices').toString(),
+      method: HttpMethod.GET,
+      notTipNetError: true,
+    );
+    final Map<String, dynamic> body = _dataOf(data);
+    final dynamic raw = body['devices'];
+    if (raw is! List) return const <VoiceDevice>[];
+    return raw
+        .whereType<Map>()
+        .map((Map item) => VoiceDevice.fromJson(Map<String, dynamic>.from(item)))
+        .toList(growable: false);
+  }
+
+  /// 设备本机近 20 条录音（孩子录的，可试听）。
+  Future<List<VoiceRecording>> fetchVoiceRecordings(String deviceId) async {
+    final dynamic data = await DioManager().send(
+      url: _uri('/api/admin/voice/devices/$deviceId/recordings').toString(),
+      method: HttpMethod.GET,
+      notTipNetError: true,
+    );
+    final Map<String, dynamic> body = _dataOf(data);
+    final dynamic raw = body['files'];
+    if (raw is! List) return const <VoiceRecording>[];
+    return raw
+        .whereType<Map>()
+        .map((Map item) => VoiceRecording.fromJson(Map<String, dynamic>.from(item)))
+        .toList(growable: false);
+  }
+
+  /// 我发到这台设备的留言（含设备是否已听）。
+  Future<List<VoiceMessage>> fetchVoiceMessages(String deviceId) async {
+    final dynamic data = await DioManager().send(
+      url: _uri('/api/admin/voice/devices/$deviceId/messages').toString(),
+      method: HttpMethod.GET,
+      notTipNetError: true,
+    );
+    final Map<String, dynamic> body = _dataOf(data);
+    final dynamic raw = body['messages'];
+    if (raw is! List) return const <VoiceMessage>[];
+    return raw
+        .whereType<Map>()
+        .map((Map item) => VoiceMessage.fromJson(Map<String, dynamic>.from(item)))
+        .toList(growable: false);
+  }
+
+  /// 发一条语音留言（WAV 字节 → JSON base64，兼容 DioManager 只发 JSON 的限制）。
+  Future<void> sendVoiceMessage(String deviceId, List<int> wavBytes) async {
+    final dynamic data = await DioManager().send(
+      url: _uri('/api/admin/voice/devices/$deviceId/message').toString(),
+      method: HttpMethod.POST,
+      params: <String, dynamic>{'data': base64Encode(wavBytes)},
+      contentType: 'application/json',
+      notTipNetError: true,
+    );
+    _dataOf(data);
   }
 
   /// 校验业务 `code`；非 0 抛 [ServerApiException]（带服务端 msg），

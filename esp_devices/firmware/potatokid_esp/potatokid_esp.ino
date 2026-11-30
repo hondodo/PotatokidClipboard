@@ -187,7 +187,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           不再一律显示 sent ok。
 // oled-7.23：默认控制端地址改为生产机 http://8.163.140.176:3000（旧地址保留在
 //           NVS 里的设备不受影响，需要手动在设置页改或恢复默认）。
-static const char *APP_VER             = "oled-7.23";
+// oled-7.24：录音改造——单条最长 10/20/30 秒（后台可配）；录完先自动试听一遍，
+//           再进入 10 秒倒计时自动发送；试听/倒计时期间短按录音键从头重播、
+//           长按丢弃重录，新增「发送」「删除」键；新增本机录音/家长留言列表
+//           （上一条/下一条/播放，边界提示不循环）；收到家长留言播短提示音 +
+//           横幅 + 状态栏未读角标。
+// oled-7.25：修复试听结束后的倒计时屏闪烁——录音会话屏固定覆盖常规页，
+//           暂停 5 秒定时刷新与跑马灯，倒计时只在秒数变化时刷屏。
+static const char *APP_VER             = "oled-7.25";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -218,18 +225,58 @@ int btnPins[MAX_BTN] = {4, 5, 6, -1, -1, -1, -1, -1};
 struct BtnState { bool down; uint32_t changedAt; };
 BtnState buttons[MAX_BTN];
 
-// 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止并上传 WAV。
-// 15 秒 × 16kHz × 16bit ≈ 480KB，放 PSRAM；不占用内部 RAM。
-static const uint32_t REC_LONG_PRESS_MS = 700;
-static const uint32_t REC_MAX_MS        = 15000;
-static const uint32_t REC_RATE          = 16000;
+// 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
+// 录完默认先试听一遍，再进入 10 秒倒计时自动发送；「录音发送」变体则直接上传。
+// 30 秒 × 16kHz × 16bit ≈ 960KB，放 PSRAM；不占用内部 RAM。
+static const uint32_t REC_LONG_PRESS_MS   = 700;
+static const uint32_t REC_RATE            = 16000;
+static const uint32_t REC_COUNTDOWN_MS    = 10000;  // 试听后自动发送倒计时
 // 每次读 256 帧（32bit × 左右声道 = 8 字节/帧），转成 256 个 16bit 采样。
-static const size_t   REC_READ_FRAMES   = 256;
-static const uint32_t REC_SKIP_MS       = 100;   // 丢掉 I2S 起的满幅毛刺
+static const size_t   REC_READ_FRAMES     = 256;
+static const uint32_t REC_SKIP_MS         = 100;   // 丢掉 I2S 起的满幅毛刺
+int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
 int recPendingSlot = 0;       // 已按下、等待长按阈值
 uint32_t recPendingAt = 0;
-bool recBusy = false;         // 采集/上传期间阻止重复触发
+bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
+
+// 录音会话：录完先放进 PSRAM，试听/倒计时结束后再上传或丢弃。
+enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
+RecPhase recPhase = REC_IDLE;
+uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
+size_t   recLen = 0;
+uint32_t recMs = 0;           // 实际录音时长
+int      recSlot = 0;
+size_t   recPlayPos = 0;      // 试听已写出的 PCM 字节数（不含头）
+bool     recAmpOpen = false;  // 试听期间保持 I2S 打开，跨 loop 分块写入
+uint32_t recPhaseUiAt = 0;
+uint32_t recCountdownEnd = 0;
+int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变就不刷屏
+
+// 家长留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
+int  inboxUnread = 0;
+bool inboxSeenOnce = false;
+// 心跳解析在后台任务里跑，提示音/横幅必须回到主循环再执行。
+volatile bool inboxNotifyPending = false;
+volatile int  inboxNotifyCount = 0;
+
+// 设备上的语音列表：mode 1 = 本机录音，mode 2 = 家长留言。
+// 列表只在本地缓存最多 10 条；上/下切换不循环，到边界提示。
+struct VoiceItem {
+  String id;     // 留言 id（本机录音为空）
+  String name;   // 录音文件名
+  String url;    // 播放地址（yuntu 绝对地址或服务端相对路径）
+  uint32_t ts = 0;
+  uint32_t ms = 0;
+  uint32_t size = 0;
+  bool read = false;
+};
+static const int VOICE_LIST_MAX = 10;
+VoiceItem voiceList[VOICE_LIST_MAX];
+int voiceListCount = 0;
+int voiceListSel = 0;
+int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 家长留言
+uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
 
 // 功放播放（MAX98357）：后台排队 → 设备轮询 → 下载 WAV 播放。
 static const uint32_t AMP_POLL_MS   = 5000;   // 每 5 秒问一次有没有要播的语音
@@ -676,12 +723,23 @@ bool drawStatusBar() {
     u8g2.drawStr(cursor, 9, vs);
     cursor += strlen(vs) * 6 + 4;
   }
-  // WiFi 信号格（3 条递增竖条），靠右画，不与左侧文字重叠时显示
+  // WiFi 信号格（3 条递增竖条），靠右画；有未读留言时给角标让位。
   if (sb & SB_WIFI_ICON) {
-    int sx = 114;
+    int sx = inboxUnread > 0 ? 104 : 114;
     u8g2.drawBox(sx, 6, 2, 3);
     u8g2.drawBox(sx + 4, 4, 2, 5);
     u8g2.drawBox(sx + 8, 2, 2, 7);
+  }
+  // 未读语音留言角标：右上角反白小方块 + 数字（最多显示 9+）。
+  if (inboxUnread > 0) {
+    char ub[5];
+    snprintf(ub, sizeof(ub), inboxUnread > 9 ? "9+" : "%d", inboxUnread);
+    int bw = (int)strlen(ub) * 6 + 3;
+    int bx = 128 - bw - 1;
+    u8g2.drawBox(bx, 1, bw, 10);
+    u8g2.setDrawColor(0);
+    u8g2.drawStr(bx + 1, 9, ub);
+    u8g2.setDrawColor(1);
   }
   u8g2.setMaxClipWindow();
   return true;
@@ -844,6 +902,8 @@ void loadCreds() {
   serverBase = prefs.getString("base", DEFAULT_SERVER_BASE);
   screenColor = prefs.getInt("color", 0);   // E4：0=蓝 1=白 2=黄（仅记录色别，绘制三色通用）
   if (screenColor < 0 || screenColor > 2) screenColor = 0;
+  recMaxSec = prefs.getInt("recsec", 30);
+  if (recMaxSec != 10 && recMaxSec != 20 && recMaxSec != 30) recMaxSec = 30;
   autoUpdate = prefs.getBool("auto", true);
   deviceRole = prefs.getString("role", "master");
   if (deviceRole != "slave") deviceRole = "master";
@@ -1344,6 +1404,7 @@ void reportToServer(bool isRegister) {
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
   body += ",\"otachk\":" + String(otaCheckSec);
+  body += ",\"recsec\":" + String(recMaxSec);
   body += ",\"pir\":" + String(pirPin);
   body += ",\"net\":" + String(netSlot);
   body += ",\"batpin\":" + String(batPin);
@@ -1655,6 +1716,33 @@ void handleServerVars() {
     if (vc >= 0) ampVolume = constrain(lastPostResp.substring(vc + 1).toInt(), 0, 100);
   }
 
+  // 单条录音上限（秒）：10 / 20 / 30。
+  int rp = lastPostResp.indexOf("\"recSec\"");
+  if (rp >= 0) {
+    int rc = lastPostResp.indexOf(':', rp);
+    if (rc >= 0) {
+      int s = lastPostResp.substring(rc + 1).toInt();
+      if (s == 10 || s == 20 || s == 30) recMaxSec = s;
+    }
+  }
+
+  // 家长留言未读数：比上次多就播短提示音 + 横幅；角标常驻状态栏右上角。
+  int ip = lastPostResp.indexOf("\"inbox\"");
+  if (ip >= 0) {
+    int ic = lastPostResp.indexOf(':', ip);
+    if (ic >= 0) {
+      int n = lastPostResp.substring(ic + 1).toInt();
+      if (n < 0) n = 0;
+      if (inboxSeenOnce && n > inboxUnread) {
+        // 主循环负责播提示音 + 横幅（这里在后台网络任务里，不能碰 I2S/OLED）。
+        inboxNotifyCount = n;
+        inboxNotifyPending = true;
+      }
+      inboxUnread = n;
+      inboxSeenOnce = true;
+    }
+  }
+
   int q = lastPostResp.indexOf("\"latestFw\"");
   if (q < 0) return;
   int c2 = lastPostResp.indexOf(':', q);
@@ -1688,6 +1776,7 @@ bool applyDeviceConfig(const String &text) {
   String role = deviceRole, master = masterMac;
   bool autoUpd = autoUpdate;
   int sleepS = sleepSeconds, pir = pirPin, net = netSlot, batp = batPin, batd = batDiv;
+  int recs = recMaxSec;
   int count = btnCount;
   int pins[MAX_BTN];
   for (int i = 0; i < MAX_BTN; i++) pins[i] = btnPins[i];
@@ -1722,6 +1811,9 @@ bool applyDeviceConfig(const String &text) {
     } else if (k == "otachk") {
       uint32_t t = (uint32_t)v.toInt();
       if (t >= OTA_CHECK_MIN_SEC && t <= OTA_CHECK_MAX_SEC) otaCheckSec = t;
+    } else if (k == "recsec") {
+      int s = v.toInt();
+      if (s == 10 || s == 20 || s == 30) recs = s;
     } else if (k == "pir") {
       int p = v.toInt();
       if (p < 0) pir = -1;
@@ -1761,6 +1853,7 @@ bool applyDeviceConfig(const String &text) {
   prefs.putInt("batpin", batp);
   prefs.putInt("batdiv", batd);
   prefs.putUInt("otachk", otaCheckSec);
+  prefs.putInt("recsec", recs);
   prefs.putUInt("cfgver", ver);
   prefs.end();
   prefs.begin("btns", false);
@@ -1817,6 +1910,12 @@ bool applySysActionLocal(const String &act) {
 }
 
 void onButtonPress(int slot) {
+  // 语音类按键（发送/删除/列表/上一条/下一条/播放）全部在本地处理，不发给服务端。
+  // 放到最前面，避免列表页上的「上/下」被当成普通动作。
+  if (handleRecAction(btnAction[slot])) return;
+  // 其他按键一律退出语音列表覆盖，回到正常页面。
+  if (voiceListMode) voiceListMode = 0;
+
   // PIR peek 期间（还没开射频）：把槽位交给主循环，由它决定开射频执行还是进后台。
   if (peekMode) {
     peekActionSlot = slot;
@@ -2049,7 +2148,7 @@ static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
   return code == 200;
 }
 
-void recordAndUpload(int slot) {
+void recordAndUpload(int slot, bool quick) {
   if (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0) return;
   if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
     oledToast("录音", "本机没有麦克风", "请用 S3 板");
@@ -2059,7 +2158,7 @@ void recordAndUpload(int slot) {
     oledToast("录音", "从机暂不支持", "请在主机上录音");
     return;
   }
-  const size_t dataCap = (size_t)REC_RATE * 2 * (REC_MAX_MS / 1000);
+  const size_t dataCap = (size_t)REC_RATE * 2 * recMaxSec;
   uint8_t *buf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!buf) {
     oledToast("录音", "内存不足", "PSRAM 分配失败");
@@ -2069,7 +2168,8 @@ void recordAndUpload(int slot) {
   wakeScreen();
   lastPresenceAt = millis();
   lastActivityAt = lastPresenceAt;
-  oledShow("录音中", String("槽位 ") + slot, "按住说话，松开结束");
+  oledShow("录音中", String("槽位 ") + slot,
+           String("按住说话，最长 ") + recMaxSec + " 秒");
 
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
   // INMP441 是 24bit 器件，必须给满 32bit 时隙（每帧 64 个 SCK）。用 16bit 时隙时
@@ -2116,7 +2216,7 @@ void recordAndUpload(int slot) {
     if (now - lastUiAt >= 500) {
       lastUiAt = now;
       oledShow("录音中", String("槽位 ") + slot,
-               String((now - startedAt) / 1000.0f, 1) + "s / 松开结束");
+               String((now - startedAt) / 1000.0f, 1) + "s / " + recMaxSec + "s");
     }
     // 80ms 去抖：按住期间偶尔的毛刺不提前结束录音。
     if (digitalRead(pin) != LOW) {
@@ -2125,7 +2225,7 @@ void recordAndUpload(int slot) {
     } else {
       releasedAt = 0;
     }
-    if (now - startedAt >= REC_MAX_MS) break;
+    if (now - startedAt >= (uint32_t)recMaxSec * 1000) break;
     if (!frames) delay(1);
   }
   i2sMic.end();
@@ -2160,9 +2260,107 @@ void recordAndUpload(int slot) {
     return;
   }
   recWriteWavHeader(buf, (uint32_t)len);
-  oledShow("上传录音", String((unsigned)(len / 1024)) + " KB", "请稍候…");
-  bool ok = recUpload(buf, len + 44, slot, recordedMs);
-  free(buf);
+  if (quick) {
+    // 「录音立即发送」变体：不试听、不等待，直接上传。
+    oledShow("上传录音", String((unsigned)(len / 1024)) + " KB", "请稍候…");
+    bool ok = recUpload(buf, len + 44, slot, recordedMs);
+    free(buf);
+    recBusy = false;
+    lastActivityAt = millis();
+    oledToast("录音", ok ? "已上传" : "上传失败",
+              ok ? "后台可试听" : "检查 WiFi / 主机地址");
+    if (ok) netRefreshAt = millis() + 300;
+    return;
+  }
+  // 普通录音：先留在内存里试听，10 秒倒计时结束自动发送。
+  recBuf = buf;
+  recLen = len + 44;
+  recMs = recordedMs;
+  recSlot = slot;
+  startRecPreview();
+}
+
+// 在 loop 里调用：按住录音键达到阈值后启动一次采集（阻塞到松开/超时）。
+void maybeStartRecording() {
+  if (!recPendingSlot) return;
+  if (millis() - recPendingAt < REC_LONG_PRESS_MS) return;
+  int slot = recPendingSlot;
+  if (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0) { recPendingSlot = 0; return; }
+  if (digitalRead(btnPins[slot - 1]) != LOW) return;
+  const String act = btnAction[slot];
+  bool quick = (act == "record_quick");
+  if (!quick && act != "record") { recPendingSlot = 0; return; }
+  recPendingSlot = 0;
+  // 上传/采集进行中不重入；试听中长按则是「丢弃当前录音并重录」。
+  if (recBusy && recPhase == REC_IDLE) return;
+  if (recPhase != REC_IDLE) recDiscard(true);
+  voiceListMode = 0;
+  recordAndUpload(slot, quick);
+}
+
+// ------------------------------------------------------------ 录音试听与倒计时
+//
+// 录完不立刻上传：先把 WAV 留在 PSRAM，用功放试听一遍；试听结束后进入
+// 10 秒倒计时，期间短按录音键从头重播、长按丢弃重录、发送/删除键立即生效，
+// 倒计时归零自动发送。
+
+void startRecPreview() {
+  if (!recBuf || recLen <= 44) { recDiscard(true); return; }
+  recPlayPos = 0;
+  recPhase = REC_PREVIEW;
+  recPhaseUiAt = millis();
+  recBusy = true;
+  if (!recAmpOpen) {
+    if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) { finishRecPreview(); return; }
+    i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
+    if (!i2sAmp.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+      Serial.println("[rec] preview amp begin failed");
+      finishRecPreview();
+      return;
+    }
+    recAmpOpen = true;
+  }
+  oledShow("试听录音", "短按重播 · 长按重录", "10 秒后自动发送");
+}
+
+void finishRecPreview() {
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  recPhase = REC_COUNTDOWN;
+  recCountdownEnd = millis() + REC_COUNTDOWN_MS;
+  recPhaseUiAt = 0;
+  recCountdownShown = -1;
+}
+
+void recDiscard(bool quiet) {
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  if (recBuf) { free(recBuf); recBuf = nullptr; }
+  recLen = 0;
+  recMs = 0;
+  recPhase = REC_IDLE;
+  recBusy = false;
+  if (!quiet) oledToast("录音", "已丢弃", "可以重新录制");
+  else drawMain();
+}
+
+void recReplay() {
+  if (!recBuf) return;
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  startRecPreview();
+}
+
+void recSendNow() {
+  if (!recBuf) return;
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  recPhase = REC_IDLE;
+  size_t len = recLen;
+  int slot = recSlot;
+  uint32_t ms = recMs;
+  oledShow("上传录音", String((unsigned)((len - 44) / 1024)) + " KB", "请稍候…");
+  bool ok = recUpload(recBuf, len, slot, ms);
+  free(recBuf);
+  recBuf = nullptr;
+  recLen = 0;
+  recMs = 0;
   recBusy = false;
   lastActivityAt = millis();
   oledToast("录音", ok ? "已上传" : "上传失败",
@@ -2170,14 +2368,34 @@ void recordAndUpload(int slot) {
   if (ok) netRefreshAt = millis() + 300;
 }
 
-// 在 loop 里调用：按住录音键达到阈值后启动一次采集（阻塞到松开/超时）。
-void maybeStartRecording() {
-  if (!recPendingSlot || recBusy) return;
-  if (millis() - recPendingAt < REC_LONG_PRESS_MS) return;
-  int slot = recPendingSlot;
-  recPendingSlot = 0;
-  if (digitalRead(btnPins[slot - 1]) != LOW) return;
-  recordAndUpload(slot);
+// 主循环中调用：分块把试听数据推给功放，并推进倒计时。
+void serviceRecSession() {
+  if (recPhase == REC_PREVIEW) {
+    size_t pcmLen = recLen > 44 ? recLen - 44 : 0;
+    if (!recAmpOpen || recPlayPos >= pcmLen) { finishRecPreview(); return; }
+    const int16_t *pcm = (const int16_t *)(recBuf + 44);
+    size_t framesTotal = pcmLen / 2;
+    size_t base = recPlayPos / 2;
+    size_t n = framesTotal - base;
+    if (n > 256) n = 256;
+    static int16_t out[256 * 2];
+    for (size_t k = 0; k < n; k++) {
+      int32_t v = pcm[base + k] * ampVolume / 100;
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      out[k * 2] = (int16_t)v;
+      out[k * 2 + 1] = (int16_t)v;
+    }
+    i2sAmp.write((uint8_t *)out, n * 4);
+    recPlayPos += n * 2;
+    if (recPlayPos >= pcmLen) finishRecPreview();
+    return;
+  }
+  if (recPhase == REC_COUNTDOWN) {
+    uint32_t now = millis();
+    if ((int32_t)(now - recCountdownEnd) >= 0) { recSendNow(); return; }
+    drawRecSession();   // 只在秒数变化时真正刷屏
+  }
 }
 
 // ------------------------------------------------------------ 功放播放
@@ -2326,6 +2544,7 @@ static void pollSpeechPlayback() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;   // 该板没有功放
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   if (recBusy) return;                                // 正在录音，等下一轮
+  if (ampUiState != 0) return;                        // 主循环正占用功放（列表播放/提示音）
   String body;
   if (!getText("/api/device/esp/speech?deviceId=" + deviceId + "&format=text", body)) return;
   body.trim();
@@ -2359,6 +2578,235 @@ static void pollSpeechPlayback() {
   }
 }
 
+// 短提示音：新留言与列表到边界时用，不打断正在播放/试听的音频。
+static void ampBeep() {
+  if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;
+  if (recPhase != REC_IDLE) return;
+  if (ampUiState != 0) return;   // 后台语音正在下载/播放，别抢同一路 I2S
+  static uint8_t wav[44 + 8000];   // 最多 250ms @16k
+  uint32_t frames = (uint32_t)REC_RATE * 120 / 1000;
+  if (frames > 4000) frames = 4000;
+  uint32_t dataLen = frames * 2;
+  recWriteWavHeader(wav, dataLen);
+  for (uint32_t i = 0; i < frames; i++) {
+    int16_t v = (int16_t)(16000.0f * sinf(2.0f * PI * 1200.0f * i / REC_RATE));
+    wav[44 + i * 2] = (uint8_t)(v & 0xFF);
+    wav[45 + i * 2] = (uint8_t)((v >> 8) & 0xFF);
+  }
+  ampPlayWav(wav, 44 + dataLen);
+}
+
+// ------------------------------------------------------------ 设备上的语音列表
+//
+// 两个列表共用一块缓存：本机录音（服务端已保存的 WAV）与家长留言（收件箱）。
+// 上/下切换不循环，到边界播短提示音并提示；播放留言后回报已读。
+
+static int splitPipe(const String &line, String *out, int maxParts) {
+  int n = 0;
+  int start = 0;
+  for (int i = 0; i <= (int)line.length() && n < maxParts; i++) {
+    if (i == (int)line.length() || line.charAt(i) == '|') {
+      out[n++] = line.substring(start, i);
+      start = i + 1;
+    }
+  }
+  return n;
+}
+
+static String voiceWhen(uint32_t ts) {
+  if (!ts) return "--";
+  time_t t = (time_t)(ts / 1000) + 8 * 3600;   // 设备不存时区，固定按北京时间显示
+  struct tm tmv;
+  gmtime_r(&t, &tmv);
+  char buf[20];
+  snprintf(buf, sizeof(buf), "%02d-%02d %02d:%02d",
+           tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min);
+  return String(buf);
+}
+
+static String voiceDur(uint32_t ms) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%u.%us", (unsigned)(ms / 1000), (unsigned)((ms % 1000) / 100));
+  return String(buf);
+}
+
+static void clearVoiceList() {
+  for (int i = 0; i < VOICE_LIST_MAX; i++) voiceList[i] = VoiceItem();
+  voiceListCount = 0;
+  voiceListSel = 0;
+}
+
+static void addVoiceLine(const String &line, int mode) {
+  if (voiceListCount >= VOICE_LIST_MAX) return;
+  String parts[6];
+  int need = (mode == 1) ? 5 : 6;
+  if (splitPipe(line, parts, need) != need) return;
+  VoiceItem &it = voiceList[voiceListCount];
+  if (mode == 1) {
+    it.name = parts[0];
+    it.ts = (uint32_t)parts[1].toInt();
+    it.ms = (uint32_t)parts[2].toInt();
+    it.size = (uint32_t)parts[3].toInt();
+    it.url = parts[4];
+  } else {
+    it.id = parts[0];
+    it.ts = (uint32_t)parts[1].toInt();
+    it.ms = (uint32_t)parts[2].toInt();
+    it.size = (uint32_t)parts[3].toInt();
+    it.read = parts[4].toInt() != 0;
+    it.url = parts[5];
+  }
+  if (it.url.isEmpty()) return;
+  voiceListCount++;
+}
+
+static void showVoiceList() {
+  const char *title = (voiceListMode == 1) ? "本机录音" : "家长留言";
+  if (!voiceListCount) {
+    oledShow(title, "列表为空", "");
+    return;
+  }
+  const VoiceItem &it = voiceList[voiceListSel];
+  String line = String(voiceListSel + 1) + "/" + String(voiceListCount) + "  " + voiceWhen(it.ts);
+  String info = voiceDur(it.ms) + " · " + String((unsigned)(it.size / 1024)) + "KB";
+  if (voiceListMode == 2) info += it.read ? " · 已读" : " · 未读";
+  oledShow(title, line, info, "上/下切换 · 播放");
+}
+
+void openVoiceList(int mode) {
+  if (recPhase != REC_IDLE) {
+    oledToast("列表", "请先处理当前录音", "发送或删除后再看列表");
+    return;
+  }
+  if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) {
+    oledToast(mode == 1 ? "本机录音" : "家长留言", "网络未连接", "连上 WiFi 后再试");
+    return;
+  }
+  String body;
+  String path = (mode == 1)
+      ? "/api/device/esp/audio/list?deviceId=" + deviceId + "&format=text"
+      : "/api/device/esp/inbox?deviceId=" + deviceId + "&format=text";
+  oledShow(mode == 1 ? "本机录音" : "家长留言", "加载中…");
+  if (!getText(path, body)) {
+    oledToast(mode == 1 ? "本机录音" : "家长留言", "加载失败", "检查网络后重试");
+    voiceListMode = 0;
+    drawMain();
+    return;
+  }
+  clearVoiceList();
+  int start = 0;
+  while (start < (int)body.length()) {
+    int nl = body.indexOf('\n', start);
+    String line = (nl < 0) ? body.substring(start) : body.substring(start, nl);
+    line.trim();
+    if (line.length()) addVoiceLine(line, mode);
+    if (nl < 0) break;
+    start = nl + 1;
+  }
+  if (!voiceListCount) {
+    voiceListMode = 0;
+    oledToast(mode == 1 ? "本机录音" : "家长留言", "暂无内容",
+              mode == 1 ? "先长按录音键录一段" : "等家长发一条留言");
+    drawMain();
+    return;
+  }
+  voiceListMode = mode;
+  voiceListSel = 0;
+  voiceListAt = millis();
+  showVoiceList();
+}
+
+void moveVoiceList(int dir) {
+  const char *title = (voiceListMode == 1) ? "本机录音" : "家长留言";
+  if (!voiceListMode) {
+    oledToast("列表", "还没有打开列表", "先按「录音列表」或「家长留言」");
+    return;
+  }
+  voiceListAt = millis();
+  if (!voiceListCount) {
+    oledToast(title, "列表为空", "");
+    return;
+  }
+  if (dir < 0 && voiceListSel == 0) {
+    oledToast(title, "已经是第一条", "不能继续往前");
+    ampBeep();
+    return;
+  }
+  if (dir > 0 && voiceListSel >= voiceListCount - 1) {
+    oledToast(title, "已经是最后一条", "不能继续往后");
+    ampBeep();
+    return;
+  }
+  voiceListSel += dir;
+  showVoiceList();
+}
+
+static void markInboxRead(const String &msgId) {
+  if (msgId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  String req = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + msgId + "\"}";
+  WiFiClient client;
+  HTTPClient http;
+  if (http.begin(client, serverBase + "/api/device/esp/inbox/read")) {
+    http.setTimeout(5000);
+    http.addHeader("Content-Type", "application/json");
+    http.POST((uint8_t *)req.c_str(), req.length());
+    http.end();
+  }
+}
+
+void playVoiceListCurrent() {
+  if (!voiceListMode || !voiceListCount) {
+    oledToast("播放", "还没有可播放的内容", "先打开列表并选择一条");
+    return;
+  }
+  VoiceItem item = voiceList[voiceListSel];   // 拷贝：播放期间列表可能被刷新
+  ampSetUi(1);
+  int len = 0;
+  uint8_t *wav = ampDownload(item.url, &len);
+  if (!wav) {
+    ampSetUi(0);
+    oledToast("播放", "下载失败", "检查网络或文件是否已删除");
+    showVoiceList();
+    return;
+  }
+  ampSetUi(2);
+  bool ok = ampPlayWav(wav, len);
+  free(wav);
+  ampSetUi(0);
+  if (!ok) {
+    oledToast("播放", "不是有效的 WAV", "请重新录制");
+    showVoiceList();
+    return;
+  }
+  if (voiceListMode == 2 && !item.read) {
+    markInboxRead(item.id);
+    voiceList[voiceListSel].read = true;
+    if (inboxUnread > 0) inboxUnread--;
+  }
+  voiceListAt = millis();
+  showVoiceList();
+}
+
+// 语音类按键的本地动作：命中返回 true（不再发给服务端）。
+bool handleRecAction(const String &act) {
+  if (act == "rec_send") {
+    if (recBuf) recSendNow();
+    else oledToast("发送", "没有待发送的录音", "长按录音键先录一段");
+    return true;
+  }
+  if (act == "rec_delete") {
+    if (recBuf) recDiscard(false);
+    else oledToast("删除", "没有待删除的录音", "长按录音键先录一段");
+    return true;
+  }
+  if (act == "rec_list") { openVoiceList(1); return true; }
+  if (act == "rec_inbox") { openVoiceList(2); return true; }
+  if (act == "rec_prev") { moveVoiceList(-1); return true; }
+  if (act == "rec_next") { moveVoiceList(1); return true; }
+  if (act == "rec_play") { playVoiceListCurrent(); return true; }
+  return false;
+}
+
 // 轮询物理按键：内部上拉，对地短接为按下；60ms 去抖。
 // 槽位表来自 NVS（btnCount / btnPins），未启用（-1）的槽位跳过。
 void pollButtons() {
@@ -2370,10 +2818,12 @@ void pollButtons() {
     if (now - buttons[i].changedAt < 60) continue;
     buttons[i].down = down;
     buttons[i].changedAt = now;
+    const String act = btnAction[i + 1];
     if (down) {
       // 录音键不执行普通动作：先记住按下时间，超时后由 maybeStartRecording 采集。
+      // 试听/倒计时期间短按 = 从头重播；长按 = 丢弃当前录音并重录。
       // peek 模式不开射频，录完也传不上去，直接忽略。
-      if (btnAction[i + 1] == "record") {
+      if (act == "record" || act == "record_quick") {
         if (peekMode) continue;
         recPendingSlot = i + 1;
         recPendingAt = now;
@@ -2381,18 +2831,47 @@ void pollButtons() {
         lastActivityAt = now;
         wakeScreen();
         oledShow("录音键", btnName[i + 1].length() ? btnName[i + 1] : String("Slot ") + (i + 1),
-                 "长按开始录音");
+                 recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
       } else {
         onButtonPress(i + 1);
       }
     } else if (recPendingSlot == i + 1) {
-      recPendingSlot = 0;   // 没到长按阈值就松开：忽略，不做任何动作
+      recPendingSlot = 0;
+      // 没到长按阈值就松开：试听/倒计时期间当作「从头重播」，其余情况忽略。
+      if (recPhase != REC_IDLE) recReplay();
     }
+  }
+}
+
+// 录音会话（试听 / 待发送倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
+// 否则会和常规页来回切换，看起来像屏幕在闪。
+void drawRecSession() {
+  if (recPhase == REC_PREVIEW) {
+    recCountdownShown = -1;
+    oledShow("试听录音", "短按重播 · 长按重录", "10 秒后自动发送");
+    return;
+  }
+  if (recPhase == REC_COUNTDOWN) {
+    int32_t left = (int32_t)(recCountdownEnd - millis() + 999) / 1000;
+    if (left < 0) left = 0;
+    if ((int)left == recCountdownShown) return;   // 秒数没变，不重复刷屏
+    recCountdownShown = (int)left;
+    oledShow("待发送", String(left) + " 秒后自动发送", "短按重播 · 长按重录");
   }
 }
 
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
+  // 录音试听/倒计时期间固定显示会话屏，不被常规页或跑马灯盖掉。
+  if (recPhase != REC_IDLE) {
+    drawRecSession();
+    return;
+  }
+  // 语音列表是本地覆盖层：打开期间优先显示，不被服务端页面刷新盖掉。
+  if (voiceListMode) {
+    showVoiceList();
+    return;
+  }
   if (fwAvailable) {
     // 有更新时优先提示：自动更新会自己装，否则引导用户打开本机设置页。
     // 走 oledShow(useArgs=true)，避免正常页的 ROWS 把升级提示盖掉。
@@ -2749,6 +3228,7 @@ void netTask(void *) {
 // 避免整屏高频刷新拖慢 I2C / 心跳 / 按键轮询。相位 = 时间 × 15px/s × 各行倍率。
 void tickMarquee() {
   if (!oledOk || screenOff) return;
+  if (recPhase != REC_IDLE) return;           // 录音会话屏由 serviceRecSession 刷新
   static uint32_t lastTickMs = 0;
   uint32_t now = millis();
   if (now - lastTickMs < 100) return;         // ~10fps
@@ -3690,17 +4170,31 @@ void loop() {
   pollButtons();
   pollRf();
   maybeStartRecording();
+  serviceRecSession();
+  // 语音列表 30 秒无操作自动退出，回到正常页面。
+  if (voiceListMode && millis() - voiceListAt > 30000UL) {
+    voiceListMode = 0;
+    drawMain();
+  }
 
   // 人体感应：有人立即亮屏并刷新计时；人走后按服务端给的秒数熄屏。
   // 没接感应（pirPin=-1）或后台设为常亮（screenOnSec=0）时这里什么都不做。
   pollPir();
   if (pirPin >= 0 && screenOnSec > 0 && !screenOff && !otaInProgress
+      && recPhase == REC_IDLE && !voiceListMode
       && millis() - lastPresenceAt > (uint32_t)screenOnSec * 1000UL) {
     sleepScreen();
   }
 
   // 应用后台任务刚拉到的配置（非阻塞；没有新数据时立刻返回）。
   applyNetSnapshot();
+  // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。
+  if (inboxNotifyPending && recPhase == REC_IDLE) {
+    inboxNotifyPending = false;
+    ampBeep();
+    oledToast("新的语音留言", String(inboxNotifyCount) + " 条未读",
+              "按「家长留言」查看", 3500);
+  }
   // 空闲时把还没缓存的页补齐，之后翻页全部命中本地缓存。
   schedulePrefetch();
 

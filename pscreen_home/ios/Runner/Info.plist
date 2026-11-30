@@ -68,5 +68,7 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>扫描电视上的二维码以添加设备</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>按住说话录制语音留言并发送到小屏设备</string>
 </dict>
 </plist>

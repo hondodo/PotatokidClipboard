@@ -33,7 +33,7 @@
 
 ## 本轮追加：与 home/tv 的共用边界（回答用户「要新增编辑入口吗 / 跟 home-tv 共用吗」）
 - 核实代码后的事实：城市数据分三层，**只有"可选名单"适合同源，另两层本就该各管各的**。
-  - ① 可选名单：home/tv 来自 `weather_cities.txt`（编译进 APK + 外网 ptools 域名 `http://ptool.w1.luyouxia.net/api/screen/`，非本地 admin）；tv 联网更新、home 只读本地；admin 该文件 `readonly/editable:false`，无编辑入口。
+  - ① 可选名单：home/tv 来自 `weather_cities.txt`（编译进 APK + 外网 ptools 地址 `http://8.163.140.176:3000/api/screen/`，非本地 admin）；tv 联网更新、home 只读本地；admin 该文件 `readonly/editable:false`，无编辑入口。
   - ② 用户选中城市：`AppSettings.weatherCity` 设备本地 SharedPreferences（单值、空串=自动），home/tv 共用代码定义但各设备各存、服务端不存 → **与 ESP 模板带参（一页多个）语义不同，不共用**。
   - ③ 心知 key：home/tv 客户端自带直连；ESP 只在服务端不下发 → **key 不共用**。
 - 推荐（已落文档 3.6.4 + RK-08 + 第 7 问）：**编辑入口只加 admin 一处**，home/tv UI 零改动；ESP 名单从 `weather_cities.txt` 取种子后独立维护，admin 显示「种子来源 + 与 home/tv 差异数」并提供「重新导入种子」（只补缺失不覆盖）；**明确不做"一处改三端实时生效"**——需改客户端写死的外网地址、影响 source.txt 等所有数据文件，风险大，另立需求。
