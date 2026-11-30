@@ -5,7 +5,7 @@
 ## 1. 为什么自编译
 
 - 现场有两台 Android 7 的 rockchip 设备（`100.73.19.98`、`100.65.72.126`），官方 Tailscale Android 从 1.84 起 `minSdk = 26`（Android 8.0+），无法安装。
-- 解决这些设备经美国 `DERP(lax)` 中继、延迟 350~800ms 的问题，需要客户端版本 **≥ 1.86** 才能使用在本机阿里云 ECS 上已部署的 **Peer Relay**（`8.148.177.121:40000`）。
+- 解决这些设备经美国 `DERP(lax)` 中继、延迟 350~800ms 的问题，需要客户端版本 **≥ 1.86** 才能使用在阿里云生产机上已部署的 **Peer Relay**（`8.163.140.176:40000`；旧测试机 `8.148.177.121` 已停用）。
 - 因此基于 Tailscale Android **1.104.7** 稳定 tag，把 `minSdk` 从 26 降到 24 后重新编译。
 
 ## 2. 目录结构
@@ -13,11 +13,14 @@
 ```
 3rd/tailscale-src/
 ├── README.md                                            本文件
+├── android7-compat.patch                               对上游源码的完整改动（可 apply 到干净 tarball）
 ├── tailscale-android-1.104.7.tar.gz                     源码 tarball（原始下载，未改）
 ├── tailscale-android7-release.jks                       release 自签名 keystore（口令见 §6）
-├── android-release-aligned.apk                          release 签名前的 zipalign 中间产物
+├── android-release-aligned.apk                          release 签名前的 zipalign 中间产物（**未签名，不能安装/上架**）
+├── tailscale-android7-debug.apk                        debug 最终产物（服务端测试版分发用这个）
+├── tailscale-android7-release.apk                       release 最终签名产物（服务端分发用这个）
 ├── tailscale-android7-release.apk.idsig                 release APK 的 APK Signature Scheme v2 校验文件
-└── tailscale-android-1.104.7-tfb3b9b296-g226f029a3/    源码根目录（下文记作 <SRC>）
+└── tailscale-android-1.104.7-tfb3b9b296-g226f029a3/    源码根目录（下文记作 <SRC>，**本地工作目录，不入库**）
     ├── Makefile / go.mod / version-ldflags.sh / build-tags.sh
     ├── tailscale.version                                手写版本属性文件（见 §4）
     └── android/
@@ -26,12 +29,21 @@
         └── libs/libtailscale.aar                        已编好的 Go 层 AAR（38MB，可复用）
 ```
 
+> **入库策略**：源码树解压后约 **1.2GB**（其中 `android/build/` 是 Gradle 产物），两个 APK 各 100MB+，
+> 都不适合进 Git。因此仓库里只保留：上游 tarball、`android7-compat.patch`（全部改动）、
+> keystore、`.idsig` 校验文件与本 README。需要重新构建时按 §3 解压 tarball → `git apply android7-compat.patch` → 按 §6 编译。
+> 大体积产物（APK）由服务端 `datas/screen/apks/` 分发，`.gitignore` 已排除。
+
 上游自带的说明在 `<SRC>/README.md`，本文件只记录**本项目相关的修改与构建要点**。
 
-最终交付的 APK 放在仓库外：
+最终交付的 APK（仓库内外各一份，内容相同）：
 
-- `E:\Code\tailscale-android7-debug.apk`（114MB，debug 签名）
-- `E:\Code\tailscale-android7-release.apk`（101MB，自签名 release）
+- `E:\Code\tailscale-android7-debug.apk`（114MB，debug 签名；旧版）
+- `E:\Code\tailscale-android7-release.apk`（101MB，自签名 release；旧版）
+- 本目录 `tailscale-android7-debug.apk`（2026-11-30 21:07 同批修复（API 26 守卫 + java.time 脱糖）后重编，md5 `08bcf39ebf977714eaedf9a83385f251`）
+- 本目录 `tailscale-android7-release.apk`（2026-11-30 20:51 修复 Android 7 闪退 + java.time 脱糖后重编，md5 `a0a329b2dc30c2c1a63bbb471f480096`，历史版本备份为 `.bak-pre-api26fix` / `.bak-pre-desugar`）
+
+**分发铁律**：服务端 `datas/screen/apks/tailscale-release.apk` 必须是上面的**已签名** release 文件，绝不能传 `android-release-aligned.apk`（那是签名前中间产物，装到 Android 7 会报「应用未安装。该软件包似乎已损坏。」）。2026-11-30 曾误传中间产物，已修正。
 
 ## 3. 源码版本与来源
 
@@ -46,7 +58,10 @@
 
 ## 4. 对源码做的修改
 
-只改了三处，其余代码与官方 tag 完全一致。
+共改了四组（minSdk、版本文件、SDK 路径、运行期兼容 + core library 脱糖），其余代码与官方 tag 完全一致。
+
+全部改动已导出为 `android7-compat.patch`（相对上游 tag `1.104.7-tfb3b9b296-g226f029a3`），
+在干净 tarball 解压目录里 `git apply android7-compat.patch` 即可复现下述修改。
 
 ### 4.1 降低 minSdk（核心改动）
 
@@ -84,6 +99,62 @@ VERSION_EXTRA_HASH=""
 ```properties
 sdk.dir=E\:\\Env\\Android\\SDK
 ```
+
+### 4.4 Android 7 运行期兼容性守卫（2026-11-30 追加）
+
+只降 `minSdk` 只能让包装上，官方代码仍有无条件的 API 26+ 调用，Android 7 真机启动即闪退：
+
+```
+java.lang.NoClassDefFoundError: Failed resolution of: Landroid/app/NotificationChannel;
+  at com.tailscale.ipn.UninitializedApp.createNotificationChannel(...)
+  at com.tailscale.ipn.App.onCreate(...)
+```
+
+因此又改了两处：
+
+- `android/src/main/java/com/tailscale/ipn/App.kt`
+  - `createNotificationChannel()`：先初始化 `NotificationManagerCompat`，再用 `Build.VERSION.SDK_INT >= Build.VERSION_CODES.O` 包住 `NotificationChannel` 的构造与 `createNotificationChannel()`。
+  - `startForegroundForLogin()`：`startForegroundService(intent)` → `ContextCompat.startForegroundService(this, intent)`。
+  - `startVPN()`：`PendingIntent.getForegroundService()`（API 26+）在 API < 26 时回退到 `PendingIntent.getService()`。
+- `android/src/main/java/com/tailscale/ipn/StartVPNWorker.java`
+  - `new Notification.Builder(app, channelId)`（两参构造是 API 26+）→ `new NotificationCompat.Builder(app, channelId)`。
+
+### 4.5 开启 core library desugaring（java.time）
+
+登录后再次闪退的第二个根因：
+
+```
+java.lang.NoClassDefFoundError: Failed resolution of: Ljava/time/Duration;
+  at com.tailscale.ipn.ui.viewModel.MainViewModel$5$1.emit(...)
+```
+
+`java.time.*` 是 API 26+ 的标准库，Android 7 上没有。官方工程因为 `minSdk = 26` 从来不需要脱糖，我们把 minSdk 降到 24 后就必须开：
+
+`<SRC>/android/build.gradle.kts`：
+
+```diff
+  compileOptions {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
++   // Android 7 (API 24/25) has no java.time; desugar it so the app can run there.
++   isCoreLibraryDesugaringEnabled = true
+  }
+
+  dependencies {
++   // Core library desugaring: provides java.time (and friends) on API < 26.
++   coreLibraryDesugaring(libs.desugar.jdk.libs)
+```
+
+`<SRC>/android/gradle/libs.versions.toml`：
+
+```toml
++desugar-jdk-libs = "2.1.5"
++desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugar-jdk-libs" }
+```
+
+开启后 Gradle 会多跑 `l8DexDesugarLibRelease` 任务，APK 变成 multidex（4 个 dex），体积略增。
+
+修复后已在 `192.168.31.5`（Android 7.1.2 / API 25）真机验证：登录状态下重启应用不再闪退，VPN 隧道正常建立（`tunnel brought up`、health 由 warming-up 转 ok），并且该节点在 tailnet 里已经改走 **peer-relay `8.163.140.176:40000`**（30~130ms，原来是 DERP(nue) 350~800ms）。仅剩 androidx 对 `WindowInsetsController` 的非致命类探测日志，不影响启动。
 
 ## 5. 编译环境
 
@@ -214,7 +285,7 @@ $SDK = "E:\Env\Android\SDK\build-tools\36.0.0"
 $KS  = "<本目录>\tailscale-android7-release.jks"
 $UNSIGNED = "<SRC>\android\build\outputs\apk\release\android-release-unsigned.apk"
 $ALIGNED  = "<本目录>\android-release-aligned.apk"
-$FINAL    = "E:\Code\tailscale-android7-release.apk"
+$FINAL    = "<本目录>\tailscale-android7-release.apk"
 
 & "$SDK\zipalign.exe" -f -p 4 $UNSIGNED $ALIGNED
 & "$SDK\apksigner.bat" sign `
@@ -235,7 +306,7 @@ $FINAL    = "E:\Code\tailscale-android7-release.apk"
 | targetSdk | 36 |
 | versionName | `1.104.7-tfb3b9b296-g226f029a3` |
 | ABI | arm64-v8a / armeabi-v7a / x86 / x86_64 |
-| release 签名 | v1 + v2，SHA-256 `d98535d7b94fa65ab692e40c041c778e5cb0a7f85a734a0604bdd09410d0c999` |
+| release 签名 | v2 + v3（v1 未启用，Android 7 支持 v2），SHA-256 `d98535d7b94fa65ab692e40c041c778e5cb0a7f85a734a0604bdd09410d0c999` |
 
 验证命令：
 
@@ -247,7 +318,8 @@ $FINAL    = "E:\Code\tailscale-android7-release.apk"
 ## 8. 装机与验证
 
 1. **先卸载设备上已有的 Tailscale**——自编译版签名与官方版、以及 debug/release 两版之间都不同，不卸会装不上。
-2. 安装：`adb install E:\Code\tailscale-android7-release.apk`（debug 排查时改用 debug 包）。
+2. 安装：`adb install <本目录>\tailscale-android7-release.apk`（debug 排查时改用 debug 包）。
+   - 走 Home 设置页「Tailscale 安装包」浏览器下载时，先删掉设备里旧的下载文件（尤其 2026-11-30 19:23 前的 `tailscale-release.apk`），避免浏览器缓存/续传拿到未签名的旧包。
 3. 打开应用，重新登录 tailnet 账号。
 4. 在本机验证链路：
 
@@ -256,11 +328,11 @@ tailscale ping 100.73.19.98
 tailscale status | findstr peer-relay
 ```
 
-期望：`via peer-relay(8.148.177.121:40000...)`，延迟从 350ms 降到几十毫秒。若生效，Tailscale ACL 里自建 DERP 的 `930` 区域可保持删除。
+期望：`via peer-relay(8.163.140.176:40000...)`，延迟从 350ms 降到几十毫秒。若生效，Tailscale ACL 里自建 DERP 的 `930` 区域可保持删除。
 
 ## 9. 已知风险
 
-- **尚未真机验证**。编译与静态检查均通过，但 Android 7 上能否正常建立 VPN 隧道、Peer Relay 是否生效，需装机确认；降低 minSdk 后个别 API 26+ 调用理论上可能出问题。
+- **启动 + 登录 + Peer Relay 均已真机验证**（Android 7.1.2 设备 `192.168.31.5` / 节点 `rk3288` 100.77.101.61，2026-11-30 20:58）：隧道建立成功，tailnet 里已走 peer-relay `8.163.140.176:40000`。仍需注意：降 minSdk 后若再遇到个别 API 26+ 调用，日志里会直接抛 `NoClassDefFoundError`，按同样方式加守卫即可。
 - 自编译版签名与官方不同，官方不提供支持；应用内更新不会来自 Play 商店。
 - `100.73.19.98` 不在身边，如需重连/更新仍要现场操作一次。
 

@@ -1,0 +1,148 @@
+--- a/Makefile
++++ b/Makefile
+@@ -223,7 +223,7 @@
+ 	rm -f $(ABS_UNSTRIPPED_AAR)
+ 	# The -linkmode=external -extldflags=-Wl,-z,max-page-size=16384 is specific to NDK 23
+ 	# to support 16kb page sizes.  Your mileage may vary with other NDK versions.
+-	$(GOBIN)/gomobile bind -target android -androidapi 26 \
++	$(GOBIN)/gomobile bind -target android -androidapi 24 \
+ 		-tags "$$(./build-tags.sh) $(GOMOBILE_BUILD_TAGS)" \
+ 		-ldflags "-linkmode=external -extldflags=-Wl,-z,max-page-size=16384 $$(./version-ldflags.sh)" \
+ 		-o $(ABS_UNSTRIPPED_AAR) ./libtailscale || { echo "gomobile bind failed"; exit 1; }
+--- a/android/build.gradle.kts
++++ b/android/build.gradle.kts
+@@ -22,7 +22,7 @@
+   compileSdk = androidApiLevel
+ 
+   defaultConfig {
+-    minSdk = 26
++    minSdk = 24
+     targetSdk = androidApiLevel
+ 
+     versionCode = computeVersionCode()
+@@ -39,6 +39,8 @@
+   compileOptions {
+     sourceCompatibility = JavaVersion.VERSION_17
+     targetCompatibility = JavaVersion.VERSION_17
++    // Android 7 (API 24/25) has no java.time; desugar it so the app can run there.
++    isCoreLibraryDesugaringEnabled = true
+   }
+ 
+   lint { warningsAsErrors = true }
+@@ -68,6 +70,9 @@
+ }
+ 
+ dependencies {
++  // Core library desugaring: provides java.time (and friends) on API < 26.
++  coreLibraryDesugaring(libs.desugar.jdk.libs)
++
+   // Android dependencies.
+   implementation(libs.androidx.fragment)
+   implementation(libs.androidx.core)
+--- a/android/gradle/libs.versions.toml
++++ b/android/gradle/libs.versions.toml
+@@ -32,6 +32,7 @@
+ mockito-kotlin = "5.4.0"
+ agp = "9.4.0"
+ ktfmt = "0.27.0"
++desugar-jdk-libs = "2.1.5"
+ 
+ [libraries]
+ # Android dependencies
+@@ -75,6 +76,9 @@
+ vico-compose = { module = "com.patrykandpatrick.vico:compose", version.ref = "vico" }
+ vico-composeM3 = { module = "com.patrykandpatrick.vico:compose-m3", version.ref = "vico" }
+ 
++# Core library desugaring (java.time etc. on API < 26)
++desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugar-jdk-libs" }
++
+ # Integration Tests
+ androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidx-test" }
+ androidx-test-ext-junit = { module = "androidx.test.ext:junit", version.ref = "androidx-test-ext" }
+--- a/android/src/main/java/com/tailscale/ipn/App.kt
++++ b/android/src/main/java/com/tailscale/ipn/App.kt
+@@ -19,6 +19,7 @@
+ import android.util.Log
+ import androidx.core.app.ActivityCompat
+ import androidx.core.app.NotificationCompat
++import androidx.core.content.ContextCompat
+ import androidx.core.app.NotificationManagerCompat
+ import androidx.lifecycle.ViewModelProvider
+ import androidx.lifecycle.ViewModelStore
+@@ -628,7 +629,7 @@
+           action = IPNService.ACTION_START_FOREGROUND_ONLY
+         }
+     try {
+-      startForegroundService(intent)
++      ContextCompat.startForegroundService(this, intent)
+     } catch (e: Exception) {
+       TSLog.e(TAG, "startForegroundForLogin hit exception: $e")
+     }
+@@ -638,14 +639,15 @@
+     val intent = Intent(this, IPNService::class.java).apply { action = IPNService.ACTION_START_VPN }
+     // FLAG_UPDATE_CURRENT ensures that if the intent is already pending, the existing intent will
+     // be updated rather than creating multiple redundant instances.
++    val pendingIntentFlags =
++        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++    // getForegroundService() only exists on API 26+; fall back to getService() on Android 7.
+     val pendingIntent =
+-        PendingIntent.getForegroundService(
+-            this,
+-            0,
+-            intent,
+-            PendingIntent.FLAG_UPDATE_CURRENT or
+-                PendingIntent.FLAG_IMMUTABLE, // FLAG_IMMUTABLE for Android 12+
+-        )
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++          PendingIntent.getForegroundService(this, 0, intent, pendingIntentFlags)
++        } else {
++          PendingIntent.getService(this, 0, intent, pendingIntentFlags)
++        }
+     try {
+       pendingIntent.send()
+     } catch (foregroundServiceStartException: IllegalStateException) {
+@@ -684,10 +686,13 @@
+   }
+ 
+   fun createNotificationChannel(id: String, name: String, description: String, importance: Int) {
+-    val channel = NotificationChannel(id, name, importance)
+-    channel.description = description
+     notificationManager = NotificationManagerCompat.from(this)
+-    notificationManager.createNotificationChannel(channel)
++    // NotificationChannel is API 26+; Android 7 has no channels, so skip it there.
++    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++      val channel = NotificationChannel(id, name, importance)
++      channel.description = description
++      notificationManager.createNotificationChannel(channel)
++    }
+   }
+ 
+   fun notifyStatus(
+--- a/android/src/main/java/com/tailscale/ipn/StartVPNWorker.java
++++ b/android/src/main/java/com/tailscale/ipn/StartVPNWorker.java
+@@ -12,6 +12,7 @@
+ import android.os.Build;
+ 
+ import androidx.annotation.NonNull;
++import androidx.core.app.NotificationCompat;
+ import androidx.work.ForegroundInfo;
+ import androidx.work.Worker;
+ import androidx.work.WorkerParameters;
+@@ -63,7 +64,7 @@
+         int pendingIntentFlags = PendingIntent.FLAG_ONE_SHOT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_IMMUTABLE : 0);
+         PendingIntent pendingIntent = PendingIntent.getActivity(app, 0, intent, pendingIntentFlags);
+ 
+-        Notification notification = new Notification.Builder(app, channelId).setContentTitle(app.getString(R.string.title_connection_failed)).setContentText(app.getString(R.string.body_open_tailscale)).setSmallIcon(R.drawable.ic_notification).setContentIntent(pendingIntent).setAutoCancel(true).build();
++        Notification notification = new NotificationCompat.Builder(app, channelId).setContentTitle(app.getString(R.string.title_connection_failed)).setContentText(app.getString(R.string.body_open_tailscale)).setSmallIcon(R.drawable.ic_notification).setContentIntent(pendingIntent).setAutoCancel(true).build();
+ 
+         notificationManager.notify(1, notification);
+ 
+--- /dev/null
++++ b/tailscale.version
+VERSION_LONG="1.104.7-tfb3b9b296-g226f029a3"
+VERSION_SHORT="1.104.7"
+VERSION_GIT_HASH="tfb3b9b296"
+VERSION_EXTRA_HASH=""
+--- /dev/null
++++ b/android/local.properties
+sdk.dir=E\:\\Env\\Android\\SDK

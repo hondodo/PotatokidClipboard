@@ -1,1 +1,5 @@
+# 编译中间产物与已解压源码不入库（体积过大：源码树 1.2GB、APK 100MB+）
 android-release-aligned.apk
+tailscale-android7-*.apk
+tailscale-android7-*.apk.bak-*
+tailscale-android-1.104.7-tfb3b9b296-g226f029a3/
