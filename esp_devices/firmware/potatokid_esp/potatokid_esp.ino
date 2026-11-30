@@ -85,7 +85,7 @@ static const char *WEB_USER = SECRET_WEB_USER;
 static const char *WEB_PASS = SECRET_WEB_PASS;
 
 // 控制端地址：可在线修改（存 NVS），换域名不用重新烧录
-static const char *DEFAULT_SERVER_BASE = "http://ptool.w1.luyouxia.net";
+static const char *DEFAULT_SERVER_BASE = "http://8.163.140.176:3000";
 static const char *DEVICE_NAME         = CHIP_NAME;
 // 版本号要递增，否则 OTA 检测不到更新（服务端比对 APP_VER != 发布版本）。
 // oled-2.0：中文字库主屏 + 顶栏真实 IP + 分速跑马灯 + 单色适配 + 四行协议 + 翻页。

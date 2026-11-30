@@ -105,6 +105,18 @@ if (!fs.existsSync(screenDatasDir)) {
     fs.mkdirSync(screenDatasDir, { recursive: true });
 }
 
+// Tailscale 安装包目录（../datas/screen/apks）。
+// 独立于 uploads（会被随时清理），供设备端从设置页用浏览器直接下载。
+const screenApksDir = path.join(datasDir, 'screen', 'apks');
+if (!fs.existsSync(screenApksDir)) {
+    fs.mkdirSync(screenApksDir, { recursive: true });
+}
+// 仅允许下载白名单内的文件，防止探测/下载其它数据文件。
+const APK_DOWNLOAD_ALLOWLIST = new Set([
+    'tailscale-release.apk',
+    'tailscale-debug.apk',
+]);
+
 // 保持向后兼容的上传目录
 const uploadDir = path.join(__dirname, config.directories.uploads);
 if (!fs.existsSync(uploadDir)) {
@@ -1057,6 +1069,47 @@ app.get('/api/screen/:filename', (req, res) => {
             [definds.txt.MSG]: error.message,
         });
     }
+});
+
+// 下载 Tailscale 安装包（免登录：设备端用系统浏览器打开，浏览器不带 App 的 cookie）。
+// 文件位置：../datas/screen/apks/，仅允许白名单文件名，防路径穿越。
+// 例：GET /api/apks/tailscale-release.apk
+app.get('/api/apks/:filename', (req, res) => {
+    const rawFilename = req.params.filename || '';
+    const filename = path.basename(rawFilename);
+    // 白名单 + 文件名合法性双重校验
+    if (
+        !filename || filename === '.' || filename === '..' ||
+        /[\\/]/.test(rawFilename) || !APK_DOWNLOAD_ALLOWLIST.has(filename)
+    ) {
+        return res.status(404).json({ error: 'not found' });
+    }
+
+    const filePath = path.join(screenApksDir, filename);
+    if (!filePath.startsWith(screenApksDir + path.sep)) {
+        return res.status(404).json({ error: 'not found' });
+    }
+    if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        return res.status(404).json({ error: 'not found' });
+    }
+
+    const stat = fs.statSync(filePath);
+    console.log(`[apks] 下载安装包: ${filename} (${(stat.size / 1024 / 1024).toFixed(1)}MB)`);
+
+    // 用 sendFile：内部按 Range 分块传输，支持浏览器断点续传（206），
+    // 且不会把 100MB 文件整体读入内存。setHeaders 补 up 下载响应头。
+    return res.sendFile(filePath, {
+        maxAge: 3600000, // 1 小时缓存，换包同名覆盖时 ETag/Last-Modified 会变
+        headers: {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Disposition': `attachment; filename="${filename}"`,
+        },
+    }, (error) => {
+        if (error && !res.headersSent) {
+            console.error(`[apks] 发送文件失败: ${filename}`, error.message);
+            res.status(500).json({ error: 'send failed' });
+        }
+    });
 });
 
 // 获取App和语言配置

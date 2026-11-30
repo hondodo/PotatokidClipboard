@@ -10,6 +10,8 @@
 | 应用服务 | `app_server` |
 | 本地部署 | `ssh 100.83.142.107` 这台机，部署目录 `services/tools/` |
 | 远程部署 / yuntu部署 | `ssh yuntu` 这台机 |
+| 阿里云生产机 / aliyun | `ssh aliyun` = `8.163.140.176`，pscreen_server 生产服务 |
+| 阿里云测试机 / aliyun-test | `ssh aliyun-test` = `8.148.177.121`（原 aliyun），测试/回退机，HA 仍在此机 |
 
 ## 部署规则
 
@@ -37,6 +39,9 @@ app_server 在ssh yuntu  ；pscreen_server 服务在 ssh 100.83.142.107 (honghao
 如果当前在ubuntu这台机：
 app_server 在ssh yuntu  ；pscreen_server 服务在当前ubuntu这台机 (honghao@honghao-MacBookPro12-1:~/services/tools$) 如果需要查看可在这两台机看，但必须保证在源代码里修改再部署，不能直接在部署目录修改导致代码不同步。它们都是pm2
 
-# 阿里云
-ssh aliyun → 以 honghao 登录 （已设置密码）
-ssh aliyun-root → 保留 root 登录入口，需要时再用
+# 阿里云（2026-11-30 更新）
+ssh aliyun → 生产机 8.163.140.176，以 honghao 登录，pscreen_server 部署目标
+ssh aliyun-root → 生产机 root 登录入口，需要时再用
+ssh aliyun-test → 测试机 8.148.177.121（原 aliyun），以 honghao 登录，保留作回退/测试；HA(8123) 仍留在旧机 100.83.142.107
+ssh aliyun-test-root → 测试机 root 登录入口
+注意：ssh aliyun 与 aliyun-test 是两台不同的机器，部署目标以 alias 为准，勿混用。

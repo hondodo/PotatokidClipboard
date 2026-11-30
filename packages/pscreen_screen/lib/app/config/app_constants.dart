@@ -27,7 +27,7 @@ class AppConstants {
   /// ptools 服务端根地址（提供账号登录与 screen 数据文件）。
   /// 注意：服务端仅支持 http，https 请求会被 nginx 302 降级，
   /// 且 cookie 不跨 scheme 共享，故所有 ptools 请求固定走 http。
-  static const String toolsBaseUrl = 'http://ptool.w1.luyouxia.net';
+  static const String toolsBaseUrl = 'http://8.163.140.176:3000';
 
   /// ptools 登录接口（密码需在客户端做 MD5 后提交）。
   static const String ptoolsLoginUrl = '$toolsBaseUrl/api/login';

@@ -1,7 +1,7 @@
 // ignore_for_file: constant_identifier_names
 
 class NetConfig {
-  static const String DEFAULT_BASE_HOST = 'http://ptool.w1.luyouxia.net/';
+  static const String DEFAULT_BASE_HOST = 'http://8.163.140.176:3000/';
   String baseHost;
   static const int connectTimeout = 10;
   static const int receiveTimeout = 10;

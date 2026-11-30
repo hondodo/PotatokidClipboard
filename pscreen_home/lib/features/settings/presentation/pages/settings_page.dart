@@ -27,6 +27,7 @@ import 'package:pscreen_screen/app/config/app_config.dart';
 import 'package:pscreen_screen/core/media/sleep_timer_controller.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
+import 'package:pscreen_screen/core/update/app_update_installer.dart';
 import 'package:pscreen_screen/core/utils/account_profile_api.dart';
 import 'package:pscreen_screen/core/utils/app_settings.dart';
 import 'package:pscreen_screen/core/utils/app_version.dart';
@@ -385,6 +386,46 @@ class _SettingsPageState extends State<SettingsPage> {
   Future<void> _applyHwdec(bool enabled) async {
     setState(() => _hwdecEnabled = enabled);
     await AppSettings.instance.setHwdecEnabled(enabled);
+  }
+
+  /// 用系统浏览器打开 Tailscale 安装包下载链接。
+  ///
+  /// 走浏览器而非 App 内下载：某些系统不允许 App 直接写 Downloads 等目录，
+  /// 浏览器有自己的下载管理器与权限，可稳定落盘。服务端 /api/apks 免登录
+  /// （浏览器不带 App cookie），并做了文件名白名单。
+  Future<void> _downloadTailscaleApk(String filename) async {
+    // 基于当前生效的服务端地址拼接，去掉可能的结尾斜杠
+    final String base = HaConfig.serverBaseUrl.trim().replaceAll(
+      RegExp(r'/+$'),
+      '',
+    );
+    if (base.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('请先在上方设置 Admin 服务端地址'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      return;
+    }
+    final String url = '$base/api/apks/$filename';
+    final bool opened = await const AppUpdateInstaller().openExternal(url);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            opened
+                ? '已打开浏览器，请等待下载完成后安装'
+                : '无法打开浏览器，请确认系统已安装浏览器',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
   }
 
   @override
@@ -856,6 +897,44 @@ class _SettingsPageState extends State<SettingsPage> {
           const RealtimeStatusSection(),
           // 录制设置 + 录制文件（存储位置 / 空间 / 回放）。
           const RecordingSettingsSection(),
+          // Tailscale 安装包：仅 Home 中控端可见（与天气/屏保等中控专属项一致）。
+          if (!parentOnly) ...<Widget>[
+            const SizedBox(height: 24),
+            Text(
+              'Tailscale 安装包',
+              style: Theme.of(
+                context,
+              ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '点击后用系统浏览器打开下载链接，由浏览器下载管理器保存安装包。'
+              '适用于无法直接写入 Download 等目录的系统。'
+              '用于给 Android 7 设备安装新版 Tailscale（旧版官方客户端不支持 Peer Relay 中继）。',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: Theme.of(context).colorScheme.outline,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      unawaited(_downloadTailscaleApk('tailscale-release.apk')),
+                  icon: const Icon(Icons.download_rounded),
+                  label: const Text('下载正式版 (release)'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      unawaited(_downloadTailscaleApk('tailscale-debug.apk')),
+                  icon: const Icon(Icons.download_rounded),
+                  label: const Text('下载测试版 (debug)'),
+                ),
+              ],
+            ),
+          ],
           // 关于 / 版本：展示当前版本 + 更新状态（非强更可一直忽略）。
           const SizedBox(height: 24),
           ValueListenableBuilder<AppUpdateState>(
