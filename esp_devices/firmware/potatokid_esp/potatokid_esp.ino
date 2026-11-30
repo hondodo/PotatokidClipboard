@@ -185,7 +185,9 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-7.15：播放任务可以直接是 yuntu 绝对地址（设备直连下载，绕开隧道限速）。
 // oled-7.22：433 动作失败时屏幕直接显示服务端返回的原因（fail|…），
 //           不再一律显示 sent ok。
-static const char *APP_VER             = "oled-7.22";
+// oled-7.23：默认控制端地址改为生产机 http://8.163.140.176:3000（旧地址保留在
+//           NVS 里的设备不受影响，需要手动在设置页改或恢复默认）。
+static const char *APP_VER             = "oled-7.23";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
