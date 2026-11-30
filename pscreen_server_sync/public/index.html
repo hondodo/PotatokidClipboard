@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pscreen 备份同步</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --line: #262b36;
+    --text: #e6e8ee;
+    --muted: #8b93a7;
+    --ok: #3ddc84;
+    --warn: #f5a524;
+    --err: #f2545b;
+    --accent: #4f8cff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 20px 48px;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+  .badge {
+    padding: 3px 10px; border-radius: 999px; font-size: 12px;
+    background: #22262f; color: var(--muted); border: 1px solid var(--line);
+  }
+  .badge.ok { color: var(--ok); border-color: #1f4a34; background: #10231a; }
+  .badge.busy { color: var(--warn); border-color: #4a3a14; background: #211a0c; }
+  .badge.err { color: var(--err); border-color: #4a1f22; background: #231012; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .label { color: var(--muted); font-size: 12px; }
+  .value { font-size: 18px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 4px; word-break: break-all; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .row + .row { margin-top: 12px; }
+  button {
+    background: #232936; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+  button:hover { border-color: #3a4256; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { border-color: #5a2a2d; color: #ff9ba0; }
+  select, input[type="number"] {
+    background: #1d2129; color: var(--text); border: 1px solid var(--line);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px;
+  }
+  label { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .hint { color: var(--muted); font-size: 12px; }
+  .muted { color: var(--muted); font-size: 12px; font-weight: 400; }
+  .table-wrap { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); }
+  th { position: sticky; top: 0; background: #1b1f27; color: var(--muted); font-weight: 500; }
+  tr:last-child td { border-bottom: none; }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .tag { display: inline-block; padding: 1px 7px; border-radius: 5px; font-size: 11px; }
+  .tag.update { color: #9fc0ff; background: #1a2540; }
+  .tag.delete { color: #ff9ba0; background: #2a1517; }
+  .tag.dir { color: #9aa3b5; background: #21242c; }
+  .ok-text { color: var(--ok); }
+  .err-text { color: var(--err); }
+  .note { color: var(--muted); font-size: 12px; line-height: 1.7; }
+  code { background: #1b1f27; padding: 1px 6px; border-radius: 5px; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>pscreen 备份同步</h1>
+    <span id="badge" class="badge">加载中…</span>
+  </header>
+
+  <section class="cards">
+    <div class="card">
+      <div class="label">上次同步</div>
+      <div id="last" class="value">—</div>
+      <div id="lastSub" class="sub">—</div>
+    </div>
+    <div class="card">
+      <div class="label">下次同步</div>
+      <div id="next" class="value">—</div>
+      <div id="nextSub" class="sub">—</div>
+    </div>
+    <div class="card">
+      <div class="label">本地占用</div>
+      <div id="size" class="value">—</div>
+      <div id="sizeSub" class="sub">—</div>
+    </div>
+    <div class="card">
+      <div class="label">累计运行</div>
+      <div id="runs" class="value">—</div>
+      <div id="runsSub" class="sub">—</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="row">
+      <button id="btnInc" class="primary">立即增量同步</button>
+      <button id="btnFull" class="danger">全量同步（镜像）</button>
+      <span id="hint" class="hint"></span>
+    </div>
+    <div class="row">
+      <label>同步间隔
+        <select id="interval"></select>
+      </label>
+      <label><input type="checkbox" id="auto"> 自动同步</label>
+      <button id="btnSave">保存设置</button>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>最近变更 <span id="changeCount" class="muted"></span></h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th style="width:80px">动作</th><th>文件</th><th style="width:150px">时间</th></tr></thead>
+        <tbody id="changes"><tr><td colspan="3" class="muted">暂无变更记录</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>同步历史</h2>
+    <table>
+      <thead><tr><th>时间</th><th>模式</th><th>变更</th><th>耗时</th><th>结果</th></tr></thead>
+      <tbody id="history"><tr><td colspan="5" class="muted">暂无记录</td></tr></tbody>
+    </table>
+  </section>
+
+  <p class="note">
+    数据写入远端后，最迟一个同步周期才会到达本地。<br>
+    间隔 60 分钟意味着：如果 aliyun 在最坏的时间点挂掉，最近 1 小时的新数据（录音、配置改动）会丢；
+    想减小窗口可以把间隔调到 15~30 分钟。<br>
+    增量同步只传输有变化的文件，本地多出来的旧文件会保留；全量同步会删掉本地多余文件，让两边严格一致。
+  </p>
+</div>
+
+<script>
+const INTERVAL_OPTIONS = [5, 10, 15, 30, 60, 120, 180, 360, 720];
+let serverOffset = 0;
+let snapshot = null;
+
+function formatBytes(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return value + ' B';
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let n = value / 1024;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toFixed(n >= 100 ? 0 : 1) + ' ' + units[i];
+}
+
+function formatTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  const p = (v) => String(v).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function formatDuration(ms) {
+  if (!ms) return '0 秒';
+  const s = ms / 1000;
+  if (s < 60) return s.toFixed(1) + ' 秒';
+  return Math.floor(s / 60) + ' 分 ' + Math.round(s % 60) + ' 秒';
+}
+
+function formatCountdown(ms) {
+  if (!ms) return '已关闭';
+  const s = Math.max(0, Math.round(ms / 1000));
+  const m = Math.floor(s / 60);
+  const sec = s % 60;
+  if (m >= 60) return `${Math.floor(m / 60)} 小时 ${m % 60} 分后`;
+  if (m > 0) return `${m} 分 ${sec} 秒后`;
+  return `${sec} 秒后`;
+}
+
+function actionTag(action) {
+  const map = { '更新': 'update', '新建': 'update', '删除': 'delete', '目录': 'dir', '链接': 'dir' };
+  return `<span class="tag ${map[action] || 'dir'}">${action}</span>`;
+}
+
+function renderIntervalSelect(minutes) {
+  const select = document.getElementById('interval');
+  if (select.dataset.filled === '1') { select.value = String(minutes); return; }
+  const options = INTERVAL_OPTIONS.includes(minutes)
+    ? INTERVAL_OPTIONS
+    : INTERVAL_OPTIONS.concat([minutes]).sort((a, b) => a - b);
+  select.innerHTML = options
+    .map((m) => `<option value="${m}">${m < 60 ? m + ' 分钟' : (m / 60) + ' 小时'}</option>`)
+    .join('');
+  select.value = String(minutes);
+  select.dataset.filled = '1';
+}
+
+function renderChanges(state) {
+  const changes = state.changes || [];
+  document.getElementById('changeCount').textContent = changes.length ? `（共 ${changes.length} 条）` : '';
+  const tbody = document.getElementById('changes');
+  if (!changes.length) {
+    tbody.innerHTML = '<tr><td colspan="3" class="muted">暂无变更记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = changes.slice(0, 200).map((item) => `
+    <tr>
+      <td>${actionTag(item.action)}</td>
+      <td>${item.name.replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</td>
+      <td class="num">${formatTime(item.at)}</td>
+    </tr>`).join('');
+}
+
+function renderHistory(state) {
+  const history = state.history || [];
+  const tbody = document.getElementById('history');
+  if (!history.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+    return;
+  }
+  tbody.innerHTML = history.slice(0, 20).map((run) => `
+    <tr>
+      <td>${formatTime(run.startedAt)}</td>
+      <td>${run.mode === 'full' ? '全量' : '增量'}</td>
+      <td class="num">${run.changedCount} 项</td>
+      <td class="num">${formatDuration(run.durationMs)}</td>
+      <td class="${run.ok ? 'ok-text' : 'err-text'}">${run.ok ? '成功' : '失败 ' + (run.exitCode ?? '')}</td>
+    </tr>`).join('');
+}
+
+function render(data) {
+  snapshot = data;
+  serverOffset = data.serverNow - Date.now();
+  const { config, state, running, nextRunAt, lastError } = data;
+  const badge = document.getElementById('badge');
+
+  if (running) {
+    badge.className = 'badge busy';
+    badge.textContent = '同步进行中…';
+  } else if (lastError) {
+    badge.className = 'badge err';
+    badge.textContent = '上次失败';
+  } else {
+    badge.className = 'badge ok';
+    badge.textContent = '运行中';
+  }
+
+  const last = state.lastRun;
+  if (last) {
+    document.getElementById('last').textContent = formatTime(last.startedAt);
+    document.getElementById('lastSub').innerHTML =
+      `${last.mode === 'full' ? '全量' : '增量'} · ${last.changedCount} 项变更 · ` +
+      `耗时 ${formatDuration(last.durationMs)}` +
+      (last.ok ? '' : ' · <span class="err-text">失败</span>');
+  } else {
+    document.getElementById('last').textContent = '尚未同步';
+    document.getElementById('lastSub').textContent = '等待首次运行';
+  }
+
+  document.getElementById('next').textContent = nextRunAt ? '待同步' : '已暂停';
+  document.getElementById('nextSub').textContent = nextRunAt
+    ? formatCountdown(nextRunAt - (Date.now() + serverOffset))
+    : '自动同步已关闭';
+
+  document.getElementById('size').textContent = formatBytes(state.localBytes || 0);
+  document.getElementById('sizeSub').textContent = state.localPath || config.localPath;
+
+  const history = state.history || [];
+  document.getElementById('runs').textContent = history.length ? `${history.length} 次` : '0 次';
+  const fullRuns = history.filter((r) => r.mode === 'full').length;
+  document.getElementById('runsSub').textContent = `间隔 ${config.intervalMinutes} 分钟 · 全量 ${fullRuns} 次`;
+
+  document.getElementById('hint').textContent = lastError ? ('上次失败：' + lastError) : '';
+
+  document.getElementById('btnInc').disabled = running;
+  document.getElementById('btnFull').disabled = running;
+  document.getElementById('auto').checked = !!config.autoSync;
+  renderIntervalSelect(config.intervalMinutes);
+  renderChanges(state);
+  renderHistory(state);
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/state', { cache: 'no-store' });
+    render(await res.json());
+  } catch (error) {
+    const badge = document.getElementById('badge');
+    badge.className = 'badge err';
+    badge.textContent = '服务不可达';
+  }
+}
+
+async function postJson(url, body) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+document.getElementById('btnInc').addEventListener('click', async () => {
+  document.getElementById('btnInc').disabled = true;
+  document.getElementById('badge').className = 'badge busy';
+  document.getElementById('badge').textContent = '同步进行中…';
+  const result = await postJson('/api/sync', { mode: 'incremental' });
+  if (!result.ok) document.getElementById('hint').textContent = result.error || '同步失败';
+  await refresh();
+});
+
+document.getElementById('btnFull').addEventListener('click', async () => {
+  if (!confirm('全量同步会把本地多余的文件删掉，让本地与 aliyun 完全一致。继续？')) return;
+  document.getElementById('btnFull').disabled = true;
+  document.getElementById('badge').className = 'badge busy';
+  document.getElementById('badge').textContent = '全量同步中…';
+  const result = await postJson('/api/sync', { mode: 'full' });
+  if (!result.ok) document.getElementById('hint').textContent = result.error || '同步失败';
+  await refresh();
+});
+
+document.getElementById('btnSave').addEventListener('click', async () => {
+  const intervalMinutes = Number(document.getElementById('interval').value);
+  const autoSync = document.getElementById('auto').checked;
+  const result = await postJson('/api/config', { intervalMinutes, autoSync });
+  document.getElementById('hint').textContent = result.ok
+    ? `已保存：每 ${intervalMinutes} 分钟${autoSync ? '自动同步' : '（已暂停自动同步）'}`
+    : (result.error || '保存失败');
+  await refresh();
+});
+
+refresh();
+setInterval(refresh, 3000);
+setInterval(() => {
+  if (!snapshot) return;
+  const { nextRunAt, running, config } = snapshot;
+  if (running) return;
+  document.getElementById('nextSub').textContent = nextRunAt
+    ? formatCountdown(nextRunAt - (Date.now() + serverOffset))
+    : config.autoSync ? '等待调度' : '自动同步已关闭';
+}, 1000);
+</script>
+</body>
+</html>

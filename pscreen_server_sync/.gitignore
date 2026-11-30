@@ -1,0 +1,5 @@
+# 运行时生成的配置与状态（部署目录各自维护，不入库）
+config.json
+state.json
+node_modules/
+*.log

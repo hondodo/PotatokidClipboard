@@ -1,0 +1,10 @@
+{
+  "name": "pscreen-server-sync",
+  "version": "1.0.0",
+  "private": true,
+  "description": "从 aliyun 生产机增量同步 pscreen_server 源码与数据到本地（备份/回退用）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
