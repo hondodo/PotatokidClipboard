@@ -59,3 +59,20 @@
 ## 卡片 JSON 配置文档（2026-11-24）
 - 根目录 `admin页Home设备卡片json配置说明.md` 是 Home 卡片 JSON 协议唯一说明；`<!-- AUTO:xxx -->` 区块由 `node pscreen_server/scripts/gen-card-json-doc.mjs` 从源码提取，`--check` 可校验是否过期。
 - **以后新增占位符 / 内联规则 / card 或节点字段 / 动作通道时，必须在同一次改动里运行该脚本并把文档一起提交**；描述取自源码紧邻 `//` 注释与脚本内 `PLACEHOLDER_DESC` / `INLINE_META` / `ACTION_META` / `CARD_FIELD_DESC`。
+
+## 服务器角色 / 阿里云（2026-11-30）
+- `ssh aliyun` = **生产机 8.163.140.176**（Ubuntu 26.04，pscreen_server 生产服务，端口 3000，pm2 `my-server` fork 单实例）；`ssh aliyun-test` = **旧机 8.148.177.121**（HA 8123 仍在此机，pscreen_server 已停）。旧机 `my-server` **仍建议 stop**（不删），避免双机心跳写同一份 machines.json。
+- 客户端三端已改**直连 IP** `http://8.163.140.176:3000`（`packages/pscreen_screen/lib/app/config/app_constants.dart:30`、`client/lib/framework/net/net_config.dart:4`、`esp_devices/firmware/potatokid_esp/potatokid_esp.ino:88`）。**IP 必须带 :3000**；旧路由侠域名 `ptool.w1.luyouxia.net` 走 80 才不带端口且延迟 1.1~1.4s。自有域名 `tool.potatokid.cn` 未备案 → 阿里云按 Host 头 403（不限端口），别再想"换端口规避备案"。
+- 服务端新增**免登录** `GET /api/apks/:filename`（`pscreen_server/server/server.js`），从 `datas/screen/apks/` 读，白名单 `tailscale-release.apk` / `tailscale-debug.apk`；**必须用 `res.sendFile`**（手写 stream 不支持 Range，100MB+ 包断了没法续传）。
+- Home 设置页「Tailscale 安装包」小节仅 `!parentOnly` 显示，用 `AppUpdateInstaller().openExternal()` 走系统浏览器下载（App 无法写 Downloads 的机型）。
+- Flutter 打包必加 `--no-tree-shake-icons`（`json_card_renderer.dart:850` 非常量 IconData 会让默认 tree-shake 失败）。board flavor 已发 yuntu：`1.0.7+2024`。
+
+## Tailscale 自编译 Android 7 版（2026-11-30）
+- 目的：让 Android 7 设备用上 **Peer Relay**（官方 <1.86 不支持，走 DERP 350~800ms）。Peer Relay 中转节点 = 新生产机 `8.163.140.176:40000`，配 `tailscale set --relay-server-port=40000 --relay-server-static-endpoints=8.163.140.176:40000`（**不是 tailscaled 启动参数**，写 FLAGS 会 INVALIDARGUMENT 起不来）。
+- 源码 = tailscale-android tag `1.104.7-tfb3b9b296-g226f029a3`；改动全在 `3rd/tailscale-src/android7-compat.patch`（minSdk 26→24、Makefile -androidapi 24、手写 tailscale.version、local.properties、API 26 守卫、core library desugaring）。
+- **降 minSdk 的连锁坑**（两轮闪退）：① `NotificationChannel`/`Notification.Builder(app,id)`/`PendingIntent.getForegroundService` 是 API 26+ → 加 `SDK_INT` 守卫 + 改 androidx 兼容类；② `java.time.*` 是 API 26+ → 必须 `isCoreLibraryDesugaringEnabled = true` + `desugar-jdk-libs 2.1.5`。症状都是 `NoClassDefFoundError`。
+- 产物：release md5 `a0a329b2dc30c2c1a63bbb471f480096`、debug md5 `08bcf39ebf977714eaedf9a83385f251`（签名证书 SHA-256 `d98535d7…`，v2+v3）。**分发铁律：服务端必须放已签名 release，绝不能传 `android-release-aligned.apk`（zipalign 后、签名前的中间产物，Android 7 报"软件包似乎已损坏"）**。
+- 真机验证：192.168.31.5（Android 7.1.2，节点 `rk3288` 100.77.101.61）→ 无 FATAL，隧道建立，`tailscale ping` 由 DERP(nue) 582ms 切到 peer-relay 30~130ms。
+- **入库策略**：解压后的源码树 1.2GB、APK 100MB+ **不入库**（`.gitignore` 已排除）；仓库只留 tarball + patch + keystore + `.idsig` + README。重建 = 解压 → `git apply android7-compat.patch` → 按 README §6 编译。
+- 设备连接：`192.168.31.5:5555` 本机 adb 直连不通，要在 MacBook 上用 `/home/honghao/Android/Sdk/platform-tools/adb`（非交互 ssh 的 PATH 里没有 adb）。另一台板子是 `192.168.31.105`（Tailscale `100.65.72.126`），别混淆。
+
