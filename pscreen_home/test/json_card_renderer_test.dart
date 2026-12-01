@@ -2310,6 +2310,8 @@ void main() {
     expect(text.style?.color, isNot(const Color(0xFFE8F4FF)));
     expect(tester.takeException(), isNull);
   });
+  _hiddenNodeTests();
+  _waterLeakTests();
 }
 
 /// 与 deviceTypes.js CARD_LAYOUTS.climate 对齐的布局 JSON（测试用）。
@@ -2392,3 +2394,183 @@ Map<String, dynamic> _acLayoutJson() => <String, dynamic>{
     },
   ],
 };
+
+// ---- 隐藏节点不占位：wrap 与 _spaced(row/column) 都要在生成 children 前过滤 ----
+
+HaDeviceGroup _hiddenNodeGroup() => HaDeviceGroup(
+      deviceId: 'dev_hidden_node',
+      title: '隐藏节点测试',
+      entities: <HaEntityStateModel>[
+        _entity('switch.demo', 'off', name: '演示开关'),
+      ],
+    );
+
+DeviceCardConfig _hiddenNodeCard(CardLayoutNode layout) => DeviceCardConfig(
+      label: 'A', mainFmt: '{v}', subTpl: '{state}', color: '#4dd4ac', layout: layout,
+    );
+
+// visibleWhen 用 {state}=on；group 里实体 state=off，故这 2 个 chip 条件不成立。
+List<dynamic> _hiddenNodeChildren() => <dynamic>[
+      <String, dynamic>{'type': 'chip', 'label': 'A可见', 'size': 14, 'height': 40},
+      <String, dynamic>{'type': 'chip', 'label': 'B隐藏', 'size': 14, 'height': 40, 'visibleWhen': '{state}=on'},
+      <String, dynamic>{'type': 'chip', 'label': 'C隐藏', 'size': 14, 'height': 40, 'visibleWhen': '{state}=on'},
+    ];
+
+void _hiddenNodeTests() {
+  testWidgets('wrap 隐藏节点不占位：3 个 chip 隐藏 2 个，Wrap.children 只剩 1 个', (WidgetTester tester) async {
+    final CardLayoutNode layout = CardLayoutNode.fromJson(<String, dynamic>{
+      'type': 'wrap', 'gap': 12, 'children': _hiddenNodeChildren(),
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            height: 188,
+            child: JsonCardRenderer(
+              group: _hiddenNodeGroup(), card: _hiddenNodeCard(layout), typeKey: 'test',
+              onOpenDetail: () {}, onAction: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final Wrap wrap = tester.widget<Wrap>(find.byType(Wrap).first);
+    expect(wrap.children.length, 1, reason: '隐藏的 chip 不应作为子节点参与 spacing 排版');
+    expect(find.text('A可见'), findsOneWidget);
+    expect(find.text('B隐藏'), findsNothing);
+    expect(find.text('C隐藏'), findsNothing);
+  });
+
+  testWidgets('row 隐藏节点不占位：3 个 chip 隐藏 2 个，Flex.children 只剩 1 个（无 gap）', (WidgetTester tester) async {
+    final CardLayoutNode layout = CardLayoutNode.fromJson(<String, dynamic>{
+      'type': 'row', 'gap': 12, 'children': _hiddenNodeChildren(),
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            height: 188,
+            child: JsonCardRenderer(
+              group: _hiddenNodeGroup(), card: _hiddenNodeCard(layout), typeKey: 'test',
+              onOpenDetail: () {}, onAction: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final Flex flex = tester.widget<Flex>(
+      find.byWidgetPredicate((Widget w) => w is Flex && w.direction == Axis.horizontal).first,
+    );
+    expect(flex.children.length, 1, reason: '隐藏 chip 及其前后的 gap 都不应生成');
+    expect(find.text('A可见'), findsOneWidget);
+    expect(find.text('B隐藏'), findsNothing);
+  });
+}
+
+/// 水浸卫士：电量/工作正常大字 + 浸没告警，全部取自功能后缀，不硬编码设备 ID。
+void _waterLeakTests() {
+  HaDeviceGroup waterLeakGroup({String submersion = 'off', String battery = '100'}) =>
+      HaDeviceGroup(
+        deviceId: 'dev_water_leak',
+        title: '小米水浸卫士2',
+        entities: <HaEntityStateModel>[
+          _entity('binary_sensor.x_submersion_state_p_2_1006', submersion, name: '浸没状态'),
+          _entity('binary_sensor.x_submersion_state_top_p_2_1123', 'off', name: '淋水状态'),
+          _entity('sensor.x_status_p_2_1004', '设备通讯正常', name: '工作状态'),
+          _entity('sensor.x_battery_level_p_3_1003', battery, name: '电池电量'),
+        ],
+      );
+
+  CardLayoutNode waterLeakLayout() => CardLayoutNode.fromJson(<String, dynamic>{
+        'type': 'column',
+        'gap': 8,
+        'children': <dynamic>[
+          <String, dynamic>{
+            'type': 'row',
+            'children': <dynamic>[
+              <String, dynamic>{
+                'type': 'text',
+                'value': '{s:_submersion_state_p_2_1006|on=浸水告警,off=浸没正常}',
+                'colorMap': '浸水告警=#FF7043,浸没正常=#34D399,default=#A78BFA',
+              },
+            ],
+          },
+          <String, dynamic>{
+            'type': 'text',
+            'value': '{s:_battery_level_p_3_1003}%',
+            'size': 34,
+            'color': '{s:_battery_level_p_3_1003|>=50=#34D399,>=20=#FBBF24,default=#FF7043}',
+          },
+          <String, dynamic>{
+            'type': 'text',
+            'value': '{s:_status_p_2_1004|设备通讯正常=正常,unknown=异常,unavailable=离线,default=异常}',
+            'size': 30,
+            'colorMap': '正常=#34D399,异常=#FF7043,离线=#A78BFA,default=#A78BFA',
+          },
+        ],
+      });
+
+  Future<void> pumpLeak(WidgetTester tester, {String submersion = 'off', String battery = '100'}) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 300,
+            height: 200,
+            child: JsonCardRenderer(
+              group: waterLeakGroup(submersion: submersion, battery: battery),
+              card: DeviceCardConfig(label: 'A', mainFmt: '{v}', subTpl: '{state}', color: '#38BDF8', layout: waterLeakLayout()),
+              typeKey: 'water_leak',
+              onOpenDetail: () {},
+              onAction: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('水浸卫士：电量与工作正常显示大字，未浸水时状态为浸没正常', (WidgetTester tester) async {
+    await pumpLeak(tester);
+    expect(find.text('100%'), findsOneWidget);
+    expect(find.text('正常'), findsOneWidget);
+    expect(find.text('浸没正常'), findsOneWidget);
+    final Text battery = tester.widget<Text>(find.text('100%'));
+    expect(battery.style?.color, const Color(0xFF34D399), reason: '电量100应按>=50映射绿色');
+  });
+
+  testWidgets('水浸卫士：浸水告警时状态切换为浸水告警且变红，低电量变橙', (WidgetTester tester) async {
+    await pumpLeak(tester, submersion: 'on', battery: '30');
+    expect(find.text('浸水告警'), findsOneWidget);
+    expect(find.text('30%'), findsOneWidget);
+    final Text alarm = tester.widget<Text>(find.text('浸水告警'));
+    expect(alarm.style?.color, const Color(0xFFFF7043));
+    final Text battery = tester.widget<Text>(find.text('30%'));
+    expect(battery.style?.color, const Color(0xFFFBBF24), reason: '电量30应按>=20映射橙色');
+  });
+
+  test('水浸/淋水任一告警时卡片背景 resolve 为警告色（OR 逻辑）', () {
+    const String bgSpec = '{s:_submersion_state_p_2_1006|off=#00000000,on=#FF704326,when=s:_submersion_state_top_p_2_1123:on=#FF704326}';
+    CardEvalContext bgCtx({required String submersion, required String topLeak}) => CardEvalContext(
+          group: HaDeviceGroup(
+            deviceId: 'dev_water_leak',
+            title: '小米水浸卫士2',
+            entities: <HaEntityStateModel>[
+              _entity('binary_sensor.x_submersion_state_p_2_1006', submersion),
+              _entity('binary_sensor.x_submersion_state_top_p_2_1123', topLeak),
+            ],
+          ),
+          card: const DeviceCardConfig(label: 'A', mainFmt: '{v}', subTpl: '{state}', color: '#38BDF8'),
+        );
+    expect(bgCtx(submersion: 'off', topLeak: 'off').resolve(bgSpec), '#00000000');
+    expect(bgCtx(submersion: 'on', topLeak: 'off').resolve(bgSpec), '#FF704326');
+    expect(bgCtx(submersion: 'off', topLeak: 'on').resolve(bgSpec), '#FF704326',
+        reason: '淋水 on 也要让卡片背景偏警告色');
+    expect(bgCtx(submersion: 'on', topLeak: 'on').resolve(bgSpec), '#FF704326');
+  });
+}

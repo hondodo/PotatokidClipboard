@@ -206,7 +206,10 @@ class JsonCardRenderer extends StatelessWidget {
         return Wrap(
           spacing: gap,
           runSpacing: gap > 0 ? gap / 2 : 0,
+          // 隐藏节点（visibleWhen 不成立）直接跳过，避免 spacing 仍为其占位。
+          // 只依据 JSON 自身的 visibleWhen，不含任何实体/卡片硬编码。
           children: node.children
+              .where((CardLayoutNode c) => _isVisible(c, eval))
               .map((CardLayoutNode c) => _buildNode(context, c, eval, available))
               .toList(growable: false),
         );
@@ -244,6 +247,14 @@ class JsonCardRenderer extends StatelessWidget {
     }
   }
 
+  /// 节点是否可见：只依据 JSON 自身的 visibleWhen 求值，不含任何实体/卡片硬编码。
+  /// 仅用于容器在生成 children 前跳过隐藏节点；_buildNode 里的判断保留作兜底。
+  bool _isVisible(CardLayoutNode node, CardEvalContext eval) {
+    final String? vw = node.visibleWhen;
+    if (vw == null || vw.isEmpty) return true;
+    return eval.evalCondition(vw);
+  }
+
   List<Widget> _spaced(
     BuildContext context,
     List<CardLayoutNode> children,
@@ -253,15 +264,18 @@ class JsonCardRenderer extends StatelessWidget {
     Axis axis = Axis.horizontal,
   ]) {
     final List<Widget> out = <Widget>[];
-    for (int i = 0; i < children.length; i++) {
+    // 先过滤隐藏节点再排版：隐藏节点不生成间距、不占 Expanded 份额。
+    final List<CardLayoutNode> visible =
+        children.where((CardLayoutNode c) => _isVisible(c, eval)).toList(growable: false);
+    for (int i = 0; i < visible.length; i++) {
       if (i > 0) {
         out.add(axis == Axis.vertical ? SizedBox(height: gap) : SizedBox(width: gap));
       }
-      Widget child = _buildNode(context, children[i], eval, available);
-      if (children[i].expand) {
+      Widget child = _buildNode(context, visible[i], eval, available);
+      if (visible[i].expand) {
         child = Expanded(child: child);
-      } else if (axis == Axis.horizontal && children[i].type == 'column') {
-        if (children[i].crossAlign == null) {
+      } else if (axis == Axis.horizontal && visible[i].type == 'column') {
+        if (visible[i].crossAlign == null) {
           // 默认 stretch 的 column 会把 Row 给的无界宽度传给内部 Text，
           // 触发 "BoxConstraints forces an infinite width"；用 loose
           // Flexible 提供有界宽度，保持原有行为。
