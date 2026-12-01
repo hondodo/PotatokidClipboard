@@ -76,3 +76,14 @@
 - **入库策略**：解压后的源码树 1.2GB、APK 100MB+ **不入库**（`.gitignore` 已排除）；仓库只留 tarball + patch + keystore + `.idsig` + README。重建 = 解压 → `git apply android7-compat.patch` → 按 README §6 编译。
 - 设备连接：`192.168.31.5:5555` 本机 adb 直连不通，要在 MacBook 上用 `/home/honghao/Android/Sdk/platform-tools/adb`（非交互 ssh 的 PATH 里没有 adb）。另一台板子是 `192.168.31.105`（Tailscale `100.65.72.126`），别混淆。
 
+## 卡片 JSON 配置铁律（2026-12-01 用户明确）
+- **不允许硬编码**：如果 admin 在线编辑的卡片 JSON 协议表达不了某个能力（如把 HA 返回的 JSON 数组展开成动态按钮），不要写死具体值糊弄；应明确告诉用户「这个能力需要 App 端 Dart + 后端/文档一起加」，然后按协议扩展路径实现。
+- 扩展路径：`card_layout.dart`（占位符/解析）+ `json_card_renderer.dart`（渲染）+ `deviceTypes.js`（字段白名单）+ `admin_js/10-device-types.js`（后台预览）+ `gen-card-json-doc.mjs`（文档脚本，加 PLACEHOLDER_DESC 后运行生成并 `--check`）+ 重编 App。新增 Dart 解析能力必须重编安装 App 才生效，后台预览只是近似。
+
+### 卡片配色规范（2026-12-01 用户明确，做每张卡片前必读，勿再重复询问）
+- **禁用灰色禁用色**：任何 `color: "outline"` / `theme.colorScheme.outline` 的灰字灰描边都不允许；状态文字、次要 chip、静态标签一律改成明确彩色。用户认为灰色"严肃/像禁用"。
+- **多巴胺配色**：用明亮、明确的彩色，不要纯蓝纯绿。常用色板：青绿 `#2DD4BF`（关闭态）、薄荷绿 `#34D399`/`#4ADE80`、天蓝 `#38BDF8`、琥珀 `#FBBF24`、亮紫 `#A78BFA`、珊瑚红橙 `#FF7043`（开启态）、玫瑰红 `#FB7185`。`{color}` = 设备主题色，图标/标题可用。
+- **按状态显示不同背景颜色**：状态文字节点用 `bg`/`bgMap` + `bgRadius` 做彩色胶囊底（如 `{s:...}` 映射 on/off）；按钮用 `color`/`colorMap` 映射状态色；`style:"active"` 会让按钮填 28% 透明底，可作开启态高亮。
+- **电源开关必须是大圆按钮**：用 `{"type":"chip","round":true,"value":"power_settings_new","size":56,...}`（`round` 走 `_buildButton` 圆形分支，`size` 服务端 clamp 16~96）。**关闭态：青绿 `#2DD4BF`（非纯蓝纯绿）空心圆**；**开启态：红橙 `#FF7043` 圆 + `style:"active"` 填充底色**。用两个 `visibleWhen` 互斥按钮按 HA 开关状态切换。参考用户截图：风扇（关=青绿圆）、智能插座（开=红橙圆）、小爱音箱（紫色主题）。
+- 渲染实现位置：`json_card_renderer.dart` 的 `_buildButton`（round 分支约 520 行、chip 分支约 555 行）；`_color` 支持 `#RRGGBBAA` 透明度后缀（约 815 行）。改配置即可生效，通常无需改 Dart。
+

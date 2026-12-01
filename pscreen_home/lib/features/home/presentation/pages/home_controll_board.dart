@@ -29,6 +29,7 @@ import 'package:pscreen_home/features/home/domain/models/ha_registry_model.dart'
 import 'package:pscreen_home/features/home/domain/models/home_climate_summary.dart';
 import 'package:pscreen_home/features/home/domain/models/metric.dart';
 import 'package:pscreen_home/features/home/domain/models/metric_source.dart';
+import 'package:pscreen_home/features/home/domain/models/media_player_command.dart';
 import 'package:pscreen_home/features/home/domain/models/air_fryer_summary.dart';
 import 'package:pscreen_home/features/home/domain/models/fan_summary.dart';
 import 'package:pscreen_home/features/home/domain/models/fridge_summary.dart';
@@ -1478,6 +1479,38 @@ class _ControlGridState extends State<_ControlGrid> {
               );
               bloc.add(SetNumberEntityValue(
                 entityId: parsed.entityId,
+                value: value,
+              ));
+              return;
+            }
+            // media@<entityId>:<command>[:<value>]：media_player 电源/播放/音量/静音。
+            // 与 toggle@ 分开：media_player 不在 switchableDomains 里，
+            // 必须走专用通道下发 HA media_player 域服务（turn_on / volume_set 等）。
+            if (trimmed.startsWith('media@')) {
+              final ({String entityId, String command, double? value})? parsed =
+                  parseMediaAction(trimmed);
+              if (parsed == null) {
+                reject();
+                return;
+              }
+              // 音量步进：把 volume_step:<delta> 归一成 volume:<delta>，
+              // 让 resolveMediaAction 只需处理一种写法（归一化必须在校验前）。
+              String command = parsed.command;
+              double? value = parsed.value;
+              if (command == 'volume_step' && value != null) {
+                command = 'volume:${value > 0 ? '+' : ''}$value';
+                value = null;
+              }
+              final HaEntityStateModel? mediaEntity = state.entities[parsed.entityId];
+              if (mediaEntity == null ||
+                  !mediaEntity.isMediaPlayer ||
+                  resolveMediaAction(command, mediaEntity) == null) {
+                reject();
+                return;
+              }
+              bloc.add(MediaPlayerCommand(
+                entityId: parsed.entityId,
+                command: command,
                 value: value,
               ));
               return;

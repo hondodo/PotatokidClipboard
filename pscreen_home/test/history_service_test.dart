@@ -41,6 +41,14 @@ class _FakeRepo implements HomeRepository {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  Future<void> callMediaService({
+    required String entityId,
+    required String service,
+    Map<String, dynamic>? serviceData,
+  }) async {}
+
 }
 
 MetricSample at(DateTime t, double v) => MetricSample(at: t, value: v);

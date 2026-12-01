@@ -772,6 +772,9 @@ function sanitizeLayout(value, depth = 0, counter = { n: 0 }) {
     // 设备不可用时的前景色：icon/text 渲染时优先用它，留空回退主题禁用色 outline。
     // 支持 #RRGGBB / #RRGGBBAA / 语义色名 / {color} 占位符 / colorMap 阈值规则。
     if (value.unavailableColor != null) node.unavailableColor = str(value.unavailableColor, 400);
+    // 设备在线但 enabledWhen 不满足（如关机禁用）时的前景色；留空回退 color 本身。
+    // 与 unavailableColor（离线态）、color（可用态）职责分离。
+    if (value.disableColor != null) node.disableColor = str(value.disableColor, 400);
     if (value.labelMap != null) node.labelMap = str(value.labelMap, 240);
     if (value.iconMap != null) node.iconMap = str(value.iconMap, 240);
     // 节点动态背景：bg 为颜色规范/占位符，bgMap 按求值结果做阈值着色（>=30=#FF5252,default=#4CAF50）。
@@ -901,6 +904,12 @@ function sanitizeLayout(value, depth = 0, counter = { n: 0 }) {
             node.item = str(value.item || 'item', 20).replace(/[^a-zA-Z0-9_]/g, '') || 'item';
             if (value.columns != null) node.columns = num(value.columns, 2, 1, 4);
             if (value.gap != null) node.gap = num(value.gap, 8, 0, 32);
+            // source=apps 的应用过滤：include=只显示这些，exclude=隐藏这些，逗号分隔；
+            // 每一项精确匹配应用 name 或 pkg，留空不过滤。渲染端只对 apps 源生效。
+            if (value.include != null) node.include = str(value.include, 400);
+            if (value.exclude != null) node.exclude = str(value.exclude, 400);
+            // autoWidth=true：每个 chip 按自身内容宽度自适应换行，不再按 columns 均分固定宽度。
+            if (value.autoWidth === true) node.autoWidth = true;
             if (value.template && typeof value.template === 'object') {
                 node.template = sanitizeLayout(value.template, depth + 1, counter);
             }

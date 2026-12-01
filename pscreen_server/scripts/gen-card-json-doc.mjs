@@ -93,7 +93,8 @@ const PLACEHOLDER_DESC = {
   'entity.N.id': '组内第 N 个实体 entity_id',
   'entity.N.name': '组内第 N 个实体显示名',
   'gang.xxx': 'repeat/source=gangs 时每路的字段（label/state/stateLabel/style/entityId/index）',
-  'item.xxx': 'repeat 模板项字段（等价于 gang.xxx 的通用写法）',
+  'app.xxx': 'repeat/source=apps 时每个应用的字段（name/pkg/index），值来自 HA 应用列表 sensor，不在卡片 JSON 里写死',
+  'item.xxx': 'repeat 模板项字段（等价于 gang.xxx / app.xxx 的通用写法）',
   's:后缀': '按 entity_id 子串匹配组内实体，取 state；支持 {s:后缀.属性} 读属性',
   'a:后缀.属性': '按后缀匹配实体，取指定 attribute',
   'id:后缀': '按后缀匹配实体，取完整 entity_id（动作通道常用）',
@@ -108,7 +109,7 @@ function buildPlaceholders() {
   const body = between(src.dart, "final Map<String, String> v = <String, String>{", '    return v;');
   // 只取 map 字面量的键（前面是 { 或 ,），避开三元表达式里的 'true' : 'false'
   const keys = [...body.matchAll(/[{,]\s*'([a-zA-Z][\w.]*)'\s*:/g)].map((m) => m[1]);
-  const dynamic = ['attr.xxx', 'entity.N.state', 'entity.N.id', 'entity.N.name', 'gang.xxx', 'item.xxx'];
+  const dynamic = ['attr.xxx', 'entity.N.state', 'entity.N.id', 'entity.N.name', 'gang.xxx', 'app.xxx', 'item.xxx'];
   const entityKinds = [...between(src.dart, 'String? _resolveEntityToken(String key)', '  /// 把原始值按 map')
     .matchAll(/case '(id|s|a|last|lastat)':/g)].map((m) => {
       if (m[1] === 'a') return 'a:后缀.属性';
@@ -127,6 +128,7 @@ function buildPlaceholders() {
 // ---------------------------------------------------------------- 内联规则
 const INLINE_META = {
   pct: { name: 'pct', desc: 'HA light 的 0-255 → 0-100 百分比；>255 视为已是百分比，不再换算' },
+  volpct: { name: 'volpct', desc: 'HA media_player 的 volume_level 是 0~1，转成 0~100 整数百分比（如 0.2 → 20%）；钳制在 0~1，与灯光 |pct 分开' },
   int: { name: 'int', desc: '数值取整显示（去掉 `.0`，如 180.0 → 180）；非数值原样返回' },
   sec2min: { name: 'sec2min', desc: '秒 → 分钟向上取整（0 秒保持 0）。电饭煲 left_time 单位是 s，如 `{s:left_time_p_3_3|sec2min}`；结果可继续接阈值规则' },
   date: { name: 'date[:pattern]', desc: 'ISO 时间按 Flutter DateFormat 格式化，带时区偏移（如 `+00:00`）会先转本地时间再显示；支持 `zh:` / `en_US:` 前缀，省略 pattern 用 yMd' },
@@ -229,7 +231,7 @@ function buildNodeTypes() {
     chip: '小按钮；字段同 button，常用作快捷操作',
     progress: '进度条；value / min / max / color / height / interactive / onClick',
     sparkline: '功率曲线；metric(power/temperature/humidity) / window / height / showLabels',
-    repeat: '重复模板；source / item / columns / gap / template',
+    repeat: '重复模板；source / item / columns / gap / template；apps 源另支持 include / exclude / autoWidth',
     divider: '分割线；color / thickness',
     spacer: '弹性空白（等价 Flutter Spacer）；flex 权重 1~20（默认 1），必须作为 row/column 的直接子节点，容器需有有界尺寸',
     sizedBox: '固定空白（等价 Flutter SizedBox）；width / height 像素 0~2000，省略的维度不约束',
@@ -309,6 +311,7 @@ const ACTION_META = {
   'fanOscillate@': '风扇左右摆风：fanOscillate@<实体> 按当前状态取反；fanOscillate@<实体>:on / :off 直接设定。只对 fan 实体下发',
   'fanMode@': '风扇模式：fanMode@<实体> 在 preset_modes 里循环下一个；fanMode@<实体>:<模式>（如 睡眠风）直接设定，bloc 校验模式值。只对 fan 实体下发',
   'number@': 'number 实体数值 ±：number@<实体>:<增量>（如 +5 / -5 / +1，支持小数）；只对 number 实体下发，按实体 min/max/step 对齐并钳制在范围内（空气炸锅温度/时间 ± 用）',
+  'media@': 'media_player 专用通道：media@<实体>:<命令>[:<值>]。命令 on/off/toggle 电源、play/pause/stop 播放、next/previous 切曲、volume_up/volume_down、volume:±0.1 按当前 volume_level 步进（0~1）、mute/unmute/mute_toggle 播放静音。只对 media_player 实体下发；注意麦克风静音是独立 switch 实体，用 toggle@',
   'notify@': 'notify 域动作实体（与 press@ 分开）：notify@<实体>:<message>，message 按集成约定是 YAML 列表串（如电饭煲开始烹饪 [1]、热水瓶加热 [M0, 95, true, ...]）。onClick 渲染时已 resolve，message 里可直接写占位符拼动态参数；只对 notify 实体下发',
   'draftOption@': '暂存选项（不下发设备）：draftOption@<实体> 弹底部面板列出该 select 的 options，选中写入本地暂存；draftOption@<实体>:<选项> 直接暂存指定项。用于「先选模式、点开始才生效」的两段式交互',
   'draftCycle@': '原地循环暂存选项（不下发设备）：draftCycle@<实体> 切下一项，draftCycle@<实体>:-1 切上一项，到两端环绕；以暂存值为基准，无暂存时以设备当前 state 为基准。用于卡片内 −/+ 按钮和「点一下切下一项」的 chip，替代弹层选择',

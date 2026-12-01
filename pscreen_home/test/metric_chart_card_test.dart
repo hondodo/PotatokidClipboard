@@ -95,4 +95,12 @@ class _NoopRepo implements HomeRepository {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  Future<void> callMediaService({
+    required String entityId,
+    required String service,
+    Map<String, dynamic>? serviceData,
+  }) async {}
+
 }

@@ -120,6 +120,14 @@ abstract class HomeRepository {
     required String message,
   });
 
+  /// 调用 media_player 实体服务（电源 / 播放控制 / 音量 / 静音）。
+  /// service 为 HA media_player 域的服务名，serviceData 为可选参数。
+  Future<void> callMediaService({
+    required String entityId,
+    required String service,
+    Map<String, dynamic>? serviceData,
+  });
+
   /// 拉取指标明细历史（HA states 表，只记状态变化）。
   Future<List<MetricSample>> fetchMetricDetail({
     required List<String> entityIds,

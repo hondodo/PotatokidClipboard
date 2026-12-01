@@ -23,6 +23,7 @@ import 'package:pscreen_home/features/home/domain/models/ha_registry_model.dart'
 import 'package:pscreen_home/features/home/domain/models/metric.dart';
 import 'package:pscreen_home/features/home/domain/models/metric_entity_resolver.dart';
 import 'package:pscreen_home/features/home/domain/models/metric_source.dart';
+import 'package:pscreen_home/features/home/domain/models/media_player_command.dart';
 import 'package:pscreen_home/features/home/domain/repositories/home_repository.dart';
 import 'package:pscreen_home/features/home/domain/repositories/home_state_cache.dart';
 import 'package:pscreen_home/features/home/domain/repositories/registry_cache.dart';
@@ -98,6 +99,7 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
     on<SetTextEntityValue>(_onSetTextEntityValue);
     on<SetNumberEntityValue>(_onSetNumberEntityValue);
     on<PressNotifyAction>(_onPressNotifyAction);
+    on<MediaPlayerCommand>(_onMediaPlayerCommand);
     on<ClearHomeError>(_onClearHomeError);
     on<DeviceTypesReloaded>(_onDeviceTypesReloaded);
     _subscription = repository.watchStateChanges().listen(
@@ -1106,6 +1108,50 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       ),
       actionCode: 'set_number',
       value: event.value,
+      previousValue: current.state,
+      completer: event.completer,
+    );
+  }
+
+  Future<void> _onMediaPlayerCommand(
+    MediaPlayerCommand event,
+    Emitter<HomeState> emit,
+  ) async {
+    if (_blockHaInteraction(event.completer, emit)) return;
+    final HaEntityStateModel? current = state.entities[event.entityId];
+    if (current == null || !current.isMediaPlayer || !current.isAvailable) {
+      completeBlocEvent(event.completer, success: false);
+      return;
+    }
+    final MediaActionPlan? plan = resolveMediaAction(event.command, current);
+    if (plan == null) {
+      completeBlocEvent(event.completer, success: false);
+      return;
+    }
+    // 音量类命令携带值（+0.1 / -0.1）时才用；_applyEntityPatch 只接受 state，
+    // 属性补丁直接合并进 attributes，供卡片占位符实时读取。
+    final Map<String, dynamic>? patchedAttributes =
+        plan.optimisticAttributes == null
+            ? null
+            : <String, dynamic>{
+                ...current.attributes,
+                ...plan.optimisticAttributes!,
+              };
+    final HaEntityStateModel patched = current.copyWith(
+      state: plan.optimisticState,
+      attributes: patchedAttributes,
+    );
+    await _applyEntityPatch(
+      emit: emit,
+      current: current,
+      patched: patched,
+      action: () => repository.callMediaService(
+        entityId: current.entityId,
+        service: plan.service,
+        serviceData: plan.serviceData,
+      ),
+      actionCode: 'media_${event.command}',
+      value: event.value ?? plan.optimisticState,
       previousValue: current.state,
       completer: event.completer,
     );

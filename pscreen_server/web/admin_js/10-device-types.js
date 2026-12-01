@@ -845,9 +845,13 @@
       else if (kind === 'a') return null;
     }
     const low = pattern.toLowerCase();
-    for (const e of list) {
+    // 与 Flutter 对齐：优先 entity_id 结尾精确匹配，再做子串匹配，
+    // 避免短后缀互为前缀时误命中（如 _status_p_2_2 命中 _status_p_2_29 的 off）。
+    const exact = list.filter((e) => String(e.id || '').toLowerCase().endsWith(low));
+    const candidates = exact.length ? exact
+      : list.filter((e) => String(e.id || '').toLowerCase().includes(low));
+    for (const e of candidates) {
       const id = String(e.id || '');
-      if (!id.toLowerCase().includes(low)) continue;
       if (kind === 'id') return id;
       if (kind === 's' && !attr) return String(e.state == null ? '' : e.state);
       const v = e.attrs && e.attrs[attr];
@@ -1101,6 +1105,14 @@
     }
     return fallback || '#6b7d8e';
   }
+  // 与 Flutter 对齐：设备在线但 enabledWhen 不满足时用 disableColor；
+  // 未配回退节点 color 本身（可用态色），绝不拿系统灰顶替。
+  function pvDisableColor(node, ctx, fallback) {
+    if (node.disableColor != null && String(node.disableColor) !== '') {
+      return pvColor(node.disableColor, ctx, node, fallback || ctx.color);
+    }
+    return fallback || pvNodeColor(node, ctx, ctx.color);
+  }
   function pvFlexDir(node) {
     const t = node.type;
     if (t === 'row') return 'row';
@@ -1249,9 +1261,13 @@
       if (type === 'button' || type === 'chip') {
         const round = node.round === true;
         const label = pvResolve(node.label || node.subLabel || node.value || '', ctx, node, pvAttrMap(node, 'labelMap'));
-        const color = pvNodeColor(node, ctx, ctx.color);
         const sz = node.size != null ? Number(node.size) : 0;
-        const dis = pvEnabled(node, ctx) ? '' : 'opacity:.55;cursor:not-allowed;';
+        const enabled = pvEnabled(node, ctx);
+        // 禁用态颜色：在线但 enabledWhen 不满足时用 disableColor（未配回退 color）；离线用 unavailableColor。
+        const color = enabled
+          ? pvNodeColor(node, ctx, ctx.color)
+          : (online ? pvDisableColor(node, ctx, ctx.color) : pvUnavailableColor(node, ctx, '#6b7d8e'));
+        const dis = enabled ? '' : 'opacity:.55;cursor:not-allowed;';
         if (round) {
           const d = sz || 52;
           return `<div style="width:${d}px;height:${d}px;flex:none;border-radius:50%;${dis}`
@@ -1300,11 +1316,44 @@
       if (type === 'repeat') {
         const tpl = node.template || {};
         const n = Math.max(1, Math.min(4, node.columns || 2));
-        const sample = ['客厅 大灯', '卧室 灯', '餐厅 灯', '阳台 灯'].slice(0, n);
-        return `<div style="display:grid;grid-template-columns:repeat(${n},1fr);gap:8px">`
-          + sample.map((nm) => renderPreviewNode(tpl, Object.assign({}, ctx, {
-              'item.name': nm, 'item.state': ctx.state, 'gang.name': nm, 'gang.isOn': ctx.state,
-            }))).join('') + `</div>`;
+        const isApps = node.source === 'apps';
+        // 预览只能用样例数据；App 端实际值来自 HA 实时状态（应用列表 sensor）。
+        let sample = isApps
+          ? [{ name: '薯仔看电视', pkg: 'screen.potatokid.tools' },
+             { name: '云视听小电视', pkg: 'com.xiaodianshi.tv.yst' },
+             { name: 'K歌助手', pkg: 'com.bajintech.assistant' },
+             { name: '游戏中心', pkg: 'com.jmgo.os.gamecenter' },
+             { name: '文件管理', pkg: 'com.jmgo.browser' }]
+          : ['客厅 大灯', '卧室 灯', '餐厅 灯', '阳台 灯'].slice(0, n).map((nm) => ({ name: nm }));
+        // 过滤规则与 App 端 filterApps 对齐：逗号分隔，精确匹配 name/pkg。
+        const parseList = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+        if (isApps) {
+          const inc = parseList(node.include), exc = parseList(node.exclude);
+          if (inc.length || exc.length) {
+            sample = sample.filter((e) => !exc.includes(e.name) && !exc.includes(e.pkg)
+              && (!inc.length || inc.includes(e.name) || inc.includes(e.pkg)));
+          }
+        }
+        const wrapStyle = node.autoWidth
+          ? 'display:flex;flex-wrap:wrap;gap:8px'
+          : `display:grid;grid-template-columns:repeat(${n},1fr);gap:8px`;
+        return `<div style="${wrapStyle}">`
+          + sample.map((entry, idx) => {
+              const item = Object.assign({}, ctx, {
+                'item.name': entry.name, 'item.index': String(idx),
+              });
+              if (isApps) {
+                item['item.pkg'] = entry.pkg;
+                item['app.name'] = entry.name;
+                item['app.pkg'] = entry.pkg;
+                item['app.index'] = String(idx);
+              } else {
+                item['item.state'] = ctx.state;
+                item['gang.name'] = entry.name;
+                item['gang.isOn'] = ctx.state;
+              }
+              return renderPreviewNode(tpl, item);
+            }).join('') + `</div>`;
       }
     } catch (e) {
       return `<span style="color:var(--danger);font-size:12px">节点渲染失败: ${esc(e.message)}</span>`;

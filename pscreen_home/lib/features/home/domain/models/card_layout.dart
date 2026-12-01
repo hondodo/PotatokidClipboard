@@ -28,6 +28,9 @@ class CardLayoutNode {
     // 设备不可用（state=unavailable/unknown）时专用前景色；留空回退主题禁用色。
     // 与 color 职责严格分离：color 只管可用态，unavailableColor 只管不可用态，互不顶替。
     this.unavailableColor,
+    // 设备在线但 enabledWhen 不满足（如关机禁用）时的前景色；留空回退 color 本身。
+    // 三种颜色职责分离：color=可用态，disableColor=在线禁用态，unavailableColor=离线态。
+    this.disableColor,
     // 节点背景：bg 是颜色规范（可含占位符），bgMap 按同一求值结果选区间颜色。
     this.bg,
     this.bgMap,
@@ -57,6 +60,12 @@ class CardLayoutNode {
     this.source,
     this.item,
     this.columns,
+    // repeat/source=apps 的应用过滤：include=只显示，exclude=隐藏，逗号分隔，
+    // 每项精确匹配 name 或 pkg；服务端白名单透传，渲染端只对 apps 源生效。
+    this.include,
+    this.exclude,
+    // autoWidth=true：chip 按自身内容宽度换行，不按 columns 均分固定宽度。
+    this.autoWidth = false,
     this.map,
     this.replace,
     this.colorMap,
@@ -93,6 +102,9 @@ class CardLayoutNode {
   /// 设备不可用时的前景色（颜色规范/占位符/阈值规则结果）。
   /// 未配置时沿用主题禁用色 outline。支持 {color}/#RRGGBB/#RRGGBBAA/语义色名。
   final String? unavailableColor;
+  /// 设备在线但 enabledWhen 不满足时的前景色（关机禁用态等）。
+  /// 未配置时回退 color 本身（沿用旧行为）。支持 {color}/#RRGGBB/#RRGGBBAA/语义色名。
+  final String? disableColor;
   /// 节点背景色（颜色规范/占位符/阈值规则结果），由 bgMap 命中后覆盖。
   final String? bg;
   /// 背景色阈值映射，如 ">=30=#FF5252,>=20=#FFB74D,default=#4CAF50"。
@@ -126,6 +138,12 @@ class CardLayoutNode {
   final String? source;
   final String? item;
   final int? columns;
+  /// source=apps：逗号分隔的应用名/包名白名单，只显示命中的应用；空=不过滤。
+  final String? include;
+  /// source=apps：逗号分隔的应用名/包名黑名单，隐藏命中的应用；空=不过滤。
+  final String? exclude;
+  /// source=apps：true=chip 按内容宽度自适应换行；false=按 columns 均分固定宽度。
+  final bool autoWidth;
 
   /// 节点级值替换表：写法与 ESP 一致，如 "on=着灯,off=关闭"。
   /// 只作用于本节点 value/label 里占位符求值出来的原始值，不影响条件判断。
@@ -196,6 +214,7 @@ class CardLayoutNode {
       weight: (json['weight'] as num?)?.toInt(),
       color: json['color'] as String?,
       unavailableColor: json['unavailableColor'] == null ? null : '${json['unavailableColor']}',
+      disableColor: json['disableColor'] == null ? null : '${json['disableColor']}',
       bg: json['bg'] as String?,
       bgMap: json['bgMap'] == null ? null : '${json['bgMap']}',
       bgRadius: _num(json['bgRadius']),
@@ -225,6 +244,9 @@ class CardLayoutNode {
       source: json['source'] as String?,
       item: json['item'] as String?,
       columns: (json['columns'] as num?)?.toInt(),
+      include: json['include'] as String?,
+      exclude: json['exclude'] as String?,
+      autoWidth: json['autoWidth'] == true,
       map: json['map'] == null ? null : '${json['map']}',
       replace: json['replace'] == null ? null : '${json['replace']}',
       colorMap: json['colorMap'] == null ? null : '${json['colorMap']}',
@@ -541,6 +563,15 @@ class CardEvalContext {
         }
         continue;
       }
+      if (low == 'volpct') {
+        // 媒体音量：HA volume_level 为 0~1，转成 0~100 整数百分比显示。
+        // 与 |pct（灯光 0-255）分开，避免 0.2 被误算成 0%。
+        final num? n = num.tryParse(out);
+        if (n != null) {
+          out = '${(n.clamp(0.0, 1.0) * 100).round()}';
+        }
+        continue;
+      }
       if (low == 'int') {
         // 数值取整显示：HA number 实体 state 常带 ".0"（如 180.0），去掉小数尾巴。
         final num? n = num.tryParse(out);
@@ -814,8 +845,17 @@ class CardEvalContext {
     final int attrDot = attrCapable ? rest.lastIndexOf('.') : -1;
     if (kind == 'a' && attrDot <= 0) return null;
     final String pattern = (attrDot > 0 ? rest.substring(0, attrDot) : rest).toLowerCase();
-    for (final HaEntityStateModel e in group.entities) {
-      if (!e.entityId.toLowerCase().contains(pattern)) continue;
+    // 优先按 entity_id 结尾精确匹配，再做子串匹配。
+    // 原因：短后缀可能互为前缀，例如 {s:_status_p_2_2} 会先命中
+    // child_protected_status_p_2_29 而取到错误的 off，真正的工作状态在后面。
+    // 结尾精确匹配既解决冲突，又兼容 {s:media_player} 这类域前缀写法（无精确命中时回退子串）。
+    final List<HaEntityStateModel> exact = group.entities
+        .where((e) => e.entityId.toLowerCase().endsWith(pattern))
+        .toList();
+    final Iterable<HaEntityStateModel> candidates = exact.isEmpty
+        ? group.entities.where((e) => e.entityId.toLowerCase().contains(pattern))
+        : exact;
+    for (final HaEntityStateModel e in candidates) {
       switch (kind) {
         case 'id':
           return e.entityId;
@@ -1267,6 +1307,31 @@ List<String>? parseCommitDraftAction(String action) {
   return (entityId: entityId, delta: delta);
 }
 
+/// 解析 `media@<entityId>:<command>[:<value>]` 动作。
+///
+/// 实体 id 里不会有冒号，按第一个冒号拆分；命令本身可能带冒号（volume:+0.1）。
+/// command 的合法性由 resolveMediaAction 统一校验，这里只做结构拆分。
+/// 返回 null 表示格式非法，调用方应拒绝下发。
+({String entityId, String command, double? value})? parseMediaAction(String action) {
+  const String prefix = 'media@';
+  if (!action.startsWith(prefix)) return null;
+  final String rest = action.substring(prefix.length).trim();
+  final int sep = rest.indexOf(':');
+  if (sep <= 0) return null;
+  final String entityId = rest.substring(0, sep).trim();
+  String command = rest.substring(sep + 1).trim();
+  double? value;
+  // `volume:<delta>` 里的 delta 属于命令的一部分，不再单独拆 value。
+  if (!command.startsWith('volume:') && command.contains(':')) {
+    final int valueSep = command.lastIndexOf(':');
+    value = double.tryParse(command.substring(valueSep + 1).trim());
+    if (value == null) return null;
+    command = command.substring(0, valueSep).trim();
+  }
+  if (entityId.isEmpty || command.isEmpty) return null;
+  return (entityId: entityId, command: command, value: value);
+}
+
 /// 按 number 实体的 min/max/step 计算 ± 后的目标值：先钳制到 [min, max]，
 /// 再按 step 对齐（以 min 为基准）。min/max/step 缺失时用宽松兜底。
 double numberStepTarget({
@@ -1315,4 +1380,53 @@ List<Map<String, String>> gangValues(HaDeviceGroup group) {
     idx++;
   }
   return out;
+}
+
+/// 由投影仪应用列表 sensor 生成 repeat/source=apps 的项。
+/// HA 的 state 上限 255 字符，末尾 JSON 可能被截断；用正则只取完整的 name/pkg 对，
+/// 这样装了什么应用、应用叫什么完全来自 HA 实时数据，不在卡片 JSON 里写死。
+List<Map<String, String>> appValues(HaDeviceGroup group) {
+  final List<Map<String, String>> out = <Map<String, String>>[];
+  for (final HaEntityStateModel e in group.entities) {
+    if (!e.entityId.contains('_applist_p_8_2')) continue;
+    const String pairPattern = r'"name"\s*:\s*"([^"]+)"\s*,\s*"pkg"\s*:\s*"([^"]+)"';
+    for (final RegExpMatch m in RegExp(pairPattern).allMatches(e.state)) {
+      final String? name = m.group(1);
+      final String? pkg = m.group(2);
+      if (name == null || name.isEmpty || pkg == null || pkg.isEmpty) continue;
+      out.add(<String, String>{
+        'name': name,
+        'pkg': pkg,
+        'index': '${out.length}',
+      });
+      if (out.length >= 12) break;
+    }
+    break;
+  }
+  return out;
+}
+
+/// 按应用名或包名过滤 repeat/source=apps 的项。
+/// - include：逗号分隔白名单，非空时只保留 name/pkg 精确命中的应用；
+/// - exclude：逗号分隔黑名单，命中的应用一律隐藏（优先级高于 include）。
+/// 每项 trim 后精确匹配（不做子串匹配，避免 `com.browser` 误命中 `com.jmgo.browser`）。
+/// 规则来自卡片 JSON 配置，不硬编码任何应用。
+List<Map<String, String>> filterApps(
+  List<Map<String, String>> apps, {
+  String? include,
+  String? exclude,
+}) {
+  Set<String> parse(String? raw) => raw == null
+      ? <String>{}
+      : raw.split(',').map((String s) => s.trim()).where((String s) => s.isNotEmpty).toSet();
+  final Set<String> inc = parse(include);
+  final Set<String> exc = parse(exclude);
+  if (inc.isEmpty && exc.isEmpty) return apps;
+  return apps.where((Map<String, String> app) {
+    final String name = app['name'] ?? '';
+    final String pkg = app['pkg'] ?? '';
+    if (exc.contains(name) || exc.contains(pkg)) return false;
+    if (inc.isEmpty) return true;
+    return inc.contains(name) || inc.contains(pkg);
+  }).toList(growable: false);
 }

@@ -420,6 +420,20 @@ class HomeRepositoryImpl implements HomeRepository {
   }
 
   @override
+  Future<void> callMediaService({
+    required String entityId,
+    required String service,
+    Map<String, dynamic>? serviceData,
+  }) {
+    return client.callService(
+      domain: 'media_player',
+      service: service,
+      entityId: entityId,
+      serviceData: serviceData ?? const <String, dynamic>{},
+    );
+  }
+
+  @override
   Future<List<MetricSample>> fetchMetricDetail({
     required List<String> entityIds,
     required DateTime start,

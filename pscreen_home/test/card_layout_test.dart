@@ -4,6 +4,7 @@ import 'package:pscreen_home/features/home/domain/models/card_layout.dart';
 import 'package:pscreen_home/features/home/domain/models/device_type_dictionary.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_device_group.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_entity_state_model.dart';
+import 'package:pscreen_home/features/home/domain/models/media_player_command.dart';
 import 'package:pscreen_home/features/home/presentation/components/json_card_renderer.dart';
 
 HaEntityStateModel _entity(String id, String state, {String name = ''}) =>
@@ -16,6 +17,27 @@ HaEntityStateModel _entity(String id, String state, {String name = ''}) =>
     );
 
 void main() {
+  group('门锁 lastAt ago 格式化', () {
+    test('lastAt ISO 串经 |ago 输出相对时间，非原始 ISO', () {
+      final HaDeviceGroup g = HaDeviceGroup(
+        deviceId: 'dev_lock',
+        title: '门锁',
+        entities: <HaEntityStateModel>[
+          HaEntityStateModel(
+            entityId: 'sensor.lock_door_state_p_3_1021',
+            state: 'unavailable',
+            lastKnownAt: DateTime.now().subtract(const Duration(hours: 2)),
+            attributes: <String, dynamic>{'friendly_name': '门状态'},
+          ),
+        ],
+      );
+      final CardEvalContext ctx = CardEvalContext(group: g, card: const DeviceCardConfig());
+      final String out = ctx.resolve('{lastAt:door_state_p_3_1021|ago,blank=暂无上报}');
+      expect(out, isNot(contains('T08:00')));
+      expect(out, contains('小时前'));
+    });
+  });
+
   group('CardSpan 解析', () {
     test('默认 1×1，越界收敛到 1~4', () {
       expect(const CardSpan().col, 1);
@@ -167,6 +189,73 @@ void main() {
       for (final Map<String, String> g in gangs) {
         expect(g['label']!.contains(device), isFalse);
       }
+    });
+  });
+
+  group('appValues 应用列表', () {
+    test('从 HA sensor state 动态取应用，忽略被 255 字符截断的半条', () {
+      const String raw = '{"apps":[{"name":"薯仔看电视","pkg":"screen.potatokid.tools"},'
+          '{"name":"文件管理","pkg":"com.jmgo.browser"},{"name":"音乐\\';
+      final HaDeviceGroup group = HaDeviceGroup(
+        deviceId: 'dev_projector',
+        title: '坚果投影仪',
+        entities: <HaEntityStateModel>[
+          _entity('sensor.jmgo_cn_2160534254_kd11_applist_p_8_2', raw, name: '应用列表'),
+        ],
+      );
+      final List<Map<String, String>> apps = appValues(group);
+      expect(apps, hasLength(2));
+      expect(apps.first['name'], '薯仔看电视');
+      expect(apps.first['pkg'], 'screen.potatokid.tools');
+      expect(apps.last['name'], '文件管理');
+      expect(apps.last['index'], '1');
+    });
+
+    test('模板占位符 {app.name}/{app.pkg} 按当前项求值', () {
+      const DeviceCardConfig card = DeviceCardConfig(label: '应用');
+      final HaDeviceGroup group = HaDeviceGroup(
+        deviceId: 'dev_projector',
+        title: '坚果投影仪',
+        entities: <HaEntityStateModel>[
+          _entity('notify.jmgo_openapp_a_8_1', 'unknown', name: '打开应用'),
+        ],
+      );
+      final CardEvalContext ctx = CardEvalContext(
+        group: group,
+        card: card,
+        itemName: 'app',
+        itemValues: <String, String>{'name': '云视听小电视', 'pkg': 'com.xiaodianshi.tv.yst'},
+      );
+      expect(ctx.resolve('{app.name}'), '云视听小电视');
+      expect(ctx.resolve('{item.pkg}'), 'com.xiaodianshi.tv.yst');
+      // {id:后缀} 在 resolve 阶段已换成真实 entity_id，交给上层白名单派发。
+      expect(ctx.resolve('notify@{id:_openapp_a_8_1}:[{app.pkg}]'),
+          'notify@notify.jmgo_openapp_a_8_1:[com.xiaodianshi.tv.yst]');
+    });
+
+    test('filterApps 按名称或包名精确过滤（include 白名单 / exclude 黑名单）', () {
+      final List<Map<String, String>> apps = <Map<String, String>>[
+        <String, String>{'name': '薯仔看电视', 'pkg': 'screen.potatokid.tools'},
+        <String, String>{'name': 'K歌助手', 'pkg': 'com.bajintech.assistant'},
+        <String, String>{'name': '文件管理', 'pkg': 'com.jmgo.browser'},
+      ];
+      // 不过滤时原样返回。
+      expect(filterApps(apps), hasLength(3));
+      includePkg(String s) => filterApps(apps, include: s);
+      // include：只显示命中 name 或 pkg 的。
+      expect(includePkg('com.jmgo.browser').map((e) => e['name']), <String>['文件管理']);
+      expect(filterApps(apps, include: 'K歌助手, 薯仔看电视').map((e) => e['pkg']),
+          <String>['screen.potatokid.tools', 'com.bajintech.assistant']);
+      // exclude：隐藏命中的。
+      expect(filterApps(apps, exclude: 'com.bajintech.assistant').map((e) => e['name']),
+          <String>['薯仔看电视', '文件管理']);
+      // exclude 优先于 include。
+      expect(filterApps(apps, include: 'K歌助手,文件管理', exclude: '文件管理')
+          .map((e) => e['name']), <String>['K歌助手']);
+      // 精确匹配：子串不算命中。
+      expect(includePkg('com.browser'), isEmpty);
+      // 空项/多余空白被忽略。
+      expect(filterApps(apps, include: ' , com.jmgo.browser , '), hasLength(1));
     });
   });
 
@@ -1125,6 +1214,187 @@ void main() {
         ctx.resolve('toggle@{id:_s_21_white_light|fallback=id:_hl_filllight_switch_p_6_16}'),
         'toggle@switch.isa_cn_1145794652_cw500_hl_filllight_switch_p_6_16',
       );
+    });
+  });
+
+  group('media@ 动作解析与命令映射', () {
+    final HaEntityStateModel speaker = HaEntityStateModel(
+      entityId: 'media_player.xiaomi_speaker',
+      state: 'on',
+      attributes: <String, dynamic>{
+        'friendly_name': '小爱音箱',
+        'volume_level': 0.2,
+        'is_volume_muted': true,
+      },
+    );
+
+    test('parseMediaAction 正确拆分实体、命令与可选值', () {
+      // 渲染阶段已 resolve 占位符，解析器收到的是完整 entity_id。
+      const String fullId = 'media_player.xiaomi_speaker';
+      final parsed = parseMediaAction('media@$fullId:toggle');
+      expect(parsed?.entityId, fullId);
+      expect(parsed?.command, 'toggle');
+      expect(parsed?.value, isNull);
+
+      final withValue = parseMediaAction('media@$fullId:volume_step:+0.1');
+      expect(withValue?.command, 'volume_step');
+      expect(withValue?.value, 0.1);
+
+      // volume:+0.1 的增量属于命令本身，不能被误拆成 value。
+      final volumeCmd = parseMediaAction('media@$fullId:volume:+0.1');
+      expect(volumeCmd?.command, 'volume:+0.1');
+      expect(volumeCmd?.value, isNull);
+      expect(parseMediaAction('media@$fullId'), isNull);
+    });
+
+    test('resolveMediaAction 覆盖电源/播放/切曲/音量/静音', () {
+      expect(resolveMediaAction('on', speaker)?.service, 'turn_on');
+      expect(resolveMediaAction('off', speaker)?.service, 'turn_off');
+      expect(resolveMediaAction('toggle', speaker)?.service, 'turn_off'); // 当前 on
+      expect(resolveMediaAction('play', speaker)?.optimisticState, 'playing');
+      expect(resolveMediaAction('pause', speaker)?.service, 'media_pause');
+      expect(resolveMediaAction('next', speaker)?.service, 'media_next_track');
+      expect(resolveMediaAction('previous', speaker)?.service, 'media_previous_track');
+
+      final vol = resolveMediaAction('volume:+0.1', speaker)!;
+      expect(vol.service, 'volume_set');
+      expect(vol.serviceData?['volume_level'], closeTo(0.3, 0.0001));
+      expect(vol.optimisticAttributes?['volume_level'], closeTo(0.3, 0.0001));
+
+      // 钳制在 0~1，不会设出越界值。
+      expect(
+        resolveMediaAction('volume:+1', speaker)?.serviceData?['volume_level'],
+        1.0,
+      );
+      expect(
+        resolveMediaAction('volume:-1', speaker)?.serviceData?['volume_level'],
+        0.0,
+      );
+
+      final mute = resolveMediaAction('mute_toggle', speaker)!;
+      expect(mute.service, 'volume_mute');
+      expect(mute.serviceData?['is_volume_muted'], isFalse); // 当前 true → 取反
+      expect(resolveMediaAction('mute', speaker)?.serviceData?['is_volume_muted'], isTrue);
+
+      expect(resolveMediaAction('bogus', speaker), isNull);
+    });
+
+    test('media_player 属性 getter', () {
+      expect(speaker.isMediaPlayer, isTrue);
+      expect(speaker.volumeLevel, closeTo(0.2, 0.0001));
+      expect(speaker.isMediaMuted, isTrue);
+      expect(_entity('switch.s', 'on').isMediaPlayer, isFalse);
+    });
+
+    test('音量 0~1 用 volpct 显示百分比，不被 pct 误算', () {
+      final HaDeviceGroup group = HaDeviceGroup(
+        deviceId: 'dev_speaker',
+        title: '小爱音箱',
+        entities: <HaEntityStateModel>[speaker],
+      );
+      final CardEvalContext ctx = CardEvalContext(
+        group: group,
+        card: const DeviceCardConfig(),
+      );
+      expect(ctx.resolve('{s:_speaker.volume_level|volpct}'), '20');
+      // |pct 是灯光 0-255 规则，0.2 会被算成 0%——所以音量必须用 volpct。
+      expect(ctx.resolve('{s:_speaker.volume_level|pct}'), '0');
+    });
+  });
+
+  group('剩余时间按状态隐藏', () {
+    HaDeviceGroup washer(String status, String left) => HaDeviceGroup(
+      deviceId: 'dev_washer',
+      title: '洗衣机',
+      entities: <HaEntityStateModel>[
+        _entity('sensor.washer_status_p_2_2', status, name: '工作状态'),
+        _entity('sensor.washer_left_time_p_2_10', left, name: '剩余时间'),
+      ],
+    );
+    CardEvalContext ctx(String status, String left) => CardEvalContext(
+      group: washer(status, left), card: const DeviceCardConfig());
+
+    const String cond = '{s:_left_time_p_2_10|when=s:_status_p_2_2:已关机=0,when=s:_status_p_2_2:待机中=0}>0';
+
+    test('已关机/待机中即使有剩余值也隐藏', () {
+      expect(ctx('已关机', '19').evalCondition(cond), isFalse);
+      expect(ctx('待机中', '19').evalCondition(cond), isFalse);
+    });
+    test('工作中/暂停中有剩余值则显示', () {
+      expect(ctx('工作中', '19').evalCondition(cond), isTrue);
+      expect(ctx('暂停中', '19').evalCondition(cond), isTrue);
+    });
+    test('剩余为 0 时任何状态都隐藏', () {
+      expect(ctx('工作中', '0').evalCondition(cond), isFalse);
+    });
+  });
+
+  group('模式 chip 关机变暗/待机高亮', () {
+    HaDeviceGroup washer(String status, String mode) => HaDeviceGroup(
+      deviceId: 'dev_washer',
+      title: '洗衣机',
+      entities: <HaEntityStateModel>[
+        _entity('sensor.washer_status_p_2_2', status, name: '工作状态'),
+        _entity('select.washer_mode_p_2_3', mode, name: '模式'),
+      ],
+    );
+    CardEvalContext ctx(String status, String mode) => CardEvalContext(
+      group: washer(status, mode), card: const DeviceCardConfig());
+
+    const String colorTpl = '{s:_mode_p_2_3|when=s:_status_p_2_2:已关机=#5B546B,智能洗=#34D399,default=#A78BFA}';
+
+    test('关机时无视当前模式，输出暗色', () {
+      expect(ctx('已关机', '智能洗').resolve(colorTpl), '#5B546B');
+      expect(ctx('已关机', '快速洗').resolve(colorTpl), '#5B546B');
+    });
+    test('待机时选中智能洗为绿，未选中为紫', () {
+      expect(ctx('待机中', '智能洗').resolve(colorTpl), '#34D399');
+      expect(ctx('待机中', '快速洗').resolve(colorTpl), '#A78BFA');
+    });
+  });
+
+  group('占位符实体匹配：结尾精确优先', () {
+    // 复现洗衣机的问题：_status_p_2_2 是 _status_p_2_29 的前缀，
+    // 若按子串取第一个，会拿到安全远程控制的 off 而不是真正的工作状态。
+    final HaDeviceGroup washerGroup = HaDeviceGroup(
+      deviceId: 'dev_washer',
+      title: '米家洗衣机',
+      entities: <HaEntityStateModel>[
+        _entity('binary_sensor.washer_child_protected_status_p_2_29', 'off',
+            name: '安全远程控制状态'),
+        _entity('sensor.washer_status_p_2_2', '漂洗中', name: '工作状态'),
+      ],
+    );
+
+    test('短后缀互为前缀时命中结尾精确的那个实体', () {
+      final CardEvalContext ctx = CardEvalContext(
+        group: washerGroup,
+        card: const DeviceCardConfig(),
+      );
+      expect(ctx.resolve('{s:_status_p_2_2}'), '漂洗中');
+      expect(ctx.resolve('{s:_status_p_2_2|off=错,漂洗中=对}'), '对');
+      // 另一个后缀仍能精确命中它自己
+      expect(ctx.resolve('{s:_status_p_2_29}'), 'off');
+      // {id:} 同样走精确优先
+      expect(ctx.resolve('toggle@{id:_status_p_2_2}'),
+          'toggle@sensor.washer_status_p_2_2');
+    });
+
+    test('无结尾精确命中时回退子串，兼容域前缀写法', () {
+      final HaDeviceGroup boxGroup = HaDeviceGroup(
+        deviceId: 'dev_box',
+        title: '小米盒子',
+        entities: <HaEntityStateModel>[
+          _entity('media_player.xiaomi_cn_demo_5b1', 'playing', name: '电视盒子'),
+        ],
+      );
+      final CardEvalContext ctx = CardEvalContext(
+        group: boxGroup,
+        card: const DeviceCardConfig(),
+      );
+      expect(ctx.resolve('{s:media_player}'), 'playing');
+      expect(ctx.resolve('media@{id:media_player}:volume:+0.1'),
+          'media@media_player.xiaomi_cn_demo_5b1:volume:+0.1');
     });
   });
 }

@@ -283,6 +283,19 @@ class _FakeHomeRepository implements HomeRepository {
     _throwControlError();
   }
 
+  final List<({String entityId, String service, Map<String, dynamic>? data})> mediaCalls =
+      <({String entityId, String service, Map<String, dynamic>? data})>[];
+
+  @override
+  Future<void> callMediaService({
+    required String entityId,
+    required String service,
+    Map<String, dynamic>? serviceData,
+  }) async {
+    mediaCalls.add((entityId: entityId, service: service, data: serviceData));
+    _throwControlError();
+  }
+
   void _throwControlError() {
     if (controlError != null) throw controlError!;
   }
@@ -1790,6 +1803,115 @@ void main() {
       expect(repo.notifyCalls, <(String, String)>[
         ('notify.k_start_cook_a_2_1', message),
       ]);
+    });
+  });
+
+  group('HomeBloc 媒体播放器控制', () {
+    late _FakeHomeRepository repo;
+    late HomeBloc bloc;
+
+    setUp(() async {
+      repo = _FakeHomeRepository(
+        states: <HaEntityStateModel>[
+          _entity(
+            'media_player.speaker',
+            'on',
+            attributes: const <String, dynamic>{
+              'friendly_name': '小爱音箱',
+              'volume_level': 0.2,
+              'is_volume_muted': true,
+              'supported_features': 87101,
+            },
+          ),
+          _entity(
+            'switch.speaker_mic_mute',
+            'off',
+            attributes: const <String, dynamic>{'friendly_name': '麦克风静音'},
+          ),
+        ],
+      );
+      bloc = HomeBloc(repository: repo, sampler: _powerSampler());
+      addTearDown(bloc.close);
+      expect(await _load(bloc), isTrue);
+    });
+
+    test('电源 toggle：当前 on 下发 turn_off', () async {
+      expect(
+        await _run(
+          bloc,
+          (Completer<bool> c) => bloc.add(
+            MediaPlayerCommand(
+              entityId: 'media_player.speaker',
+              command: 'toggle',
+              completer: c,
+            ),
+          ),
+        ),
+        isTrue,
+      );
+      expect(repo.mediaCalls, hasLength(1));
+      expect(repo.mediaCalls.first.service, 'turn_off');
+      expect(bloc.state.entities['media_player.speaker']!.state, 'off');
+    });
+
+    test('音量步进：volume:+0.1 → volume_set=0.3，乐观更新属性', () async {
+      expect(
+        await _run(
+          bloc,
+          (Completer<bool> c) => bloc.add(
+            MediaPlayerCommand(
+              entityId: 'media_player.speaker',
+              command: 'volume:+0.1',
+              completer: c,
+            ),
+          ),
+        ),
+        isTrue,
+      );
+      expect(repo.mediaCalls.first.service, 'volume_set');
+      expect(repo.mediaCalls.first.data?['volume_level'], closeTo(0.3, 0.0001));
+      expect(
+        bloc.state.entities['media_player.speaker']!.attributes['volume_level'],
+        closeTo(0.3, 0.0001),
+      );
+    });
+
+    test('播放静音取反：当前 true → volume_mute=false', () async {
+      expect(
+        await _run(
+          bloc,
+          (Completer<bool> c) => bloc.add(
+            MediaPlayerCommand(
+              entityId: 'media_player.speaker',
+              command: 'mute_toggle',
+              completer: c,
+            ),
+          ),
+        ),
+        isTrue,
+      );
+      expect(repo.mediaCalls.first.data?['is_volume_muted'], isFalse);
+      expect(
+        bloc.state.entities['media_player.speaker']!.isMediaMuted,
+        isFalse,
+      );
+    });
+
+    test('非 media_player 实体被拒绝，不下发任何服务', () async {
+      expect(
+        await _run(
+          bloc,
+          (Completer<bool> c) => bloc.add(
+            MediaPlayerCommand(
+              entityId: 'switch.speaker_mic_mute',
+              command: 'on',
+              completer: c,
+            ),
+          ),
+        ),
+        isFalse,
+      );
+      expect(repo.mediaCalls, isEmpty);
     });
   });
 

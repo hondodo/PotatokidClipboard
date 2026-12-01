@@ -199,6 +199,21 @@ class HaEntityStateModel {
   /// 是否为动作类实体（无开关态，仅展示不交互）
   bool get isAction => actionDomains.contains(domain);
 
+  /// 是否为媒体播放器实体（音箱 / 电视盒子）。
+  /// 不加进 switchableDomains——那会让所有 media_player 走 homeassistant.toggle，
+  /// 影响面过大；媒体控制统一走 media@ 通道。
+  bool get isMediaPlayer => domain == 'media_player';
+
+  /// 媒体音量（0~1）。HA 以 volume_level 属性上报，缺失时返回 null。
+  double? get volumeLevel {
+    final Object? raw = attributes['volume_level'];
+    if (raw is num) return raw.toDouble();
+    return double.tryParse('$raw');
+  }
+
+  /// 播放静音状态。HA 以 is_volume_muted 属性上报。
+  bool get isMediaMuted => attributes['is_volume_muted'] == true;
+
   /// 数据值 label：数据类实体的展示文案（如 `24.5 °C`、`开`、`55%`）。
   ///
   /// 拼接 state 与单位属性；on/off 中文化（binary_sensor 等）。

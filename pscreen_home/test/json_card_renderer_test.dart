@@ -1446,6 +1446,110 @@ void main() {
     expect(store.watch(group.orderKey, Metric.power).value, isEmpty);
   });
 
+  testWidgets('repeat/source=apps 按 HA 应用列表动态生成 chip', (WidgetTester tester) async {
+    const String appsRaw = '{"apps":[{"name":"薯仔看电视","pkg":"screen.potatokid.tools"},'
+        '{"name":"文件管理","pkg":"com.jmgo.browser"}]}';
+    final HaDeviceGroup group = HaDeviceGroup(
+      deviceId: 'dev_proj',
+      title: '坚果投影仪',
+      entities: <HaEntityStateModel>[
+        _entity('sensor.jmgo_cn_2160534254_kd11_applist_p_8_2', appsRaw, name: '应用列表'),
+        _entity('notify.jmgo_cn_2160534254_kd11_openapp_a_8_1', 'unknown', name: '打开应用'),
+      ],
+    );
+    final DeviceCardConfig card = DeviceCardConfig(
+      label: '应用',
+      color: '#8E9BFF',
+      layout: CardLayoutNode.fromJson(<String, dynamic>{
+        'type': 'repeat',
+        'source': 'apps',
+        'item': 'app',
+        'columns': 2,
+        'template': <String, dynamic>{
+          'type': 'chip',
+          'label': '{app.name}',
+          'onClick': 'notify@{id:_openapp_a_8_1}:[{app.pkg}]',
+        },
+      }),
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 400,
+            height: 200,
+            child: JsonCardRenderer(
+              group: group,
+              card: card,
+              typeKey: 'projector',
+              onOpenDetail: () {},
+              onAction: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('薯仔看电视'), findsOneWidget);
+    expect(find.text('文件管理'), findsOneWidget);
+  });
+
+  testWidgets('repeat/source=apps 的 exclude 隐藏应用、include 只显示指定应用', (WidgetTester tester) async {
+    const String appsRaw = '{"apps":[{"name":"薯仔看电视","pkg":"screen.potatokid.tools"},'
+        '{"name":"文件管理","pkg":"com.jmgo.browser"}]}';
+    final HaDeviceGroup group = HaDeviceGroup(
+      deviceId: 'dev_proj',
+      title: '坚果投影仪',
+      entities: <HaEntityStateModel>[
+        _entity('sensor.jmgo_cn_2160534254_kd11_applist_p_8_2', appsRaw, name: '应用列表'),
+        _entity('notify.jmgo_cn_2160534254_kd11_openapp_a_8_1', 'unknown', name: '打开应用'),
+      ],
+    );
+    Future<void> pumpWith(Map<String, dynamic> repeat) async {
+      final DeviceCardConfig card = DeviceCardConfig(
+        label: '应用',
+        layout: CardLayoutNode.fromJson(repeat),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 400,
+              height: 200,
+              child: JsonCardRenderer(
+                group: group,
+                card: card,
+                typeKey: 'projector',
+                onOpenDetail: () {},
+                onAction: (_) {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+    final Map<String, dynamic> base = <String, dynamic>{
+      'type': 'repeat',
+      'source': 'apps',
+      'item': 'app',
+      'autoWidth': true,
+      'template': <String, dynamic>{
+        'type': 'chip',
+        'label': '{app.name}',
+        'onClick': 'notify@{id:_openapp_a_8_1}:[{app.pkg}]',
+      },
+    };
+    // exclude=包名：文件管理被隐藏，不留空格子。
+    await pumpWith(<String, dynamic>{...base, 'exclude': 'com.jmgo.browser'});
+    expect(find.text('薯仔看电视'), findsOneWidget);
+    expect(find.text('文件管理'), findsNothing);
+    // include=名称：只显示命中的应用。
+    await pumpWith(<String, dynamic>{...base, 'include': '文件管理'});
+    expect(find.text('薯仔看电视'), findsNothing);
+    expect(find.text('文件管理'), findsOneWidget);
+  });
+
   // ---- 条件属性（colorMap/labelMap/iconMap）与 stack 叠放 ----
   Future<void> pumpLayout(
     WidgetTester tester,

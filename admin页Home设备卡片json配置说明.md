@@ -44,6 +44,7 @@
 | 标题超长滚动 | `"marquee": true, "marqueeMode": "pingpong", "marqueeDirection": "left", "marqueePause": 3` |
 | 文本 / label 换行 | `"value": "第一行\n第二行"`（JSON 里用 `\n` 转义）；未写 `maxLines` 时自动按行数放开，最多 6 行 |
 | 多个同类实体重复渲染 | `"type": "repeat", "source": "gangs", "item": "gang", "template": {...}`，模板里用 `{gang.label}` / `toggle@{gang.entityId}` |
+| 投影仪应用列表动态生成按钮 | `"type": "repeat", "source": "apps", "item": "app", "template": {...}`，模板里用 `{app.name}` / `{app.pkg}`；不写死应用名和包名 |
 | 贴底分布 | 父节点 `"fill": true, "mainAlign": "spaceBetween"` |
 
 ---
@@ -77,7 +78,8 @@
 | `{entity.N.id}` | 组内第 N 个实体 entity_id |
 | `{entity.N.name}` | 组内第 N 个实体显示名 |
 | `{gang.xxx}` | repeat/source=gangs 时每路的字段（label/state/stateLabel/style/entityId/index） |
-| `{item.xxx}` | repeat 模板项字段（等价于 gang.xxx 的通用写法） |
+| `{app.xxx}` | repeat/source=apps 时每个应用的字段（name/pkg/index），值来自 HA 应用列表 sensor，不在卡片 JSON 里写死 |
+| `{item.xxx}` | repeat 模板项字段（等价于 gang.xxx / app.xxx 的通用写法） |
 | `{s:后缀}` | 按 entity_id 子串匹配组内实体，取 state；支持 {s:后缀.属性} 读属性 |
 | `{a:后缀.属性}` | 按后缀匹配实体，取指定 attribute |
 | `{id:后缀}` | 按后缀匹配实体，取完整 entity_id（动作通道常用） |
@@ -123,6 +125,7 @@
 | 规则 | 作用 |
 | --- | --- |
 | `|pct` | HA light 的 0-255 → 0-100 百分比；>255 视为已是百分比，不再换算 |
+| `|volpct` | HA media_player 的 volume_level 是 0~1，转成 0~100 整数百分比（如 0.2 → 20%）；钳制在 0~1，与灯光 |pct 分开 |
 | `|int` | 数值取整显示（去掉 `.0`，如 180.0 → 180）；非数值原样返回 |
 | `|date[:pattern]` | ISO 时间按 Flutter DateFormat 格式化，带时区偏移（如 `+00:00`）会先转本地时间再显示；支持 `zh:` / `en_US:` 前缀，省略 pattern 用 yMd |
 | `|maxWith=<占位符 key>` | 当前值与另一个占位符都是 ISO 时间时取较晚者；非时间值以可解析的一方为准 |
@@ -178,6 +181,24 @@
   "box": { "size": 46, "radius": 12, "bg": "{color}26", "color": "{color}" } }
 ```
 注意：App 端图标前景色取自节点的 `color`/`unavailableColor`（或卡片 `{color}`），**不读 `box.color`**（`box.color` 只在后台预览里作近似前景色）；`box.bg` 背景色不受在线状态影响，始终显示。
+
+**按钮禁用态的颜色（`disableColor`）**：设备**在线但 `enabledWhen` 不满足**（如洗衣机已关机时模式按钮仍显示但不可点）时，`button` / `chip` 的前景色取 `disableColor`；**不填则回退 `color` 本身**（沿用旧行为）。它与另两种颜色职责分离、互不顶替：
+
+| 状态 | 取色字段 |
+|---|---|
+| 可用（`enabledWhen` 满足且设备在线） | `color` |
+| 在线但 `enabledWhen` 不满足（如关机禁用） | `disableColor`（未配回退 `color`） |
+| 设备离线 / unknown（`unavailable`/`unknown`） | `unavailableColor`（未配回退主题禁用灰） |
+
+写法与 `color` 一致，支持 `#RRGGBB` / `#RRGGBBAA`（如 `#A78BFA66` 同色相变暗）/ 语义色名 / `{color}` 占位符 / `colorMap` 阈值。示例（关机时模式按钮变暗紫、仍可点时为亮紫）：
+```json
+{ "type": "chip", "label": "快速洗",
+  "color": "{s:_mode_p_2_3|快速洗=#34D399,default=#A78BFA}",
+  "disableColor": "#A78BFA66",
+  "enabledWhen": "{s:_status_p_2_2|已关机=hide,default=show}=show",
+  "onClick": "selectOption@{id:_mode_p_2_3}:快速洗" }
+```
+注意：`disableColor` 只作用于 `button` / `chip` 的前景色（禁用态），不改变 `visibleWhen` 显隐、不影响 `box.bg` 背景色；需要"隐藏"请用 `visibleWhen`，需要"变灰"请用 `unavailableColor`。
 
 **亮度/进度滑条的槽色与拖动白条色（`trackColor` / `thumbColor`）**：`progress` 节点（含 `interactive:true` 的亮度滑条）底色与拖动拇指可用这两个字段覆盖，`color`/`colorMap` 仍管已填充的彩色部分（三者互不影响）。`trackColor` = 未填充的底轨/槽色，`thumbColor` = 可拖动的白色拇指条颜色；两者写法与 `color` 一致（`#RRGGBB` / `#RRGGBBAA` / 语义色名 / `{color}` 占位符），**在线与离线都会生效**。不填时保持原有默认（在线白拇指+主题槽色、离线灰拇指+深槽色）。例如：
 ```json
@@ -241,11 +262,36 @@
 | `chip` | 小按钮；字段同 button，常用作快捷操作 |
 | `progress` | 进度条；value / min / max / color / height / interactive / onClick |
 | `sparkline` | 功率曲线；metric(power/temperature/humidity) / window / height / showLabels |
-| `repeat` | 重复模板；source / item / columns / gap / template |
+| `repeat` | 重复模板；source / item / columns / gap / template；apps 源另支持 include / exclude / autoWidth |
 | `divider` | 分割线；color / thickness |
 | `spacer` | 弹性空白（等价 Flutter Spacer）；flex 权重 1~20（默认 1），必须作为 row/column 的直接子节点，容器需有有界尺寸 |
 | `sizedBox` | 固定空白（等价 Flutter SizedBox）；width / height 像素 0~2000，省略的维度不约束 |
 <!-- AUTO:END -->
+
+`repeat` 的 `source` 支持两种：
+- `gangs`（默认）：按组内可开关实体生成每路按钮，模板用 `{gang.xxx}`。
+- `apps`：按 HA 应用列表 sensor（后缀 `_applist_p_8_2`）生成按钮，模板用 `{app.name}` / `{app.pkg}`，例如：
+  ```json
+  { "type": "repeat", "source": "apps", "item": "app", "columns": 3,
+    "template": { "type": "chip", "label": "{app.name}",
+      "onClick": "notify@{id:_openapp_a_8_1}:[{app.pkg}]" } }
+  ```
+  HA 的 state 上限 255 字符，末尾可能被截断；渲染层只取完整的 `name/pkg` 对，装了什么应用、应用叫什么完全来自 HA 实时数据，卡片 JSON 里不写死。后台预览用样例数据近似展示，以 App 实际显示为准。**新增此解析能力需重编安装 App 才生效。**
+
+`apps` 源还支持三个字段（只作用于 `source=apps`）：
+
+- `include`：逗号分隔的应用名或包名白名单，非空时**只显示**命中的应用。
+- `exclude`：逗号分隔的应用名或包名黑名单，命中的应用**隐藏**（优先级高于 `include`）。
+- `autoWidth`：`true` 时每个 chip 按自身文字宽度流式排列，一行能放几个放几个；省略/`false` 时按 `columns` 均分固定宽度。
+
+匹配是**精确匹配**（trim 后比较 name 或 pkg），不是子串，避免 `com.browser` 误命中 `com.jmgo.browser`。过滤在生成按钮前完成，隐藏项不会留空格。规则写在卡片 JSON 里，应用清单仍来自 HA，两边都不硬编码：
+
+```json
+{ "type": "repeat", "source": "apps", "item": "app", "autoWidth": true, "gap": 6,
+  "exclude": "K歌助手,com.jmgo.browser",
+  "template": { "type": "chip", "label": "{app.name}", "height": 32, "style": "outlined",
+    "onClick": "notify@{id:_openapp_a_8_1}:[{app.pkg}]" } }
+```
 
 ### 4.2 保存时真正保留的字段
 
@@ -254,6 +300,7 @@
 <!-- AUTO:fields -->
 | 字段 | 类型 / 值域 | 适用节点 |
 | --- | --- | --- |
+| `autoWidth` | 布尔（true 才保留） | repeat |
 | `bg` | 字符串 ≤400 | 通用 |
 | `bgMap` | 字符串 ≤240 | 通用 |
 | `bgRadius` | 数值 0~32（默认 12） | 通用 |
@@ -264,6 +311,7 @@
 | `columns` | 数值 1~4（默认 2） | repeat |
 | `confirm` | 字符串 ≤60 | button / chip |
 | `enabledWhen` | 字符串 ≤120 | 通用 |
+| `exclude` | 字符串 ≤400 | repeat |
 | `expand` | 布尔（true 才保留） | 通用 / sparkline |
 | `fill` | 布尔（true 才保留） | 通用 |
 | `flex` | 数值 1~20（默认 1） | spacer |
@@ -271,6 +319,7 @@
 | `height` | 数值 24~72（默认 30）；数值 2~24（默认 6）；数值 24~180（默认 60） | button / chip / progress / sparkline |
 | `icon` | 字符串 ≤400 | button / chip |
 | `iconMap` | 字符串 ≤240 | 通用 |
+| `include` | 字符串 ≤400 | repeat |
 | `interactive` | 布尔（true 才保留） | progress |
 | `label` | 字符串 ≤400 | button / chip |
 | `labelColor` | 字符串 ≤40 | sparkline |
@@ -371,6 +420,7 @@
 | `climateTemp@` | 空调目标温度 ±：climateTemp@<实体>:<增量>（如 -0.5 / +0.5） |
 | `waterHeaterTemp@` | 热水器目标温度 ±：waterHeaterTemp@<实体>:<增量>（如 +1 / -1，支持小数）；只对 water_heater 实体下发，bloc 按 target_temp_step 对齐并 clamp 到 min/max |
 | `number@` | number 实体数值 ±：number@<实体>:<增量>（如 +5 / -5 / +1，支持小数）；只对 number 实体下发，按实体 min/max/step 对齐并钳制在范围内（空气炸锅温度/时间 ± 用） |
+| `media@` | media_player 专用通道：media@<实体>:<命令>[:<值>]。命令 on/off/toggle 电源、play/pause/stop 播放、next/previous 切曲、volume_up/volume_down、volume:±0.1 按当前 volume_level 步进（0~1）、mute/unmute/mute_toggle 播放静音。只对 media_player 实体下发；注意麦克风静音是独立 switch 实体，用 toggle@ |
 | `climateMode@` | 空调模式循环：climateMode@<实体>，依次切下一个 hvac_mode |
 | `climateFan@` | 空调风速：climateFan@<实体> 循环下一档；climateFan@<实体>:+1 / :-1 按实体 fan_modes 索引步进并钳制在两端（± 按钮用，不会回绕） |
 | `toggle` | 切换主实体（未指定 entityId 时） |

@@ -482,18 +482,20 @@ class JsonCardRenderer extends StatelessWidget {
     final Color accent = _nodeColor(node, theme, eval, colorMap) ?? _accent(theme);
     final String resolvedStyle = node.style == null ? '' : eval.resolve(node.style!);
     final bool active = resolvedStyle == 'active';
-    // 按钮禁用态前景色：
-    // - 设备在线但 enabledWhen 不满足（如关机时挡位不可调）：沿用 color 配置本身，
-    //   后台在 color 规则里写 when=state:off=#RRGGBB 时即为该暗色，不被 Flutter 系统灰覆盖。
-    // - 设备离线：只用 unavailableColor，未配回退主题禁用色，绝不拿 color 顶替（职责分离）。
-    final Color disabledFg = available
-        ? accent
-        : (_color(node.unavailableColor, theme, eval, colorMap) ?? theme.colorScheme.outline);
-
-    // enabledWhen：条件不满足时按钮仍显示但禁用（暗色由 colorMap 负责）。
+    // enabledWhen：条件不满足时按钮仍显示但禁用。
     final bool nodeEnabled = node.enabledWhen == null
         || node.enabledWhen!.isEmpty
         || eval.evalCondition(node.enabledWhen!);
+
+    // 按钮禁用态前景色，三种颜色职责严格分离、互不顶替：
+    // - 设备离线：只用 unavailableColor，未配回退主题禁用色 outline；
+    // - 设备在线但 enabledWhen 不满足（如关机禁用）：用 disableColor，未配回退 color 本身；
+    // - 可用态：color 本身。
+    final Color disabledFg = !available
+        ? (_color(node.unavailableColor, theme, eval, colorMap) ?? theme.colorScheme.outline)
+        : (!nodeEnabled
+            ? (_color(node.disableColor, theme, eval, colorMap) ?? accent)
+            : accent);
     VoidCallback? onPressed;
     // 用真实 HA 可用性判断下发，不用视觉可用：休眠设备视觉正常但不可控制。
     if (_interactionAvailable && available && nodeEnabled && onClick.isNotEmpty) {
@@ -756,7 +758,16 @@ class JsonCardRenderer extends StatelessWidget {
   Widget _buildRepeat(BuildContext context, CardLayoutNode node, CardEvalContext eval, bool available) {
     final CardLayoutNode? tpl = node.template;
     if (tpl == null) return const SizedBox.shrink();
-    final List<Map<String, String>> values = gangValues(group);
+    // source=apps：从 HA 应用列表 sensor 动态生成按钮，名称/包名都不写死。
+    // 其余（含默认 gangs）保持原来的每路开关列表。
+    List<Map<String, String>> values = node.source == 'apps'
+        ? appValues(group)
+        : gangValues(group);
+    // source=apps 时按卡片 JSON 的 include/exclude 过滤（先过滤再生成 cells，
+    // 隐藏项不留空格子）。规则按应用名或包名精确匹配，不在代码里写死应用。
+    if (node.source == 'apps') {
+      values = filterApps(values, include: node.include, exclude: node.exclude);
+    }
     final int columns = node.columns ?? 2;
     final double gap = node.gap ?? 8;
     final List<Widget> cells = values.map((Map<String, String> itemValues) {
@@ -771,6 +782,11 @@ class JsonCardRenderer extends StatelessWidget {
     }).toList(growable: false);
     if (cells.isEmpty) {
       return const SizedBox.shrink();
+    }
+    // autoWidth=true：chip 自带内容宽度，交给 Wrap 自然流式排版，一行能放几个放几个；
+    // 默认仍按 columns 均分固定宽度，保持旧卡片外观不变。
+    if (node.autoWidth) {
+      return Wrap(spacing: gap, runSpacing: gap, children: cells);
     }
     return Wrap(
       spacing: gap,

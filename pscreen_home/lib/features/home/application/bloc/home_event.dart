@@ -299,6 +299,25 @@ class PressNotifyAction extends HomeEvent {
   final Completer<bool>? completer;
 }
 
+/// 调用 media_player 实体服务（电源 / 播放 / 音量 / 静音）。
+///
+/// [command] 为语义命令（turn_on/turn_off/toggle/play/pause/stop/
+/// next/previous/volume_up/volume_down/volume_set/mute/unmute），
+/// bloc 统一翻译成 HA media_player 域服务；[value] 仅 volume_set 使用（0~1）。
+class MediaPlayerCommand extends HomeEvent {
+  const MediaPlayerCommand({
+    required this.entityId,
+    required this.command,
+    this.value,
+    this.completer,
+  });
+
+  final String entityId;
+  final String command;
+  final double? value;
+  final Completer<bool>? completer;
+}
+
 /// 清除错误提示（页面展示 SnackBar 后调用）。
 class ClearHomeError extends HomeEvent {
   const ClearHomeError();
