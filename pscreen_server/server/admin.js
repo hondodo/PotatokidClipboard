@@ -578,8 +578,14 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
     // 删除，这里丢掉整条按键会让用户的配置静默消失，改由按下时明确报错。
     const isScene = raw.kind === 'scene';
     // 录音键：长按在设备本地采集；recMode 决定录完是否试听、以及别的键位功能。
+    // recMode 存 UI 的原始模式名（record/quick/...）；action 才用设备协议名
+    // （record_quick/rec_send/...）。两者不能混存，否则后台回显会掉回第一项。
     const isRec = raw.kind === 'rec';
-    const recMode = isRec ? (ESP_REC_MODES.get(String(raw.recMode || 'record').trim()) || 'record') : '';
+    const recModeRaw = isRec ? String(raw.recMode || 'record').trim() : '';
+    const recMode = isRec
+        ? (ESP_REC_MODES.has(recModeRaw) ? recModeRaw
+            : (Array.from(ESP_REC_MODES.entries()).find(([, act]) => act === recModeRaw) || [])[0] || 'record')
+        : '';
     const sceneId = isScene ? String(raw.sceneId || '').trim() : '';
     if (isScene && !/^[A-Za-z0-9_-]{1,40}$/.test(sceneId)) return null;
     const isSys = !isScene && !isRec && ESP_SYS_ACTIONS.has(rawAction);
@@ -592,7 +598,7 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
     // 动作可能是带参写法 `set_temperature(+0.5)` / `select_option(制冷)`；
     // 拆成 {action, param}，只按动作名做白名单校验，参数原样留给 callHaService。
     const m = rawAction.match(/^([a-z_]+)(?:\(([^)]*)\))?$/i);
-    const action = isRec ? recMode
+    const action = isRec ? (ESP_REC_MODES.get(recMode) || 'record')
         : isRemote ? remoteSpec.cmd
             : isSys ? rawAction
                 : isScene ? 'run'
@@ -5855,6 +5861,9 @@ function attachAdmin(app, options = {}) {
             console.log(`[esp] ${id} 433 ${code}(${key.name}) 第${pageNo}页 未绑定`);
             return send('none');
         }
+        // 录音类按键由设备本地执行：把动作名回给固件，让它在本地打开列表/切条/播放。
+        // 这样 433 遥控键和物理槽位一样可以自由绑定录音动作。
+        if (action.kind === 'rec') return send(`rec|${action.action}`);
         const result = await runEspAction(id, pageObj, pageNo, action,
             `第${pageNo}页 遥控${key.name}`);
         // 失败原因跟着 fail| 回给固件，直接显示在屏幕上（去掉换行和分隔符）。

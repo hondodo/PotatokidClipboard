@@ -194,7 +194,9 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           横幅 + 状态栏未读角标。
 // oled-7.25：修复试听结束后的倒计时屏闪烁——录音会话屏固定覆盖常规页，
 //           暂停 5 秒定时刷新与跑马灯，倒计时只在秒数变化时刷屏。
-static const char *APP_VER             = "oled-7.25";
+// oled-7.26：433 遥控键与物理键一样可绑定录音动作——服务端 /esp/rf 对录音类
+//           按键回 rec|<动作>，固件在本地执行列表/切条/播放。
+static const char *APP_VER             = "oled-7.26";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -2026,6 +2028,18 @@ static void handleRfCode(uint32_t code) {
     if (!applySysActionLocal(resp.substring(4))) {
       oledToast("433 遥控", String("0x") + hex, "动作无效");
     }
+    return;
+  }
+  // 录音类动作由设备本地执行：服务端只回动作名，播放/切条/列表都在固件里跑。
+  if (resp.startsWith("rec|")) {
+    String act = resp.substring(4);
+    act.trim();
+    if (act == "record" || act == "record_quick") {
+      oledToast("433 遥控", String("0x") + hex, "录音需长按物理键");
+      return;
+    }
+    if (handleRecAction(act)) return;
+    oledToast("433 遥控", String("0x") + hex, "动作无效");
     return;
   }
   if (resp == "none" || resp.length() == 0) {
