@@ -2312,6 +2312,42 @@ void main() {
   });
   _hiddenNodeTests();
   _waterLeakTests();
+  _doorLockBgTests();
+}
+
+/// 门锁背景：原有门状态映射保留，when 比较运算符叠加低电量警告色。
+void _doorLockBgTests() {
+  const String bgSpec =
+      '{last:door_state_p_3_1021|门未关(门超时未关)=#3A1616,门未关（门超时未关）=#3A1616,门未关（门超时未关）_2=#3A1616,门虚掩=#3A2A12,default=#132436,'
+      'when=last:battery_level_p_4_1003:<=25=#3A1616,when=last:battery_level_p_10_1:<=25=#3A1616}';
+  CardEvalContext ctxFor(String door, String lockBat, String peepBat) => CardEvalContext(
+        group: HaDeviceGroup(
+          deviceId: 'dev_lock',
+          title: '门锁',
+          entities: <HaEntityStateModel>[
+            _entity('sensor.loock_door_state_p_3_1021', door),
+            _entity('sensor.loock_battery_level_p_4_1003', lockBat),
+            _entity('sensor.loock_battery_level_p_10_1', peepBat),
+          ],
+        ),
+        card: const DeviceCardConfig(label: 'A', mainFmt: '{v}', subTpl: '{state}', color: '#38BDF8'),
+      );
+
+  test('门锁背景：门状态映射保留（已上锁=蓝、门未关=红）', () {
+    expect(ctxFor('已上锁', '100', '100').resolve(bgSpec), '#132436');
+    expect(ctxFor('门未关(门超时未关)', '100', '100').resolve(bgSpec), '#3A1616');
+    expect(ctxFor('门虚掩', '100', '100').resolve(bgSpec), '#3A2A12');
+  });
+
+  test('门锁背景：低电量时 when 比较运算符叠加警告色', () {
+    expect(ctxFor('已上锁', '24', '100').resolve(bgSpec), '#3A1616',
+        reason: '门锁电池24<=25 应覆盖为警告色');
+    expect(ctxFor('已上锁', '100', '24').resolve(bgSpec), '#3A1616',
+        reason: '猫眼电池24<=25 应覆盖为警告色');
+    expect(ctxFor('已上锁', '26', '26').resolve(bgSpec), '#132436',
+        reason: '电量26>25 保持默认蓝色');
+    expect(ctxFor('门未关(门超时未关)', '24', '100').resolve(bgSpec), '#3A1616');
+  });
 }
 
 /// 与 deviceTypes.js CARD_LAYOUTS.climate 对齐的布局 JSON（测试用）。

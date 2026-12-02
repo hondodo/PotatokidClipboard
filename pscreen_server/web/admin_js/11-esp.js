@@ -35,16 +35,51 @@
   ]);
 
   // 录音键细分模式：与服务端 ESP_REC_MODES 一一对应。
+  // 标签按「这个键实际做什么」写，不再用固件函数名；每项配一句行为说明，配置时不必猜。
   const ESP_REC_MODE_LABELS = [
-    ['record', '录音（试听后发送）'],
-    ['quick', '录音（立即发送）'],
+    ['record', '录音（试听后按发送确认）'],
+    ['quick', '录音（录完立即发送）'],
     ['send', '发送当前录音'],
     ['delete', '丢弃当前录音'],
-    ['list', '本机录音列表'],
-    ['inbox', '家长留言列表'],
-    ['prev', '列表上一条'],
-    ['next', '列表下一条'],
-    ['play', '播放列表当前条'],
+    ['inbox', '家长留言（打开即播）'],
+    ['inbox_prev', '留言上一条（切条即播）'],
+    ['inbox_next', '留言下一条（切条即播）'],
+    ['inbox_play', '重播当前留言'],
+    ['list', '本机录音（打开即播）'],
+    ['list_prev', '录音上一条（切条即播）'],
+    ['list_next', '录音下一条（切条即播）'],
+    ['list_play', '重播当前录音'],
+  ];
+  // 行为说明：紧跟在下拉下方展示，解决「名字看不出前置条件/实际行为」的问题。
+  const ESP_REC_MODE_HINT = {
+    record: '录完先在本机试听，按「发送当前录音」才上传；按「丢弃当前录音」重录。不再倒计时强发。仅主机可用。',
+    quick: '录完立刻上传，不试听、不能撤回。仅主机可用；433 遥控键不支持录音，请勿绑在遥控槽位。',
+    send: '把当前试听的录音发出去。需先按一个录音键录完并试听，单独配它没有声音。',
+    delete: '丢弃当前试听的录音并重录。需先按一个录音键录完并试听。',
+    inbox: '打开家长留言列表并立即播放最新未读。若不在留言列表，按下面任一留言键都会先打开留言列表并出声。仅主机可用。',
+    inbox_prev: '切到家长留言上一条并立即播放。不在留言列表时会自动打开并播最新一条。仅主机可用。',
+    inbox_next: '切到家长留言下一条并立即播放。不在留言列表时会自动打开并播最新一条。仅主机可用。',
+    inbox_play: '重播当前这条家长留言（不切条）。不在留言列表时会自动打开并播最新一条。仅主机可用。',
+    list: '打开本机录音列表并立即播放最新一条。仅主机可用，从机无录音。',
+    list_prev: '切到本机录音上一条并立即播放。不在录音列表时会自动打开并播最新一条。仅主机可用。',
+    list_next: '切到本机录音下一条并立即播放。不在录音列表时会自动打开并播最新一条。仅主机可用。',
+    list_play: '重播当前这条本机录音（不切条）。不在录音列表时会自动打开并播最新一条。仅主机可用。',
+  };
+  // 下拉分组：留言 / 录音各自成套（打开+上一条+下一条+重播），录音与发送单独一组。
+  // 旧的通用 prev/next/play 保留服务端解析兼容老配置，但不再在下拉里展示。
+  const ESP_REC_MODE_GROUPS = [
+    ['收听留言', ['inbox', 'inbox_prev', 'inbox_next', 'inbox_play']],
+    ['收听录音', ['list', 'list_prev', 'list_next', 'list_play']],
+    ['录音与发送', ['record', 'quick', 'send', 'delete']],
+  ];
+  // 433 遥控槽位不支持录音（固件直接拒绝），配置层置灰并说明原因。
+  const ESP_REC_MODE_RF_DISABLED = new Set(['record', 'quick']);
+  // 语音 4 键推荐布局：一次配齐「听留言 + 下一条 + 录音 + 发送」，免去理解依赖关系。
+  const ESP_VOICE_LAYOUT = [
+    ['inbox', '听家长留言'],
+    ['inbox_next', '留言下一条'],
+    ['record', '录音（试听）'],
+    ['send', '发送录音'],
   ];
 
   function espUid(prefix) {
@@ -969,8 +1004,13 @@
             <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
           </select>
           ${isRemote ? `<select class="esp-remote-target" data-f="remoteTarget" title="${esc(remoteDev ? `本按键控制：${remoteDev.name}` : '本按键要控制的中控/电视')}"><option value="">选择目标设备…</option>${remoteDevOptsFor(btnTarget)}</select>` : ''}
-          ${isRec ? `<select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_LABELS.map(([value, label]) =>
-            `<option value="${value}" ${(button.recMode || 'record') === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`
+          ${isRec ? `<div class="esp-rec-cell"><select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
+            `<optgroup label="${esc(group)}">${values.map((value) => {
+              const pair = ESP_REC_MODE_LABELS.find(([v]) => v === value) || [value, value];
+              const rfOff = typeof button.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(value);
+              return `<option value="${value}" ${(button.recMode || 'record') === value ? 'selected' : ''}${rfOff ? ' disabled title="433 遥控键不支持录音，请绑到物理槽位"' : ''}>${pair[1]}${rfOff ? '（433 不支持）' : ''}</option>`;
+            }).join('')}</optgroup>`).join('')}</select>
+            <span class="esp-rec-hint">${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}</span></div>`
             : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
               : `<select data-f="action">${actionOpts}</select>`}
           ${needsHaParam ? `<input data-f="param" class="esp-ha-param" value="${esc(button.param || '')}"
@@ -1119,6 +1159,27 @@
           <div class="esp-slotnames-grid">${slotNameFields}</div>
         </div>
         ${missingSlots.length ? `<div class="esp-warn">槽位 ${missingSlots.join('、')} 在本机未启用：按下不会触发。请到设备设置页「物理按键槽位」添加或修改 GPIO，或把按键改到已映射的槽位。</div>` : ''}
+        ${(() => {
+          const recModes = (page.buttons || []).filter((b) => b.kind === 'rec' && b.enabled !== false)
+            .map((b) => b.recMode || 'record');
+          const navModes = new Set(['prev', 'next', 'play']);
+          const rfRec = (page.buttons || []).filter((b) => b.kind === 'rec' && typeof b.slot === 'string'
+            && ESP_REC_MODE_RF_DISABLED.has(b.recMode || 'record'));
+          const notes = [];
+          if (espDevDraft.role === 'slave' && recModes.length) {
+            notes.push(`本设备是从机（电池供电 / 经主机中继），录音与语音留言不可用。当前已配 ${recModes.length} 个语音键，列表与播放会失败，请删除或改配其他动作。`);
+          }
+          if (rfRec.length) {
+            notes.push(`有 ${rfRec.length} 个录音键绑在 433 遥控槽位：433 不支持录音，按键不会生效，请改绑物理槽位。`);
+          }
+          // 旧版通用切条键（prev/next/play）才依赖先打开列表；新版留言/录音各自的
+          // inbox_*/list_* 动作自带打开列表，不触发此提示。存量配置给出迁移引导。
+          const legacyNav = recModes.filter((m) => navModes.has(m));
+          if (legacyNav.length) {
+            notes.push(`检测到 ${legacyNav.length} 个旧版通用切条键（上一条/下一条/重播）：旧版需要先按一个列表键才有内容。新版已把留言、录音拆成各自独立的动作，请改用「收听留言」「收听录音」分组里的「留言/录音上一条、下一条、重播」——按键即出声，无需先打开列表。`);
+          }
+          return notes.map((t) => `<div class="esp-warn">${esc(t)}</div>`).join('');
+        })()}
         <div class="esp-btn-table-wrap">
           <table class="esp-btn-table">
             <thead><tr><th>槽位</th><th>板上 GPIO</th><th>按键名称</th><th>行为</th><th>实体</th><th></th></tr></thead>
@@ -1127,6 +1188,7 @@
         </div>
         <div class="dt-actions">
           <button class="btn small" type="button" id="esp-add-btn">＋ 添加按键</button>
+          <button class="btn small" type="button" id="esp-voice-layout" title="一次配齐听家长留言 + 下一条 + 录音 + 发送，按键从本页已映射的物理槽位里取">套用语音 4 键推荐布局</button>
         </div>
         <p class="hint">「板上 GPIO」来自设备心跳上报的实际槽位映射（后台只读）。显示「未映射」说明本机没启用该槽位，按下不会触发；名称直接用完整文案，屏幕底部提示行放不下会自动滚动。上方「槽位显示名」只影响屏幕提示（数字 → 蓝色按钮），不改槽位号和 GPIO。<br>槽位下拉里的「433 遥控」是设备级遥控键（编码和名字在右侧「433 遥控键」里维护）：选中后，按该遥控器就执行本页这个按键的动作，屏幕提示同样用遥控键的名字。</p>
       </div>
@@ -1419,6 +1481,34 @@
         entityId: '', slot: 0, enabled: true,
       });
       renderEspPageEditor();
+    });
+    const layoutBtn = $('esp-voice-layout');
+    if (layoutBtn) layoutBtn.addEventListener('click', () => {
+      // 从机不承载录音/播放：只在后台提示，不阻止其它配置。
+      if (espDevDraft.role === 'slave') {
+        toast('本设备是从机，语音留言不可用；请在主机上配置', 'error');
+        return;
+      }
+      // 取本页已映射的物理槽位作推荐布局，避免占用未启用的脚。
+      const mapped = [...pinMap.entries()].sort((a, b) => a[0] - b[0]).map(([slot]) => slot);
+      const usedElsewhere = new Set((page.buttons || [])
+        .filter((b) => b.kind !== 'rec').map((b) => Number(b.slot)).filter((n) => n >= 1));
+      const free = mapped.filter((s) => !usedElsewhere.has(s));
+      if (free.length < ESP_VOICE_LAYOUT.length) {
+        toast(`本机已启用 ${mapped.length} 个物理槽位，空闲 ${free.length} 个；4 键布局需要至少 4 个空闲槽位，请先在设备设置页添加 GPIO`, 'error');
+        return;
+      }
+      // 清掉本页现有语音键，再按推荐布局落 4 个槽位；其它按键不动。
+      page.buttons = (page.buttons || []).filter((b) => b.kind !== 'rec');
+      ESP_VOICE_LAYOUT.forEach(([mode, label], i) => {
+        page.buttons.push({
+          id: espUid('b'), name: label, label,
+          kind: 'rec', recMode: mode, action: mode,
+          param: '', entityId: '', slot: free[i], enabled: true,
+        });
+      });
+      renderEspPageEditor();
+      toast('已套用语音 4 键布局，点「保存」生效', 'success');
     });
     $('esp-refresh-pins').addEventListener('click', refreshEspPins);
     $('esp-save').addEventListener('click', saveEspPages);
@@ -1967,6 +2057,8 @@
     espDevDraft = {
       id,
       name: dev.name || id,
+      // 角色决定能否用语音功能：从机（电池/中继）不承载录音与留言播放。
+      role: dev.role === 'slave' ? 'slave' : 'master',
       pages,
       activePageId: pages[0].id,
       // 设备本机上报的槽位→GPIO（read-only），用于在后台显示实际引脚。
@@ -2102,7 +2194,15 @@
         method: 'PUT',
         body: JSON.stringify(payload),
       });
-      toast('页面配置已保存，设备下次心跳自动生效', 'success');
+      // 误配提醒：不阻止保存（用户要求「提示即可」），只把风险讲清楚。
+      const allRec = payload.pages.flatMap((p) => p.buttons.filter((b) => b.kind === 'rec'));
+      if (espDevDraft.role === 'slave' && allRec.length) {
+        toast(`已保存，但从机不支持语音：本配置含 ${allRec.length} 个语音键，设备端无法录音/播放`, 'error');
+      } else if (allRec.some((b) => typeof b.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(b.recMode))) {
+        toast('已保存，但 433 遥控槽位的录音键不会生效，请改绑物理槽位', 'error');
+      } else {
+        toast('页面配置已保存，设备下次心跳自动生效', 'success');
+      }
       await loadEspDevices(true);
       await openEspDevEditor(id);
       // 回到保存前选中的页，避免保存后跳回第 1 页。

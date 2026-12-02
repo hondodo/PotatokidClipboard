@@ -11,9 +11,9 @@
 // 本模块不依赖 express，读写集中在 load/save；所有实体自带服务端维护的 revision
 // （D-01 基础，冲突判定由写入收口负责），客户端不得自行生成或递增。
 //
-// 接入方式：admin.js 在 USE_FAMILY_MODEL 开启时把 resolveMachineConfig 切到
-// projectDevice，并把 PUT /machines/:id 的 parental 分支改写成对 store 的拆分写入。
-// 标志默认关闭，故未部署/未开标志时完全沿用旧行为，不构成硬阻塞风险。
+// 接入方式：admin.js 把 resolveMachineConfig 切到 projectDevice，
+// 并把 PUT /machines/:id 的 parental 分支改写成对 store 的拆分写入。
+// 测试阶段全局启用，不再兼容旧 machine.parental 读路径。
 
 'use strict';
 

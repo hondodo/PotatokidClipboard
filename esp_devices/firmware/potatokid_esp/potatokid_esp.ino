@@ -196,7 +196,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           暂停 5 秒定时刷新与跑马灯，倒计时只在秒数变化时刷屏。
 // oled-7.26：433 遥控键与物理键一样可绑定录音动作——服务端 /esp/rf 对录音类
 //           按键回 rec|<动作>，固件在本地执行列表/切条/播放。
-static const char *APP_VER             = "oled-7.26";
+// oled-7.27：语音交互改造——列表打开即播最新、切条即播；取消录音 10 秒倒计时强发
+//           （改为试听后按「发送」确认 / 「丢弃」重录）；播放改非阻塞分块（主循环不再冻结），
+//           下载移入 netTask、列表预取下一条，统一 I2S 仲裁。
+// oled-7.28：收听留言/录音拆成各自独立的 4 键（打开+上一条+下一条+重播各带列表归属），
+//           不必先按「打开列表」键；旧通用 prev/next/play 保留兼容存量配置。
+static const char *APP_VER             = "oled-7.28";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -228,11 +233,11 @@ struct BtnState { bool down; uint32_t changedAt; };
 BtnState buttons[MAX_BTN];
 
 // 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
-// 录完默认先试听一遍，再进入 10 秒倒计时自动发送；「录音发送」变体则直接上传。
+// 录完先试听一遍，然后停在「待确认」：按「发送当前录音」才上传，按「丢弃」重录。
+// 不再倒计时强发——孩子还在犹豫就发出去是旧交互的痛点。
 // 30 秒 × 16kHz × 16bit ≈ 960KB，放 PSRAM；不占用内部 RAM。
 static const uint32_t REC_LONG_PRESS_MS   = 700;
 static const uint32_t REC_RATE            = 16000;
-static const uint32_t REC_COUNTDOWN_MS    = 10000;  // 试听后自动发送倒计时
 // 每次读 256 帧（32bit × 左右声道 = 8 字节/帧），转成 256 个 16bit 采样。
 static const size_t   REC_READ_FRAMES     = 256;
 static const uint32_t REC_SKIP_MS         = 100;   // 丢掉 I2S 起的满幅毛刺
@@ -242,8 +247,8 @@ uint32_t recPendingAt = 0;
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
-// 录音会话：录完先放进 PSRAM，试听/倒计时结束后再上传或丢弃。
-enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
+// 录音会话：录完先放进 PSRAM，试听后停在待确认，按发送键才上传或按丢弃键重录。
+enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_AWAIT_SEND = 2 };
 RecPhase recPhase = REC_IDLE;
 uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
 size_t   recLen = 0;
@@ -252,8 +257,6 @@ int      recSlot = 0;
 size_t   recPlayPos = 0;      // 试听已写出的 PCM 字节数（不含头）
 bool     recAmpOpen = false;  // 试听期间保持 I2S 打开，跨 loop 分块写入
 uint32_t recPhaseUiAt = 0;
-uint32_t recCountdownEnd = 0;
-int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变就不刷屏
 
 // 家长留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
 int  inboxUnread = 0;
@@ -281,12 +284,56 @@ int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 家长留言
 uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
 
 // 功放播放（MAX98357）：后台排队 → 设备轮询 → 下载 WAV 播放。
+// 主机专属：主机常供电不会在播放中深睡；从机不承载录音/播放。
 static const uint32_t AMP_POLL_MS   = 5000;   // 每 5 秒问一次有没有要播的语音
 static const uint32_t AMP_MAX_BYTES = 1536 * 1024;
 int ampVolume = 70;                // 软件音量 0~100，后台可配，随心跳下发
 volatile uint8_t ampUiState = 0;   // 0 空闲 / 1 下载中 / 2 播放中（主循环负责刷屏）
 volatile uint32_t ampUiSeq = 0;
 I2SClass i2sAmp;
+
+// ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
+// 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
+// 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
+enum AmpKind : uint8_t { AMP_NONE = 0, AMP_LIST = 1, AMP_SPEECH = 2, AMP_BEEP = 3 };
+enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2 };
+struct AmpJob {
+  uint8_t  kind = AMP_NONE;        // AmpKind：下载后的播放类型
+  uint8_t  type = AMPREQ_NONE;     // AmpReqType：请求类型
+  uint8_t *wav = nullptr;          // PSRAM 里的完整 WAV，由播放状态机负责 free
+  uint32_t len = 0;
+  uint32_t listSel = 0;            // 列表项序号：切条后过期的下载直接丢弃
+  bool     jobOk = false;          // 后台语音回报结果
+  bool     prefetch = false;       // 预取项：不自动播，等切到该条时用
+  char     url[384] = {0};         // 待下载路径（yuntu 绝对地址够长）
+  char     id[40] = {0};           // msgId（播完标已读）/ jobId（回报 done）
+};
+static const int AMP_Q = 4;
+static AmpJob ampReq[AMP_Q];                 // 主循环 → netTask：下载 / 回报请求
+static volatile uint8_t ampReqHead = 0, ampReqTail = 0;
+static portMUX_TYPE ampReqMux = portMUX_INITIALIZER_UNLOCKED;
+static AmpJob ampDone[AMP_Q];                // netTask → 主循环：下载完成
+static volatile uint8_t ampDoneHead = 0, ampDoneTail = 0;
+static portMUX_TYPE ampDoneMux = portMUX_INITIALIZER_UNLOCKED;
+// 预取缓冲：最多一条，PSRAM 上限 1.5MB；只预取「下一条」，不按整个列表缓存。
+static AmpJob ampPref;
+static portMUX_TYPE ampPrefMux = portMUX_INITIALIZER_UNLOCKED;
+
+// 当前播放（只由主循环读写）
+static AmpJob    ampCur;
+static const int16_t *ampPcm = nullptr;
+static uint32_t  ampFrames = 0, ampFramePos = 0;
+static uint32_t  ampRate = 16000;
+static uint8_t   ampCh = 1;
+static bool      ampI2sOpen = false;
+
+// 只解析 WAV 头用：定义必须放在所有函数之前，arduino-cli 才会正确生成函数原型。
+struct AmpWavInfo {
+  const int16_t *pcm = nullptr;
+  uint32_t frames = 0;
+  uint32_t rate = 0;
+  uint8_t channels = 0;
+};
 
 // ---- 后台网络任务 ----
 // 心跳 / 拉配置 / 查 OTA 以前都塞在 loop 里同步执行，每次 HTTP 会阻塞
@@ -428,6 +475,52 @@ static void copyPersistStr(char *dst, const String &src) {
   dst[n] = 0;
 }
 
+// ---- 功放队列辅助函数 ----
+bool ampBusy() { return recPhase != REC_IDLE || ampCur.kind != AMP_NONE; }
+
+static bool ampReqPush(const AmpJob &j) {
+  bool ok = false;
+  taskENTER_CRITICAL(&ampReqMux);
+  uint8_t next = (ampReqTail + 1) % AMP_Q;
+  if (next != ampReqHead) { ampReq[ampReqTail] = j; ampReqTail = next; ok = true; }
+  taskEXIT_CRITICAL(&ampReqMux);
+  return ok;
+}
+static bool ampReqPop(AmpJob *out) {
+  bool ok = false;
+  taskENTER_CRITICAL(&ampReqMux);
+  if (ampReqHead != ampReqTail) {
+    *out = ampReq[ampReqHead];
+    ampReqHead = (ampReqHead + 1) % AMP_Q;
+    ok = true;
+  }
+  taskEXIT_CRITICAL(&ampReqMux);
+  return ok;
+}
+static void ampReqClear() {
+  taskENTER_CRITICAL(&ampReqMux);
+  ampReqHead = ampReqTail = 0;
+  taskEXIT_CRITICAL(&ampReqMux);
+}
+static bool ampDonePush(const AmpJob &j) {
+  bool ok = false;
+  taskENTER_CRITICAL(&ampDoneMux);
+  uint8_t next = (ampDoneTail + 1) % AMP_Q;
+  if (next != ampDoneHead) { ampDone[ampDoneTail] = j; ampDoneTail = next; ok = true; }
+  taskEXIT_CRITICAL(&ampDoneMux);
+  return ok;
+}
+static bool ampDonePop(AmpJob *out) {
+  bool ok = false;
+  taskENTER_CRITICAL(&ampDoneMux);
+  if (ampDoneHead != ampDoneTail) {
+    *out = ampDone[ampDoneHead];
+    ampDoneHead = (ampDoneHead + 1) % AMP_Q;
+    ok = true;
+  }
+  taskEXIT_CRITICAL(&ampDoneMux);
+  return ok;
+}
 // 单色屏：实物有蓝光/白光/黄光三种。灰阶不存在，只有亮/灭两级；
 // 层次靠字号 + 留白 + 反白块。这里用 U8G2 的像素翻转实现「反白」强调。
 // 0=蓝 1=白 2=黄 由 NVS 保存，蓝屏/白屏/黄屏硬件本身发光色不同，固件绘制一致。
@@ -2334,15 +2427,14 @@ void startRecPreview() {
     }
     recAmpOpen = true;
   }
-  oledShow("试听录音", "短按重播 · 长按重录", "10 秒后自动发送");
+  oledShow("试听录音", "短按重播 · 长按重录", "试听后请按发送键");
 }
 
 void finishRecPreview() {
   if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
-  recPhase = REC_COUNTDOWN;
-  recCountdownEnd = millis() + REC_COUNTDOWN_MS;
-  recPhaseUiAt = 0;
-  recCountdownShown = -1;
+  recPhase = REC_AWAIT_SEND;   // 停在待确认，不自动发送
+  recPhaseUiAt = millis();
+  oledShow("待发送", "按「发送」上传 · 按「丢弃」重录", "短按重播 · 长按重录");
 }
 
 void recDiscard(bool quiet) {
@@ -2405,11 +2497,7 @@ void serviceRecSession() {
     if (recPlayPos >= pcmLen) finishRecPreview();
     return;
   }
-  if (recPhase == REC_COUNTDOWN) {
-    uint32_t now = millis();
-    if ((int32_t)(now - recCountdownEnd) >= 0) { recSendNow(); return; }
-    drawRecSession();   // 只在秒数变化时真正刷屏
-  }
+  // REC_AWAIT_SEND：等按发送/丢弃键，不在这里自动上传。
 }
 
 // ------------------------------------------------------------ 功放播放
@@ -2431,12 +2519,11 @@ static uint32_t ampLe32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// 播放内存里的 WAV（PCM 16bit，单/双声道）。成功返回 true。
-static bool ampPlayWav(const uint8_t *wav, size_t len) {
+// 只解析 WAV 头，得到 PCM 位置/帧数；不碰 I2S，可在任意任务调用。
+static bool ampParseWav(const uint8_t *wav, size_t len, AmpWavInfo *out) {
   if (len < 44 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) return false;
   uint32_t rate = 0;
-  uint16_t channels = 0;
-  uint16_t bits = 0;
+  uint16_t channels = 0, bits = 0;
   const uint8_t *pcm = nullptr;
   size_t pcmLen = 0;
   size_t pos = 12;
@@ -2456,31 +2543,116 @@ static bool ampPlayWav(const uint8_t *wav, size_t len) {
   }
   if (!pcm || !rate || bits != 16 || (channels != 1 && channels != 2)) return false;
   if (pcmLen < (size_t)channels * 2 || rate < 8000 || rate > 48000) return false;
+  out->pcm = (const int16_t *)pcm;
+  out->frames = pcmLen / (2 * channels);
+  out->rate = rate;
+  out->channels = (uint8_t)channels;
+  return true;
+}
 
+// 启动一段播放：只开 I2S + 置状态，立即返回（不写数据）。wav 归状态机所有，播完 free。
+static bool ampStartPlay(AmpJob &j) {
+  AmpWavInfo info;
+  if (!j.wav || !ampParseWav(j.wav, j.len, &info)) return false;
   i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
-  if (!i2sAmp.begin(I2S_MODE_STD, rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+  if (!i2sAmp.begin(I2S_MODE_STD, info.rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
     return false;
   }
-  // MAX98357 输出 (L+R)/2：单声道要复制到左右两路，否则只推左声道会被减半。
-  int16_t out[256 * 2];
-  const int16_t *src = (const int16_t *)pcm;
-  size_t frames = pcmLen / (2 * channels);
-  for (size_t i = 0; i < frames;) {
-    size_t n = frames - i;
-    if (n > 256) n = 256;
-    for (size_t k = 0; k < n; k++, i++) {
-      int32_t v = src[i * channels];
-      if (channels == 2) v = (v + src[i * channels + 1]) / 2;
-      v = v * ampVolume / 100;
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      out[k * 2] = (int16_t)v;
-      out[k * 2 + 1] = (int16_t)v;
-    }
-    i2sAmp.write((uint8_t *)out, n * 4);
-  }
-  i2sAmp.end();
+  ampCur = j;
+  j.wav = nullptr;              // 所有权转移，避免调用方重复 free
+  ampPcm = info.pcm;
+  ampFrames = info.frames;
+  ampFramePos = 0;
+  ampRate = info.rate;
+  ampCh = info.channels;
+  ampI2sOpen = true;
+  ampSetUi(2);                  // 屏幕：播放中
+  postSpeechState(String(j.id), "playing");
   return true;
+}
+
+// 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
+static void ampFinishPlay(bool ok) {
+  AmpJob j = ampCur;
+  if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
+  ampCur = AmpJob();
+  ampPcm = nullptr;
+  ampFrames = ampFramePos = 0;
+  ampI2sOpen = false;
+  if (j.wav) { free(j.wav); j.wav = nullptr; }
+  if (j.kind == AMP_LIST && ok && voiceListMode == 2 && j.id[0]
+      && j.listSel < (uint32_t)voiceListCount && !voiceList[j.listSel].read) {
+    markInboxRead(String(j.id));
+    voiceList[j.listSel].read = true;
+    if (inboxUnread > 0) inboxUnread--;
+  }
+  if (j.kind == AMP_SPEECH) {
+    // 回报放到 netTask：主循环不做 HTTP。
+    AmpJob r;
+    r.type = AMPREQ_REPORT;
+    r.jobOk = ok;
+    strncpy(r.id, j.id, sizeof(r.id) - 1);
+    ampReqPush(r);
+  }
+  ampSetUi(0);
+  voiceListAt = millis();
+  if (voiceListMode) showVoiceList();
+}
+
+// 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
+static void ampStopPlay() {
+  if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
+  if (ampCur.wav) { free(ampCur.wav); ampCur.wav = nullptr; }
+  ampCur = AmpJob();
+  ampPcm = nullptr;
+  ampFrames = ampFramePos = 0;
+  // 切条：把队列里属于旧条的下载请求/结果/预取全部丢弃，避免切完又冒出旧声音。
+  ampReqClear();
+  AmpJob drop;
+  while (ampDonePop(&drop)) { if (drop.wav) free(drop.wav); }
+  taskENTER_CRITICAL(&ampPrefMux);
+  if (ampPref.wav) { free(ampPref.wav); ampPref.wav = nullptr; }
+  ampPref = AmpJob();
+  taskEXIT_CRITICAL(&ampPrefMux);
+  ampSetUi(0);
+}
+
+// 主循环每轮调用：最多写 256 帧（16k 下约 16ms 音频），不阻塞按键/OLED/心跳。
+static void serviceAmpPlayback() {
+  if (ampCur.kind == AMP_NONE) {
+    AmpJob d;
+    if (ampDonePop(&d)) {
+      bool started = ampStartPlay(d);
+      if (!started) {
+        if (d.wav) free(d.wav);
+        if (d.kind == AMP_SPEECH) {
+          AmpJob r;
+          r.type = AMPREQ_REPORT;
+          r.jobOk = false;
+          strncpy(r.id, d.id, sizeof(r.id) - 1);
+          ampReqPush(r);
+        }
+        ampSetUi(0);
+      }
+    }
+  }
+  if (ampCur.kind == AMP_NONE || !ampI2sOpen) return;
+  uint32_t n = ampFrames - ampFramePos;
+  if (!n) { ampFinishPlay(true); return; }
+  if (n > 256) n = 256;
+  static int16_t out[256 * 2];
+  for (uint32_t k = 0; k < n; k++) {
+    int32_t v = ampPcm[(ampFramePos + k) * ampCh];
+    if (ampCh == 2) v = (v + ampPcm[(ampFramePos + k) * ampCh + 1]) / 2;
+    v = v * ampVolume / 100;
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    out[k * 2] = (int16_t)v;
+    out[k * 2 + 1] = (int16_t)v;
+  }
+  i2sAmp.write((uint8_t *)out, n * 4);
+  ampFramePos += n;
+  if (ampFramePos >= ampFrames) ampFinishPlay(true);
 }
 
 // 下载一个播放任务的 WAV 到 PSRAM；失败返回 nullptr。调用方负责 free。
@@ -2553,61 +2725,105 @@ static void postSpeechState(const String &jobId, const char *state) {
   }
 }
 
-// 后台任务里调用：问服务端有没有待播任务，有就下载播放并回报。
+// netTask：处理主循环投递的下载/回报请求。只做 HTTP，绝不碰 I2S。
+static void serviceAmpRequests() {
+  AmpJob req;
+  while (ampReqPop(&req)) {
+    if (req.type == AMPREQ_REPORT) {
+      // 播放结束回报：失败任务若不回报，服务端会每 5 秒重播一次。
+      String body = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + String(req.id)
+          + "\",\"ok\":" + (req.jobOk ? "true" : "false") + "}";
+      WiFiClient client;
+      HTTPClient http;
+      if (http.begin(client, serverBase + "/api/device/esp/speech/done")) {
+        http.setTimeout(6000);
+        http.addHeader("Content-Type", "application/json");
+        http.POST((uint8_t *)body.c_str(), body.length());
+        http.end();
+      }
+      continue;
+    }
+    if (req.type != AMPREQ_DOWNLOAD || !req.url[0]) continue;
+    if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) {
+      // 网络断了：回报失败，别让队列卡住。
+      if (req.kind == AMP_SPEECH) {
+        AmpJob r;
+        r.type = AMPREQ_REPORT;
+        r.jobOk = false;
+        strncpy(r.id, req.id, sizeof(r.id) - 1);
+        ampReqPush(r);
+      }
+      continue;
+    }
+    ampSetUi(1);                                      // 屏幕：下载中
+    int len = 0;
+    uint8_t *wav = ampDownload(String(req.url), &len);
+    if (wav) {
+      req.wav = wav;
+      req.len = (uint32_t)len;
+      if (req.prefetch) {
+        // 预取项放独立槽，覆盖旧的（旧的要 free）；不进播放队列，不自动出声。
+        taskENTER_CRITICAL(&ampPrefMux);
+        if (ampPref.wav) free(ampPref.wav);
+        ampPref = req;
+        taskEXIT_CRITICAL(&ampPrefMux);
+      } else {
+        ampDonePush(req);                             // 主循环取走并启动播放
+      }
+    } else if (req.kind == AMP_SPEECH) {
+      AmpJob r;
+      r.type = AMPREQ_REPORT;
+      r.jobOk = false;
+      strncpy(r.id, req.id, sizeof(r.id) - 1);
+      ampReqPush(r);
+    }
+    ampSetUi(0);
+  }
+}
+
+// netTask：问服务端有没有待播任务，有就投递下载请求（下载/播放都不占主循环）。
 static void pollSpeechPlayback() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;   // 该板没有功放
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
-  if (recBusy) return;                                // 正在录音，等下一轮
-  if (ampUiState != 0) return;                        // 主循环正占用功放（列表播放/提示音）
+  if (ampBusy()) return;                              // 试听/列表/后台播放中，等下一轮
   String body;
   if (!getText("/api/device/esp/speech?deviceId=" + deviceId + "&format=text", body)) return;
   body.trim();
   if (!body.length()) return;
   int bar = body.indexOf('|');
   if (bar <= 0) return;
-  String jobId = body.substring(0, bar);
-  String path = body.substring(bar + 1);
-  ampSetUi(1);                                        // 屏幕：下载中
-  int len = 0;
-  uint8_t *wav = ampDownload(path, &len);
-  bool ok = false;
-  if (wav) {
-    ampSetUi(2);                                      // 屏幕：播放中
-    postSpeechState(jobId, "playing");
-    ok = ampPlayWav(wav, len);
-    free(wav);
-  }
-  ampSetUi(0);
-  Serial.printf("[amp] job %s %s\n", jobId.c_str(), ok ? "ok" : "fail");
-  // 无论成败都回报：失败任务若留在队列会被每 5 秒重播一次。
-  String req = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + jobId
-      + "\",\"ok\":" + (ok ? "true" : "false") + "}";
-  WiFiClient client;
-  HTTPClient http;
-  if (http.begin(client, serverBase + "/api/device/esp/speech/done")) {
-    http.setTimeout(6000);
-    http.addHeader("Content-Type", "application/json");
-    http.POST((uint8_t *)req.c_str(), req.length());
-    http.end();
-  }
+  AmpJob req;
+  req.type = AMPREQ_DOWNLOAD;
+  req.kind = AMP_SPEECH;
+  strncpy(req.id, body.substring(0, bar).c_str(), sizeof(req.id) - 1);
+  strncpy(req.url, body.substring(bar + 1).c_str(), sizeof(req.url) - 1);
+  ampReqPush(req);
 }
 
 // 短提示音：新留言与列表到边界时用，不打断正在播放/试听的音频。
 static void ampBeep() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;
-  if (recPhase != REC_IDLE) return;
-  if (ampUiState != 0) return;   // 后台语音正在下载/播放，别抢同一路 I2S
-  static uint8_t wav[44 + 8000];   // 最多 250ms @16k
+  if (ampBusy()) return;   // 试听/列表/后台播放中，不抢同一路 I2S
+  static uint8_t tone[44 + 8000];   // 最多 250ms @16k
   uint32_t frames = (uint32_t)REC_RATE * 120 / 1000;
   if (frames > 4000) frames = 4000;
   uint32_t dataLen = frames * 2;
-  recWriteWavHeader(wav, dataLen);
+  recWriteWavHeader(tone, dataLen);
   for (uint32_t i = 0; i < frames; i++) {
     int16_t v = (int16_t)(16000.0f * sinf(2.0f * PI * 1200.0f * i / REC_RATE));
-    wav[44 + i * 2] = (uint8_t)(v & 0xFF);
-    wav[45 + i * 2] = (uint8_t)((v >> 8) & 0xFF);
+    tone[44 + i * 2] = (uint8_t)(v & 0xFF);
+    tone[45 + i * 2] = (uint8_t)((v >> 8) & 0xFF);
   }
-  ampPlayWav(wav, 44 + dataLen);
+  // 投递到播放队列：提示音也走非阻塞状态机，不占主循环。
+  uint8_t *wav = (uint8_t *)ps_malloc(44 + dataLen);
+  if (!wav) return;
+  memcpy(wav, tone, 44 + dataLen);
+  AmpJob j;
+  j.type = AMPREQ_DOWNLOAD;
+  j.kind = AMP_BEEP;
+  j.wav = wav;
+  j.len = 44 + dataLen;
+  if (!ampDonePush(j)) free(wav);
 }
 
 // ------------------------------------------------------------ 设备上的语音列表
@@ -2687,6 +2903,54 @@ static void showVoiceList() {
   oledShow(title, line, info, "上/下切换 · 播放");
 }
 
+// 投递一条列表项的下载请求：命中预取则直接用缓存，否则让 netTask 下载。
+// playNow=false 时只预取、不出声（用于打开列表时备好下一条）。
+static void requestVoiceItem(int idx, bool playNow) {
+  if (idx < 0 || idx >= voiceListCount) return;
+  const VoiceItem &it = voiceList[idx];
+  // 先看预取槽里是否正好是这条：命中就免下载，直接进播放队列。
+  taskENTER_CRITICAL(&ampPrefMux);
+  bool prefHit = ampPref.wav && ampPref.kind == AMP_LIST
+      && ampPref.listSel == (uint32_t)idx;
+  if (prefHit) {
+    AmpJob hit = ampPref;
+    ampPref = AmpJob();       // 取走后清空，wav 所有权随 hit 转出
+    taskEXIT_CRITICAL(&ampPrefMux);
+    if (playNow) {
+      ampDonePush(hit);
+    } else {
+      // 不该发生（预取项就是给当前条用的），保险起见释放。
+      if (hit.wav) free(hit.wav);
+    }
+  } else {
+    taskEXIT_CRITICAL(&ampPrefMux);
+  }
+  if (prefHit) return;
+
+  AmpJob req;
+  req.type = AMPREQ_DOWNLOAD;
+  req.kind = AMP_LIST;
+  req.listSel = (uint32_t)idx;
+  req.prefetch = !playNow;
+  strncpy(req.url, it.url.c_str(), sizeof(req.url) - 1);
+  strncpy(req.id, it.id.c_str(), sizeof(req.id) - 1);
+  ampReqPush(req);
+}
+
+// 播放列表当前条：异步投递下载（netTask 下载 → 主循环分块播放），不阻塞按键。
+static void playVoiceListCurrent() {
+  if (!voiceListMode || !voiceListCount) {
+    oledToast("播放", "还没有可播放的内容", "先打开列表并选择一条");
+    return;
+  }
+  ampStopPlay();                       // 切条/重播：停掉当前并清掉过期下载
+  requestVoiceItem(voiceListSel, true);
+  // 预取「下一条」：只一条，不按整个列表缓存（PSRAM 上限 1.5MB）。
+  if (voiceListSel + 1 < voiceListCount) requestVoiceItem(voiceListSel + 1, false);
+  voiceListAt = millis();
+  showVoiceList();
+}
+
 void openVoiceList(int mode) {
   if (recPhase != REC_IDLE) {
     oledToast("列表", "请先处理当前录音", "发送或删除后再看列表");
@@ -2727,7 +2991,8 @@ void openVoiceList(int mode) {
   voiceListMode = mode;
   voiceListSel = 0;
   voiceListAt = millis();
-  showVoiceList();
+  // 打开即出声：立即播最新一条（家长留言取最新未读由服务端倒序保证）。
+  playVoiceListCurrent();
 }
 
 void moveVoiceList(int dir) {
@@ -2752,7 +3017,8 @@ void moveVoiceList(int dir) {
     return;
   }
   voiceListSel += dir;
-  showVoiceList();
+  // 切条即出声：核心体验，不再需要另按「播放」。
+  playVoiceListCurrent();
 }
 
 static void markInboxRead(const String &msgId) {
@@ -2766,39 +3032,6 @@ static void markInboxRead(const String &msgId) {
     http.POST((uint8_t *)req.c_str(), req.length());
     http.end();
   }
-}
-
-void playVoiceListCurrent() {
-  if (!voiceListMode || !voiceListCount) {
-    oledToast("播放", "还没有可播放的内容", "先打开列表并选择一条");
-    return;
-  }
-  VoiceItem item = voiceList[voiceListSel];   // 拷贝：播放期间列表可能被刷新
-  ampSetUi(1);
-  int len = 0;
-  uint8_t *wav = ampDownload(item.url, &len);
-  if (!wav) {
-    ampSetUi(0);
-    oledToast("播放", "下载失败", "检查网络或文件是否已删除");
-    showVoiceList();
-    return;
-  }
-  ampSetUi(2);
-  bool ok = ampPlayWav(wav, len);
-  free(wav);
-  ampSetUi(0);
-  if (!ok) {
-    oledToast("播放", "不是有效的 WAV", "请重新录制");
-    showVoiceList();
-    return;
-  }
-  if (voiceListMode == 2 && !item.read) {
-    markInboxRead(item.id);
-    voiceList[voiceListSel].read = true;
-    if (inboxUnread > 0) inboxUnread--;
-  }
-  voiceListAt = millis();
-  showVoiceList();
 }
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
@@ -2815,6 +3048,23 @@ bool handleRecAction(const String &act) {
   }
   if (act == "rec_list") { openVoiceList(1); return true; }
   if (act == "rec_inbox") { openVoiceList(2); return true; }
+  // 留言/录音各自的独立切条键：不在目标列表时先打开并播最新（打开即出声，不追加切条，
+  // 避免跳过第一条）；已经在目标列表才执行上一条/下一条/重播。两组互不干扰。
+  if (act == "rec_inbox_prev" || act == "rec_inbox_next" || act == "rec_inbox_play") {
+    if (voiceListMode != 2) { openVoiceList(2); return true; }
+    if (act == "rec_inbox_prev") moveVoiceList(-1);
+    else if (act == "rec_inbox_next") moveVoiceList(1);
+    else playVoiceListCurrent();
+    return true;
+  }
+  if (act == "rec_list_prev" || act == "rec_list_next" || act == "rec_list_play") {
+    if (voiceListMode != 1) { openVoiceList(1); return true; }
+    if (act == "rec_list_prev") moveVoiceList(-1);
+    else if (act == "rec_list_next") moveVoiceList(1);
+    else playVoiceListCurrent();
+    return true;
+  }
+  // 旧版通用切条键：保留兼容存量配置（后台已不再展示）。
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
@@ -2851,32 +3101,28 @@ void pollButtons() {
       }
     } else if (recPendingSlot == i + 1) {
       recPendingSlot = 0;
-      // 没到长按阈值就松开：试听/倒计时期间当作「从头重播」，其余情况忽略。
+      // 没到长按阈值就松开：试听/待确认期间当作「从头重播」，其余情况忽略。
       if (recPhase != REC_IDLE) recReplay();
     }
   }
 }
 
-// 录音会话（试听 / 待发送倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
+// 录音会话（试听 / 待发送确认）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
 // 否则会和常规页来回切换，看起来像屏幕在闪。
 void drawRecSession() {
   if (recPhase == REC_PREVIEW) {
-    recCountdownShown = -1;
-    oledShow("试听录音", "短按重播 · 长按重录", "10 秒后自动发送");
+    oledShow("试听录音", "短按重播 · 长按重录", "试听后请按发送键");
     return;
   }
-  if (recPhase == REC_COUNTDOWN) {
-    int32_t left = (int32_t)(recCountdownEnd - millis() + 999) / 1000;
-    if (left < 0) left = 0;
-    if ((int)left == recCountdownShown) return;   // 秒数没变，不重复刷屏
-    recCountdownShown = (int)left;
-    oledShow("待发送", String(left) + " 秒后自动发送", "短按重播 · 长按重录");
+  if (recPhase == REC_AWAIT_SEND) {
+    // 待确认屏固定：不会自动消失，必须按发送或丢弃键处理。
+    oledShow("待发送", "按「发送」上传 · 按「丢弃」重录", "短按重播 · 长按重录");
   }
 }
 
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
-  // 录音试听/倒计时期间固定显示会话屏，不被常规页或跑马灯盖掉。
+  // 录音试听/待确认期间固定显示会话屏，不被常规页或跑马灯盖掉。
   if (recPhase != REC_IDLE) {
     drawRecSession();
     return;
@@ -3188,6 +3434,9 @@ void netTask(void *) {
   for (;;) {
     // 主机：先把从机排队的请求转发完，再做自己的心跳/拉页面。
     processRelayRequests();
+    // 功放请求：处理主循环投递的下载/回报（列表播放、预取、speech done）。
+    // netTask 只做 HTTP，不碰 I2S；播放由主循环分块写。
+    serviceAmpRequests();
     // 语音播放：独立于 60 秒心跳，每 5 秒问一次，点播延迟更短。
     if (millis() - lastSpeechPoll >= AMP_POLL_MS) {
       lastSpeechPoll = millis();
@@ -4185,6 +4434,7 @@ void loop() {
   pollRf();
   maybeStartRecording();
   serviceRecSession();
+  serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
   // 语音列表 30 秒无操作自动退出，回到正常页面。
   if (voiceListMode && millis() - voiceListAt > 30000UL) {
     voiceListMode = 0;

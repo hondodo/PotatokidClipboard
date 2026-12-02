@@ -74,4 +74,23 @@ void main() {
 
     expect(find.text('完成'), findsNothing, reason: '短按不应进入编辑态');
   });
+
+  group('reorderByInsert（插入式排序，非交换）', () {
+    test('向后拖动：取出源项插入到目标位置，中间项顺移', () {
+      // 把 0 号拖到 2 号：期望 [1,2,0,3]，而非交换得到的 [2,1,0,3]。
+      expect(reorderByInsert([0, 1, 2, 3], 0, 2), [1, 2, 0, 3]);
+    });
+
+    test('向前拖动：取出源项插入到目标位置，中间项顺移', () {
+      // 把 3 号拖到 1 号：期望 [0,3,1,2]，而非交换得到的 [0,3,2,1]。
+      expect(reorderByInsert([0, 1, 2, 3], 3, 1), [0, 3, 1, 2]);
+    });
+
+    test('相邻拖动等价于交换，且源/目标相同或越界时原样返回', () {
+      expect(reorderByInsert([0, 1, 2, 3], 1, 2), [0, 2, 1, 3]);
+      expect(reorderByInsert([0, 1, 2, 3], 2, 2), [0, 1, 2, 3]);
+      expect(reorderByInsert([0, 1, 2, 3], -1, 2), [0, 1, 2, 3]);
+      expect(reorderByInsert([0, 1, 2, 3], 0, 9), [0, 1, 2, 3]);
+    });
+  });
 }

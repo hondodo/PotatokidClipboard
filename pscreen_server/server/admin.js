@@ -31,9 +31,7 @@ const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
 const { createEspSys, lunarText } = require('./esp_sys');
 
-// D-02 硬阻塞地基：家庭级主档案模型。默认关闭，开标志位才启用读路径切换
-// （连同客户端/电视端同批次部署，见实施计划第 12 节第 8 条铁律）。
-const USE_FAMILY_MODEL = process.env.PARENTAL_FAMILY_MODEL === '1';
+// D-02 家庭级主档案模型：测试阶段全局强制启用，不再兼容旧 machine.parental 读路径。
 
 
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || 'honghao').trim();
@@ -89,30 +87,45 @@ const ESP_ACTION_KINDS = new Set([
     'select_option', 'number_set', 'brightness', 'press', 'next_effect', 'next_option',
 ]);
 const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page']);
-// 录音键的细分模式：record=录完试听+倒计时发送；quick=录完立即发送；
-// send/delete=对当前录音发送/丢弃；list/inbox=打开本机录音/家长留言列表；
-// prev/next/play=列表内上一条/下一条/播放。
+// 录音键的细分模式：record=录完试听+按发送确认；quick=录完立即发送；
+// send/delete=对当前录音发送/丢弃；
+// inbox/inbox_prev/inbox_next/inbox_play=家长留言列表（打开即播 / 上一条 / 下一条 / 重播）；
+// list/list_prev/list_next/list_play=本机录音列表（同上）。两组动作各自绑定自己的列表，
+// 不必先按「打开列表」键。prev/next/play 是旧版通用动作，保留解析兼容已有配置，后台不再展示。
 const ESP_REC_MODES = new Map([
     ['record', 'record'],
     ['quick', 'record_quick'],
     ['send', 'rec_send'],
     ['delete', 'rec_delete'],
-    ['list', 'rec_list'],
     ['inbox', 'rec_inbox'],
+    ['inbox_prev', 'rec_inbox_prev'],
+    ['inbox_next', 'rec_inbox_next'],
+    ['inbox_play', 'rec_inbox_play'],
+    ['list', 'rec_list'],
+    ['list_prev', 'rec_list_prev'],
+    ['list_next', 'rec_list_next'],
+    ['list_play', 'rec_list_play'],
     ['prev', 'rec_prev'],
     ['next', 'rec_next'],
     ['play', 'rec_play'],
 ]);
+// 屏显短名：与后台 ESP_REC_MODE_LABELS 对齐，用户没填名称时用它（受屏幕宽度限制，取短名）。
 const ESP_REC_NAME = {
-    record: '录音',
-    quick: '录音发送',
-    send: '发送',
-    delete: '删除',
-    list: '录音列表',
+    record: '录音试听',
+    quick: '录音直发',
+    send: '发送录音',
+    delete: '丢弃录音',
     inbox: '家长留言',
+    inbox_prev: '留言上条',
+    inbox_next: '留言下条',
+    inbox_play: '重播留言',
+    list: '本机录音',
+    list_prev: '录音上条',
+    list_next: '录音下条',
+    list_play: '重播录音',
     prev: '上一条',
     next: '下一条',
-    play: '播放',
+    play: '重播',
 };
 
 // 433 遥控（接收板串口模式）：每个按键一个 24bit 编码（20 位地址 + 4 位按键码），
@@ -1328,7 +1341,7 @@ function attachAdmin(app, options = {}) {
     const CARD_ICON_URL_RE = /^\/api\/files\/[A-Za-z0-9_-]{1,80}\/avatar$/;
 
     // D-02 家庭级主档案存储：按 childId 全局唯一，分配/本台设置按 deviceId。
-    // 仅 USE_FAMILY_MODEL 开启时参与读路径；首次启用会从旧 machine.parental 迁移。
+    // 家庭级模型读路径参与；首次启用会从旧 machine.parental 迁移。
     const familyStore = new FamilyStore(path.join(adminDir, 'parental_family.json'));
 
     // 会话签名密钥：首次启动生成，之后保持不变（重启不会踢掉已登录会话）。
@@ -1882,7 +1895,7 @@ function attachAdmin(app, options = {}) {
      * （只在设备有共享引用时才会用到）。
      */
     /**
-     * D-02 写路径（仅 USE_FAMILY_MODEL 开启时调用）：把进来的整份 parental 配置
+     * D-02 写路径：把进来的整份 parental 配置
      * 拆分写入家庭级存储——children → FamilyChild、分配 → Assignment、本台设置 →
      * DeviceLocal。映射关系严格对应 projectDevice 的投影，保证「写后读」一致。
      * 操作者为家长号；admin 已在调用方被 requireParentWriter 拒绝。
@@ -1952,17 +1965,10 @@ function attachAdmin(app, options = {}) {
         // D-02 开启后改走家庭级投影：按 deviceId 取已分配的家庭主档案，
         // 旧 machine.parental 不再作为生效来源（首次启用会原地迁移一次）。
         let parental;
-        if (USE_FAMILY_MODEL) {
-            if (Object.keys(familyStore.data.children).length === 0) {
-                familyStore.migrateFromLegacy(allMachines || readMachines());
-            }
-            parental = familyStore.projectDevice(machine.id);
-        } else {
-            parental = machine.parental || null;
-            if (parental && Array.isArray(parental.shared) && parental.shared.length > 0) {
-                parental = parentalShare.expandSharedChildren(machine, allMachines || readMachines()) || parental;
-            }
+        if (Object.keys(familyStore.data.children).length === 0) {
+            familyStore.migrateFromLegacy(allMachines || readMachines());
         }
+        parental = familyStore.projectDevice(machine.id);
         return {
             homes,
             source,
@@ -3002,17 +3008,13 @@ function attachAdmin(app, options = {}) {
                 if (req.adminUser.role === 'admin') {
                     return jsonFail(res, '只读代管不支持修改儿童模式配置，请使用家长号操作', 403, 403);
                 }
-                if (USE_FAMILY_MODEL) {
-                    // D-02 写路径：把整份 parental 拆分写入家庭级存储
-                    // （children→FamilyChild / 分配→Assignment / 本台设置→DeviceLocal），
-                    // 不再以 machine.parental 为生效来源。读路径由 resolveMachineConfig
-                    // 改走 projectDevice 投影。这里把投影写回 machine.parental，使响应
-                    // 回声与 GET /config 一致（客户端 saveParental 据此回读校验）。
-                    applyParentalToFamily(machine, req.body.parental, req.adminUser.name);
-                    machine.parental = familyStore.projectDevice(machine.id);
-                } else {
-                    machine.parental = normalizeParental(req.body.parental);
-                }
+                // D-02 写路径：把整份 parental 拆分写入家庭级存储
+                // （children→FamilyChild / 分配→Assignment / 本台设置→DeviceLocal），
+                // 不再以 machine.parental 为生效来源。读路径由 resolveMachineConfig
+                // 改走 projectDevice 投影。这里把投影写回 machine.parental，使响应
+                // 回声与 GET /config 一致（客户端 saveParental 据此回读校验）。
+                applyParentalToFamily(machine, req.body.parental, req.adminUser.name);
+                machine.parental = familyStore.projectDevice(machine.id);
             }
             machines[id] = normalizeMachine(id, machine);
             saveMachines(machines);
@@ -3231,32 +3233,18 @@ function attachAdmin(app, options = {}) {
             if (!machine) return jsonFail(res, '设备不存在', 404, 404);
             if (machineKind(machine) !== 'tv') return jsonFail(res, '只有电视设备支持答题解锁');
             if (!canEditMachineQuizzes(req, machine)) return jsonFail(res, '家长只能编辑已绑定到自己名下的设备', 403, 403);
-            if (USE_FAMILY_MODEL) {
-                // D-02：题库按家庭 childId 分库（S5 / CR-01），直接读家庭题库实体，
-                // 不再有「引用重定向 / 只读」三态（CR-01 取消跨电视档案引用）。
-                familyStore.load();
-                const bank = familyStore.data.quizzes[childId] || { questions: [], updatedAt: 0 };
-                return jsonOk(res, {
-                    deviceId: id, childId,
-                    sourceDeviceId: id,
-                    sourceChildId: childId,
-                    readOnly: false,
-                    updatedAt: bank.updatedAt || 0,
-                    revision: bank.revision || 0,
-                    questions: Array.isArray(bank.questions) ? bank.questions : [],
-                });
-            }
-            const lookup = quizLookup(machine, childId, req.adminUser.name);
-            if (!lookup.ok) return jsonFail(res, lookup.reason, 404, 404);
-            // 引用档案的题库读主本：落点重定向到来源电视 / 主本档案 id。
-            const bank = (readQuizStore()[lookup.deviceIdForLookup] || {})[lookup.childIdForLookup]
-                || { updatedAt: 0, questions: [] };
+            // D-02：题库按家庭 childId 分库（S5 / CR-01），直接读家庭题库实体，
+            // 不再有「引用重定向 / 只读」三态（CR-01 取消跨电视档案引用）。
+            familyStore.load();
+            const bank = familyStore.data.quizzes[childId] || { questions: [], updatedAt: 0 };
             return jsonOk(res, {
                 deviceId: id, childId,
-                sourceDeviceId: lookup.deviceIdForLookup,
-                sourceChildId: lookup.childIdForLookup,
-                readOnly: lookup.readOnly,
-                updatedAt: bank.updatedAt, questions: bank.questions,
+                sourceDeviceId: id,
+                sourceChildId: childId,
+                readOnly: false,
+                updatedAt: bank.updatedAt || 0,
+                revision: bank.revision || 0,
+                questions: Array.isArray(bank.questions) ? bank.questions : [],
             });
         } catch (error) {
             console.error('[quiz] 读取失败:', error);
@@ -3276,37 +3264,21 @@ function attachAdmin(app, options = {}) {
             if (!machine) return jsonFail(res, '设备不存在', 404, 404);
             if (machineKind(machine) !== 'tv') return jsonFail(res, '只有电视设备支持答题解锁');
             if (!canEditMachineQuizzes(req, machine)) return jsonFail(res, '家长只能编辑已绑定到自己名下的设备', 403, 403);
-            if (USE_FAMILY_MODEL) {
-                // D-02：题库按家庭 childId 分库；childId 必须是已存在的家庭主档案。
-                familyStore.load();
-                if (!familyStore.data.children[childId]) {
-                    return jsonFail(res, '儿童档案不存在', 404, 404);
-                }
-                const questions = normalizeQuizQuestions(body.questions);
-                // D-01：题库实体版本守卫。
-                if (guardRevision(res, body.baseRevision, familyStore.data.quizzes[childId], '该题库')) return;
-                familyStore.setQuiz(childId, questions, req.adminUser.name);
-                const saved = familyStore.data.quizzes[childId];
-                console.log(`[quiz] 保存 ${id}/${childId}: ${questions.length} 题 (family)`);
-                // 题库变更后立即把 config 推给所有分配了该档案的电视，
-                // 让电视端无需等下一次重启 / 锁屏才重新拉题库。
-                pushToAssignedTvs(childId, 'family-quiz');
-                return jsonOk(res, { deviceId: id, childId, updatedAt: saved.updatedAt, revision: saved.revision || 0, questions }, '题库已保存');
-            }
-            const state = childWriteState(machine, childId, req.adminUser.name);
-            if (state.kind === 'missing') return jsonFail(res, '儿童档案不存在', 404, 404);
-            if (state.kind === 'broken') return jsonFail(res, '该档案的引用来源已失效，请在「档案共享」页重新选择');
-            if (state.kind === 'shared') {
-                const src = state.source ? (state.source.name || state.source.id) : '主本电视';
-                return jsonFail(res, `该档案由「${src}」维护，只读；请到主本电视修改题库`, 403, 403);
+            // D-02：题库按家庭 childId 分库；childId 必须是已存在的家庭主档案。
+            familyStore.load();
+            if (!familyStore.data.children[childId]) {
+                return jsonFail(res, '儿童档案不存在', 404, 404);
             }
             const questions = normalizeQuizQuestions(body.questions);
-            const store = readQuizStore();
-            if (!store[id]) store[id] = {};
-            store[id][childId] = { updatedAt: Date.now(), questions };
-            saveQuizStore(store);
-            console.log(`[quiz] 保存 ${id}/${childId}: ${questions.length} 题`);
-            return jsonOk(res, { deviceId: id, childId, updatedAt: store[id][childId].updatedAt, questions }, '题库已保存');
+            // D-01：题库实体版本守卫。
+            if (guardRevision(res, body.baseRevision, familyStore.data.quizzes[childId], '该题库')) return;
+            familyStore.setQuiz(childId, questions, req.adminUser.name);
+            const saved = familyStore.data.quizzes[childId];
+            console.log(`[quiz] 保存 ${id}/${childId}: ${questions.length} 题 (family)`);
+            // 题库变更后立即把 config 推给所有分配了该档案的电视，
+            // 让电视端无需等下一次重启 / 锁屏才重新拉题库。
+            pushToAssignedTvs(childId, 'family-quiz');
+            return jsonOk(res, { deviceId: id, childId, updatedAt: saved.updatedAt, revision: saved.revision || 0, questions }, '题库已保存');
         } catch (error) {
             console.error('[quiz] 保存失败:', error);
             return jsonFail(res, error.message);
@@ -3314,7 +3286,7 @@ function attachAdmin(app, options = {}) {
     });
 
     // ------------------------------------------------------------ 家庭级档案（D-02 全局儿童主档案 + CR-01 题库分享）
-    // 以下接口仅在 USE_FAMILY_MODEL 开启时提供完整语义；关闭时返回 409 提示先开标志。
+    // 家庭级档案接口（D-02 全局儿童主档案 + CR-01 题库分享）。
 
     /**
      * D-01 并发写入保护：请求带 `baseRevision` 且与当前实体版本不一致时，
@@ -3350,7 +3322,6 @@ function attachAdmin(app, options = {}) {
     /** 列出全部家庭儿童主档案（全局），并附每台电视的分配情况。 */
     app.get('/api/admin/parental/children', requireParentOperator, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             familyStore.load();
             const machines = readMachines();
             const assignmentsByChild = {};
@@ -3394,7 +3365,6 @@ function attachAdmin(app, options = {}) {
     /** 新增 / 更新一个全局儿童主档案（按 childId 全局唯一）。 */
     app.post('/api/admin/parental/child', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const body = req.body || {};
             const child = {
                 childId: String(body.id || body.childId || '').trim(),
@@ -3427,7 +3397,6 @@ function attachAdmin(app, options = {}) {
     /** 删除一个全局儿童主档案（级联清空各电视分配）。 */
     app.delete('/api/admin/parental/child', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const childId = String((req.body && req.body.childId) || req.query.childId || '').trim();
             if (!childId) return jsonFail(res, 'childId 不能为空');
             const ok = familyStore.removeChild(childId, req.adminUser.name);
@@ -3442,7 +3411,6 @@ function attachAdmin(app, options = {}) {
     /** 读取某台电视的分配（启用了哪些家庭儿童档案）。 */
     app.get('/api/admin/parental/assignment', requireParentOperator, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const id = safeDeviceId(req.query.deviceId);
             if (!id) return jsonFail(res, 'deviceId 无效');
             const a = familyStore.data.assignments[id];
@@ -3456,7 +3424,6 @@ function attachAdmin(app, options = {}) {
     /** 设置某台电视的分配（启用了哪些家庭儿童档案）。 */
     app.put('/api/admin/parental/assignment', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const body = req.body || {};
             const id = safeDeviceId(body.deviceId);
             if (!id) return jsonFail(res, 'deviceId 无效');
@@ -3482,7 +3449,6 @@ function attachAdmin(app, options = {}) {
     /** 读取某台电视的本台设置（儿童模式开关 / 解锁方式 / PIN / 已应用档案，CR-02 U1）。 */
     app.get('/api/admin/parental/device-local', requireParentOperator, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const id = safeDeviceId(req.query.deviceId);
             if (!id) return jsonFail(res, 'deviceId 无效');
             familyStore.load();
@@ -3506,7 +3472,6 @@ function attachAdmin(app, options = {}) {
     /** 写入某台电视的本台设置（CR-02：解锁方式 / PIN / 儿童模式开关，按 deviceId 独立保存）。 */
     app.put('/api/admin/parental/device-local', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const body = req.body || {};
             const id = safeDeviceId(body.deviceId);
             if (!id) return jsonFail(res, 'deviceId 无效');
@@ -3542,7 +3507,6 @@ function attachAdmin(app, options = {}) {
     /** 设置某儿童题库的跨家长分享白名单（CR-01：sharedTo 挂 Quiz 实体）。 */
     app.put('/api/admin/parental/quiz/share', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const body = req.body || {};
             const childId = String(body.childId || '').trim();
             if (!childId) return jsonFail(res, 'childId 无效');
@@ -3563,7 +3527,6 @@ function attachAdmin(app, options = {}) {
     /** 从他人分享的题库复制一份到自己的儿童档案（CR-01 Q1 复制副本）。 */
     app.post('/api/admin/parental/quiz/import', requireParentWriter, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             const body = req.body || {};
             const targetChildId = String(body.targetChildId || '').trim();
             const sourceChildId = String(body.sourceChildId || '').trim();
@@ -3587,7 +3550,6 @@ function attachAdmin(app, options = {}) {
     /** 列出分享给我的题库（CR-01 Q3：仅显示哪些家长号分享给了我，不含任何使用统计）。 */
     app.get('/api/admin/parental/quiz/shared-to-me', requireParentOperator, (req, res) => {
         try {
-            if (!USE_FAMILY_MODEL) return jsonFail(res, '家庭级模型未启用', 409, 409);
             familyStore.load();
             const viewer = req.adminUser.name;
             const list = [];
@@ -3887,46 +3849,16 @@ function attachAdmin(app, options = {}) {
                     return jsonFail(res, '账号不存在', definds.code.UNLOGIN);
                 }
             }
-            if (USE_FAMILY_MODEL) {
-                // D-02：电视按本台分配的家庭 childId 取各自家庭题库（S5 / CR-01）。
-                // 题库缺失也返回空 bank，电视端据此把答题解锁降级为远程确认（U2）。
-                familyStore.load();
-                const assignment = familyStore.data.assignments[id];
-                const childIds = assignment ? assignment.childIds.slice() : [];
-                const banks = childIds.map((cid) => {
-                    const q = familyStore.data.quizzes[cid] || { questions: [], updatedAt: 0 };
-                    return { childId: cid, updatedAt: q.updatedAt || 0, questions: Array.isArray(q.questions) ? q.questions : [] };
-                });
-                return jsonOk(res, { deviceId: id, banks });
-            }
-            const banks = readQuizStore()[id] || {};
-            // 共享档案的题库存在主本电视的目录下：按引用解析后合并进来，
-            // 电视端「多孩题库合并」才能覆盖共享的孩子。来源失效 / 与本机
-            // childId 冲突的引用直接跳过（与 config 展开口径一致）。
-            const merged = { ...banks };
-            const refs = machine.parental && Array.isArray(machine.parental.shared)
-                ? machine.parental.shared : [];
-            if (refs.length > 0) {
-                const allMachines = readMachines();
-                const store = readQuizStore();
-                for (const ref of refs) {
-                    if (!ref || !ref.childId || merged[ref.childId]) continue;
-                    const target = parentalShare.resolveQuizTarget(machine, allMachines, ref.childId, null);
-                    if (!target.ok) continue;
-                    const sourceBank = (store[target.deviceIdForLookup] || {})[target.childIdForLookup];
-                    if (!sourceBank || !Array.isArray(sourceBank.questions) || sourceBank.questions.length === 0) continue;
-                    merged[ref.childId] = { ...sourceBank, shared: true };
-                }
-            }
-            return jsonOk(res, {
-                deviceId: id,
-                banks: Object.entries(merged).map(([childId, bank]) => ({
-                    childId,
-                    updatedAt: bank.updatedAt,
-                    questions: bank.questions,
-                    ...(bank.shared ? { shared: true } : {}),
-                })),
+            // D-02：电视按本台分配的家庭 childId 取各自家庭题库（S5 / CR-01）。
+            // 题库缺失也返回空 bank，电视端据此把答题解锁降级为远程确认（U2）。
+            familyStore.load();
+            const assignment = familyStore.data.assignments[id];
+            const childIds = assignment ? assignment.childIds.slice() : [];
+            const banks = childIds.map((cid) => {
+                const q = familyStore.data.quizzes[cid] || { questions: [], updatedAt: 0 };
+                return { childId: cid, updatedAt: q.updatedAt || 0, questions: Array.isArray(q.questions) ? q.questions : [] };
             });
+            return jsonOk(res, { deviceId: id, banks });
         } catch (error) {
             console.error('[quiz] 电视拉取失败:', error);
             return jsonFail(res, error.message);
@@ -4862,7 +4794,7 @@ function attachAdmin(app, options = {}) {
 
     /** PCM WAV（16k/16bit/单声道）按数据长度换算时长，老录音也能显示秒数。 */
     function audioMsFromSize(size) {
-        return Math.max(0, Math.round(((Number(size) || 0) - 44) / 32 * 1000));
+        return Math.max(0, Math.round(((Number(size) || 0) - 44) / 32));
     }
 
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
@@ -5716,7 +5648,6 @@ function attachAdmin(app, options = {}) {
             // 不投 cmd 帧（客户端没有对应命令，也不该走短码解锁那套校验）。
             if (action.action === 'parental_on' || action.action === 'parental_off') {
                 if (target.kind !== 'tv') return { ok: false, msg: '儿童模式只对电视设备生效' };
-                if (!USE_FAMILY_MODEL) return { ok: false, msg: '家庭级模型未启用' };
                 const mode = action.action === 'parental_on' ? 'on' : 'off';
                 const saved = familyStore.setDeviceLocal(targetId, { mode }, 'esp-remote');
                 pushConfigToMachine(target, { reason: 'esp-parental' });
@@ -6827,7 +6758,6 @@ function attachAdmin(app, options = {}) {
 module.exports = {
     attachAdmin,
     ADMIN_USERNAME,
-    USE_FAMILY_MODEL,
     normalizeMachineName,
     normalizeMachineAliases,
     normalizeParental,

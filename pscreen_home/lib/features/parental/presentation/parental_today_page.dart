@@ -411,7 +411,7 @@ class ParentalTodayView extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
-          _TodaySessionsCard(sessions: sessions, scheme: scheme, theme: theme),
+          _TodaySessionsCard(sessions: sessions, machines: machines, scheme: scheme, theme: theme),
         ],
       ),
     );
@@ -420,11 +420,26 @@ class ParentalTodayView extends StatelessWidget {
 
 /// 今日记录（跨设备会话），纯展示。
 class _TodaySessionsCard extends StatelessWidget {
-  const _TodaySessionsCard({required this.sessions, required this.scheme, required this.theme});
+  const _TodaySessionsCard({
+    required this.sessions,
+    required this.machines,
+    required this.scheme,
+    required this.theme,
+  });
 
   final List<ParentalSession> sessions;
+  final List<ParentalMachine> machines;
   final ColorScheme scheme;
   final ThemeData theme;
+
+  /// 与电视页统一口径：本地别名 > 账号展示名 > 设备备注名。
+  /// 服务端下发的 machineName 只是 machine.name，遇到未设备注的设备会显示占位名。
+  String _machineName(ParentalSession session) {
+    for (final ParentalMachine m in machines) {
+      if (m.id == session.machineId) return parentalTvName(m);
+    }
+    return session.machineName;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -446,7 +461,7 @@ class _TodaySessionsCard extends StatelessWidget {
               dense: true,
               leading: const Icon(Icons.play_circle_outline),
               title: Text(
-                '${session.childName} · ${session.machineName}',
+                '${session.childName} · ${_machineName(session)}',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),

@@ -23,8 +23,7 @@ class AppRouter {
   GoRouter? _router;
 
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
-  final RouteObserver<ModalRoute<void>> routeObserver =
-      RouteObserver<ModalRoute<void>>();
+  final RouteObserver<ModalRoute<void>> routeObserver = RouteObserver<ModalRoute<void>>();
 
   Future<void> initialize() async {
     if (_router != null) return;
@@ -59,8 +58,7 @@ class AppRouter {
 
   /// 首页分流：`parent` 落家长视图，`admin` / `user` 进中控台。
   /// 依赖启动时已在 [AccountSession.loginWithSaved] 完成登录。
-  String get _initialLocation =>
-      AccountSession.initialHomePathFor(AccountSession.role);
+  String get _initialLocation => AccountSession.initialHomePathFor(AccountSession.role);
 
   GoRouter _createRouter() {
     return GoRouter(
@@ -82,20 +80,14 @@ class AppRouter {
           GoRoute(
             path: RouteNames.deviceDetailRelative,
             name: RouteNames.deviceDetail,
-            builder: (context, state) => DeviceDetailPage(
-              deviceId: state.pathParameters['deviceId'] ?? '',
-            ),
+            builder: (context, state) => DeviceDetailPage(deviceId: state.pathParameters['deviceId'] ?? ''),
           ),
           GoRoute(
             path: RouteNames.remoteControl,
             name: RouteNames.remoteControl,
             builder: (context, state) => const RemoteControlPage(),
           ),
-          GoRoute(
-            path: RouteNames.clock,
-            name: RouteNames.clock,
-            builder: (context, state) => const ClockPage(),
-          ),
+          GoRoute(path: RouteNames.clock, name: RouteNames.clock, builder: (context, state) => const ClockPage()),
           GoRoute(
             path: RouteNames.live,
             name: RouteNames.live,
@@ -103,11 +95,7 @@ class AppRouter {
             // 避免 Navigator 里再创建第二个播放器。
             builder: (context, state) => const LiveRouteEntry(),
           ),
-          GoRoute(
-            path: RouteNames.weather,
-            name: RouteNames.weather,
-            builder: (context, state) => const WeatherPage(),
-          ),
+          GoRoute(path: RouteNames.weather, name: RouteNames.weather, builder: (context, state) => const WeatherPage()),
           GoRoute(
             path: RouteNames.parental,
             name: RouteNames.parental,
@@ -137,10 +125,7 @@ class AppRouter {
           children: <Widget>[
             const Text('页面不存在'),
             const SizedBox(height: 12),
-            FilledButton(
-              onPressed: () => go(RouteNames.home),
-              child: const Text('返回首页'),
-            ),
+            FilledButton(onPressed: () => go(RouteNames.home), child: const Text('返回首页')),
           ],
         ),
       ),
@@ -151,8 +136,7 @@ class AppRouter {
 
   void go(String path, {Object? extra}) => router.go(path, extra: extra);
 
-  void goNamed(String name, {Object? extra}) =>
-      router.goNamed(name, extra: extra);
+  void goNamed(String name, {Object? extra}) => router.goNamed(name, extra: extra);
 
   void push(String path, {Object? extra}) => router.push(path, extra: extra);
 

@@ -217,6 +217,9 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
   int _recordSeconds = 0;
   String? _playingUrl;
   StreamSubscription<bool>? _playingSub;
+  // 松开后不直接发送，先试听确认：保留临时文件，等用户点「发送」才上传。
+  String? _pendingPath;
+  bool _previewing = false;
 
   @override
   void initState() {
@@ -234,6 +237,14 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
     WidgetsBinding.instance.removeObserver(this);
     _poll?.cancel();
     _recordTicker?.cancel();
+    // 离开页面时丢弃未确认的录音，避免临时文件残留。
+    if (_pendingPath != null) {
+      try {
+        File(_pendingPath!).deleteSync();
+      } catch (_) {
+        // 临时文件删不掉不影响退出。
+      }
+    }
     unawaited(_recorder.dispose());
     _playingSub?.cancel();
     unawaited(_player.dispose());
@@ -310,9 +321,9 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
       _recordTicker = Timer.periodic(const Duration(seconds: 1), (Timer timer) {
         if (!mounted) return;
         setState(() => _recordSeconds++);
-        // 到设备上限自动停并发送，避免录出设备端放不下的长文件。
+        // 到设备上限自动停并进入试听确认，避免录出设备端放不下的长文件。
         if (_recordSeconds >= widget.device.recSec) {
-          unawaited(_stopAndSend());
+          unawaited(_stopAndPreview());
         }
       });
     } catch (error) {
@@ -321,7 +332,8 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
     }
   }
 
-  Future<void> _stopAndSend() async {
+  /// 松开（或到上限）后：停录 → 立刻试听 → 停在「待确认」，不自动发送。
+  Future<void> _stopAndPreview() async {
     if (!_recording) return;
     _recordTicker?.cancel();
     _recordTicker = null;
@@ -332,31 +344,53 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
       path = null;
     }
     if (!mounted) return;
-    setState(() {
-      _recording = false;
-      _sending = true;
-    });
     if (path == null || path.isEmpty) {
-      setState(() => _sending = false);
+      setState(() => _recording = false);
       _toast('录音失败，请重试');
       return;
     }
+    final File file = File(path);
+    if (!await file.exists() || await file.length() < 200) {
+      try { await file.delete(); } catch (_) {}
+      if (!mounted) return;
+      setState(() => _recording = false);
+      _toast('录音太短，请按住多说几秒');
+      return;
+    }
+    if (!mounted) {
+      try { await file.delete(); } catch (_) {}
+      return;
+    }
+    setState(() {
+      _recording = false;
+      _recordSeconds = 0;
+      _pendingPath = path;
+      _previewing = true;
+    });
+    // 自动试听一遍（本地文件直接 Media(path)），听见内容再决定发不发。
+    try {
+      await _player.open(Media(path), play: true);
+    } catch (_) {
+      // 试听失败不影响确认流程，用户仍可选择发送或重录。
+    }
+    if (mounted) setState(() => _previewing = false);
+  }
+
+  /// 点「发送」才真正上传；成功后删临时文件并刷新列表。
+  Future<void> _confirmSend() async {
+    final String? path = _pendingPath;
+    if (path == null || _sending) return;
+    setState(() => _sending = true);
     try {
       final File file = File(path);
-      if (!await file.exists() || await file.length() < 200) {
-        setState(() => _sending = false);
-        _toast('录音太短，请按住多说几秒');
-        return;
-      }
       final List<int> bytes = await file.readAsBytes();
       await widget.api.sendVoiceMessage(widget.device.id, bytes);
-      try {
-        await file.delete();
-      } catch (_) {
-        // 临时文件删不掉不影响发送结果。
-      }
+      try { await file.delete(); } catch (_) {}
       if (!mounted) return;
-      setState(() => _sending = false);
+      setState(() {
+        _sending = false;
+        _pendingPath = null;
+      });
       _toast('已发送');
       unawaited(_refresh(silent: true));
     } catch (error) {
@@ -365,6 +399,25 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
       _toast('发送失败：$error');
     }
   }
+
+  /// 丢弃待确认录音（重录/取消共用）：停试听、删临时文件、回到空闲。
+  Future<void> _discardPending({bool rerecord = false}) async {
+    final String? path = _pendingPath;
+    try { await _player.stop(); } catch (_) {}
+    if (path != null) {
+      try { await File(path).delete(); } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {
+      _pendingPath = null;
+      _previewing = false;
+      _playingUrl = null;
+    });
+    if (rerecord) _toast('已丢弃，请重新按住说话');
+  }
+
+  /// 点「重录」：丢弃当前临时文件，回到按住说话状态。
+  Future<void> _rerecord() => _discardPending(rerecord: true);
 
   Future<void> _cancelRecording() async {
     _recordTicker?.cancel();
@@ -445,7 +498,7 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
         children: <Widget>[
           GestureDetector(
             onLongPressStart: (_) => unawaited(_startRecording()),
-            onLongPressEnd: (_) => unawaited(_stopAndSend()),
+            onLongPressEnd: (_) => unawaited(_stopAndPreview()),
             onLongPressCancel: () => unawaited(_cancelRecording()),
             child: Container(
               width: 96,
@@ -468,13 +521,40 @@ class _VoiceDevicePageState extends State<VoiceDevicePage> with WidgetsBindingOb
           const SizedBox(height: 8),
           Text(
             active
-                ? '正在录音 ${_recordSeconds}s / ${widget.device.recSec}s，松开发送'
-                : (_sending ? '正在发送…' : '按住说话'),
+                ? '正在录音 ${_recordSeconds}s / ${widget.device.recSec}s，松开试听'
+                : (_previewing ? '试听中…' : (_sending ? '正在发送…' : '按住说话')),
             style: TextStyle(
               color: active ? Colors.red : null,
               fontWeight: active ? FontWeight.w600 : null,
             ),
           ),
+          // 待确认条：松开后先试听，确认满意才发送；不确定就重录或取消。
+          if (_pendingPath != null && !active)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Text(_previewing ? '正在试听…' : '试听完毕，确认发送？',
+                      style: const TextStyle(fontSize: 12)),
+                  const SizedBox(width: 8),
+                  ElevatedButton.icon(
+                    onPressed: _sending ? null : () => unawaited(_confirmSend()),
+                    icon: const Icon(Icons.send, size: 16),
+                    label: const Text('发送'),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: _sending ? null : () => unawaited(_rerecord()),
+                    child: const Text('重录'),
+                  ),
+                  TextButton(
+                    onPressed: _sending ? null : () => unawaited(_discardPending()),
+                    child: const Text('取消'),
+                  ),
+                ],
+              ),
+            ),
           if (!widget.device.online)
             const Text('设备当前离线，留言会在设备上线后同步', style: TextStyle(fontSize: 12, color: Colors.grey)),
         ],

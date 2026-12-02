@@ -974,20 +974,34 @@
         out = pvAgo(out);
         continue;
       }
-      // when=<key>:<期望值>=<文案>：另一个占位符当前值等于期望值时覆盖本占位符输出。
+      // when=<key>:<比较值>=<文案>：另一个占位符满足比较时覆盖本占位符输出。
+      // 期望值可带 >= <= > < !=（如 when=s:battery:<=20=#xxx），数值按数值比较。
       if (low.startsWith('when=')) {
         const spec = s.slice(5).trim();
         const eqAt = spec.lastIndexOf('=');
         const colonAt = spec.lastIndexOf(':', eqAt > 0 ? eqAt : spec.length);
         if (eqAt > 0 && colonAt > 0 && colonAt < eqAt) {
           const otherKey = spec.slice(0, colonAt).trim();
-          const expected = spec.slice(colonAt + 1, eqAt).trim();
+          let expected = spec.slice(colonAt + 1, eqAt).trim();
+          let op = '=';
+          for (const c of ['>=', '<=', '!=', '>', '<']) {
+            if (expected.startsWith(c)) { op = c; expected = expected.slice(c.length).trim(); break; }
+          }
           let replacement = spec.slice(eqAt + 1).trim();
           if (replacement.length >= 2 && ((replacement[0] === "'" && replacement.endsWith("'"))
             || (replacement[0] === '"' && replacement.endsWith('"')))) replacement = replacement.slice(1, -1);
           if (ctx) {
             const other = pvResolve('{' + otherKey + '}', ctx, null, null);
-            if (other === expected || String(other).toLowerCase() === expected.toLowerCase()) out = replacement;
+            let hit;
+            if (op === '=') {
+              hit = other === expected || String(other).toLowerCase() === expected.toLowerCase();
+            } else {
+              const a = Number(other), b = Number(expected);
+              hit = (other !== '' && expected !== '' && Number.isFinite(a) && Number.isFinite(b))
+                ? ({ '>=': a >= b, '<=': a <= b, '>': a > b, '<': a < b, '!=': a !== b })[op]
+                : false;
+            }
+            if (hit) out = replacement;
           }
         }
         continue;

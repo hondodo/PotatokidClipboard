@@ -66,6 +66,7 @@ class _LivePlayerViewState extends State<LivePlayerView> {
   StreamSubscription<Tracks>? _tracksSub;
   StreamSubscription<int?>? _widthSub;
   StreamSubscription<AudioParams>? _audioParamsSub;
+
   /// 卡顿事件记账（buffering 边沿，毫秒级）：playing 期间 buffering=true
   /// 记起点，恢复时超过 1s 打一条——用于与 relay 侧的请求空窗对表。
   StreamSubscription<bool>? _bufferingSub;
@@ -123,7 +124,9 @@ class _LivePlayerViewState extends State<LivePlayerView> {
         unawaited(_openSource(_retry.sourceIndex, isReload: true));
       },
       onStuck: (Duration accum) {
-        debugPrint('[LivePlayerView] 看门狗 持续缓冲卡死 源(${_retry.sourceIndex + 1}) 累计${accum.inSeconds}s width=${_player.state.width}');
+        debugPrint(
+          '[LivePlayerView] 看门狗 持续缓冲卡死 源(${_retry.sourceIndex + 1}) 累计${accum.inSeconds}s width=${_player.state.width}',
+        );
         _onIssue(reason: '持续缓冲卡死(${accum.inSeconds}s)');
       },
     );
@@ -206,8 +209,10 @@ class _LivePlayerViewState extends State<LivePlayerView> {
         final int ms = DateTime.now().difference(_stallStart!).inMilliseconds;
         _stallStart = null;
         if (ms >= 1000) {
-          debugPrint('[LivePlayerView] 卡顿 ${(ms / 1000).toStringAsFixed(1)}s 后恢复 '
-              '源(${_retry.sourceIndex + 1}) width=${_player.state.width}');
+          debugPrint(
+            '[LivePlayerView] 卡顿 ${(ms / 1000).toStringAsFixed(1)}s 后恢复 '
+            '源(${_retry.sourceIndex + 1}) width=${_player.state.width}',
+          );
         }
       }
     });
@@ -235,9 +240,7 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     // 选中序号校准回同一个频道，避免停留在旧序号导致高亮/数字键/播放错位。
     // 这里不主动重开流：home 的播放流由 onPlayCommit 驱动，列表替换本身
     // 不改变「正在播的频道」，重开反而会打断播放。
-    LiveChannelController.instance.relocateByName(
-      widget.channels.map((IptvChannel c) => c.name).toList(),
-    );
+    LiveChannelController.instance.relocateByName(widget.channels.map((IptvChannel c) => c.name).toList());
   }
 
   /// 两个频道列表是否内容一致（名称 + 源列表逐一比较）。

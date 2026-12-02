@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 /// 交互约定（避免滚动/卡片操作被排序抢走）：
 ///  1. 卡片上**没有**任何长按识别器：滚动、点按钮、拖亮度条都按原样工作；
 ///  2. 在网格的空白处（卡片间隙、下方空白区）长按 500ms → 进入编辑态；
-///  3. 编辑态：卡片抖动浮起，直接拖动卡片到另一张上松手 → 交换位置；
+///  3. 编辑态：卡片抖动浮起，直接拖动卡片到另一张上松手 → 插入到目标位置（其余顺移）；
 ///  4. 点右上角「完成」退出编辑态。
 ///
 /// 跨格实现：用原生 Wrap + 固定格宽计算，卡片按 col×row 占不同宽高。
@@ -54,6 +54,18 @@ class CardGridSpan {
   final int row;
 }
 
+/// 根据拖动前后索引生成「插入式」新顺序，供 [SpanReorderableGrid.onReorder] 使用。
+/// 取出 [from] 处的项，插入到 [to] 处，其余项顺移（而非 [from]/[to] 两位置对调）。
+List<int> reorderByInsert(List<int> order, int from, int to) {
+  if (from == to || from < 0 || to < 0 || from >= order.length || to >= order.length) {
+    return List<int>.from(order);
+  }
+  final List<int> next = List<int>.from(order);
+  final int moved = next.removeAt(from);
+  next.insert(to, moved);
+  return next;
+}
+
 class _SpanReorderableGridState<T> extends State<SpanReorderableGrid<T>> {
   bool _editing = false;
   int? _draggingIndex;
@@ -73,13 +85,12 @@ class _SpanReorderableGridState<T> extends State<SpanReorderableGrid<T>> {
     }
   }
 
-  void _swap(int from, int to) {
-    if (from == to || from < 0 || to < 0) return;
-    if (from >= widget.items.length || to >= widget.items.length) return;
-    final List<int> order = List<int>.generate(widget.items.length, (int i) => i);
-    final int tmp = order[from];
-    order[from] = order[to];
-    order[to] = tmp;
+  void _drop(int from, int to) {
+    final List<int> order = reorderByInsert(
+      List<int>.generate(widget.items.length, (int i) => i),
+      from,
+      to,
+    );
     widget.onReorder(order);
   }
 
@@ -141,7 +152,7 @@ class _SpanReorderableGridState<T> extends State<SpanReorderableGrid<T>> {
                           height: 52,
                           child: Center(
                             child: Text(
-                              _editing ? '拖动卡片交换位置 · 点右上角完成' : '长按空白处排列卡片',
+                              _editing ? '拖动卡片调整位置 · 点右上角完成' : '长按空白处排列卡片',
                               style: TextStyle(
                                 fontSize: 11,
                                 color: Theme.of(context)
@@ -248,13 +259,12 @@ class _SpanReorderableGridState<T> extends State<SpanReorderableGrid<T>> {
       index: index,
       enabled: _editing,
       onHover: (bool hovering) {
-        if (mounted) {
-          setState(() {
-            _hoverIndex = hovering ? index : (_hoverIndex == index ? null : _hoverIndex);
-          });
-        }
+        if (!mounted) return;
+        final int? next = hovering ? index : (_hoverIndex == index ? null : _hoverIndex);
+        // onMove 每帧都会调 onHover(true)；值没变时不 setState，避免整网格每帧重建。
+        if (next != _hoverIndex) setState(() => _hoverIndex = next);
       },
-      onDrop: (int fromIndex) => _swap(fromIndex, index),
+      onDrop: (int fromIndex) => _drop(fromIndex, index),
       child: cell,
     );
   }

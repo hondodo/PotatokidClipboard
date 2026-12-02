@@ -662,7 +662,9 @@ class CardEvalContext {
         if (a != null && b != null) out = '${a - b}';
         continue;
       }
-      // when=<key>:<期望值>=<文案>：另一个占位符当前值等于期望值时覆盖本占位符输出。
+      // when=<key>:<期望值>=<文案>：另一个占位符满足比较时覆盖本占位符输出。
+      // 期望值可带比较运算符 `>= <= > < !=`（如 `when=s:battery:<=20=#xxx`），
+      // 数值按数值比较，非数值/无法解析时退化为等值比较。
       // 从右往左找冒号分隔期望值（key 形如 s:_charging_state_p_5_2 自带冒号）；
       // 等号取最后一个，文案里可含等号。
       if (low.startsWith('when=')) {
@@ -671,7 +673,15 @@ class CardEvalContext {
         final int colonAt = spec.lastIndexOf(':', eqAt > 0 ? eqAt : spec.length);
         if (eqAt > 0 && colonAt > 0 && colonAt < eqAt) {
           final String otherKey = spec.substring(0, colonAt).trim();
-          final String expected = spec.substring(colonAt + 1, eqAt).trim();
+          String expected = spec.substring(colonAt + 1, eqAt).trim();
+          String op = '=';
+          for (final String candidate in <String>['>=', '<=', '!=', '>', '<']) {
+            if (expected.startsWith(candidate)) {
+              op = candidate;
+              expected = expected.substring(candidate.length).trim();
+              break;
+            }
+          }
           String replacement = spec.substring(eqAt + 1).trim();
           if (replacement.length >= 2 &&
               ((replacement.startsWith("'") && replacement.endsWith("'")) ||
@@ -679,9 +689,37 @@ class CardEvalContext {
             replacement = replacement.substring(1, replacement.length - 1);
           }
           final String other = _resolveToken(otherKey);
-          if (other == expected || other.toLowerCase() == expected.toLowerCase()) {
-            out = replacement;
+          bool hit;
+          if (op == '=') {
+            hit = other == expected || other.toLowerCase() == expected.toLowerCase();
+          } else {
+            final num? a = num.tryParse(other.trim());
+            final num? b = num.tryParse(expected);
+            if (a == null || b == null) {
+              hit = false;
+            } else {
+              switch (op) {
+                case '>=':
+                  hit = a >= b;
+                  break;
+                case '<=':
+                  hit = a <= b;
+                  break;
+                case '>':
+                  hit = a > b;
+                  break;
+                case '<':
+                  hit = a < b;
+                  break;
+                case '!=':
+                  hit = a != b;
+                  break;
+                default:
+                  hit = false;
+              }
+            }
           }
+          if (hit) out = replacement;
         }
         continue;
       }
