@@ -30,6 +30,8 @@
       { v: 'device.model', d: '设备型号，如 xiaomi.waterheater3，比实体 ID 稳定' },
       { v: 'device.name', d: '设备名称（来自 HA 设备注册表）' },
       { v: 'device.manufacturer', d: '厂商，如 xiaomi' },
+      { v: 'device.kind', d: '自有终端类型：tv = 我们的 TV 端（小米盒子请继续用 device.model 判 tv_box）' },
+      { v: 'device.fwTarget', d: 'ESP 芯片轨道：esp32s3 / esp32c6；两台的 kind 与 platform 都一样，只能用这个区分' },
     ],
     op: [
       { v: 'eq', d: '等于，值完全相同' },

@@ -6,6 +6,7 @@ import 'package:potatokid_screen/core/router/app_router.dart';
 import 'package:potatokid_screen/shared/widgets/kid_chrome.dart';
 import 'package:pscreen_screen/core/parental/parental_state_controller.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
+import 'package:pscreen_screen/features/iptv/application/recording/ad_marker_controller.dart';
 import 'package:pscreen_screen/features/iptv/application/recording/recording_controller.dart';
 import 'package:pscreen_screen/features/iptv/application/recording/recording_source_provider.dart';
 
@@ -342,7 +343,10 @@ class _CapsuleControlsOverlayState extends State<CapsuleControlsOverlay> {
   Widget build(BuildContext context) {
     if (!widget.visible) return const SizedBox.shrink();
     // 录制按钮的 label/图标随 RecordingState 实时刷新（时长 mm:ss）。
-    return ValueListenableBuilder<RecordingState>(
+    // 广告标记按钮随 AdMarkerController 刷新（标记开始 / 标记结束）。
+    return ListenableBuilder(
+      listenable: AdMarkerController.instance,
+      builder: (context, _) => ValueListenableBuilder<RecordingState>(
       valueListenable: RecordingController.instance.state,
       builder: (context, recording, _) => ListenableBuilder(
       listenable: ParentalStateController.instance,
@@ -387,6 +391,20 @@ class _CapsuleControlsOverlayState extends State<CapsuleControlsOverlay> {
               active: recording.isRecording,
               audience: _CapsuleAudience.parentOnly,
               onActivate: () => _toggleRecording(),
+            ),
+            // 广告起止标记（家长可见）：一对 MARK START/END 日志用于
+            // 在分片 MD5 日志里快速圈出插播广告的时间窗。
+            _CapsuleEntry(
+              id: 'ad-marker',
+              label: AdMarkerController.instance.marking
+                  ? 'capsule_ad_mark_end'.tr()
+                  : 'capsule_ad_mark_start'.tr(),
+              icon: AdMarkerController.instance.marking
+                  ? Icons.flag_rounded
+                  : Icons.flag_outlined,
+              active: AdMarkerController.instance.marking,
+              audience: _CapsuleAudience.parentOnly,
+              onActivate: () => AdMarkerController.instance.toggle(),
             ),
             // 录制中心（存储设置 + 录制列表），家长可见。
             _CapsuleEntry(
@@ -503,6 +521,7 @@ class _CapsuleControlsOverlayState extends State<CapsuleControlsOverlay> {
             ),
           );
         },
+      ),
       ),
       ),
     );

@@ -89,7 +89,7 @@ const ESP_ACTION_KINDS = new Set([
 const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page']);
 // 录音键的细分模式：record=录完试听+按发送确认；quick=录完立即发送；
 // send/delete=对当前录音发送/丢弃；
-// inbox/inbox_prev/inbox_next/inbox_play=家长留言列表（打开即播 / 上一条 / 下一条 / 重播）；
+// inbox/inbox_prev/inbox_next/inbox_play=新留言列表（打开即播 / 上一条 / 下一条 / 重播）；
 // list/list_prev/list_next/list_play=本机录音列表（同上）。两组动作各自绑定自己的列表，
 // 不必先按「打开列表」键。prev/next/play 是旧版通用动作，保留解析兼容已有配置，后台不再展示。
 const ESP_REC_MODES = new Map([
@@ -111,11 +111,11 @@ const ESP_REC_MODES = new Map([
 ]);
 // 屏显短名：与后台 ESP_REC_MODE_LABELS 对齐，用户没填名称时用它（受屏幕宽度限制，取短名）。
 const ESP_REC_NAME = {
-    record: '录音试听',
-    quick: '录音直发',
-    send: '发送录音',
+    record: '录音',
+    quick: '立即发送',
+    send: '发送',
     delete: '丢弃录音',
-    inbox: '家长留言',
+    inbox: '新留言',
     inbox_prev: '留言上条',
     inbox_next: '留言下条',
     inbox_play: '重播留言',
@@ -1465,6 +1465,17 @@ function attachAdmin(app, options = {}) {
         return result;
     }
 
+    /**
+     * 设备级家庭/房间归属（placement）：非 HA 设备（TV端 / ESP32-S3 / ESP32-C6）
+     * 的米家式归属，与 homes 白名单、currentHome 上报字段完全无关。
+     * 结构：{ home: string, room: string }，空串表示未归属。
+     */
+    function normalizePlacement(value) {
+        if (!value || typeof value !== 'object') return { home: '', room: '' };
+        const clean = (v) => String(v == null ? '' : v).trim().replace(/[\r\n|]/g, ' ').slice(0, MAX_HOME_NAME);
+        return { home: clean(value.home), room: clean(value.room) };
+    }
+
     function normalizeMachine(id, machine) {
         let homes = null;
         try {
@@ -1509,6 +1520,8 @@ function attachAdmin(app, options = {}) {
             owner,
             parents,
             homes,
+            // 设备级归属（米家式）：TV端 / ESP 的家庭房间来自这里，不来自 homes 白名单。
+            placement: normalizePlacement(machine.placement),
             // 儿童模式只对电视生效：home / parent 即便带了历史字段也一律置空。
             parental: kind === 'tv' ? parental : null,
             // ESP 屏幕页面：一页 = 一台被控设备（显示类型/绑定 + 一组按键）。
@@ -2999,6 +3012,9 @@ function attachAdmin(app, options = {}) {
             }
             if (Object.prototype.hasOwnProperty.call(req.body || {}, 'homes')) {
                 machine.homes = normalizeHomes(req.body.homes);
+            }
+            if (Object.prototype.hasOwnProperty.call(req.body || {}, 'placement')) {
+                machine.placement = normalizePlacement(req.body.placement);
             }
             // 儿童模式配置（方案 §2.2 三处小改之一）：body 给 parental 对象则校验后
             // 整体替换（整对象替换语义，后台表单先读后改再全量回传）；给 null 清除；
@@ -5291,7 +5307,7 @@ function attachAdmin(app, options = {}) {
     // ------------------------------------------------------------ 家长语音留言（ESP 收件箱）
     //
     // 家长端录一段 WAV 发到某个 ESP 设备；设备随心跳拿到未读条数，播短提示音，
-    // 并在「家长留言」列表里逐条播放、播放后回报已读。
+    // 并在「新留言」列表里逐条播放、播放后回报已读。
     const espInboxDir = path.join(datasDir, 'esp_inbox');
     fs.mkdirSync(espInboxDir, { recursive: true });
     const espInboxIndexFile = path.join(espInboxDir, 'index.json');
@@ -5485,7 +5501,7 @@ function attachAdmin(app, options = {}) {
             }
             map[id] = list;
             writeInbox(map);
-            console.log(`[esp] ${id} 收到家长留言 ${msgId}（${buf.length} 字节，来自 ${operator.name}）`);
+            console.log(`[esp] ${id} 收到新留言 ${msgId}（${buf.length} 字节，来自 ${operator.name}）`);
             return jsonOk(res, { id: msgId, size: buf.length, unread: list.filter((it) => !it.read).length }, '已发送');
         });
 
@@ -6262,6 +6278,54 @@ function attachAdmin(app, options = {}) {
                     })),
                 });
             }
+            // 非 HA 设备（TV端 / ESP32-S3/C6）的虚拟实体也要参与判定，
+            // 否则 device.kind / device.fwTarget 规则永远测不到它们。
+            // 注意：小米盒子属于上面的 HA 设备，绝不在这里重复生成。
+            const rawMachines = readJson(machinesFile, {}) || {};
+            for (const [id, raw] of Object.entries(rawMachines)) {
+                const machine = normalizeMachine(id, raw);
+                const isTv = (String(raw && raw.kind || '') === 'tv' || machine.kind === 'tv');
+                const fwTarget = String(machine.fwTarget || '').toLowerCase();
+                const category = isTv ? 'tv_terminal'
+                    : (fwTarget === 'esp32s3' ? 'esp32_s3'
+                        : (fwTarget === 'esp32c6' ? 'esp32_c6' : ''));
+                if (!category) continue;
+                const virtualId = `${category}.${id}`;
+                const placement = normalizePlacement(raw && raw.placement);
+                const online = machine.lastSeen && (Date.now() - machine.lastSeen < MACHINE_ONLINE_MS);
+                const entity = {
+                    id: virtualId,
+                    domain: isTv ? 'media_player' : 'esp',
+                    name: machine.name || id,
+                    state: online ? 'online' : 'offline',
+                    attrs: {},
+                    device: {
+                        name: machine.name || '',
+                        model: machine.model || '',
+                        manufacturer: '',
+                        kind: machine.kind || '',
+                        platform: machine.platform || '',
+                        fwTarget,
+                    },
+                };
+                const hit = deviceTypes.classify([entity], types, { includeAll: true });
+                const visible = Object.prototype.hasOwnProperty.call(visibility, virtualId) ? visibility[virtualId] : null;
+                results.push({
+                    id: virtualId,
+                    name: entity.name,
+                    areaName: [placement.home, placement.room].filter(Boolean).join(' '),
+                    visible,
+                    key: hit ? hit.key : '',
+                    label: hit ? hit.label : '',
+                    specificity: hit ? hit.specificity : 0,
+                    priority: hit ? hit.priority : 5,
+                    allHits: hit ? (hit.allHits || []).map((h) => ({ key: h.key, label: h.label })) : [],
+                    entities: [{
+                        id: entity.id, domain: entity.domain, name: entity.name,
+                        state: entity.state, attrs: {},
+                    }],
+                });
+            }
             return jsonOk(res, { results, total: results.length });
         } catch (error) {
             console.error('[admin] 全局判定测试失败:', error.message);
@@ -6303,6 +6367,84 @@ function attachAdmin(app, options = {}) {
         } catch (error) {
             console.error('[ha] 拉取实体目录失败:', error.message);
             return jsonFail(res, `拉取 HA 实体目录失败：${error.message}`);
+        }
+    });
+
+    /**
+     * admin「软硬件设备归属」页：把 HA 设备与自有设备放在一起，但保持分类隔离。
+     *
+     * - HA 设备（含小米盒子 tv_box）：来自 HA catalog，区域来自 HA area，只读。
+     *   小米盒子只在 subtype 标记 tv_box，绝不把自有 TV 端并进这一类。
+     * - TV端（machines.kind=tv）与 ESP32-S3/C6（machines.fwTarget）：来自设备表，
+     *   区域来自设备级 placement，可编辑；id 用虚拟前缀，和 HA id 不冲突。
+     */
+    app.get('/api/admin/device-placements', requireAdmin, async (req, res) => {
+        try {
+            const refresh = req.query && req.query.refresh === '1';
+            const catalog = await haCatalogService.getCatalog(refresh);
+            const visibility = haDeviceVisibilityService.list();
+            const hasVis = (id) => Object.prototype.hasOwnProperty.call(visibility, id);
+            const devices = [];
+
+            for (const d of (catalog.devices || [])) {
+                const model = String(d.model || '');
+                devices.push({
+                    id: d.id,
+                    machineId: '',
+                    category: 'ha_device',
+                    // 小米盒子是 HA 设备；tv_box 只是它的 subtype，和自有 TV 端无关。
+                    subtype: model.indexOf('xiaomi.tvbox.') === 0 ? 'tv_box' : '',
+                    name: d.name || d.id,
+                    home: d.home || '',
+                    room: d.room || '',
+                    areaName: d.areaName || '',
+                    source: 'ha_area',
+                    version: '',
+                    battery: d.battery || '',
+                    entityCount: (d.entities || []).length,
+                    visible: hasVis(d.id) ? visibility[d.id] : null,
+                    editable: false,
+                });
+            }
+
+            const rawMachines = readJson(machinesFile, {}) || {};
+            for (const [id, raw] of Object.entries(rawMachines)) {
+                const machine = normalizeMachine(id, raw);
+                const isTv = (String(raw && raw.kind || '') === 'tv' || machine.kind === 'tv');
+                const fwTarget = String(machine.fwTarget || '').toLowerCase();
+                const category = isTv ? 'tv_terminal'
+                    : (fwTarget === 'esp32s3' ? 'esp32_s3'
+                        : (fwTarget === 'esp32c6' ? 'esp32_c6' : ''));
+                if (!category) continue;
+                const virtualId = `${category}.${id}`;
+                const placement = normalizePlacement(raw && raw.placement);
+                devices.push({
+                    id: virtualId,
+                    machineId: id,
+                    category,
+                    subtype: '',
+                    name: machine.name || id,
+                    home: placement.home,
+                    room: placement.room,
+                    areaName: '',
+                    source: 'placement',
+                    version: machine.commVersion || machine.appVersion || '',
+                    battery: machine.batteryMv ? `${(machine.batteryMv / 1000).toFixed(2)}V` : '',
+                    entityCount: 1,
+                    visible: hasVis(virtualId) ? visibility[virtualId] : null,
+                    editable: true,
+                    fwTarget,
+                });
+            }
+
+            return jsonOk(res, {
+                devices,
+                cached: catalog.cached === true,
+                updatedAt: Date.now(),
+            });
+        } catch (error) {
+            console.error('[admin] 软硬件设备归属列表失败:', error.message);
+            return jsonFail(res, `拉取软硬件设备归属失败：${error.message}`);
         }
     });
 

@@ -25,6 +25,8 @@ dependencies:
   path_provider: ^2.1.6
   shared_preferences: ^2.5.1
   crypto: ^3.0.6
+  # 日志打包上传：zip 压缩（lockfile 里已是 4.5.2，直接声明为正式依赖）
+  archive: ^4.5.2
   package_info_plus: ^10.2.1
   # 实时消息通道（自建 WebSocket 网关）
   web_socket_channel: ^3.0.0

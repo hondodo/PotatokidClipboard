@@ -37,7 +37,7 @@ home端/中控端=`pscreen_home`；tv端=`potatokid_screen`；本地服务/数�
 - ESP 动作动态解析 `server/ha_catalog.js`（cover/lock/button/valve/vacuum），存储仍 `toggle/turn_on/turn_off/run`；ESP 设备 `kind===''`；按键路径 `POST /api/device/esp/press`；admin 口令 `123456`。
 - 设备类型识别：**admin 显式分类**（deviceType+绑定实体）为唯一真源，home/ESP 共用字典层 `server/deviceTypes.js`（覆盖层 `datas/admin/deviceTypes.json`，公开读 `/api/device/device-types`）；home 直连 HA WS 的实时通道不共用。home 端 `device_type_dictionary.dart` 的 `isExplicitlyOtherType()` 注入 13 个 Summary tryBuild 消歧。带参动作在 `callHaService` 算好值下发。
 - admin.html：下拉挂 `document.body`+`position:fixed`；滚动 `menu.contains(target)` 不关；blur 排除 body；中文前缀剥离；表头 sticky 实体色；表格 fixed 布局+完整换行（禁省略号/title）；房间筛选带「家」。
-- OLED：三色单色屏，无灰阶/虚线；层次靠字号+留白+反白块；跑马灯仅超长触发、分速（0.45/0.75/1.1/1.6×，基准 15px/s）；顶栏=页码+IP(仅已连接)+WiFi，IP 必用 `WiFi.localIP()`。Flash 16MB 但 `no_fs` 表只用前 4MB。固件当前 `oled-7.26`，已含录音试听/倒计时、本机录音/家长留言列表、433 可绑录音动作。编译命令见 `esp_devices/README.md`。
+- OLED：三色单色屏，无灰阶/虚线；层次靠字号+留白+反白块；跑马灯仅超长触发、分速（0.45/0.75/1.1/1.6×，基准 15px/s）；顶栏=页码+IP(仅已连接)+WiFi，IP 必用 `WiFi.localIP()`。Flash 16MB 但 `no_fs` 表只用前 4MB。固件当前 `oled-7.30`，已含录音试听/倒计时、本机录音/新留言列表（打开即播全部未读、旧→新连播、其它键可中断）、433 可绑录音动作。编译命令见 `esp_devices/README.md`。
 - 原型：`docs/esp-screen-{admin,display}-prototype.html`、`docs/esp-device-type-prototype.html`、`docs/esp-smart-tab-prototype.html`。
 - **主机/从机 ≠ 芯片型号（用户明确，勿混用）**：角色由 `deviceRole`（NVS `cfg.role`）决定——master 常供电、直连并给从机做 ESP-NOW 中继；slave 电池供电、可深睡、经主机中继（`ino:468-479`）。芯片只决定 OTA 轨（`esp32s3`/`esp32c6`，`admin.js:6458-6459`）。录音/播放属主机能力：从机录音被 `recordAndUpload()` 显式拒绝（`ino:2171-2173`），后台一般不给从机配语音动作。分析与方案一律用「主机/从机」口径，不要用 S3/C6 代替。
 
@@ -46,6 +46,7 @@ home端/中控端=`pscreen_home`；tv端=`potatokid_screen`；本地服务/数�
 - **现状按键成本**：听 1 条留言 2 次（列表+播放）、听 N 条 2N 次；根因 `moveVoiceList()` 只切条不播、`playVoiceListCurrent()` 只播不切条，两个函数被做成两个键。
 - 推荐方案「按键即出声」：`rec_inbox`/`rec_list` 打开即播最新；`rec_prev`/`rec_next` 切条即播；`rec_play` 保留为重播。听 N 条=N 次。仅改固件语义，后台动作名不变。发送端对称改造：家长松开→试听→发送/重录（`voice_message_page.dart` 目前松开即发）；设备试听后按发送键确认（取消 10s 强发）。
 - **关键约束**：`ampPlayWav()`（ino ~2435）是**阻塞式整段播放**（最长 30s 主循环不跑），录音试听 `serviceRecSession()` 是分块非阻塞。故"播放中跳过/暂停"需二期把播放改非阻塞，不在一期范围。
+- **落地状态（2026-12-03）**：以上均已实现且超出原方案——非阻塞播放（`ampStartPlay`/`serviceAmpPlayback`/`ampFinishPlay`）、打开即播、切条即播、留言/录音各自独立 4 键、录音 3 键（录音/立即发送/丢弃）。**7.30 起「新留言」打开即播全部未读**：服务端 `/api/device/esp/inbox` 按时间倒序返回，固件 `buildInboxBatch()` 从尾部往前收集未读索引（旧→新），播完一条由 `ampFinishPlay()` 自动推进；无未读只播最新一条；任何其它语音键经 `handleRecAction()` 中断，已播标已读、未播保持未读。屏显/后台文案统一「新留言」，不标家长/孩子身份。
 
 ## 直播录制（2026-11-17）
 - 方案 `docs/tv-recording-plan.md`；纯 Dart 下 HLS 分片拼 .ts（不用 ffmpeg），录原始源，前台边看边录，切台/退出/退后台自动停，parentOnly。
@@ -56,6 +57,12 @@ home端/中控端=`pscreen_home`；tv端=`potatokid_screen`；本地服务/数�
 - **三 flavor（tv/phone/board）release 不加 `--split-per-abi`**：gradle 的 `splits{abi}` 已产分包且无偏移；`upload_parent_apks.mjs` 对 screen 自动取消 `ABI_BUILD_OFFSET`。旧三轨 18/1018/2018 偏移已废弃。
 - **统一 build 必须 >2018 递增**（服务端 `assertBuildMonotonic`）；发布只需 `YUNTU_BUILD=<递增数字>`。只用 release，正式签名 `6b8a0bac…`；静态侧载 `/static/apks/`（47293）。admin 凭据用 root 读 `secret.key`+`db.json` 现签 `pk_app_admin`。
 - 更新提示：`UpdatePromptGate` 下载完只出 6s SnackBar，`AppUpdatePromptStore` 按 appId+releaseId 跨重启去重；强更走 `ForceUpdatePage`。
+
+## 现场日志排障（2026-12-03）
+- 日志落盘：`LogFileSink`（`getApplicationDocumentsDirectory()/logs/`，5份×5MB、启动新文件、内存缓冲200条），TV/Home 双端 main 均挂 Flutter 错误钩子。**App 编译需用户明确指令**。
+- 设置页「上传日志」：共享包 `LogUploadService` 把 `pscreen_*.log` 打 zip（含 buffered.log）→ `POST http://143.203.52.132:47292/api/files/mirror`（47293 `/files` 是管理页，同一文件库）。文件名 `flavor_appname_设备型号_时间.zip`。令牌取 `.env` 的 `LOG_UPLOAD_TOKEN`（源=yuntu `datas/app_update/server.config.json` 的 `files.serviceToken`），`LOG_UPLOAD_BASE_URL` 默认 47292，勿硬编码进源码。
+- TV 胶囊「标记广告开始/结束」：`AdMarkerController` 写一对 `MARK START/END #N` 日志并带 `HlsLocalProxy.diagnosticSnapshot()`（gen/window/缓存片 MD5）；录制日志的分片 MD5 由 `GateDecision.digest` 提供，便于 grep 交叉定位。
+- 「重复片跳过」= 整片字节 MD5 重复，不是索引重复内容不同；同一个逻辑 URL 再下也仍会被判重。
 
 ## 卡片 JSON 配置（铁律）
 - 根目录 `admin页Home设备卡片json配置说明.md` 是唯一协议说明；`<!-- AUTO:xxx -->` 由 `node pscreen_server/scripts/gen-card-json-doc.mjs` 生成，**新增占位符/字段/动作通道必须同次运行脚本并提交文档**，`--check` 校验。

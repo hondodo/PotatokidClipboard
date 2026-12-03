@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart' hide ConnectionState;
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:go_router/go_router.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pscreen_home/app/config/ha_config.dart';
 import 'package:pscreen_home/app/config/app_flavor.dart';
 import 'package:pscreen_home/core/di/injection.dart';
@@ -25,6 +26,7 @@ import 'package:pscreen_home/features/settings/presentation/widgets/recording_se
 import 'package:pscreen_home/features/update/presentation/update_pill.dart';
 import 'package:pscreen_screen/app/config/app_config.dart';
 import 'package:pscreen_screen/core/media/sleep_timer_controller.dart';
+import 'package:pscreen_screen/core/logging/log_upload_service.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
 import 'package:pscreen_screen/core/update/app_update_installer.dart';
@@ -72,6 +74,10 @@ class _SettingsPageState extends State<SettingsPage> {
 
   /// 播放器解码方式：true = 硬解（HWDEC），false = 软解（默认，与电视端一致）。
   bool _hwdecEnabled = AppSettings.instance.hwdecEnabled;
+
+  /// 日志上传状态（按钮旁展示，保留最后一次结果便于确认）。
+  final ValueNotifier<String?> _logUploadMsg = ValueNotifier<String?>(null);
+  bool _logUploading = false;
 
   @override
   void initState() {
@@ -124,6 +130,7 @@ class _SettingsPageState extends State<SettingsPage> {
     _displayNameController.dispose();
     _deviceNameController.dispose();
     _wallpaperApiController.dispose();
+    _logUploadMsg.dispose();
     super.dispose();
   }
 
@@ -426,6 +433,30 @@ class _SettingsPageState extends State<SettingsPage> {
           behavior: SnackBarBehavior.floating,
         ),
       );
+  }
+
+  /// 把持久化日志打包 zip 上传到 yuntu files，状态就地在按钮旁显示。
+  Future<void> _uploadLogs() async {
+    if (_logUploading) return;
+    _logUploading = true;
+    if (mounted) setState(() {});
+    _logUploadMsg.value = '上传中…';
+    try {
+      String appName = AppFlavorConfig.raw;
+      try {
+        appName = (await PackageInfo.fromPlatform()).appName;
+      } catch (_) {
+        // 兜底用 flavor 名。
+      }
+      final LogUploadResult result = await LogUploadService.upload(
+        flavor: AppFlavorConfig.raw,
+        appName: appName,
+      );
+      _logUploadMsg.value = result.message;
+    } finally {
+      _logUploading = false;
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -935,6 +966,47 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ],
+          // 日志上传：安卓端不方便从文件管理器找 logs 目录，一键打包上传。
+          const SizedBox(height: 24),
+          Text(
+            '日志上传',
+            style: Theme.of(
+              context,
+            ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '把本机日志压缩成 zip 上传到 yuntu 文件管理，文件名含变体、应用名、设备型号与时间。',
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: Theme.of(context).colorScheme.outline,
+            ),
+          ),
+          const SizedBox(height: 10),
+          ValueListenableBuilder<String?>(
+            valueListenable: _logUploadMsg,
+            builder: (BuildContext context, String? msg, Widget? _) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  OutlinedButton.icon(
+                    onPressed: _logUploading
+                        ? null
+                        : () => unawaited(_uploadLogs()),
+                    icon: const Icon(Icons.upload_file_rounded),
+                    label: Text(_logUploading ? '上传中…' : '上传日志'),
+                  ),
+                  if (msg != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        msg,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
           // 关于 / 版本：展示当前版本 + 更新状态（非强更可一直忽略）。
           const SizedBox(height: 24),
           ValueListenableBuilder<AppUpdateState>(

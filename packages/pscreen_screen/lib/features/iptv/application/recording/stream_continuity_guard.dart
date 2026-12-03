@@ -60,6 +60,7 @@ class GateDecision {
     required this.write,
     this.pcrReset = false,
     this.reason = '',
+    this.digest,
     this.pcrTicks,
   });
 
@@ -71,6 +72,9 @@ class GateDecision {
 
   /// 诊断用原因标记。
   final String reason;
+
+  /// 整片内容的 MD5，供录制日志与广告标记日志交叉检索。
+  final String? digest;
 
   /// 本片解析到的 PCR（90kHz tick），可能为 null。
   final int? pcrTicks;
@@ -97,7 +101,7 @@ class SegmentQualityGate {
   GateDecision evaluate(List<int> bytes) {
     final String digest = md5.convert(bytes).toString();
     if (_recentHashes.contains(digest)) {
-      return const GateDecision(write: false, reason: 'duplicate');
+      return GateDecision(write: false, reason: 'duplicate', digest: digest);
     }
     _recentHashes.add(digest);
     if (_recentHashes.length > maxRecentHashes) {
@@ -106,7 +110,7 @@ class SegmentQualityGate {
 
     final int? pcr = TsPcr.firstPcr(bytes);
     if (pcr == null) {
-      return const GateDecision(write: true, reason: 'no-pcr');
+      return GateDecision(write: true, reason: 'no-pcr', digest: digest);
     }
     final int? last = _lastPcrTicks;
     _lastPcrTicks = pcr;
@@ -118,10 +122,16 @@ class SegmentQualityGate {
           pcrReset: true,
           reason: 'pcr-reset(${deltaSec.toStringAsFixed(0)}s)',
           pcrTicks: pcr,
+          digest: digest,
         );
       }
     }
-    return GateDecision(write: true, reason: 'ok', pcrTicks: pcr);
+    return GateDecision(
+      write: true,
+      reason: 'ok',
+      pcrTicks: pcr,
+      digest: digest,
+    );
   }
 
   /// 完全重置（开新录制时调用）。

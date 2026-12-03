@@ -26,6 +26,10 @@
     haDevicesTime: null,
     // 设备类型（判定规则）与 ESP 设备分类（每台设备）
     deviceTypes: null,
+    // 软硬件设备归属（HA 设备 + TV端 + ESP）
+    devicePlacements: null,
+    devicePlacementsTime: null,
+    dpBound: false,
     // 设备判定规则（规则引擎）
     reEditKey: null,
     reTestIdx: 0,

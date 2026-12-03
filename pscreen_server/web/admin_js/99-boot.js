@@ -6,7 +6,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'smart'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -47,6 +47,10 @@
       ])
         .then(() => { if (state.espDevEditId) return openEspDevEditor(state.espDevEditId); })
         .catch((error) => { $('espdev-list').innerHTML = `<div class="empty">加载失败：${esc(error.message)}</div>`; });
+    }
+    if (tab === 'device-placements') {
+      bindDevicePlacementsOnce();
+      loadDevicePlacements();
     }
     // 智能 Tab：首次进入才拉数据；事件委托只绑一次，避免切回来重复触发。
     if (tab === 'smart') {

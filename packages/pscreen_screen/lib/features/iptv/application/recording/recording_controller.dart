@@ -535,7 +535,7 @@ class RecordingController {
         if (!decision.write) {
           _lastSegmentUrl = segment.toString();
           _diag('分片 ${i - start + 1}/$pendingAll 重复片跳过 '
-              '${bytes.length}B url=$segment');
+              '${bytes.length}B md5=${decision.digest ?? '-'} url=$segment');
           continue;
         }
 
@@ -549,7 +549,7 @@ class RecordingController {
         _lastSegmentUrl = segment.toString();
         _diag('分片 ${i - start + 1}/$pendingAll ${bytes.length}B '
             '下载=${fetchSw.elapsedMilliseconds}ms 写入=${writeSw.elapsedMilliseconds}ms '
-            '累计=$_bytes gate=${decision.reason}');
+            '累计=$_bytes md5=${decision.digest ?? '-'} gate=${decision.reason}');
 
         if (_bytes >= maxFileBytes) {
           await stop(); // 到软上限，保存

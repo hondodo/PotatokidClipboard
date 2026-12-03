@@ -21,6 +21,13 @@ class _FakeOrigin {
   /// 前 N 次分片请求返回 500，用于验证预热失败后的有界重试。
   int failSegFirstN = 0;
 
+  /// 所有分片返回相同字节，模拟「同一段广告插播到不同序号的分片」。
+  String? sameSegmentBytes;
+
+  /// 前 N 次 /live.m3u8 响应延迟指定毫秒，用来复现「切台时旧请求仍在飞」。
+  int playlistDelayFirstN = 0;
+  int playlistDelayMs = 0;
+
   Future<void> start() async {
     _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     baseUrl = 'http://127.0.0.1:${_server!.port}';
@@ -40,25 +47,55 @@ class _FakeOrigin {
       }
       if (path == '/real/live.m3u8' && redirectMode) {
         // 相对分片路径，模拟广电源 gdxw/segment_N.ts
-        final String body = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+        final String body =
+            '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
             '#EXTINF:2.0,\nseg/segment_1.ts\n'
             '#EXTINF:2.0,\nseg/segment_2.ts\n';
-        req.response.headers.contentType = ContentType('application', 'vnd.apple.mpegurl');
+        req.response.headers.contentType = ContentType(
+          'application',
+          'vnd.apple.mpegurl',
+        );
+        req.response.add(utf8.encode(body));
+        await req.response.close();
+        return;
+      }
+      // 第二个频道：分片文件名与 A 台完全不同，便于断言"播错台"。
+      if (path == '/b/live.m3u8') {
+        playlistHits++;
+        final String body =
+            '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+            '#EXTINF:2.0,\n$baseUrl/bseg1.ts\n'
+            '#EXTINF:2.0,\n$baseUrl/bseg2.ts\n';
+        req.response.headers.contentType = ContentType(
+          'application',
+          'vnd.apple.mpegurl',
+        );
         req.response.add(utf8.encode(body));
         await req.response.close();
         return;
       }
       if (path == '/live.m3u8') {
         playlistHits++;
-        final String body = playlistBody ?? '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
-            '#EXTINF:2.0,\n$baseUrl/seg1.ts\n'
-            '#EXTINF:2.0,\nseg2.ts\n';
-        req.response.headers.contentType = ContentType('application', 'vnd.apple.mpegurl');
+        if (playlistDelayFirstN > 0) {
+          playlistDelayFirstN--;
+          await Future<void>.delayed(Duration(milliseconds: playlistDelayMs));
+        }
+        final String body =
+            playlistBody ??
+            '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+                '#EXTINF:2.0,\n$baseUrl/seg1.ts\n'
+                '#EXTINF:2.0,\nseg2.ts\n';
+        req.response.headers.contentType = ContentType(
+          'application',
+          'vnd.apple.mpegurl',
+        );
         req.response.add(utf8.encode(body));
         await req.response.close();
         return;
       }
-      if (path.startsWith('/seg') || path.startsWith('/real/seg')) {
+      if (path.startsWith('/seg') ||
+          path.startsWith('/bseg') ||
+          path.startsWith('/real/seg')) {
         segmentHits[path] = (segmentHits[path] ?? 0) + 1;
         segmentQuerySeen.add(req.uri.query);
         if (failSegFirstN > 0) {
@@ -73,7 +110,7 @@ class _FakeOrigin {
           await req.response.close();
           return;
         }
-        req.response.add(utf8.encode('TS-DATA-$path'));
+        req.response.add(utf8.encode(sameSegmentBytes ?? 'TS-DATA-$path'));
         await req.response.close();
         return;
       }
@@ -93,6 +130,7 @@ void main() {
     origin = _FakeOrigin();
     await origin.start();
     proxy = HlsLocalProxy.instance;
+    proxy.onDiagnostic = null;
     await proxy.stop();
     await proxy.ensureStarted();
     proxy.bind('${origin.baseUrl}/live.m3u8');
@@ -106,7 +144,9 @@ void main() {
   Future<String> getLocalPlaylist() async {
     final HttpClient client = HttpClient();
     try {
-      final HttpClientRequest req = await client.getUrl(Uri.parse(proxy.playlistUrl));
+      final HttpClientRequest req = await client.getUrl(
+        Uri.parse(proxy.playlistUrl),
+      );
       final HttpClientResponse res = await req.close();
       return await utf8.decoder.bind(res).join();
     } finally {
@@ -119,7 +159,9 @@ void main() {
     try {
       final HttpClientRequest req = await client.getUrl(Uri.parse(url));
       final HttpClientResponse res = await req.close();
-      return await res.toList().then((parts) => parts.expand((p) => p).toList());
+      return await res.toList().then(
+        (parts) => parts.expand((p) => p).toList(),
+      );
     } finally {
       client.close();
     }
@@ -127,9 +169,11 @@ void main() {
 
   /// 等待后台预热把当前窗口的分片拉完（segmentHits 不再增长）。
   Future<void> waitWarmup(int expectedSegments) async {
-    for (int i = 0;
-        i < 30 && origin.segmentHits.length < expectedSegments;
-        i++) {
+    for (
+      int i = 0;
+      i < 30 && origin.segmentHits.length < expectedSegments;
+      i++
+    ) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
   }
@@ -140,14 +184,20 @@ void main() {
   test('m3u8 分片 URL 被重写为本地地址', () async {
     final String body = await getLocalPlaylist();
     expect(body, contains('#EXTM3U'));
-    expect(body, contains(proxy.playlistUrl.replaceFirst('/live.m3u8', '/seg/')));
+    expect(
+      body,
+      contains(proxy.playlistUrl.replaceFirst('/live.m3u8', '/seg/')),
+    );
     expect(body, isNot(contains('${origin.baseUrl}/seg1.ts')));
   });
 
   test('相对分片 URL 也按 base resolve 后重写', () async {
     final String body = await getLocalPlaylist();
     // seg2.ts 是相对路径，应被 resolve 成 origin base 再重写为本地 seg 行。
-    final int segLines = body.split('\n').where((l) => l.trim().startsWith('http://127.0.0.1')).length;
+    final int segLines = body
+        .split('\n')
+        .where((l) => l.trim().startsWith('http://127.0.0.1'))
+        .length;
     expect(segLines, 2);
   });
 
@@ -156,7 +206,9 @@ void main() {
     final String segUrl = body
         .split('\n')
         .map((l) => l.trim())
-        .firstWhere((l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'));
+        .firstWhere(
+          (l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        );
     await waitWarmup(2);
     final int before = totalSegmentHits();
 
@@ -203,9 +255,11 @@ void main() {
     await getLocalPlaylist();
 
     // 等首轮预热失败落地：2 片各失败一次 = 2 次回源。
-    for (int i = 0;
-        i < 20 && origin.segmentHits.values.fold(0, (a, b) => a + b) < 2;
-        i++) {
+    for (
+      int i = 0;
+      i < 20 && origin.segmentHits.values.fold(0, (a, b) => a + b) < 2;
+      i++
+    ) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
     expect(origin.segmentHits.values.fold(0, (a, b) => a + b), 2);
@@ -216,10 +270,11 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 1100));
     await getLocalPlaylist();
     // 等重试预热完成。
-    for (int i = 0;
-        i < 20 &&
-            origin.segmentHits.values.fold(0, (a, b) => a + b) < 4;
-        i++) {
+    for (
+      int i = 0;
+      i < 20 && origin.segmentHits.values.fold(0, (a, b) => a + b) < 4;
+      i++
+    ) {
       await Future<void>.delayed(const Duration(milliseconds: 50));
     }
 
@@ -237,8 +292,10 @@ void main() {
   });
 
   test('长窗口完整透传、不裁片，MEDIA-SEQUENCE 不变，ENDLIST 去掉', () async {
-    final StringBuffer sb = StringBuffer('#EXTM3U\n#EXT-X-VERSION:3\n'
-        '#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n');
+    final StringBuffer sb = StringBuffer(
+      '#EXTM3U\n#EXT-X-VERSION:3\n'
+      '#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n',
+    );
     for (int i = 0; i < 20; i++) {
       sb.writeln('#EXTINF:2.0,');
       sb.writeln('${origin.baseUrl}/seg$i.ts');
@@ -247,16 +304,23 @@ void main() {
     origin.playlistBody = sb.toString();
 
     final String body = await getLocalPlaylist();
-    final List<String> lines = body.split('\n').map((String l) => l.trim()).toList();
+    final List<String> lines = body
+        .split('\n')
+        .map((String l) => l.trim())
+        .toList();
     final int segCount = lines
-        .where((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'))
+        .where(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
         .length;
-    // 2026-11-20：裁头是周期性卡顿根因，已移除；20 片必须原样全给播放器。
-    expect(segCount, 20);
+    // 播放侧现在只暴露已完成且保留安全尾部的分片；起播至少暴露两片，
+    // 不再把尚未完成的尾部直接交给播放器。
+    expect(segCount, greaterThanOrEqualTo(1));
+    expect(segCount, lessThan(20));
     expect(body, contains('#EXT-X-MEDIA-SEQUENCE:100')); // 不再前移
     expect(body, isNot(contains('#EXT-X-ENDLIST')));
     // 每片都要有自己的 #EXTINF，标签与 URL 不能错位。
-    expect(lines.where((String l) => l.startsWith('#EXTINF')).length, 20);
+    expect(lines.where((String l) => l.startsWith('#EXTINF')).length, segCount);
   });
 
   test('短窗口也完整透传，不裁剪', () async {
@@ -265,7 +329,9 @@ void main() {
     final int segCount = body
         .split('\n')
         .map((String l) => l.trim())
-        .where((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'))
+        .where(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
         .length;
     expect(segCount, 2);
     expect(body, contains('#EXT-X-TARGETDURATION:2'));
@@ -279,12 +345,22 @@ void main() {
     final String segUrl = body
         .split('\n')
         .map((String l) => l.trim())
-        .firstWhere((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'));
+        .firstWhere(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        );
 
     // 通过本地代理请求分片：代理应请求 /real/seg/segment_1.ts 并带上鉴权 query。
     await fetchSegment(segUrl);
-    expect(origin.segmentHits.keys.any((String k) => k.startsWith('/real/seg/')), isTrue);
-    expect(origin.segmentQuerySeen.any((String q) => q.contains('jsbt=') && q.contains('jsbk=')), isTrue);
+    expect(
+      origin.segmentHits.keys.any((String k) => k.startsWith('/real/seg/')),
+      isTrue,
+    );
+    expect(
+      origin.segmentQuerySeen.any(
+        (String q) => q.contains('jsbt=') && q.contains('jsbk='),
+      ),
+      isTrue,
+    );
     // 没有鉴权 query 的裸分片请求必须为 0（否则会 404）。
     expect(origin.segmentQuerySeen.where((String q) => q.isEmpty).length, 0);
   });
@@ -299,7 +375,9 @@ void main() {
     final String hash1 = firstBody
         .split('\n')
         .map((String l) => l.trim())
-        .firstWhere((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'))
+        .firstWhere(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
         .split('/seg/')
         .last;
 
@@ -309,7 +387,9 @@ void main() {
     final String hash2 = secondBody
         .split('\n')
         .map((String l) => l.trim())
-        .firstWhere((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'))
+        .firstWhere(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
         .split('/seg/')
         .last;
 
@@ -318,14 +398,131 @@ void main() {
     expect(origin.playlistHits, greaterThanOrEqualTo(2));
 
     // 签名刷新后同一分片 hash 不变 → 两次请求都命中缓存，不再回源。
-    await fetchSegment(firstBody
-        .split('\n')
-        .map((String l) => l.trim())
-        .firstWhere((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/')));
-    await fetchSegment(secondBody
-        .split('\n')
-        .map((String l) => l.trim())
-        .firstWhere((String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/')));
+    await fetchSegment(
+      firstBody
+          .split('\n')
+          .map((String l) => l.trim())
+          .firstWhere(
+            (String l) =>
+                l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+          ),
+    );
+    await fetchSegment(
+      secondBody
+          .split('\n')
+          .map((String l) => l.trim())
+          .firstWhere(
+            (String l) =>
+                l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+          ),
+    );
     expect(totalSegmentHits(), beforeReload);
+  });
+
+  test('切台时旧源 playlist 请求不会回写成新源内容', () async {
+    final List<String> diags = <String>[];
+    proxy.onDiagnostic = diags.add;
+
+    // A 台首次响应慢 400ms，制造「用户切台时旧请求仍在飞」的窗口。
+    origin.playlistDelayFirstN = 1;
+    origin.playlistDelayMs = 400;
+    final Future<String> staleGet = getLocalPlaylist();
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    expect(origin.playlistHits, 1, reason: '旧台请求已经打出去');
+
+    // 120ms 后切到 B 台，此时 A 台请求还在 await。
+    proxy.bind('${origin.baseUrl}/b/live.m3u8');
+    // 旧请求落地（被取消 → 502，或由新源请求顶替返回，均可）。
+    await staleGet.catchError((Object _) => '');
+
+    // 新台请求必须拿到 B 台的分片内容，不能是 A 台的 seg1/seg2。
+    final String body = await getLocalPlaylist();
+    final String segUrl = body
+        .split('\n')
+        .map((String l) => l.trim())
+        .firstWhere(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        );
+    final String bytes = utf8.decode(await fetchSegment(segUrl));
+    expect(bytes, contains('bseg'), reason: '播放器拿到的必须是新台分片');
+    expect(bytes, isNot(contains('TS-DATA-/seg1.ts')));
+    expect(
+      diags.any((String d) => d.contains('stale playlist')),
+      isTrue,
+      reason: '旧请求结果必须被显式作废，不能静默回写',
+    );
+    expect(
+      origin.playlistHits,
+      greaterThanOrEqualTo(2),
+      reason: '切台后必须重新拉新源，不能复用旧 single-flight',
+    );
+  });
+
+  test('分片内容指纹：打印 MD5 与上游 URL，同内容重复打 REPEAT 标记', () async {
+    // 不同序号的分片返回完全相同的字节，模拟「同一段广告被周期性插播」。
+    origin.sameSegmentBytes = 'SAME-AD-CONTENT';
+    final List<String> diags = <String>[];
+    proxy.onDiagnostic = diags.add;
+
+    final String body = await getLocalPlaylist();
+    final List<String> segUrls = body
+        .split('\n')
+        .map((String l) => l.trim())
+        .where(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
+        .toList();
+    expect(segUrls.length, 2);
+    for (final String url in segUrls) {
+      await fetchSegment(url);
+    }
+
+    final List<String> segLines = diags
+        .where((String d) => d.contains(' seg tag=') && d.contains(' md5='))
+        .toList();
+    expect(segLines, hasLength(2));
+    expect(segLines.first, contains('bytes='));
+    expect(segLines.first, contains('url=${origin.baseUrl}'));
+    expect(segLines.first, isNot(contains('<<<REPEAT')), reason: '首次出现不应误报为重复');
+    expect(
+      segLines.last,
+      allOf(contains('seen=2'), contains('<<<REPEAT')),
+      reason: '同一段广告以不同序号反复插入时必须被标记出来',
+    );
+  });
+
+  test('同片重下不误报为广告（看门狗原地重载场景）', () async {
+    final List<String> diags = <String>[];
+    proxy.onDiagnostic = diags.add;
+
+    Future<String> firstSegUrl() async {
+      final String body = await getLocalPlaylist();
+      return body
+          .split('\n')
+          .map((String l) => l.trim())
+          .firstWhere(
+            (String l) =>
+                l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+          );
+    }
+
+    await fetchSegment(await firstSegUrl());
+    // 清缓存重新拉同一片，模拟一级看门狗原地重载。内容相同但片位没变。
+    proxy.invalidate();
+    await fetchSegment(await firstSegUrl());
+
+    final List<String> segLines = diags
+        .where((String d) => d.contains(' seg tag=') && d.contains(' md5='))
+        .toList();
+    expect(
+      segLines.any((String d) => d.contains('redownload 同片重下')),
+      isTrue,
+      reason: '同片重下应标 redownload',
+    );
+    expect(
+      segLines.any((String d) => d.contains('<<<REPEAT')),
+      isFalse,
+      reason: '同片重下不能误判成广告插播',
+    );
   });
 }

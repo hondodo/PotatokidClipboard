@@ -9,10 +9,13 @@ import 'package:potatokid_screen/core/di/injection.dart';
 import 'package:potatokid_screen/core/router/app_router.dart';
 import 'package:potatokid_screen/core/router/route_params.dart';
 import 'package:pscreen_screen/core/logging/log_service.dart';
+import 'package:pscreen_screen/core/logging/log_upload_service.dart';
 import 'package:pscreen_screen/core/utils/account_profile_api.dart';
 import 'package:pscreen_screen/core/utils/app_settings.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
 import 'package:pscreen_screen/core/utils/app_version.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:potatokid_screen/app/app_flavor.dart';
 import 'package:potatokid_screen/features/app/application/bloc/app_bloc.dart';
 import 'package:potatokid_screen/features/app/application/bloc/app_event.dart';
 import 'package:potatokid_screen/features/app/application/bloc/app_state.dart';
@@ -126,6 +129,9 @@ class _ProfilePageState extends State<ProfilePage> {
   /// 「本地代理转发」行（直播是否走进程内 HLS 代理）的序号。
   static const int _localProxyRow = 14;
 
+  /// 「上传日志」行：把落盘日志打包 zip 上传到 yuntu files。
+  static const int _uploadLogRow = 15;
+
   /// 「版本」行（只读说明行，展示 `v1.0.0+1`，值来自平台打包信息）。
   static const int _versionRow = ProfileFocusController.rowCount - 3;
 
@@ -156,6 +162,11 @@ class _ProfilePageState extends State<ProfilePage> {
   /// 复制失效源的结果提示：null=空闲，非空=「已复制 N 条」/「暂无失效源记录」。
   final ValueNotifier<String?> _copyMsg = ValueNotifier<String?>(null);
   Timer? _copyMsgTimer;
+
+  /// 上传日志的结果提示（上传中 / 成功文件名 / 失败原因）。
+  final ValueNotifier<String?> _uploadMsg = ValueNotifier<String?>(null);
+  Timer? _uploadMsgTimer;
+  bool _uploading = false;
 
   /// 重置流程是否正在进行（含确认弹窗），避免重复触发/叠出多个弹窗。
   bool _resetting = false;
@@ -216,6 +227,8 @@ class _ProfilePageState extends State<ProfilePage> {
     _cityApplyTimer?.cancel();
     _copyMsgTimer?.cancel();
     _copyMsg.dispose();
+    _uploadMsgTimer?.cancel();
+    _uploadMsg.dispose();
     _remoteInputController.dispose();
     _remoteInputFocusNode.dispose();
     _deviceNameInputController.dispose();
@@ -260,6 +273,7 @@ class _ProfilePageState extends State<ProfilePage> {
     if (row == _copyInvalidRow && mounted) _copyInvalidSources();
     if (row == _resetRow && mounted) _resetAll();
     if (row == _remoteRow && mounted) _beginInlineEdit(_remoteRow);
+    if (row == _uploadLogRow && mounted) _uploadLogs();
     if (row == _versionRow && mounted) unawaited(_handleVersionAction());
   }
 
@@ -401,6 +415,9 @@ class _ProfilePageState extends State<ProfilePage> {
         final bool isOn = context.read<AppBloc>().state.localProxyEnabled;
         context.read<AppBloc>().add(SetLocalProxyEnabled(!isOn));
         break;
+      case _uploadLogRow: // 上传日志：按钮行，左右键与 OK 同效
+        _uploadLogs();
+        break;
       case _copyInvalidRow: // 复制失效源：只读动作行，仅 OK（activate）触发复制
         break;
       case _disclaimerRow: // 免责声明：只读说明，无值可切换
@@ -461,6 +478,8 @@ class _ProfilePageState extends State<ProfilePage> {
                     KeyedSubtree(key: _rowKeys[_remoteRow], child: _buildRemoteLoginRow(inContent, c)),
                     const SizedBox(height: 12),
                     KeyedSubtree(key: _rowKeys[_localProxyRow], child: _buildLocalProxyRow(inContent, c)),
+                    const SizedBox(height: 12),
+                    KeyedSubtree(key: _rowKeys[_uploadLogRow], child: _buildUploadLogRow(inContent, c)),
                     const SizedBox(height: 12),
                     KeyedSubtree(key: _rowKeys[_versionRow], child: _buildVersionRow(inContent, c)),
                     const SizedBox(height: 12),
@@ -778,6 +797,27 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
+  /// 「上传日志」行：只读动作行，OK / 左右键 / 触摸均触发。
+  Widget _buildUploadLogRow(bool inContent, ProfileFocusController c) {
+    return ListenableBuilder(
+      listenable: _uploadMsg,
+      builder: (context, _) => _SettingRow(
+        highlighted: inContent && c.row == _uploadLogRow,
+        label: 'settings_upload_logs'.tr(),
+        value: _uploadMsg.value ?? '',
+        canStepLeft: false,
+        canStepRight: !_uploading,
+        onTap: () => c.select(_uploadLogRow),
+        onTapAction: _uploadLogs,
+        onStepLeft: () => c.select(_uploadLogRow),
+        onStepRight: () {
+          c.select(_uploadLogRow);
+          _uploadLogs();
+        },
+      ),
+    );
+  }
+
   /// 把已记录的失效地址复制到剪贴板（每行一个，便于直接粘贴排查）。
   Future<void> _copyInvalidSources() async {
     final ChannelFailureGuard guard = ChannelFailureGuard.instance;
@@ -802,6 +842,37 @@ class _ProfilePageState extends State<ProfilePage> {
     _copyMsg.value = msg;
     _copyMsgTimer = Timer(const Duration(seconds: 2), () {
       if (mounted) _copyMsg.value = null;
+    });
+  }
+
+  /// 「上传日志」：打包 logs 目录为 zip 后走 yuntu 文件镜像接口上传。
+  /// 结果在系统设置的本行右侧显示 5 秒，失败原因也落回控制台/持久化日志。
+  Future<void> _uploadLogs() async {
+    if (_uploading) return;
+    _uploading = true;
+    _showUploadMsg('settings_uploading'.tr());
+    try {
+      String appName = AppFlavorConfig.raw;
+      try {
+        appName = (await PackageInfo.fromPlatform()).appName;
+      } catch (_) {
+        // 打包信息读不到时用 flavor 兜底，不影响上传。
+      }
+      final LogUploadResult result = await LogUploadService.upload(
+        flavor: AppFlavorConfig.raw,
+        appName: appName,
+      );
+      if (mounted) _showUploadMsg(result.message);
+    } finally {
+      _uploading = false;
+    }
+  }
+
+  void _showUploadMsg(String msg) {
+    _uploadMsgTimer?.cancel();
+    _uploadMsg.value = msg;
+    _uploadMsgTimer = Timer(const Duration(seconds: 5), () {
+      if (mounted) _uploadMsg.value = null;
     });
   }
 

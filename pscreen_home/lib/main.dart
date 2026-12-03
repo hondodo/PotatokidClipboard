@@ -22,6 +22,8 @@ import 'package:pscreen_home/features/remote_control/core/control_log.dart';
 import 'package:pscreen_screen/app/config/app_config.dart';
 import 'package:pscreen_screen/app/config/data_files.dart';
 import 'package:pscreen_screen/app/config/screen_assets.dart';
+import 'package:pscreen_screen/core/logging/log_bootstrap.dart';
+import 'package:pscreen_screen/core/logging/log_file_sink.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
 import 'package:pscreen_screen/core/update/app_update_models.dart';
@@ -37,6 +39,9 @@ void main() {
   runZonedGuarded<Future<void>>(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+
+      // 0. 日志持久化：拿目录 + 挂 Flutter 错误钩子（尽早，启动期日志也落盘）。
+      await LogBootstrap.initialize();
 
       // 0.0 家长端浅色主题：在 runApp 之前命令式设置系统栏为浅底 + 深色图标。
       //     MIUI 等 ROM 上 widget 树内的 AnnotatedRegion 覆盖不到启动期状态栏，
@@ -209,6 +214,7 @@ void main() {
       deviceReporter.start();
     },
     (Object error, StackTrace stack) {
+      LogFileSink.instance.writeError(error, stack, tag: 'flutter.zone');
       FlutterError.presentError(FlutterErrorDetails(exception: error, stack: stack));
     },
   );

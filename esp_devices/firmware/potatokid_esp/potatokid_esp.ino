@@ -189,8 +189,8 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           NVS 里的设备不受影响，需要手动在设置页改或恢复默认）。
 // oled-7.24：录音改造——单条最长 10/20/30 秒（后台可配）；录完先自动试听一遍，
 //           再进入 10 秒倒计时自动发送；试听/倒计时期间短按录音键从头重播、
-//           长按丢弃重录，新增「发送」「删除」键；新增本机录音/家长留言列表
-//           （上一条/下一条/播放，边界提示不循环）；收到家长留言播短提示音 +
+//           长按丢弃重录，新增「发送」「删除」键；新增本机录音/新留言列表
+//           （上一条/下一条/播放，边界提示不循环）；收到新留言播短提示音 +
 //           横幅 + 状态栏未读角标。
 // oled-7.25：修复试听结束后的倒计时屏闪烁——录音会话屏固定覆盖常规页，
 //           暂停 5 秒定时刷新与跑马灯，倒计时只在秒数变化时刷屏。
@@ -201,7 +201,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下载移入 netTask、列表预取下一条，统一 I2S 仲裁。
 // oled-7.28：收听留言/录音拆成各自独立的 4 键（打开+上一条+下一条+重播各带列表归属），
 //           不必先按「打开列表」键；旧通用 prev/next/play 保留兼容存量配置。
-static const char *APP_VER             = "oled-7.28";
+// oled-7.29：录音交互简化为 3 键——录音（回放+10 秒自动发送，短按重播/长按重录）、
+//           立即发送录音（回放或倒计时中随时中断并发送）、丢弃当前录音（随时中断并删除）；
+//           撤销 7.27 的「试听后按发送确认」等待态。
+// oled-7.30：「新留言」打开即播全部未读（按旧→新依次播，其它键可中断），
+//           没有未读时只播最新一条；已播标已读、未播保持未读，下次按下接着播。
+//           屏显与文案统一去掉「家长/孩子」身份字样，改称「新留言」。
+static const char *APP_VER             = "oled-7.30";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -233,7 +239,7 @@ struct BtnState { bool down; uint32_t changedAt; };
 BtnState buttons[MAX_BTN];
 
 // 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
-// 录完先试听一遍，然后停在「待确认」：按「发送当前录音」才上传，按「丢弃」重录。
+// 录完先试听一遍，再进 10 秒倒计时；无操作自动发送，期间可随时按「立即发送」或「丢弃」中断。
 // 不再倒计时强发——孩子还在犹豫就发出去是旧交互的痛点。
 // 30 秒 × 16kHz × 16bit ≈ 960KB，放 PSRAM；不占用内部 RAM。
 static const uint32_t REC_LONG_PRESS_MS   = 700;
@@ -247,8 +253,10 @@ uint32_t recPendingAt = 0;
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
-// 录音会话：录完先放进 PSRAM，试听后停在待确认，按发送键才上传或按丢弃键重录。
-enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_AWAIT_SEND = 2 };
+// 录音会话：录完先放进 PSRAM 试听一遍，试听结束进入 10 秒倒计时，无操作自动发送。
+// 回放/倒计时期间短按录音键重播、长按重录；「立即发送」「丢弃」键随时中断。
+enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
+static const uint32_t REC_COUNTDOWN_MS   = 10000;  // 试听后自动发送倒计时
 RecPhase recPhase = REC_IDLE;
 uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
 size_t   recLen = 0;
@@ -257,15 +265,17 @@ int      recSlot = 0;
 size_t   recPlayPos = 0;      // 试听已写出的 PCM 字节数（不含头）
 bool     recAmpOpen = false;  // 试听期间保持 I2S 打开，跨 loop 分块写入
 uint32_t recPhaseUiAt = 0;
+uint32_t recCountdownEnd = 0;
+int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
-// 家长留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
+// 新留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
 int  inboxUnread = 0;
 bool inboxSeenOnce = false;
 // 心跳解析在后台任务里跑，提示音/横幅必须回到主循环再执行。
 volatile bool inboxNotifyPending = false;
 volatile int  inboxNotifyCount = 0;
 
-// 设备上的语音列表：mode 1 = 本机录音，mode 2 = 家长留言。
+// 设备上的语音列表：mode 1 = 本机录音，mode 2 = 新留言。
 // 列表只在本地缓存最多 10 条；上/下切换不循环，到边界提示。
 struct VoiceItem {
   String id;     // 留言 id（本机录音为空）
@@ -280,8 +290,14 @@ static const int VOICE_LIST_MAX = 10;
 VoiceItem voiceList[VOICE_LIST_MAX];
 int voiceListCount = 0;
 int voiceListSel = 0;
-int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 家长留言
+int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 新留言（收件箱）
 uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
+
+// 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
+// count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
+static int inboxBatchQueue[VOICE_LIST_MAX];
+static int inboxBatchCount = 0;
+static int inboxBatchPos = 0;
 
 // 功放播放（MAX98357）：后台排队 → 设备轮询 → 下载 WAV 播放。
 // 主机专属：主机常供电不会在播放中深睡；从机不承载录音/播放。
@@ -334,6 +350,9 @@ struct AmpWavInfo {
   uint32_t rate = 0;
   uint8_t channels = 0;
 };
+
+// 前向声明：ampFinishPlay 在播完一条后要接着投递下一条未读的下载请求。
+static void requestVoiceItem(int idx, bool playNow);
 
 // ---- 后台网络任务 ----
 // 心跳 / 拉配置 / 查 OTA 以前都塞在 loop 里同步执行，每次 HTTP 会阻塞
@@ -1821,7 +1840,7 @@ void handleServerVars() {
     }
   }
 
-  // 家长留言未读数：比上次多就播短提示音 + 横幅；角标常驻状态栏右上角。
+  // 新留言未读数：比上次多就播短提示音 + 横幅；角标常驻状态栏右上角。
   int ip = lastPostResp.indexOf("\"inbox\"");
   if (ip >= 0) {
     int ic = lastPostResp.indexOf(':', ip);
@@ -2427,14 +2446,16 @@ void startRecPreview() {
     }
     recAmpOpen = true;
   }
-  oledShow("试听录音", "短按重播 · 长按重录", "试听后请按发送键");
+  oledShow("试听录音", "短按重播 · 长按重录", "试听后 10 秒自动发送");
 }
 
 void finishRecPreview() {
   if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
-  recPhase = REC_AWAIT_SEND;   // 停在待确认，不自动发送
+  recPhase = REC_COUNTDOWN;
+  recCountdownEnd = millis() + REC_COUNTDOWN_MS;
   recPhaseUiAt = millis();
-  oledShow("待发送", "按「发送」上传 · 按「丢弃」重录", "短按重播 · 长按重录");
+  recCountdownShown = -1;
+  oledShow("待发送", "10 秒后自动发送", "短按重播 · 长按重录");
 }
 
 void recDiscard(bool quiet) {
@@ -2497,7 +2518,11 @@ void serviceRecSession() {
     if (recPlayPos >= pcmLen) finishRecPreview();
     return;
   }
-  // REC_AWAIT_SEND：等按发送/丢弃键，不在这里自动上传。
+  if (recPhase == REC_COUNTDOWN) {
+    uint32_t now = millis();
+    if ((int32_t)(now - recCountdownEnd) >= 0) { recSendNow(); return; }
+    drawRecSession();   // 只在秒数变化时真正刷屏
+  }
 }
 
 // ------------------------------------------------------------ 功放播放
@@ -2597,6 +2622,22 @@ static void ampFinishPlay(bool ok) {
   ampSetUi(0);
   voiceListAt = millis();
   if (voiceListMode) showVoiceList();
+  // 留言批量连播：本条播完自动推进下一条（队列已按旧→新排好）。
+  // 用户切条/重播会经 handleRecAction 取消；录音打断则不再续播。
+  if (j.kind == AMP_LIST && ok && voiceListMode == 2 && inboxBatchCount > 0
+      && recPhase == REC_IDLE && !recBusy) {
+    inboxBatchPos++;
+    if (inboxBatchPos < inboxBatchCount) {
+      voiceListSel = inboxBatchQueue[inboxBatchPos];
+      requestVoiceItem(voiceListSel, true);
+      if (voiceListSel + 1 < voiceListCount) requestVoiceItem(voiceListSel + 1, false);
+      voiceListAt = millis();
+      showVoiceList();
+    } else {
+      inboxBatchCount = 0;
+      inboxBatchPos = 0;
+    }
+  }
 }
 
 // 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
@@ -2828,7 +2869,7 @@ static void ampBeep() {
 
 // ------------------------------------------------------------ 设备上的语音列表
 //
-// 两个列表共用一块缓存：本机录音（服务端已保存的 WAV）与家长留言（收件箱）。
+// 两个列表共用一块缓存：本机录音（服务端已保存的 WAV）与新留言（收件箱）。
 // 上/下切换不循环，到边界播短提示音并提示；播放留言后回报已读。
 
 static int splitPipe(const String &line, String *out, int maxParts) {
@@ -2866,6 +2907,27 @@ static void clearVoiceList() {
   voiceListSel = 0;
 }
 
+static void cancelInboxBatch() {
+  inboxBatchCount = 0;
+  inboxBatchPos = 0;
+}
+
+// 列表按时间倒序返回（最新在索引 0）。未读要从旧到新播，所以从尾部往前收集；
+// 一条未读都没有时只播最新一条（索引 0）。播放中标记已读不会打乱已排好的队列。
+static void buildInboxBatch() {
+  inboxBatchCount = 0;
+  inboxBatchPos = 0;
+  for (int i = voiceListCount - 1; i >= 0; i--) {
+    if (!voiceList[i].read && inboxBatchCount < VOICE_LIST_MAX) {
+      inboxBatchQueue[inboxBatchCount++] = i;
+    }
+  }
+  if (!inboxBatchCount) {
+    inboxBatchQueue[0] = 0;
+    inboxBatchCount = 1;
+  }
+}
+
 static void addVoiceLine(const String &line, int mode) {
   if (voiceListCount >= VOICE_LIST_MAX) return;
   String parts[6];
@@ -2891,7 +2953,7 @@ static void addVoiceLine(const String &line, int mode) {
 }
 
 static void showVoiceList() {
-  const char *title = (voiceListMode == 1) ? "本机录音" : "家长留言";
+  const char *title = (voiceListMode == 1) ? "本机录音" : "新留言";
   if (!voiceListCount) {
     oledShow(title, "列表为空", "");
     return;
@@ -2952,21 +3014,22 @@ static void playVoiceListCurrent() {
 }
 
 void openVoiceList(int mode) {
+  cancelInboxBatch();                  // 重新打开列表：旧的批量连播作废
   if (recPhase != REC_IDLE) {
     oledToast("列表", "请先处理当前录音", "发送或删除后再看列表");
     return;
   }
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) {
-    oledToast(mode == 1 ? "本机录音" : "家长留言", "网络未连接", "连上 WiFi 后再试");
+    oledToast(mode == 1 ? "本机录音" : "新留言", "网络未连接", "连上 WiFi 后再试");
     return;
   }
   String body;
   String path = (mode == 1)
       ? "/api/device/esp/audio/list?deviceId=" + deviceId + "&format=text"
       : "/api/device/esp/inbox?deviceId=" + deviceId + "&format=text";
-  oledShow(mode == 1 ? "本机录音" : "家长留言", "加载中…");
+  oledShow(mode == 1 ? "本机录音" : "新留言", "加载中…");
   if (!getText(path, body)) {
-    oledToast(mode == 1 ? "本机录音" : "家长留言", "加载失败", "检查网络后重试");
+    oledToast(mode == 1 ? "本机录音" : "新留言", "加载失败", "检查网络后重试");
     voiceListMode = 0;
     drawMain();
     return;
@@ -2983,22 +3046,28 @@ void openVoiceList(int mode) {
   }
   if (!voiceListCount) {
     voiceListMode = 0;
-    oledToast(mode == 1 ? "本机录音" : "家长留言", "暂无内容",
-              mode == 1 ? "先长按录音键录一段" : "等家长发一条留言");
+    oledToast(mode == 1 ? "本机录音" : "新留言", "暂无内容",
+              mode == 1 ? "先长按录音键录一段" : "收到新留言后再打开");
     drawMain();
     return;
   }
   voiceListMode = mode;
-  voiceListSel = 0;
   voiceListAt = millis();
-  // 打开即出声：立即播最新一条（家长留言取最新未读由服务端倒序保证）。
+  if (mode == 2) {
+    // 打开即播全部未读（按旧→新）；一条未读都没有时只播最新一条。
+    buildInboxBatch();
+    voiceListSel = inboxBatchQueue[0];
+  } else {
+    voiceListSel = 0;
+  }
+  // 打开即出声：异步下载后立即播放首条。
   playVoiceListCurrent();
 }
 
 void moveVoiceList(int dir) {
-  const char *title = (voiceListMode == 1) ? "本机录音" : "家长留言";
+  const char *title = (voiceListMode == 1) ? "本机录音" : "新留言";
   if (!voiceListMode) {
-    oledToast("列表", "还没有打开列表", "先按「录音列表」或「家长留言」");
+    oledToast("列表", "还没有打开列表", "先按「录音列表」或「新留言」");
     return;
   }
   voiceListAt = millis();
@@ -3036,14 +3105,20 @@ static void markInboxRead(const String &msgId) {
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
 bool handleRecAction(const String &act) {
-  if (act == "rec_send") {
+  // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
+  // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
+  if (act != "rec_inbox") cancelInboxBatch();
+  // 「立即发送」：回放或 10 秒倒计时中也能中断并发送（recSendNow 内部会先 end I2S）。
+  // rec_send 是旧配置里的「发送当前录音」，语义相同，保留兼容。
+  if (act == "rec_send" || act == "record_quick") {
     if (recBuf) recSendNow();
-    else oledToast("发送", "没有待发送的录音", "长按录音键先录一段");
+    else oledToast("立即发送", "没有可发送的录音", "长按录音键先录一段");
     return true;
   }
+  // 「丢弃当前录音」：回放或倒计时中也能中断并删除。
   if (act == "rec_delete") {
     if (recBuf) recDiscard(false);
-    else oledToast("删除", "没有待删除的录音", "长按录音键先录一段");
+    else oledToast("丢弃", "没有可丢弃的录音", "长按录音键先录一段");
     return true;
   }
   if (act == "rec_list") { openVoiceList(1); return true; }
@@ -3085,7 +3160,7 @@ void pollButtons() {
     const String act = btnAction[i + 1];
     if (down) {
       // 录音键不执行普通动作：先记住按下时间，超时后由 maybeStartRecording 采集。
-      // 试听/倒计时期间短按 = 从头重播；长按 = 丢弃当前录音并重录。
+      // 会话中短按：「录音」= 从头重播，「立即发送录音」= 中断并发送；长按 = 丢弃并重录。
       // peek 模式不开射频，录完也传不上去，直接忽略。
       if (act == "record" || act == "record_quick") {
         if (peekMode) continue;
@@ -3101,28 +3176,35 @@ void pollButtons() {
       }
     } else if (recPendingSlot == i + 1) {
       recPendingSlot = 0;
-      // 没到长按阈值就松开：试听/待确认期间当作「从头重播」，其余情况忽略。
-      if (recPhase != REC_IDLE) recReplay();
+      // 没到长按阈值就松开：会话中「立即发送录音」键 = 中断并发送，
+      // 普通「录音」键 = 从头重播；空闲时忽略。
+      if (recPhase != REC_IDLE) {
+        if (act == "record_quick") recSendNow();
+        else recReplay();
+      }
     }
   }
 }
 
-// 录音会话（试听 / 待发送确认）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
+// 录音会话（试听 / 10 秒倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
 // 否则会和常规页来回切换，看起来像屏幕在闪。
 void drawRecSession() {
   if (recPhase == REC_PREVIEW) {
-    oledShow("试听录音", "短按重播 · 长按重录", "试听后请按发送键");
+    oledShow("试听录音", "短按重播 · 长按重录", "试听后 10 秒自动发送");
     return;
   }
-  if (recPhase == REC_AWAIT_SEND) {
-    // 待确认屏固定：不会自动消失，必须按发送或丢弃键处理。
-    oledShow("待发送", "按「发送」上传 · 按「丢弃」重录", "短按重播 · 长按重录");
+  if (recPhase == REC_COUNTDOWN) {
+    int32_t left = (int32_t)(recCountdownEnd - millis() + 999) / 1000;
+    if (left < 0) left = 0;
+    if ((int)left == recCountdownShown) return;   // 秒数没变，不重复刷屏
+    recCountdownShown = (int)left;
+    oledShow("待发送", String(left) + " 秒后自动发送", "短按重播 · 长按重录");
   }
 }
 
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
-  // 录音试听/待确认期间固定显示会话屏，不被常规页或跑马灯盖掉。
+  // 录音试听/倒计时期间固定显示会话屏，不被常规页或跑马灯盖掉。
   if (recPhase != REC_IDLE) {
     drawRecSession();
     return;
@@ -4435,8 +4517,8 @@ void loop() {
   maybeStartRecording();
   serviceRecSession();
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
-  // 语音列表 30 秒无操作自动退出，回到正常页面。
-  if (voiceListMode && millis() - voiceListAt > 30000UL) {
+  // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。
+  if (voiceListMode && !inboxBatchCount && millis() - voiceListAt > 30000UL) {
     voiceListMode = 0;
     drawMain();
   }
@@ -4457,7 +4539,7 @@ void loop() {
     inboxNotifyPending = false;
     ampBeep();
     oledToast("新的语音留言", String(inboxNotifyCount) + " 条未读",
-              "按「家长留言」查看", 3500);
+              "按「新留言」查看", 3500);
   }
   // 空闲时把还没缓存的页补齐，之后翻页全部命中本地缓存。
   schedulePrefetch();

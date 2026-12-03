@@ -67,23 +67,66 @@ class HlsLocalProxy {
   Uri? _upstreamUri;
 
   /// 分片缓存：key = 逻辑 key（剔除动态签名），value = 字节。
-  final LinkedHashMap<String, List<int>> _segmentCache = LinkedHashMap<String, List<int>>();
+  final LinkedHashMap<String, List<int>> _segmentCache =
+      LinkedHashMap<String, List<int>>();
 
   /// hash(逻辑 key) → 上游分片「实际可访问 URL」（含当次签名）的登记。
   /// 每次重写 playlist 都会刷新为最新签名 URL，播放器拿到的本地 hash 不变。
   final Map<String, String> _hashToUrl = <String, String>{};
 
   /// single-flight：同一逻辑分片的并发拉取合并。
-  final Map<String, Future<List<int>>> _inflight = <String, Future<List<int>>>{};
+  final Map<String, Future<List<int>>> _inflight =
+      <String, Future<List<int>>>{};
+
+  /// 与 [_inflight] 一一对应的取消令牌。切源时取消旧源分片请求，
+  /// 否则旧片下载完成后会把字节写进新源缓存并继续抢带宽。
+  final Map<String, CancelToken> _segmentCancelTokens = <String, CancelToken>{};
+
+  /// 切源代号：bind / invalidate / stop 时递增。
+  ///
+  /// 所有跨 await 的异步结果在写回缓存或状态前必须核对代号。否则会出现
+  /// 「已 bind 到 B 台，但 A 台的 playlist 请求完成并回写」的竞态——现场
+  /// 表现就是切到珠江台后先播了几秒广州新闻（2026-12-03 真机日志）。
+  int _generation = 0;
 
   /// 当前窗口里所有分片的逻辑 key（重写 playlist 时重建），用于修剪缓存。
   Set<String> _activeHashes = <String>{};
 
+  /// 当前窗口分片的播放顺序。播放器只看到已完成分片，并隐藏尾部安全水位。
+  List<String> _activeOrderedHashes = <String>[];
+
+  /// 以 2 秒分片计算，隐藏尾部 3 片约等于 6 秒安全距离。
+  /// 真实窗口更短时按实际可用数量降级，不会人为等待到 6 秒。
+  static const int _playbackSafetySegments = 3;
+  static const int _startupMinSegments = 2;
+  static const Duration _startupBufferTimeout = Duration(seconds: 8);
+  bool _startupReady = false;
+
   /// playlist 拉取的短 TTL 缓存：播放器与录制在 1 秒内的重复请求只拉一次上游。
   DateTime? _playlistAt;
   String? _playlistText;
+  bool _playlistTextSafeForPlayback = false;
   Future<String>? _playlistInflight;
+  CancelToken? _playlistCancelToken;
   static const Duration _playlistTtl = Duration(seconds: 1);
+
+  /// 最近一次重写时算出的播放视图参数，只用于诊断日志：
+  /// [_lastVisibleCount] 是播放器实际可见片数（体现安全水位），
+  /// [_lastCompletedPrefix] 是当前窗口已连续缓存数。
+  int _lastVisibleCount = 0;
+  int _lastCompletedPrefix = 0;
+
+  /// 分片「内容 MD5」出现次数（纯诊断，切台不清空，便于跨台比对）。
+  ///
+  /// 电视源里插入广告的常见做法是：分片序号照常递增，但插播的那几片
+  /// 来自另一个地址、且每次都是同一段视频。它们的内容 MD5 会重复出现。
+  /// 日志里「不同分片位置但内容相同」的行尾会打 <<<REPEAT。
+  /// 单纯同片重下（看门狗原地重载会清缓存）只标 redownload，不算广告。
+  final Map<String, int> _segmentMd5Counts = <String, int>{};
+
+  /// 每个内容 MD5 首次出现的位置标识（host+path+分片 tag）。
+  /// 用它区分「同一片被重新下载」与「同一段视频插到了另一个片位」。
+  final Map<String, String> _segmentMd5FirstSite = <String, String>{};
 
   /// 连续失败熔断：达到阈值后 [isUsable] 转 false，调用方回退直连。
   int _consecutiveFailures = 0;
@@ -101,8 +144,10 @@ class HlsLocalProxy {
   /// 每 2s 进 1 片，一次抖动就欠账，cache 常年停在 5~7 填不满 8（11-20 实测）。
   static const int _warmupMaxConcurrent = 4;
   int _warmupRunning = 0;
-  final List<MapEntry<String, String>> _warmupQueue = <MapEntry<String, String>>[];
+  final List<MapEntry<String, String>> _warmupQueue =
+      <MapEntry<String, String>>[];
   final Set<String> _warmupQueued = <String>{};
+
   /// 预热失败次数：同一片最多重试 [_warmupMaxRetries] 次，避免无限打上游；
   /// 滑出窗口后清理。播放器真要这片时仍会走 [_getSegment] 正常回源兜底，
   /// 所以放弃预热不影响播放。
@@ -153,7 +198,8 @@ class HlsLocalProxy {
   );
 
   bool get isRunning => _server != null;
-  bool get isUsable => isRunning && _upstream != null && _consecutiveFailures < _maxFailures;
+  bool get isUsable =>
+      isRunning && _upstream != null && _consecutiveFailures < _maxFailures;
 
   /// 本地播放列表地址（交给播放器 open）。
   String get playlistUrl => 'http://127.0.0.1:$_port/live.m3u8';
@@ -161,14 +207,47 @@ class HlsLocalProxy {
   /// 本地分片地址前缀（重写 m3u8 的分片行时使用）。
   String get _segmentBaseUrl => 'http://127.0.0.1:$_port/seg/';
 
+  /// 供排障按钮（广告起止标记）写入日志的当前窗口快照。
+  /// 只做只读汇总，不改变缓存或请求状态。
+  Map<String, Object?> diagnosticSnapshot() {
+    final List<String> hashes = _activeOrderedHashes;
+    String tagOf(String hash) {
+      final String? url = _hashToUrl[hash];
+      return url == null ? '-' : _segTag(Uri.tryParse(url));
+    }
+
+    final String md5s = hashes
+        .map((String hash) {
+          final List<int>? bytes = _segmentCache[hash];
+          if (bytes == null) return '-';
+          return md5.convert(bytes).toString().substring(0, 8);
+        })
+        .join(',');
+    return <String, Object?>{
+      'gen': _generation,
+      'window': hashes.length,
+      'cached': hashes.where(_segmentCache.containsKey).length,
+      'firstTag': hashes.isEmpty ? '-' : tagOf(hashes.first),
+      'lastTag': hashes.isEmpty ? '-' : tagOf(hashes.last),
+      'md5': md5s.isEmpty ? '-' : md5s,
+      'upstream': _upstream ?? '',
+    };
+  }
+
   /// 启动进程内 HTTP 服务（幂等）。失败返回 false，调用方应回退直连。
   Future<bool> ensureStarted() async {
     if (_server != null) return true;
     try {
-      final HttpServer server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
       _server = server;
       _port = server.port;
-      server.listen(_handleRequest, onError: (Object e) => _diag('server error: $e'));
+      server.listen(
+        _handleRequest,
+        onError: (Object e) => _diag('server error: $e'),
+      );
       _diag('started at $playlistUrl');
       return true;
     } catch (e) {
@@ -196,24 +275,54 @@ class HlsLocalProxy {
     _consecutiveFailures = 0;
     _playlistAt = null;
     _playlistText = null;
+    _playlistTextSafeForPlayback = false;
     if (changed) {
+      // 必须先推进代号再取消请求：在途 job 的 catch 才能据此判定
+      // 「这是切源造成的过期请求」而不是真实上游故障。
+      _generation++;
+      _startupReady = false;
       _segmentCache.clear();
       _hashToUrl.clear();
-      _inflight.clear();
+      _cancelAllRequests();
       _activeHashes = <String>{};
+      _activeOrderedHashes = <String>[];
       _clearWarmup();
-      _diag('bind upstream=$finalUrl (cache cleared)');
+      _diag('bind upstream=$finalUrl (cache cleared) gen=$_generation');
     }
   }
 
   /// 清空缓存但保留服务与上游（用于同源 reload）。
   void invalidate() {
+    _generation++;
+    _startupReady = false;
     _playlistAt = null;
     _playlistText = null;
+    _playlistTextSafeForPlayback = false;
     _segmentCache.clear();
     _hashToUrl.clear();
-    _inflight.clear();
+    _cancelAllRequests();
+    _activeHashes = <String>{};
+    _activeOrderedHashes = <String>[];
     _clearWarmup();
+    _diag('invalidate (cache cleared) gen=$_generation');
+  }
+
+  /// 取消所有在途上游请求并清掉 single-flight 登记。
+  /// 调用前必须先递增 [_generation]。
+  void _cancelAllRequests() {
+    final CancelToken? playlistToken = _playlistCancelToken;
+    if (playlistToken != null && !playlistToken.isCancelled) {
+      playlistToken.cancel('source changed');
+    }
+    _playlistCancelToken = null;
+    // 关键：旧 job 仍在 await，若不清空它，新源的 /live.m3u8 请求会
+    // 通过 single-flight 直接复用旧 job（这正是切台播错台的入口）。
+    _playlistInflight = null;
+    for (final CancelToken token in _segmentCancelTokens.values.toList()) {
+      if (!token.isCancelled) token.cancel('source changed');
+    }
+    _segmentCancelTokens.clear();
+    _inflight.clear();
   }
 
   void _clearWarmup() {
@@ -228,12 +337,17 @@ class HlsLocalProxy {
     _server = null;
     _upstream = null;
     _upstreamUri = null;
+    _generation++;
+    _startupReady = false;
     _segmentCache.clear();
     _hashToUrl.clear();
-    _inflight.clear();
+    _cancelAllRequests();
+    _activeHashes = <String>{};
+    _activeOrderedHashes = <String>[];
     _clearWarmup();
     _playlistAt = null;
     _playlistText = null;
+    _playlistTextSafeForPlayback = false;
     if (server != null) {
       try {
         await server.close(force: true);
@@ -248,11 +362,12 @@ class HlsLocalProxy {
   /// 录制拉 playlist：走代理上游 + 重写。
   /// 代理不可用时回退直连传入的 [url]（改写前原始地址，保持旧行为）。
   Future<String> fetchPlaylistText(Uri url) async {
+    final int generation = _generation;
     if (!isUsable) return _defaultText(url);
     try {
-      return await _getPlaylistText();
+      return await _getPlaylistText(safeForPlayback: false);
     } catch (e) {
-      _recordFailure();
+      if (generation == _generation) _recordFailure();
       _diag('fetchPlaylistText failed: $e');
       return _defaultText(url);
     }
@@ -261,13 +376,15 @@ class HlsLocalProxy {
   /// 录制拉分片：传入的是代理重写后的本地 URL，命中缓存直接返回。
   /// 解析不出上游时回退直连传入 URL。
   Future<List<int>> fetchSegmentBytes(Uri url) async {
+    final int generation = _generation;
     final String? hash = _localSegmentHash(url);
     final String? upstream = _decodeLocalSegmentUrl(url);
-    if (!isUsable || hash == null || upstream == null) return _defaultBytes(url);
+    if (!isUsable || hash == null || upstream == null)
+      return _defaultBytes(url);
     try {
-      return await _getSegment(hash, upstream);
+      return await _getSegment(hash, upstream, generation: generation);
     } catch (e) {
-      _recordFailure();
+      if (generation == _generation) _recordFailure();
       _diag('fetchSegmentBytes failed: $e');
       return _defaultBytes(Uri.parse(upstream));
     }
@@ -283,18 +400,23 @@ class HlsLocalProxy {
 
   /// 拉 playlist 并记住 Dio 跟随 302 后的最终地址。
   /// [Response.realUri] 是重定向后的真实 URI，用它作 base 才能正确拼分片。
-  Future<_FetchedPlaylist> _fetchPlaylistWithRealUri(Uri url) async {
+  Future<_FetchedPlaylist> _fetchPlaylistWithRealUri(
+    Uri url, {
+    CancelToken? cancelToken,
+  }) async {
     final Response<String> r = await _dio.get<String>(
       url.toString(),
       options: Options(responseType: ResponseType.plain),
+      cancelToken: cancelToken,
     );
     return _FetchedPlaylist(r.data ?? '', r.realUri);
   }
 
-  Future<List<int>> _defaultBytes(Uri url) async {
+  Future<List<int>> _defaultBytes(Uri url, {CancelToken? cancelToken}) async {
     final Response<List<int>> r = await _dio.get<List<int>>(
       url.toString(),
       options: Options(responseType: ResponseType.bytes),
+      cancelToken: cancelToken,
     );
     return r.data ?? const <int>[];
   }
@@ -305,6 +427,9 @@ class HlsLocalProxy {
 
   Future<void> _handleRequest(HttpRequest req) async {
     final HttpResponse res = req.response;
+    // 请求期间切源会让在途 Dio 请求被取消，这类异常不是上游故障，
+    // 绝不能计入熔断——否则一次切台取消 3 个分片就把新源也熔断成 503。
+    final int generation = _generation;
     try {
       final String path = req.uri.path;
       if (path == '/live.m3u8') {
@@ -313,9 +438,13 @@ class HlsLocalProxy {
           await res.close();
           return;
         }
-        final String text = await _getPlaylistText();
+        final String text = await _getPlaylistText(safeForPlayback: true);
         final List<int> bytes = utf8.encode(text);
-        res.headers.contentType = ContentType('application', 'vnd.apple.mpegurl', charset: 'utf-8');
+        res.headers.contentType = ContentType(
+          'application',
+          'vnd.apple.mpegurl',
+          charset: 'utf-8',
+        );
         res.headers.add('Cache-Control', 'no-store');
         res.contentLength = bytes.length;
         res.add(bytes);
@@ -330,7 +459,11 @@ class HlsLocalProxy {
           await res.close();
           return;
         }
-        final List<int> bytes = await _getSegment(hash, upstream);
+        final List<int> bytes = await _getSegment(
+          hash,
+          upstream,
+          generation: generation,
+        );
         res.headers.contentType = ContentType('video', 'mp2t');
         res.headers.add('Cache-Control', 'public, max-age=3600');
         res.contentLength = bytes.length;
@@ -341,8 +474,14 @@ class HlsLocalProxy {
       res.statusCode = 404;
       await res.close();
     } catch (e) {
-      _recordFailure();
-      _diag('request ${req.uri} failed: $e');
+      if (generation == _generation) {
+        _recordFailure();
+        _diag('request ${req.uri} failed: $e');
+      } else {
+        _diag(
+          'stale request ${req.uri} dropped gen=$generation cur=$_generation',
+        );
+      }
       try {
         res.statusCode = 502;
         await res.close();
@@ -354,36 +493,86 @@ class HlsLocalProxy {
   // playlist 拉取与重写
   // ---------------------------------------------------------------------------
 
-  Future<String> _getPlaylistText() async {
+  Future<String> _getPlaylistText({
+    required bool safeForPlayback,
+    int depth = 0,
+  }) async {
     final DateTime? at = _playlistAt;
     final String? cached = _playlistText;
-    if (cached != null && at != null && DateTime.now().difference(at) < _playlistTtl) {
+    if (cached != null &&
+        at != null &&
+        DateTime.now().difference(at) < _playlistTtl &&
+        (!safeForPlayback || _playlistTextSafeForPlayback)) {
       return cached;
     }
     final Future<String>? flying = _playlistInflight;
     if (flying != null) return flying;
 
-    final Future<String> job = _fetchAndRewritePlaylist();
+    // 捕获本次代号：await 期间一旦切源，这次的结果（包括异常）全部作废。
+    final int generation = _generation;
+    final CancelToken token = CancelToken();
+    final Future<String> job = _fetchAndRewritePlaylist(
+      safeForPlayback: safeForPlayback,
+      generation: generation,
+      cancelToken: token,
+    );
     _playlistInflight = job;
+    _playlistCancelToken = token;
+    bool stale = false;
     try {
       final String text = await job;
-      _playlistText = text;
-      _playlistAt = DateTime.now();
-      _consecutiveFailures = 0;
-      return text;
+      if (generation != _generation) {
+        _diag('discard stale playlist gen=$generation cur=$_generation');
+        stale = true;
+      } else {
+        _playlistText = text;
+        _playlistTextSafeForPlayback = safeForPlayback;
+        _playlistAt = DateTime.now();
+        _consecutiveFailures = 0;
+        return text;
+      }
+    } catch (e) {
+      if (generation != _generation) {
+        // 切源时 token 被取消，Dio 抛的是取消异常，不是上游真实故障：不熔断。
+        _diag('stale playlist request gen=$generation cur=$_generation: $e');
+        stale = true;
+      } else {
+        rethrow;
+      }
     } finally {
-      _playlistInflight = null;
+      // 只能清自己的登记：旧 job 完成时不能抹掉新 job 的 single-flight 引用。
+      if (identical(_playlistInflight, job)) _playlistInflight = null;
+      if (identical(_playlistCancelToken, token)) _playlistCancelToken = null;
     }
+    // 为当前（已切换的）源重新拉一次，绝不把旧台内容交给新台播放器。
+    if (stale && depth < 3) {
+      return _getPlaylistText(
+        safeForPlayback: safeForPlayback,
+        depth: depth + 1,
+      );
+    }
+    throw StateError('playlist request superseded repeatedly');
   }
 
-  Future<String> _fetchAndRewritePlaylist() async {
+  Future<String> _fetchAndRewritePlaylist({
+    required bool safeForPlayback,
+    required int generation,
+    required CancelToken cancelToken,
+  }) async {
     final Uri configured = _upstreamUri!;
     // 用重定向后的真实地址作 base。广电源会 302 到另一 IP + 动态签名，
     // 若用配置地址拼分片会落到错误域名 → 全部 404。
-    final _FetchedPlaylist firstFetch = await _fetchPlaylistWithRealUri(configured);
+    final _FetchedPlaylist firstFetch = await _fetchPlaylistWithRealUri(
+      configured,
+      cancelToken: cancelToken,
+    );
+    // 每个 await 之后都核对代号：切源后的旧结果绝不能落进新源的状态。
+    if (generation != _generation) return '';
     final Uri base = firstFetch.realUri;
     if (base != configured) {
-      _diag('redirect ${configured.host}${configured.path} -> ${base.host}${base.path}');
+      _diag(
+        'redirect ${configured.host}${configured.path} -> ${base.host}${base.path}',
+      );
     }
     final String original = firstFetch.text;
     final HlsPlaylist first = parsePlaylist(original, base);
@@ -394,7 +583,11 @@ class HlsLocalProxy {
       // master：展开到选定码率分支（当前口径 = 最低码率，与录制既有逻辑一致）。
       // 分支地址用重定向后的 base resolve；分支本身也可能再 302。
       final Uri variant = first.selectedVariantUrl;
-      final _FetchedPlaylist variantFetch = await _fetchPlaylistWithRealUri(variant);
+      final _FetchedPlaylist variantFetch = await _fetchPlaylistWithRealUri(
+        variant,
+        cancelToken: cancelToken,
+      );
+      if (generation != _generation) return '';
       mediaBase = variantFetch.realUri;
       mediaText = variantFetch.text;
       if (mediaBase != variant) {
@@ -406,22 +599,37 @@ class HlsLocalProxy {
     }
 
     final HlsPlaylist parsed = parsePlaylist(mediaText, mediaBase);
+    if (generation != _generation) return '';
     // 完整透传上游窗口，不再裁头（详见 _playlistKeepSegments 移除说明）。
     // ENDLIST 由 _rewritePlaylist 顺手剔除，直播不能有。
-    final String rewritten = _rewritePlaylist(mediaText, mediaBase);
+    _rewritePlaylist(mediaText, mediaBase, safeForPlayback: false);
     _pruneCache();
     // 后台预热窗口分片：播放器和录制都还没请求的片提前拉进缓存。
     // 不录制时这是唯一的热源，缺了它缓存长期 4~5 片、播放器按需回源易卡。
     final int queued = _warmupWindow();
-    // 日志带上首末片的 f 序号：现场对比相邻两次即可判断窗口是否在前进，
-    // 区分「播放器反复重载回放」与「上游窗口停滞导致真重复」。
-    // warmup=本轮新入队的预热数；cache 稳定在窗口大小即说明预热生效。
+    // 首次起播只等待最低可播放缓冲，不强制等待完整 6～8 秒安全距离。
+    if (!_startupReady) {
+      await _waitForStartupBuffer(generation: generation);
+    }
+    // 等待期间可能已切台：旧源的起播状态/缓存绝不能留给新源。
+    if (generation != _generation) return '';
+    final String rewritten = _rewritePlaylist(
+      mediaText,
+      mediaBase,
+      safeForPlayback: safeForPlayback,
+    );
+    // 日志带上首末片的 f 序号：现场对比相邻两次即可判断窗口是否在前进。
+    // warmup=本轮新入队预热数；cache 稳定在窗口大小即说明预热生效。
+    // gen=切源代号；vis=播放器实际可见片数；done=当前窗口已连续缓存数；
+    // ready=起播闸门是否已开 —— 用于直接验收安全水位与切台是否正确。
     _diag(
       'playlist rewritten: ${parsed.segments.length}片 '
       'seq=${parsed.mediaSequence} '
       'first=${_segTag(parsed.segments.isEmpty ? null : parsed.segments.first)} '
       'last=${_segTag(parsed.segments.isEmpty ? null : parsed.segments.last)} '
-      'base=${base.host}${base.path} cache=${_segmentCache.length} warmup=$queued',
+      'base=${base.host}${base.path} cache=${_segmentCache.length} warmup=$queued '
+      'gen=$generation vis=$_lastVisibleCount done=$_lastCompletedPrefix '
+      'ready=$_startupReady',
     );
     return rewritten;
   }
@@ -437,34 +645,73 @@ class HlsLocalProxy {
   /// [base] 必须是重定向后的真实地址（见 [_fetchAndRewritePlaylist]）。分片的
   /// 逻辑身份用 [_logicalSegmentKey] 算（剔除动态签名 + 重定向 IP），hash 稳定；
   /// 实际抓取 URL 用 base resolve 后再继承 base 上的鉴权参数，保证能取到字节。
-  String _rewritePlaylist(String text, Uri base) {
+  String _rewritePlaylist(
+    String text,
+    Uri base, {
+    bool safeForPlayback = false,
+  }) {
     final StringBuffer out = StringBuffer();
     final Set<String> active = <String>{};
+    final List<String> ordered = <String>[];
+    final List<List<String>> blocks = <List<String>>[];
+    List<String> pending = <String>[];
     final String configured = _upstream ?? '';
     for (final String raw in text.split(RegExp(r'\r?\n'))) {
       final String line = raw.trimRight();
       final String trimmed = line.trim();
-      // 直播不能有 ENDLIST，否则播放器会当 VOD 播完即停。原先由
-      // _trimPlaylistTail 顺手去掉；裁剪移除后在这里兜底。
       if (trimmed.toUpperCase().startsWith('#EXT-X-ENDLIST')) continue;
       if (trimmed.isEmpty || trimmed.startsWith('#')) {
-        out.writeln(line);
+        pending.add(line);
         continue;
       }
-      // 逻辑 key：基于「原始分片行 + 绑定地址」，与重定向 IP / 动态签名无关。
-      // 这样源每次刷新换了签名或 GSLB IP，同一分片的 hash 仍不变——否则
-      // 播放器会把它当成全新分片反复重载，就是之前"一直重复"的根源。
       final String logical = '$configured|$trimmed';
       final String hash = md5.convert(utf8.encode(logical)).toString();
-      // 实际可访问 URL：用重定向后的 base 拼相对路径。
-      Uri abs = base.resolve(trimmed);
-      abs = _withAuthQuery(abs, base);
+      final Uri abs = _withAuthQuery(base.resolve(trimmed), base);
       _hashToUrl[hash] = abs.toString();
       active.add(hash);
-      out.writeln('$_segmentBaseUrl$hash');
+      ordered.add(hash);
+      blocks.add(<String>[...pending, '$_segmentBaseUrl$hash']);
+      pending = <String>[];
     }
+    if (pending.isNotEmpty) blocks.add(pending);
     _activeHashes = active;
+    _activeOrderedHashes = ordered;
+    final int completedPrefix = ordered
+        .takeWhile(_segmentCache.containsKey)
+        .length;
+    final int visibleCount = !safeForPlayback
+        ? ordered.length
+        : (completedPrefix >= _startupMinSegments + _playbackSafetySegments &&
+                  _startupReady
+              ? completedPrefix - _playbackSafetySegments
+              : completedPrefix);
+    for (int i = 0; i < blocks.length; i++) {
+      if (i < visibleCount || i >= ordered.length) {
+        for (final String line in blocks[i]) out.writeln(line);
+      }
+    }
+    _lastCompletedPrefix = completedPrefix;
+    _lastVisibleCount = safeForPlayback ? visibleCount : ordered.length;
     return out.toString();
+  }
+
+  Future<void> _waitForStartupBuffer({required int generation}) async {
+    final DateTime deadline = DateTime.now().add(_startupBufferTimeout);
+    while (!_startupReady && DateTime.now().isBefore(deadline)) {
+      if (generation != _generation) return;
+      final int ready = _activeOrderedHashes
+          .where(_segmentCache.containsKey)
+          .length;
+      if (ready >= _startupMinSegments ||
+          (_activeOrderedHashes.length == 1 && ready == 1)) {
+        _startupReady = true;
+        return;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (generation != _generation) return;
+    // 超时不人为卡死起播；若已有一片就允许起播，异常由播放器看门狗接管。
+    _startupReady = _activeOrderedHashes.any(_segmentCache.containsKey);
   }
 
   /// 把 [base] 上的鉴权类 query（jsbt/jsbk/auth/token…）继承到分片 URL。
@@ -474,14 +721,18 @@ class HlsLocalProxy {
     final Map<String, String> existing = segment.queryParameters;
     final Map<String, String> add = <String, String>{};
     base.queryParameters.forEach((String k, String v) {
-      if (_authParamKeys.contains(k.toLowerCase()) && !existing.containsKey(k)) {
+      if (_authParamKeys.contains(k.toLowerCase()) &&
+          !existing.containsKey(k)) {
         add[k] = v;
       }
     });
     if (add.isEmpty) return segment;
     final Map<String, String> merged = <String, String>{...existing, ...add};
     final String query = merged.entries
-        .map((MapEntry<String, String> e) => '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .map(
+          (MapEntry<String, String> e) =>
+              '${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}',
+        )
         .join('&');
     return segment.replace(query: query);
   }
@@ -493,22 +744,60 @@ class HlsLocalProxy {
   /// 拉分片。[cacheKey] 是稳定 hash（缓存/single-flight 用它），
   /// [fetchUrl] 是当次实际可访问 URL（含最新签名，用它请求上游）。
   /// 两者分离：签名刷新后 fetchUrl 变但 cacheKey 不变，命中同一缓存条目。
-  Future<List<int>> _getSegment(String cacheKey, String fetchUrl) async {
+  Future<List<int>> _getSegment(
+    String cacheKey,
+    String fetchUrl, {
+    required int generation,
+  }) async {
     final List<int>? cached = _segmentCache[cacheKey];
     if (cached != null) return cached;
 
     final Future<List<int>>? flying = _inflight[cacheKey];
     if (flying != null) return flying;
 
-    final Future<List<int>> job = _defaultBytes(Uri.parse(fetchUrl));
+    final CancelToken token = CancelToken();
+    _segmentCancelTokens[cacheKey] = token;
+    final Future<List<int>> job = _defaultBytes(
+      Uri.parse(fetchUrl),
+      cancelToken: token,
+    );
     _inflight[cacheKey] = job;
     try {
       final List<int> bytes = await job;
+      // 内容指纹诊断：每个真正下载的分片打一行，含内容 MD5、字节数、
+      // 完整上游 URL 和同内容出现次数。广告片通常是「序号递增但内容重复」，
+      // 只有「不同片位、相同内容」才打 <<<REPEAT；同片重下（看门狗原地重载
+      // 清缓存导致）只标 redownload，避免把正常重载误判成广告。
+      // 注意只在这里打：命中缓存的分片内容没变，重复打没有意义。
+      if (generation == _generation) {
+        final String contentMd5 = md5.convert(bytes).toString();
+        final int seen = (_segmentMd5Counts[contentMd5] =
+            (_segmentMd5Counts[contentMd5] ?? 0) + 1);
+        final Uri? segUri = Uri.tryParse(fetchUrl);
+        final String tag = _segTag(segUri);
+        final String site = segUri == null
+            ? tag
+            : '${segUri.host}${segUri.path}#$tag';
+        final String? firstSite = _segmentMd5FirstSite[contentMd5];
+        _segmentMd5FirstSite.putIfAbsent(contentMd5, () => site);
+        final bool differentSite = firstSite != null && firstSite != site;
+        _diag(
+          'seg tag=$tag md5=$contentMd5 bytes=${bytes.length} seen=$seen '
+          'gen=$generation url=$fetchUrl'
+          '${differentSite ? ' <<<REPEAT 同内容不同片位(疑似广告)' : ''}'
+          '${!differentSite && seen >= 2 ? ' (redownload 同片重下)' : ''}',
+        );
+      }
+      // 切台前的旧片即使下载完成也不写新源缓存，更不能清失败计数。
+      if (generation != _generation) return bytes;
       _segmentCache[cacheKey] = bytes;
       _consecutiveFailures = 0;
       return bytes;
     } finally {
-      _inflight.remove(cacheKey);
+      if (identical(_inflight[cacheKey], job)) _inflight.remove(cacheKey);
+      if (identical(_segmentCancelTokens[cacheKey], token)) {
+        _segmentCancelTokens.remove(cacheKey);
+      }
     }
   }
 
@@ -523,7 +812,9 @@ class HlsLocalProxy {
   /// 返回本轮新入队的预热分片数（用于诊断日志）。
   int _warmupWindow() {
     // 滑出窗口的失败片清掉计数，允许它下次再进窗口时重新尝试。
-    _warmupFailCount.removeWhere((String h, int _) => !_activeHashes.contains(h));
+    _warmupFailCount.removeWhere(
+      (String h, int _) => !_activeHashes.contains(h),
+    );
     if (!isUsable) return 0;
     final List<MapEntry<String, String>> pending = <MapEntry<String, String>>[];
     for (final String hash in _activeHashes) {
@@ -537,9 +828,14 @@ class HlsLocalProxy {
       if (url != null) pending.add(MapEntry<String, String>(hash, url));
     }
     if (pending.isEmpty) return 0;
-    // 从窗口尾部往回预热：播放器最可能先要新片，优先填尾部。
-    pending.sort((MapEntry<String, String> a, MapEntry<String, String> b) =>
-        _segTag(Uri.parse(b.value)).compareTo(_segTag(Uri.parse(a.value))));
+    // 起播阶段先按窗口顺序填充，保证播放器拿到连续可播放分片；
+    // 起播完成后再从尾部优先，维持安全水位。
+    if (_startupReady) {
+      pending.sort(
+        (MapEntry<String, String> a, MapEntry<String, String> b) =>
+            _segTag(Uri.parse(b.value)).compareTo(_segTag(Uri.parse(a.value))),
+      );
+    }
     for (final MapEntry<String, String> e in pending) {
       _warmupQueue.add(e);
       _warmupQueued.add(e.key);
@@ -554,28 +850,34 @@ class HlsLocalProxy {
       final MapEntry<String, String> e = _warmupQueue.removeAt(0);
       _warmupQueued.remove(e.key);
       // 入队到出队间可能已被播放器/录制拉到，复查一次。
-      if (_segmentCache.containsKey(e.key) || _inflight.containsKey(e.key)) continue;
+      if (_segmentCache.containsKey(e.key) || _inflight.containsKey(e.key))
+        continue;
       // 出队时重新取最新签名 URL：排队期间 playlist 可能已刷新多次，
       // 入队时记下的 e.value 签名可能已过期导致 403/404（实测隐患）。
       final String? freshUrl = _hashToUrl[e.key];
       final String fetchUrl = freshUrl ?? e.value;
+      final int generation = _generation;
       _warmupRunning++;
       unawaited(
-        _getSegment(e.key, fetchUrl).then(
-          (Object? _) {},
-          onError: (Object error) {
-            // 预热失败只记日志，绝不 _recordFailure：不能因预热失败让播放降级。
-            // 有界重试：累计到上限才放弃本窗口，避免一次性失败就永久欠缓存，
-            // 又不会每次重写都重试同一片打爆上游。
-            final int count = (_warmupFailCount[e.key] ?? 0) + 1;
-            _warmupFailCount[e.key] = count;
-            _diag('warmup failed($count/${_warmupMaxRetries}) '
-                'seg=${_segTag(Uri.parse(fetchUrl))}: $error');
-          },
-        ).whenComplete(() {
-          _warmupRunning--;
-          _pumpWarmup();
-        }),
+        _getSegment(e.key, fetchUrl, generation: generation)
+            .then(
+              (Object? _) {},
+              onError: (Object error) {
+                // 预热失败只记日志，绝不 _recordFailure：不能因预热失败让播放降级。
+                // 有界重试：累计到上限才放弃本窗口，避免一次性失败就永久欠缓存，
+                // 又不会每次重写都重试同一片打爆上游。
+                final int count = (_warmupFailCount[e.key] ?? 0) + 1;
+                _warmupFailCount[e.key] = count;
+                _diag(
+                  'warmup failed($count/${_warmupMaxRetries}) '
+                  'seg=${_segTag(Uri.parse(fetchUrl))}: $error',
+                );
+              },
+            )
+            .whenComplete(() {
+              _warmupRunning--;
+              _pumpWarmup();
+            }),
       );
     }
   }
@@ -585,7 +887,9 @@ class HlsLocalProxy {
   void _pruneCache() {
     if (_segmentCache.isEmpty) return;
     final Set<String> keep = _activeHashes;
-    final List<String> stale = _segmentCache.keys.where((String k) => !keep.contains(k)).toList();
+    final List<String> stale = _segmentCache.keys
+        .where((String k) => !keep.contains(k))
+        .toList();
     for (final String k in stale) {
       // 保留最近滑出窗口的 4 条，防止 mpv 回看。
       if (_segmentCache.length - stale.indexOf(k) - 1 < 4) continue;

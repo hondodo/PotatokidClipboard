@@ -13,6 +13,8 @@ import 'package:pscreen_screen/app/config/app_config.dart';
 import 'package:pscreen_screen/app/config/app_constants.dart';
 import 'package:pscreen_screen/app/config/data_files.dart';
 import 'package:pscreen_screen/app/config/screen_assets.dart';
+import 'package:pscreen_screen/core/logging/log_bootstrap.dart';
+import 'package:pscreen_screen/core/logging/log_file_sink.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_screen/core/update/app_update_controller.dart';
 import 'package:pscreen_screen/core/update/app_update_models.dart';
@@ -37,6 +39,10 @@ void main() {
   runZonedGuarded<Future<void>>(
     () async {
       WidgetsFlutterBinding.ensureInitialized();
+
+      // 0. 日志持久化：拿目录 + 挂 Flutter 错误钩子。
+      //    必须尽早，越早启动的日志越能进文件；失败也会先落内存缓冲。
+      await LogBootstrap.initialize();
 
       // 1. 锁定横屏（电视场景）
       await SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
@@ -169,6 +175,7 @@ void main() {
       );
     },
     (error, stack) {
+      LogFileSink.instance.writeError(error, stack, tag: 'flutter.zone');
       FlutterError.presentError(FlutterErrorDetails(exception: error, stack: stack));
     },
   );

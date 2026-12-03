@@ -256,9 +256,9 @@ class _LivePlayerWidgetState extends State<LivePlayerWidget> with WidgetsBinding
       final String trimmed = msg.trim();
       // 直播源不支持 seek 时 media_kit 会把同一错误拆成多行报出，
       // 都属于非致命（源本身可播，画面会闪一下），整组忽略、不触发回退。
-      if (trimmed.contains('Cannot seek in this stream') ||
-          trimmed.contains('--force-seekable') ||
-          trimmed.contains('Failed to recognize file format.')) {
+      if (trimmed.contains('Cannot seek in this stream') || trimmed.contains('--force-seekable')
+      // || trimmed.contains('Failed to recognize file format.')
+      ) {
         Injection.get<LogService>().info('[LivePlayerWidget] 忽略非致命错误(不影响播放): $trimmed');
         return;
       }
@@ -1008,9 +1008,7 @@ class _LivePlayerWidgetState extends State<LivePlayerWidget> with WidgetsBinding
         await HlsLocalProxy.instance.stop();
         if (_appExiting) return;
       }
-      final String openUrl = useLocalProxy
-          ? await HlsLocalProxy.instance.prepare(source)
-          : source;
+      final String openUrl = useLocalProxy ? await HlsLocalProxy.instance.prepare(source) : source;
       if (_appExiting) return;
       Injection.get<LogService>().info(
         '[LivePlayerWidget] 播放频道:${channel.name},源(${idx + 1}/${channel.sources.length}) '

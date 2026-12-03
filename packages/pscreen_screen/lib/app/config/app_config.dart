@@ -48,6 +48,14 @@ class AppConfig {
   /// 包内 assets 默认），`.env` 的 `WEATHER_CITIES` 仅作兼容兜底。
   static List<String> weatherCities = const <String>[];
 
+  /// 日志打包上传：yuntu 业务端口（文件镜像接口在此端口，
+  /// 管理页 `/files` 在 47293，两者共用同一份文件库）。
+  static String logUploadBaseUrl = 'http://143.203.52.132:47292';
+
+  /// 文件镜像接口的 `x-service-token`（与 yuntu server.config.json 的
+  /// files.serviceToken 一致）。仅来自宿主 .env，不硬编码进源码。
+  static String logUploadToken = '';
+
   static Future<void> initialize() async {
     try {
       await dotenv.load(fileName: '.env');
@@ -73,6 +81,9 @@ class AppConfig {
     toolsPassword = _readString('TOOLS_PASSWORD', toolsPassword);
 
     weatherCities = _readStringList('WEATHER_CITIES', weatherCities);
+
+    logUploadBaseUrl = _readString('LOG_UPLOAD_BASE_URL', logUploadBaseUrl);
+    logUploadToken = _readString('LOG_UPLOAD_TOKEN', logUploadToken);
 
     relaySource = _readString('REPLY_SOURCE', relaySource);
   }

@@ -128,7 +128,19 @@ class ClipboardController extends BaseGetVM {
       if (content == null) {
         throw const FormatException('Missing clipboard content');
       }
-      Get.find<ClipboardService>().setCurrentClipboard(content);
+      final clipboardService = Get.find<ClipboardService>();
+      // 自动同步时，若服务端推来的内容已经等于本机当前剪贴板，就不必写回。
+      // 否则 A 复制→上传→推给 B→B 写系统剪贴板→B 轮询读到→再上传→推给 A，
+      // 形成无限回声环，持续抢占系统剪贴板锁。手动复制仍照常执行。
+      if (automatic) {
+        final current = clipboardService.lastClipboardText;
+        if (current.isNotEmpty &&
+            ClipboardService.normalizeLineEndings(current) ==
+                ClipboardService.normalizeLineEndings(content)) {
+          return;
+        }
+      }
+      clipboardService.setCurrentClipboard(content);
     } catch (e) {
       if (_closed || generation != _clipboardWriteGeneration) return;
       Log.e('ClipboardController] 获取剪贴板全文失败: $e');
