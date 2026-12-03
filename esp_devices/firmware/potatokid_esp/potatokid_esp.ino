@@ -209,8 +209,8 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           屏显与文案统一去掉「家长/孩子」身份字样，改称「新留言」。
 // oled-7.31：物理按键与 433 遥控键支持三手势（单击/双击/长按）——
 //           每个键三个独立开关 + 独立动作；都不开保持旧的「按下即单击、零延迟」；
-//           开双击后单击需等约 300ms 判定；长按阈值 700ms；
-//           遥控按「连续帧段」识别：120ms 空闲切段，段间 <300ms 为双击，
+//           开双击后单击需等约 500ms 判定；长按阈值 700ms；
+//           遥控按「连续帧段」识别：120ms 空闲切段，段间 <500ms 为双击，
 //           同一段 >=700ms 为长按，连续 >5s 视为卡键只触发一次长按。
 //           防粘连常开：电平稳定 60ms 才认，必须检测到松开才允许下一次。
 //           手势随请求带给服务端（gesture=single|double|long），
@@ -228,7 +228,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-7.36：修正 7.35 对「立即发送录音」的误解——它已不含录音，语义是
 //           中断试听 / 10 秒等待并立即发送，因此长按完全按配置分发；
 //           只有「录音」键保留长按采集。
-static const char *APP_VER             = "oled-7.36";
+// oled-7.37：录音打断回放——开始采集前先停掉留言/录音回放、批量连播与预取，
+//           并给下载请求加纪元号，下载中被录音打断的旧结果不再补播；
+//           录音会话期间功放由试听独占，避免录完试听和旧回放叠加出声。
+// oled-7.38：双击判定间隔 300ms → 500ms——433 遥控连按两下往往超过 300ms，
+//           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
+// oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
+//           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
+static const char *APP_VER             = "oled-7.39";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -262,7 +269,7 @@ String btnGSingleAct[MAX_BTN + 1];
 String btnGDoubleAct[MAX_BTN + 1];
 String btnGLongAct[MAX_BTN + 1];
 static const uint32_t BTN_LONG_MS      = 700;  // 按住多久算长按
-static const uint32_t BTN_DOUBLE_GAP_MS = 300; // 松手后等多久判定双击
+static const uint32_t BTN_DOUBLE_GAP_MS = 500; // 松手后等多久判定双击（遥控连按也够用）
 int btnCount = sizeof(DEFAULT_BTN_PINS) / sizeof(DEFAULT_BTN_PINS[0]);
 int btnPins[MAX_BTN] = {4, 5, 6, -1, -1, -1, -1, -1};
 struct BtnState {
@@ -361,12 +368,15 @@ struct AmpJob {
   uint32_t listSel = 0;            // 列表项序号：切条后过期的下载直接丢弃
   bool     jobOk = false;          // 后台语音回报结果
   bool     prefetch = false;       // 预取项：不自动播，等切到该条时用
+  uint32_t epoch = 0;              // 下载请求所属纪元：录音打断后旧结果作废
   char     url[384] = {0};         // 待下载路径（yuntu 绝对地址够长）
   char     id[40] = {0};           // msgId（播完标已读）/ jobId（回报 done）
 };
 static const int AMP_Q = 4;
 static AmpJob ampReq[AMP_Q];                 // 主循环 → netTask：下载 / 回报请求
 static volatile uint8_t ampReqHead = 0, ampReqTail = 0;
+// 每次强制停播（切条 / 录音打断）自增：netTask 里已在下载的旧请求靠它识别并丢弃。
+static volatile uint32_t ampEpoch = 0;
 static portMUX_TYPE ampReqMux = portMUX_INITIALIZER_UNLOCKED;
 static AmpJob ampDone[AMP_Q];                // netTask → 主循环：下载完成
 static volatile uint8_t ampDoneHead = 0, ampDoneTail = 0;
@@ -573,13 +583,17 @@ static RfGestureCfg *rfGestureFind(uint32_t code) {
 }
 
 // ---- 功放队列辅助函数 ----
-bool ampBusy() { return recPhase != REC_IDLE || ampCur.kind != AMP_NONE; }
+bool ampBusy() { return recBusy || recPhase != REC_IDLE || ampCur.kind != AMP_NONE; }
 
 static bool ampReqPush(const AmpJob &j) {
   bool ok = false;
+  // 下载请求打上当前纪元戳：录音打断时 ampEpoch 自增，之前排队的旧请求
+  // 和已经在下载的旧结果都会被 netTask 丢弃，不会在录完后又冒出来播。
+  AmpJob job = j;
+  if (job.type == AMPREQ_DOWNLOAD) job.epoch = ampEpoch;
   taskENTER_CRITICAL(&ampReqMux);
   uint8_t next = (ampReqTail + 1) % AMP_Q;
-  if (next != ampReqHead) { ampReq[ampReqTail] = j; ampReqTail = next; ok = true; }
+  if (next != ampReqHead) { ampReq[ampReqTail] = job; ampReqTail = next; ok = true; }
   taskEXIT_CRITICAL(&ampReqMux);
   return ok;
 }
@@ -2402,7 +2416,7 @@ static void rfFireTap(uint32_t code) {
       handleRfCode(code, "double");
       return;
     }
-    // 第一下先挂起，等 300ms 内有没有第二下；没等到再补发单击。
+    // 第一下先挂起，等 500ms 内有没有第二下；没等到再补发单击。
     rfTapCode = code;
     rfTapEndAt = now;
     return;
@@ -2570,6 +2584,11 @@ void recordAndUpload(int slot, bool quick) {
     oledToast("录音", "内存不足", "PSRAM 分配失败");
     return;
   }
+  // 录音优先：先把留言/录音回放、批量连播和预取全部停掉。采集是阻塞的，
+  // 期间主循环不再喂功放，留着旧回放会让 I2S 欠载；录完试听又和残留的
+  // 回放状态共用同一路 I2S，听感就是两条声音叠在一起。
+  ampStopPlay();
+  cancelInboxBatch();
   recBusy = true;
   wakeScreen();
   lastPresenceAt = millis();
@@ -2636,8 +2655,9 @@ void recordAndUpload(int slot, bool quick) {
   }
   i2sMic.end();
 
-  // 峰值归一化：说话声普遍偏小，整体放大到约 -2dBFS（最多 8 倍 / +18dB），
-  // 超过上限才削顶；安静录音不再需要贴近麦克风。
+  // 峰值归一化：说话声普遍偏小，整体放大到约 -0.7dBFS（最多 16 倍 / +24dB），
+  // 超过上限才削顶；安静录音不再需要贴近麦克风。手机上外放偏小，故目标
+  // 从 -2dBFS/8 倍上调，保留 1dB 余量避免削顶。
   if (len >= 4) {
     size_t count = len / 2;
     int16_t *pcm = (int16_t *)(buf + 44);
@@ -2646,9 +2666,9 @@ void recordAndUpload(int slot, bool quick) {
       int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
       if (v > peak) peak = v;
     }
-    if (peak < 26000) {
-      float gain = 26000.0f / (float)peak;
-      if (gain > 8.0f) gain = 8.0f;
+    if (peak < 30000) {
+      float gain = 30000.0f / (float)peak;
+      if (gain > 16.0f) gain = 16.0f;
       for (size_t i = 0; i < count; i++) {
         int32_t v = (int32_t)(pcm[i] * gain);
         if (v > 32767) v = 32767;
@@ -2922,6 +2942,7 @@ static void ampFinishPlay(bool ok) {
 
 // 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
 static void ampStopPlay() {
+  ampEpoch++;                          // 让已在下载的旧请求/结果作废
   if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
   if (ampCur.wav) { free(ampCur.wav); ampCur.wav = nullptr; }
   ampCur = AmpJob();
@@ -2940,6 +2961,9 @@ static void ampStopPlay() {
 
 // 主循环每轮调用：最多写 256 帧（16k 下约 16ms 音频），不阻塞按键/OLED/心跳。
 static void serviceAmpPlayback() {
+  // 录音采集/试听/倒计时期间功放归录音会话独占：试听也写 i2sAmp，
+  // 若旧回放状态还在，两路写同一 I2S 就会叠音。
+  if (recBusy || recPhase != REC_IDLE) return;
   if (ampCur.kind == AMP_NONE) {
     AmpJob d;
     if (ampDonePop(&d)) {
@@ -3065,6 +3089,8 @@ static void serviceAmpRequests() {
       continue;
     }
     if (req.type != AMPREQ_DOWNLOAD || !req.url[0]) continue;
+    // 录音/切条已经打断过播放：这条旧请求作废，不要再出声。
+    if (req.epoch != ampEpoch) continue;
     if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) {
       // 网络断了：回报失败，别让队列卡住。
       if (req.kind == AMP_SPEECH) {
@@ -3079,6 +3105,8 @@ static void serviceAmpRequests() {
     ampSetUi(1);                                      // 屏幕：下载中
     int len = 0;
     uint8_t *wav = ampDownload(String(req.url), &len);
+    // 下载途中被录音打断：结果直接丢弃，否则录完试听时又会冒出旧留言。
+    if (wav && req.epoch != ampEpoch) { free(wav); ampSetUi(0); continue; }
     if (wav) {
       req.wav = wav;
       req.len = (uint32_t)len;

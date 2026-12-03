@@ -84,7 +84,7 @@
 
   // 三手势：单击是按键固有能力（不可关闭），双击 / 长按各自独立开关 + 独立动作。
   // 双击 / 长按未勾选即不执行，即使动作字段里还留着上次配置的内容。
-  // 勾了双击，单击要等约 300ms 判定；双击 / 长按都不勾时按下即触发单击。
+  // 勾了双击，单击要等约 500ms 判定；双击 / 长按都不勾时按下即触发单击。
   const ESP_GESTURE_LABELS = { single: '单击', double: '双击', long: '长按' };
   const ESP_GESTURE_KEYS = ['single', 'double', 'long'];
 
@@ -1128,7 +1128,7 @@
             <span class="esp-gest-title">手势</span>
             <label class="inline-check" title="单击是按键固有能力，不能关闭；短按松手触发上方动作">
               <input type="checkbox" checked disabled>单击</label>
-            <label class="inline-check" title="勾选后单击需等约 300ms 判定双击，按键响应会变慢">
+            <label class="inline-check" title="勾选后单击需等约 500ms 判定双击，按键响应会变慢">
               <input type="checkbox" data-gon="double" ${g.double.on ? 'checked' : ''}>双击</label>
             <label class="inline-check" title="${recLongLocked ? '录音键长按固定为录音，不能绑定其它动作' : '按住约 0.7 秒触发长按动作'}">
               <input type="checkbox" data-gon="long" ${g.long.on ? 'checked' : ''} ${recLongLocked ? 'disabled' : ''}>长按</label>
@@ -1750,7 +1750,7 @@
           if (el.checked) {
             // 首次开启双击会让单击变慢，先明确确认（小米式提示），再进配置。
             if (!g[key].on && key === 'double'
-                && !window.confirm('开启双击后，单击需要等待约 300ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
+                && !window.confirm('开启双击后，单击需要等待约 500ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
               el.checked = false;
               return;
             }
@@ -2326,7 +2326,7 @@
             <button class="icon-btn" type="button" data-g-close>×</button>
           </div>
           <div class="dialog-body">
-            <p class="hint">单击固定生效；双击 / 长按可各自开关，未勾选即不执行（即使已填了动作）。勾了「双击」后，单击需要等约 300ms 确认没有第二下，响应会变慢。</p>
+            <p class="hint">单击固定生效；双击 / 长按可各自开关，未勾选即不执行（即使已填了动作）。勾了「双击」后，单击需要等约 500ms 确认没有第二下，响应会变慢。</p>
             ${ESP_GESTURE_KEYS.filter((key) => key !== 'single').map((key) => {
               const spec = draft[key];
               const locked = key === 'long' && longLocked;
@@ -2439,7 +2439,7 @@
         const spec = draft[key];
         if (!spec) return;
         if (el.checked && !spec.on && key === 'double'
-            && !window.confirm('开启双击后，单击需要等待约 300ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
+            && !window.confirm('开启双击后，单击需要等待约 500ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
           render();
           return;
         }
