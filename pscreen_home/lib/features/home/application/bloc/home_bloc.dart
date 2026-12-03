@@ -17,6 +17,7 @@ import 'package:pscreen_home/features/home/application/bloc/home_state.dart';
 import 'package:pscreen_home/features/home/application/card_order_planner.dart';
 import 'package:pscreen_home/features/home/application/ha_action_report.dart';
 import 'package:pscreen_home/features/home/application/metric_history.dart';
+import 'package:pscreen_home/features/home/domain/models/device_type_dictionary.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_device_group.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_entity_state_model.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_registry_model.dart';
@@ -24,6 +25,7 @@ import 'package:pscreen_home/features/home/domain/models/metric.dart';
 import 'package:pscreen_home/features/home/domain/models/metric_entity_resolver.dart';
 import 'package:pscreen_home/features/home/domain/models/metric_source.dart';
 import 'package:pscreen_home/features/home/domain/models/media_player_command.dart';
+import 'package:pscreen_home/features/home/domain/models/virtual_device.dart';
 import 'package:pscreen_home/features/home/domain/repositories/home_repository.dart';
 import 'package:pscreen_home/features/home/domain/repositories/home_state_cache.dart';
 import 'package:pscreen_home/features/home/domain/repositories/registry_cache.dart';
@@ -313,23 +315,6 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
           ? allowedHomes.first
           : state.selectedHomeName;
       String selectedArea = state.selectedAreaId;
-      // 所选家庭/房间若已不存在（改归属 / 消失 / 被移出白名单），回退「全部」
-      if (selectedHome.isNotEmpty &&
-          (!registry.areas.any((HaArea a) => a.homeName == selectedHome) ||
-              (allowedHomes.isNotEmpty &&
-                  !allowedHomes.contains(selectedHome)))) {
-        selectedHome = allowedHomes.length == 1 ? allowedHomes.first : '';
-        selectedArea = '';
-      }
-      if (selectedHome.isNotEmpty &&
-          !registry.areas.any((HaArea a) => a.homeName == selectedHome)) {
-        selectedHome = '';
-        selectedArea = '';
-      }
-      if (selectedArea.isNotEmpty &&
-          !registry.areas.any((HaArea a) => a.areaId == selectedArea)) {
-        selectedArea = '';
-      }
       _loadRetryAttempt = 0;
       // 合并后的实体才写快照：否则门锁休眠时全量 get_states 返回的
       // unavailable 会把 lastKnown 冲掉，冷启动又变回一片 unavailable。
@@ -338,13 +323,34 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
         for (final HaEntityStateModel s in states)
           s.entityId: _withLastKnown(s, state.entities[s.entityId]),
       };
+      // 自有设备（TV端 / ESP32-S3/C6）不是 HA 设备：服务端把它们投影成虚拟实体
+      // 随类型字典下发。这里把它们注入 states + registry，就能复用首页的分组、
+      // 家庭/房间筛选与通用卡片渲染。与 HA 设备隔离，小米盒子不在这里。
+      final HaRegistry mergedRegistry =
+          _mergeVirtualDevices(registry, mergedEntities);
+      // 家庭/房间有效性校验必须放在虚拟设备合并之后：
+      // TV / ESP 的 `varea:` 区域和结构化 home 只存在于 mergedRegistry。
+      // 若用原始 HA registry 校验，选中虚拟房间后下一次 get_states 刷新就会
+      // 误判为「房间已不存在」并清空，用户看到筛选跳回「全部」。
+      // 所选家庭/房间若真的已不存在（改归属 / 消失 / 被移出白名单），回退「全部」。
+      if (selectedHome.isNotEmpty &&
+          (!mergedRegistry.areas.any((HaArea a) => a.homeName == selectedHome) ||
+              (allowedHomes.isNotEmpty &&
+                  !allowedHomes.contains(selectedHome)))) {
+        selectedHome = allowedHomes.length == 1 ? allowedHomes.first : '';
+        selectedArea = '';
+      }
+      if (selectedArea.isNotEmpty &&
+          !mergedRegistry.areas.any((HaArea a) => a.areaId == selectedArea)) {
+        selectedArea = '';
+      }
       emit(
         state.copyWith(
           isLoading: false,
           hasLoaded: true,
           isFromCache: false,
           entities: mergedEntities,
-          registry: registry,
+          registry: mergedRegistry,
           selectedHomeName: selectedHome,
           selectedAreaId: selectedArea,
           allowedHomes: allowedHomes,
@@ -375,6 +381,92 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
       if (shouldRetry) _scheduleLoadRetry();
       completeBlocEvent(event.completer, success: false);
     }
+  }
+
+  /// 把服务端下发的自有设备虚拟实体注入首页 registry + states。
+  ///
+  /// - area：`varea:<deviceId>`，名字用 `家庭 房间`（placement），让 HaArea
+  ///   的首空格拆分逻辑自动得到 homeName / roomName；未分配房间时名字为设备名，
+  ///   归入「未分配家庭」。
+  /// - device：`vdev_xxx` → 名称 + areaId，供 HaDeviceGroup 按设备分组。
+  /// - entity：虚拟状态实体 + 两条归属映射，让筛选 / 分组 / 卡片占位符生效。
+  /// 幂等：每次 LoadHome 会从最新字典重建，先移除旧的虚拟 id 再写入。
+  HaRegistry _mergeVirtualDevices(
+    HaRegistry base,
+    Map<String, HaEntityStateModel> states,
+  ) {
+    final List<VirtualDevice> virtuals = DeviceTypeDictionary.active.virtualDevices;
+    if (virtuals.isEmpty) return base;
+
+    final List<HaArea> areas = List<HaArea>.from(base.areas);
+    final Map<String, HaDevice> devices = Map<String, HaDevice>.from(base.devices);
+    final Map<String, String> areaByEntity = Map<String, String>.from(base.areaIdByEntity);
+    final Map<String, String> deviceByEntity = Map<String, String>.from(base.deviceIdByEntity);
+
+    // 先清掉上一次的虚拟实体（字典可能已变化：归属改动 / 设备下线）。
+    final Set<String> oldVirtualIds = <String>{
+      for (final entry in deviceByEntity.entries)
+        if (entry.value.startsWith('vdev_')) entry.key,
+    };
+    for (final entityId in oldVirtualIds) {
+      areaByEntity.remove(entityId);
+      deviceByEntity.remove(entityId);
+      states.remove(entityId);
+    }
+    areas.removeWhere((HaArea a) => a.areaId.startsWith('varea:'));
+    devices.removeWhere((String id, _) => id.startsWith('vdev_'));
+
+    for (final VirtualDevice v in virtuals) {
+      if (v.entityId.isEmpty || v.deviceId.isEmpty) continue;
+      // 后台显式隐藏的虚拟设备不进首页。
+      if (DeviceTypeDictionary.active.isDeviceHidden(v.deviceId)) continue;
+      if (v.visible == false) continue;
+
+      // 区域名只由结构化的 home/room 构造（见 VirtualDevice.areaName），
+      // 绝不拿设备名兜底再靠首空格反解——那会把「棠德 ESP32-S3」这类设备名
+      // 拆成幽灵家庭「棠德」和幽灵房间「ESP32-S3」。
+      final String areaId = v.areaId;
+      final String areaName = v.areaName;
+      // 同一归属的多台设备共享一个 area，房间栏只出一个 chip（计数=设备数），
+      // 否则未归属的每台设备都会冒出一个「未分配设备 1」。
+      if (!areas.any((HaArea a) => a.areaId == areaId)) {
+        areas.add(HaArea(areaId: areaId, name: areaName));
+      }
+      devices[v.deviceId] = HaDevice(
+        id: v.deviceId,
+        name: v.name.isNotEmpty ? v.name : v.entityId,
+        areaId: areaId,
+      );
+      areaByEntity[v.entityId] = areaId;
+      deviceByEntity[v.entityId] = v.deviceId;
+
+      // 状态实体：attributes 带齐 kind/fwTarget/version/battery 等真实上报值。
+      // 设备在线与否用 state 表达，卡片占位符可直接读 attributes。
+      final Map<String, dynamic> attrs = <String, dynamic>{
+        ...v.attributes,
+        'device_id': v.deviceId,
+        'machine_id': v.machineId,
+        'group': v.group,
+        'type_key': v.typeKey,
+        'home': v.home,
+        'room': v.room,
+      };
+      states[v.entityId] = HaEntityStateModel(
+        entityId: v.entityId,
+        state: v.state,
+        attributes: attrs,
+        // 用设备真实最后上报时刻作休眠计时起点。深睡从机（如 C6）离线期间
+        // 卡片据此判「休眠」而不是「不可用」，与 admin 设备列表口径一致。
+        lastKnownAt: v.lastSeen,
+      );
+    }
+
+    return HaRegistry(
+      areas: areas,
+      devices: devices,
+      areaIdByEntity: areaByEntity,
+      deviceIdByEntity: deviceByEntity,
+    );
   }
 
   /// 首次全量加载失败后的自动重试（5s / 10s / 30s，之后维持 30s）。
@@ -629,12 +721,18 @@ class HomeBloc extends Bloc<HomeEvent, HomeState> {
 
   /// 后台更新设备类型/布局字典后：DeviceTypeDictionary.active 已被替换，
   /// 这里 emit 一个新 state 触发 BlocBuilder 重建，卡片即用新布局渲染。
-  /// 只做重建，绝不触碰任何设备控制动作。
+  ///
+  /// 字典里也带自有设备的虚拟实体（含 placement 归属）：后台改了家庭/房间后
+  /// 热更新会走这里，用新字典重建虚拟 registry + 状态，无需重启 App。
+  /// 只重建展示数据，绝不触碰任何设备控制动作。
   void _onDeviceTypesReloaded(
     DeviceTypesReloaded event,
     Emitter<HomeState> emit,
   ) {
-    emit(state.copyWith());
+    final Map<String, HaEntityStateModel> entities =
+        Map<String, HaEntityStateModel>.from(state.entities);
+    final HaRegistry registry = _mergeVirtualDevices(state.registry, entities);
+    emit(state.copyWith(entities: entities, registry: registry));
   }
 
   // ------------------------------------------------------------ 参数控制

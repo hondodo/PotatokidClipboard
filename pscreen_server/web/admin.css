@@ -568,6 +568,36 @@
     .ha-table-wrap .badge { white-space: nowrap; }
     /* HA 设备页：显示到中控屏开关 */
     .ha-vis-cell { display: flex; align-items: center; gap: 7px; }
+    /* 软硬件设备归属页：区域列两个输入框 + 可点击下拉按钮 */
+    #tab-device-placements .ha-table-wrap table { min-width: 1120px; }
+    #tab-device-placements th:nth-child(2) { width: 320px; }  /* 区域：家庭/房间两个输入 */
+    #tab-device-placements th:nth-child(1) { width: 200px; }
+    #tab-device-placements th:nth-child(3),
+    #tab-device-placements th:nth-child(4) { width: 110px; }
+    .dp-area-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .dp-field { display: inline-flex; align-items: stretch; }
+    .dp-field input { min-width: 0; box-sizing: border-box; }
+    .dp-field .dp-arrow {
+      flex: 0 0 auto; width: 24px; cursor: pointer; border: 1px solid var(--line);
+      border-left: 0; border-radius: 0 6px 6px 0; background: rgba(95,211,196,.08);
+      color: var(--accent); font-size: 11px; line-height: 1;
+    }
+    .dp-field .dp-arrow:hover { background: rgba(95,211,196,.2); }
+    .dp-field input:not([disabled]) + .dp-arrow { border-left: 0; }
+    /* 候选菜单挂到 body 上 fixed 定位，避免被表格 overflow:auto / sticky 表头裁剪 */
+    .dp-combo-menu {
+      position: fixed; z-index: 96; width: 300px; max-width: 92vw;
+      max-height: min(50vh, 380px); overflow: auto; padding: 5px;
+      border: 1px solid var(--line); border-radius: 9px; background: #101820;
+      box-shadow: 0 16px 36px rgba(0,0,0,.5); overscroll-behavior: contain;
+    }
+    .dp-combo-opt { padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 12.5px; }
+    .dp-combo-opt:hover { background: rgba(95,211,196,.14); }
+    .dp-combo-opt.current { color: var(--accent); font-weight: 600; }
+    .dp-combo-title {
+      padding: 4px 10px 6px; font-size: 11px; color: var(--muted-2);
+      border-bottom: 1px solid var(--line); margin-bottom: 4px;
+    }
     .ha-vis-cell input[type="checkbox"] { width: 16px; height: 16px; flex: none; }
     .ha-vis-state { font-size: 11px; color: var(--muted-2); }
     /* 全局判定测试 */

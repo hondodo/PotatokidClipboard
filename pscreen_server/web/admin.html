@@ -671,34 +671,21 @@
       <div class="panel-head">
         <div>
           <h2>软硬件设备归属</h2>
-          <p>HA 设备的区域来自 HA 区域名，后台只读；TV端与 ESP32-S3/C6 的区域保存在设备级 placement，与「可见家庭」白名单无关。</p>
-          <p class="hint">小米盒子属于 HA 设备的 tv_box 分类；我们的 TV 端是独立分类，两者不会混在一起。房间筛选按家庭联动，避免同名房间串家。</p>
+          <p>自有设备（TV端 / ESP32-S3 / ESP32-C6）的家庭与房间保存在设备级 placement，与「可见家庭」白名单无关。HA 设备请到「HA 设备」专页管理。</p>
         </div>
         <div class="panel-actions">
           <button class="btn small" id="dp-reload" type="button">刷新</button>
+          <span class="muted" id="dp-meta">—</span>
         </div>
       </div>
-      <div class="toolbar">
-        <label>类型
-          <select id="dp-type"><option value="">全部</option></select>
-        </label>
-        <label>家庭
-          <select id="dp-home"><option value="">全部</option></select>
-        </label>
-        <label>房间
-          <select id="dp-room"><option value="">全部</option></select>
-        </label>
-        <label>搜索
-          <input id="dp-search" type="text" placeholder="设备名 / 区域" style="width:180px">
-        </label>
-        <span class="muted" id="dp-meta">—</span>
-      </div>
       <div class="table-wrap ha-table-wrap">
-        <table style="min-width:860px">
+        <table style="min-width:1040px">
           <thead>
             <tr>
               <th>设备</th>
               <th>区域</th>
+              <th>device.kind</th>
+              <th>device.fwTarget</th>
               <th>版本</th>
               <th>电量</th>
               <th>实体数</th>

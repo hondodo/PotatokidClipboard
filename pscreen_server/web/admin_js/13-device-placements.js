@@ -1,16 +1,16 @@
 'use strict';
 
-  // 「软硬件设备归属」页：HA 设备（含小米盒子 tv_box）与自有 TV端 / ESP32-S3/C6
-  // 放在同一张表里，但分类严格隔离：
-  // - HA 设备的区域来自 HA area，只读；
-  // - TV端 / ESP 的区域来自设备级 placement，可编辑，与 homes 可见白名单无关。
+  // 「软硬件设备归属」页：只显示自有设备 TV端 / ESP32-S3 / ESP32-C6。
+  // HA 设备（含小米盒子 tv_box）已移到「HA 设备」专页，这里不再重复展示；
+  // 家庭/房间来自设备级 placement，可编辑，与 homes 可见白名单无关。
+  // 没有筛选栏，三类设备直接按类型顺序全部列出。
 
   const DP_TYPE_LABELS = {
-    ha_device: 'HA设备',
     tv_terminal: 'TV端',
     esp32_s3: 'ESP32-S3',
     esp32_c6: 'ESP32-C6',
   };
+  const DP_TYPE_ORDER = ['tv_terminal', 'esp32_s3', 'esp32_c6'];
 
   let dpLoading = false;
 
@@ -21,82 +21,134 @@
     if (meta) meta.textContent = '加载中…';
     try {
       const data = await api(`/api/admin/device-placements${force ? '?refresh=1' : ''}`);
-      state.devicePlacements = data.devices || [];
+      // 只保留自有设备，HA 设备由「HA 设备」专页负责
+      state.devicePlacements = (data.devices || []).filter(
+        (d) => Object.prototype.hasOwnProperty.call(DP_TYPE_LABELS, d.category));
+      // HA 已有的家庭/房间，用于输入框候选提示（不限制自定义输入）
+      state.devicePlacementHomes = data.homes || [];
       state.devicePlacementsTime = data.updatedAt;
-      dpFillFilters();
       renderDevicePlacements();
     } catch (error) {
       if (meta) meta.textContent = '加载失败';
       const body = $('dp-body');
-      if (body) body.innerHTML = `<tr><td colspan="6" class="empty">${esc(error.message)}</td></tr>`;
+      if (body) body.innerHTML = `<tr><td colspan="8" class="empty">${esc(error.message)}</td></tr>`;
       toast(error.message, 'error');
     } finally {
       dpLoading = false;
     }
   }
 
-  function dpFillFilters() {
-    const all = state.devicePlacements || [];
-    const fill = (id, values, keep) => {
-      const el = $(id);
-      if (!el) return;
-      const seen = [];
-      for (const value of values) {
-        if (value && seen.indexOf(value) < 0) seen.push(value);
-      }
-      seen.sort((a, b) => a.localeCompare(b, 'zh-CN'));
-      el.innerHTML = '<option value="">全部</option>' + seen
-        .map((v) => `<option value="${esc(v)}"${v === keep ? ' selected' : ''}>${esc(v)}</option>`).join('');
-    };
-    const typeSel = $('dp-type');
-    const keepType = typeSel ? typeSel.value : '';
-    if (typeSel) {
-      typeSel.innerHTML = '<option value="">全部</option>' + Object.keys(DP_TYPE_LABELS)
-        .map((k) => `<option value="${k}"${k === keepType ? ' selected' : ''}>${DP_TYPE_LABELS[k]}</option>`).join('');
-    }
-    const homeSel = $('dp-home');
-    const roomSel = $('dp-room');
-    fill('dp-home', all.map((d) => d.home), homeSel ? homeSel.value : '');
-    // 房间按当前所选家庭联动，避免同名房间串家。
-    const home = homeSel ? homeSel.value : '';
-    fill('dp-room', all.filter((d) => !home || d.home === home).map((d) => d.room), roomSel ? roomSel.value : '');
-  }
-
   function dpFiltered() {
-    const list = state.devicePlacements || [];
-    const type = ($('dp-type') || {}).value || '';
-    const home = ($('dp-home') || {}).value || '';
-    const room = ($('dp-room') || {}).value || '';
-    const keyword = (($('dp-search') || {}).value || '').trim().toLowerCase();
-    return list.filter((d) => {
-      if (type && d.category !== type) return false;
-      if (home && d.home !== home) return false;
-      if (room && d.room !== room) return false;
-      if (!keyword) return true;
-      const hay = [d.name, d.home, d.room, d.areaName, d.version, d.subtype]
-        .map((v) => String(v || '').toLowerCase()).join(' ');
-      return hay.indexOf(keyword) >= 0;
+    // 无筛选栏：全部自有设备按类型顺序、再按名称排序
+    const order = (c) => {
+      const i = DP_TYPE_ORDER.indexOf(c);
+      return i < 0 ? 99 : i;
+    };
+    return (state.devicePlacements || []).slice().sort((a, b) => {
+      const d = order(a.category) - order(b.category);
+      if (d !== 0) return d;
+      return String(a.name || a.id || '').localeCompare(String(b.name || b.id || ''), 'zh-CN');
     });
   }
 
   function dpBadge(d) {
-    let label = DP_TYPE_LABELS[d.category] || d.category || '设备';
-    if (d.subtype === 'tv_box') label = 'HA设备 · 小米盒子';
-    return `<span class="pill" title="${esc(d.source === 'ha_area' ? '区域来自 HA area（只读）' : '区域来自设备级 placement')}">${esc(label)}</span>`;
+    const label = DP_TYPE_LABELS[d.category] || d.category || '设备';
+    return `<span class="pill" title="区域来自设备级 placement">${esc(label)}</span>`;
+  }
+
+  // rooms 在接口里是 [{name, areaId, count}]，这里只取房间名做候选值；
+  // 顺带兼容纯字符串数组，避免把整个对象塞进 input 变成 [object Object]。
+  function dpRoomName(room) {
+    if (typeof room === 'string') return room;
+    return room && room.name ? room.name : '';
+  }
+
+  function dpRoomsOf(home) {
+    const homes = state.devicePlacementHomes || [];
+    const found = homes.find((h) => h.name === home);
+    return (found && found.rooms ? found.rooms : []).map(dpRoomName);
+  }
+
+  // 可点击的候选菜单：原生 datalist 的小箭头太难点，这里做一个显式的 ▾ 按钮。
+  // 菜单挂到 body 上 fixed 定位，不被表格 overflow / sticky 表头裁剪；
+  // 只做候选提示，输入框仍可自由输入 HA 里还没有的新家庭/新房间。
+  let dpComboMenu = null;
+  function dpCloseCombo() {
+    if (dpComboMenu) dpComboMenu.hidden = true;
+  }
+  function dpOpenCombo(button, input, values, title) {
+    if (!dpComboMenu) {
+      dpComboMenu = document.createElement('div');
+      dpComboMenu.className = 'dp-combo-menu';
+      document.body.appendChild(dpComboMenu);
+      document.addEventListener('mousedown', (e) => {
+        if (dpComboMenu && !dpComboMenu.hidden && !dpComboMenu.contains(e.target)
+            && !e.target.closest('.dp-arrow')) dpCloseCombo();
+      });
+    }
+    // values 支持传函数：每次打开菜单时重新求值，房间候选跟随当前家庭值
+    const list = typeof values === 'function' ? values() : values;
+    const seen = [];
+    for (const v of list || []) {
+      const s = String(v || '').trim();
+      if (s && seen.indexOf(s) < 0) seen.push(s);
+    }
+    dpComboMenu.innerHTML = `<div class="dp-combo-title">${esc(title || '候选')} · 也可直接输入新值</div>`
+      + (seen.length
+        ? seen.map((v) => `<div class="dp-combo-opt${v === input.value ? ' current' : ''}" data-val="${esc(v)}">${esc(v)}</div>`).join('')
+        : '<div class="dp-combo-opt muted">暂无 HA 候选，可直接输入</div>');
+    dpComboMenu.querySelectorAll('.dp-combo-opt[data-val]').forEach((el) => {
+      el.addEventListener('mousedown', (e) => {
+        e.preventDefault(); // 抢在 input 失焦前，避免菜单先关
+        input.value = el.dataset.val;
+        // 必须派发 change：保存函数绑在 change 上（下方 homeInput/roomInput 监听）。
+        // 之前只派发 input，导致从下拉选中的家庭/房间从不落库，刷新即丢。
+        input.dispatchEvent(new Event('input', { bubbles: true })); // 房间候选联动
+        input.dispatchEvent(new Event('change', { bubbles: true })); // 触发保存到 machines.placement
+        dpCloseCombo();
+      });
+    });
+    const r = button.getBoundingClientRect();
+    const menuW = Math.min(300, window.innerWidth * 0.92);
+    const left = Math.min(r.left, window.innerWidth - menuW - 8);
+    dpComboMenu.style.left = Math.max(8, left) + 'px';
+    const menuH = Math.min(window.innerHeight * 0.5, 380);
+    const below = r.bottom + 4;
+    dpComboMenu.style.top = (below + menuH > window.innerHeight ? Math.max(8, r.top - menuH - 4) : below) + 'px';
+    dpComboMenu.hidden = false;
+  }
+
+  // 包一个「输入框 + ▾」字段；返回 input 供外部绑定 change / input 事件。
+  function dpMakeField(values, placeholder, title, inputTitle, width) {
+    const field = document.createElement('span');
+    field.className = 'dp-field';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = placeholder;
+    input.title = inputTitle;
+    input.style.width = width + 'px';
+    const arrow = document.createElement('button');
+    arrow.type = 'button';
+    arrow.className = 'dp-arrow';
+    arrow.textContent = '▾';
+    arrow.title = title;
+    arrow.addEventListener('click', () => dpOpenCombo(arrow, input, values, title));
+    field.appendChild(input);
+    field.appendChild(arrow);
+    return { field, input };
   }
 
   function renderDevicePlacements() {
     const body = $('dp-body');
     if (!body) return;
-    const all = state.devicePlacements || [];
     const rows = dpFiltered();
     const meta = $('dp-meta');
     if (meta) {
       const shown = rows.filter((d) => d.visible !== false).length;
-      meta.textContent = `${all.length} 台设备 · ${shown} 台上屏 · ${rows.length} 条匹配`;
+      meta.textContent = `${rows.length} 台设备 · ${shown} 台上屏`;
     }
     if (!rows.length) {
-      body.innerHTML = '<tr><td colspan="6" class="empty">没有匹配的设备</td></tr>';
+      body.innerHTML = '<tr><td colspan="8" class="empty">暂无自有设备</td></tr>';
       return;
     }
 
@@ -105,25 +157,34 @@
       const tr = document.createElement('tr');
 
       const nameTd = document.createElement('td');
-      nameTd.innerHTML = `${dpBadge(d)} <span class="strong">${esc(d.name || d.id)}</span>`;
+      // nameSource=commAccount：未设备注，展示的是设备上报账号（如 board.home.xxx）。
+      // 加一个「上报」小标，避免误以为这是用户设置的正式名称。
+      const sourceTag = d.nameSource === 'commAccount'
+        ? ' <span class="muted" style="font-size:11px" title="未设备注，显示设备上报账号 commAccount">上报</span>'
+        : (d.nameSource === 'unnamed'
+          ? ' <span class="muted" style="font-size:11px" title="设备未上报账号，也未设备注">未命名</span>' : '');
+      nameTd.innerHTML = `${dpBadge(d)} <span class="strong">${esc(d.name || d.id)}</span>${sourceTag}`;
       tr.appendChild(nameTd);
 
       const areaTd = document.createElement('td');
       if (d.editable) {
         const wrap = document.createElement('div');
         wrap.className = 'dp-area-cell';
-        const homeInput = document.createElement('input');
-        homeInput.type = 'text';
+        wrap.style.display = 'flex';
+        wrap.style.alignItems = 'center';
+        wrap.style.gap = '6px';
+        const allHomes = (state.devicePlacementHomes || []).map((h) => h.name);
+        const homeField = dpMakeField(allHomes, '家庭', '选择 HA 已有家庭（也可直接输入新家庭）',
+          '家庭：从下拉选 HA 已有家庭，或直接输入新家庭；留空表示未归属', 100);
+        const homeInput = homeField.input;
+        const roomField = dpMakeField(() => dpRoomsOf(homeInput.value.trim()), '房间', '选择家庭下的 HA 房间（也可直接输入新房间）',
+          '房间：按当前家庭提示 HA 已有房间，或直接输入新房间；留空表示未分配', 84);
+        const roomInput = roomField.input;
         homeInput.value = d.home || '';
-        homeInput.placeholder = '家庭';
-        homeInput.title = '家庭：留空表示未归属';
-        homeInput.style.width = '110px';
-        const roomInput = document.createElement('input');
-        roomInput.type = 'text';
         roomInput.value = d.room || '';
-        roomInput.placeholder = '房间';
-        roomInput.title = '房间：留空表示未分配';
-        roomInput.style.width = '90px';
+        wrap.appendChild(homeField.field);
+        wrap.appendChild(roomField.field);
+
         const save = () => {
           const home = homeInput.value.trim();
           const room = roomInput.value.trim();
@@ -136,7 +197,6 @@
           }).then(() => {
             d.home = home;
             d.room = room;
-            dpFillFilters();
             toast('已保存设备归属');
           }).catch((error) => {
             homeInput.value = d.home || '';
@@ -149,15 +209,21 @@
         };
         homeInput.addEventListener('change', save);
         roomInput.addEventListener('change', save);
-        wrap.appendChild(homeInput);
-        wrap.appendChild(document.createTextNode(' '));
-        wrap.appendChild(roomInput);
         areaTd.appendChild(wrap);
       } else {
         areaTd.innerHTML = `<span class="muted">${esc(d.areaName || (d.home && d.room ? d.home + ' ' + d.room : '') || '—')}</span>`
           + `<span class="muted" style="margin-left:6px">HA</span>`;
       }
       tr.appendChild(areaTd);
+
+      // 判定字段直接展示，便于核对规则：TV端看 kind=tv，ESP 看 fwTarget=esp32s3/esp32c6。
+      const kindTd = document.createElement('td');
+      kindTd.innerHTML = `<span class="mono">${esc(d.kind || '—')}</span>`;
+      tr.appendChild(kindTd);
+
+      const fwTd = document.createElement('td');
+      fwTd.innerHTML = `<span class="mono">${esc(d.fwTarget || '—')}</span>`;
+      tr.appendChild(fwTd);
 
       const versionTd = document.createElement('td');
       versionTd.innerHTML = `<span class="mono">${esc(d.version || '—')}</span>`;
@@ -185,7 +251,7 @@
           d.visible = cb.checked;
           cb.title = cb.checked ? '显示' : '隐藏';
           const shown2 = (state.devicePlacements || []).filter((x) => x.visible !== false).length;
-          if (meta) meta.textContent = `${all.length} 台设备 · ${shown2} 台上屏 · ${rows.length} 条匹配`;
+          if (meta) meta.textContent = `${rows.length} 台设备 · ${shown2} 台上屏`;
           toast(cb.checked ? '已设为显示到中控屏' : '已从中控屏隐藏');
         }).catch((error) => {
           cb.checked = !cb.checked;
@@ -208,8 +274,4 @@
       if (el) el.addEventListener(event, fn);
     };
     bind('dp-reload', 'click', () => loadDevicePlacements(true));
-    bind('dp-type', 'change', renderDevicePlacements);
-    bind('dp-home', 'change', () => { dpFillFilters(); renderDevicePlacements(); });
-    bind('dp-room', 'change', renderDevicePlacements);
-    bind('dp-search', 'input', renderDevicePlacements);
   }

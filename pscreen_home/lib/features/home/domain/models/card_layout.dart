@@ -437,9 +437,13 @@ class CardEvalContext {
       'brightnessPercent': '${primary?.brightnessPercent ?? 0}',
       'brightness': '${primary?.brightnessValue ?? 0}',
     };
-    // 组内实体属性：attr.xxx 指向主实体，entity.0.state / entity.1.state 等。
-    if (primary != null) {
-      primary.attributes.forEach((String k, dynamic value) {
+    // 组内实体属性：attr.xxx 优先指向主实体；无主实体（如纯数据/虚拟设备卡）
+    // 时退到组内第一个实体，让卡片仍能读 machine_id / kind / fwTarget 等属性。
+    // 这是通用兜底，不针对任何具体实体或卡片。
+    final HaEntityStateModel? attrSource =
+        primary ?? (entities.isNotEmpty ? entities.first : null);
+    if (attrSource != null) {
+      attrSource.attributes.forEach((String k, dynamic value) {
         v['attr.$k'] = '$value';
       });
     }

@@ -1229,7 +1229,17 @@ function createDeviceTypeService({ file } = {}) {
         return revision;
     }
 
-    return { list, get, update, create, reset, genericCardTypes, version, typeKeys: TYPE_KEYS };
+    /**
+     * 仅递增版本号（不改类型内容）：设备级 placement 变更会让虚拟实体归属
+     * 变化，公开字典里的 virtualDevices 随之变化，需要触发中控端热重拉。
+     */
+    function touch() {
+        bumpRevision();
+        persist();
+        return revision;
+    }
+
+    return { list, get, update, create, reset, touch, genericCardTypes, version, typeKeys: TYPE_KEYS };
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@ import 'package:pscreen_home/features/home/application/bloc/home_bloc.dart';
 import 'package:pscreen_home/features/home/application/bloc/home_event.dart';
 import 'package:pscreen_home/features/home/application/bloc/home_state.dart';
 import 'package:pscreen_home/features/home/application/metric_history.dart';
+import 'package:pscreen_home/features/home/domain/models/device_type_dictionary.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_device_group.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_entity_state_model.dart';
 import 'package:pscreen_home/features/home/domain/models/ha_registry_model.dart';
@@ -651,6 +652,50 @@ void main() {
       );
       expect(await _load(bloc), isTrue);
       expect(bloc.state.selectedAreaId, '');
+    });
+
+    test('选中虚拟设备（TV/ESP）的房间后重新加载不被清空回「全部」', () async {
+      final DeviceTypeDictionary previous = DeviceTypeDictionary.active;
+      DeviceTypeDictionary.active = DeviceTypeDictionary.fromApiJson(
+        <String, dynamic>{
+          'virtualDevices': <dynamic>[
+            <String, dynamic>{
+              'entityId': 'virtual.tv_terminal_m1',
+              'deviceId': 'vdev_m1',
+              'machineId': 'm1',
+              'group': 'tv_terminal',
+              'name': '虚拟电视',
+              'typeKey': 'tv_terminal',
+              'home': '棠德304',
+              'room': '客厅',
+              'state': 'online',
+            },
+          ],
+        },
+      );
+      addTearDown(() => DeviceTypeDictionary.active = previous);
+      expect(await _load(bloc), isTrue);
+
+      const String virtualAreaId = 'varea:棠德304 客厅';
+      expect(
+        bloc.state.availableAreas.map((HaArea a) => a.areaId),
+        contains(virtualAreaId),
+      );
+      bloc.add(const AreaSelected(virtualAreaId));
+      await bloc.stream.firstWhere(
+        (HomeState s) => s.selectedAreaId == virtualAreaId,
+      );
+      expect(bloc.state.effectiveAreaId, virtualAreaId);
+
+      // 模拟下一次 get_states 刷新：虚拟房间只存在于合并后的 registry，
+      // 不能被当成「已从 HA 注册表消失」而清空。
+      expect(await _load(bloc), isTrue);
+      expect(
+        bloc.state.selectedAreaId,
+        virtualAreaId,
+        reason: '虚拟设备的房间在 HA registry 里本就不存在，刷新不能误判为失效',
+      );
+      expect(bloc.state.effectiveAreaId, virtualAreaId);
     });
   });
 

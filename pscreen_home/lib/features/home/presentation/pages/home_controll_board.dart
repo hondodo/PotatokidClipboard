@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart' hide ConnectionState;
+import 'package:pscreen_home/core/server/server_api.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:pscreen_home/app/config/ha_config.dart';
 import 'package:pscreen_home/core/di/injection.dart';
@@ -1513,6 +1515,50 @@ class _ControlGridState extends State<_ControlGrid> {
                 command: command,
                 value: value,
               ));
+              return;
+            }
+            // virtcmd@<machineId>:<cmd>[:<json-args>]：自有设备（TV端）虚拟卡片命令。
+            // 虚拟实体不是 HA 设备，不能走 HA WS；服务端按通信账号把 cmd 帧中继给
+            // 在线 TV 端。machineId 由占位符 {attr.machine_id} 在渲染期填入，卡片
+            // JSON 不写死设备 id。命令名在服务端严格白名单校验。
+            if (trimmed.startsWith('virtcmd@')) {
+              final String rest = trimmed.substring('virtcmd@'.length).trim();
+              final List<String> parts = rest.split(':');
+              final String target = parts.isNotEmpty ? parts[0].trim() : '';
+              final String cmd = parts.length > 1 ? parts[1].trim() : '';
+              if (target.isEmpty || cmd.isEmpty) {
+                reject();
+                return;
+              }
+              Map<String, dynamic>? cmdArgs;
+              if (parts.length > 2) {
+                try {
+                  final dynamic decoded = jsonDecode(parts.sublist(2).join(':'));
+                  if (decoded is Map) {
+                    cmdArgs = Map<String, dynamic>.from(decoded);
+                  }
+                } catch (_) {
+                  reject();
+                  return;
+                }
+              }
+              unawaited(
+                Injection.get<ServerApiClient>()
+                    .sendVirtualCommand(
+                      machineId: target,
+                      command: cmd,
+                      args: cmdArgs,
+                    )
+                    .then((_) {
+                  if (completer != null && !completer.isCompleted) {
+                    completer.complete(true);
+                  }
+                }).catchError((Object _) {
+                  if (completer != null && !completer.isCompleted) {
+                    completer.complete(false);
+                  }
+                }),
+              );
               return;
             }
             // climateMode@<entityId>：在 hvac_modes（去掉 off）里循环到下一个模式。

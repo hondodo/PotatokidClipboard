@@ -266,6 +266,25 @@ class ServerApiClient {
     return await _send('GET', '/api/device/device-types');
   }
 
+  /// 中控卡片按钮 → 自有设备（TV端）命令中继。
+  /// 虚拟实体不是 HA 设备，动作不能走 HA WS；服务端按通信账号把 cmd 帧
+  /// 投给在线 TV 端执行。命令名在服务端严格白名单校验。
+  Future<Map<String, dynamic>> sendVirtualCommand({
+    required String machineId,
+    required String command,
+    Map<String, dynamic>? args,
+  }) async {
+    return await _send(
+      'POST',
+      '/api/device/virtual-command',
+      body: <String, dynamic>{
+        'deviceId': machineId,
+        'cmd': command,
+        if (args != null && args.isNotEmpty) 'args': args,
+      },
+    );
+  }
+
   Future<ServerLayout> fetchLayout(String deviceId) async {
     final Map<String, dynamic> data = await _send(
       'GET',

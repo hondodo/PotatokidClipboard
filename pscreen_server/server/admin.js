@@ -3013,6 +3013,9 @@ function attachAdmin(app, options = {}) {
             if (Object.prototype.hasOwnProperty.call(req.body || {}, 'homes')) {
                 machine.homes = normalizeHomes(req.body.homes);
             }
+            const placementChanged = Object.prototype.hasOwnProperty.call(req.body || {}, 'placement')
+                && JSON.stringify(normalizePlacement(req.body.placement))
+                    !== JSON.stringify(normalizePlacement(machine.placement));
             if (Object.prototype.hasOwnProperty.call(req.body || {}, 'placement')) {
                 machine.placement = normalizePlacement(req.body.placement);
             }
@@ -3036,6 +3039,13 @@ function attachAdmin(app, options = {}) {
             saveMachines(machines);
             console.log(`[admin] 更新设备 ${id}: parents=${JSON.stringify(machine.parents)} homes=${JSON.stringify(machine.homes)} parental=${machine.parental ? machine.parental.mode : 'null'}`);
             pushConfigToMachine(machines[id], { reason: 'machine' });
+            // 设备级归属（placement）变更后，虚拟实体走公开字典下发。
+            // 递增字典版本并给在线中控推 config 帧，触发 App 热重拉，无需重启。
+            if (placementChanged) {
+                deviceTypeService.touch();
+                pushConfigForDeviceTypes({ reason: 'placement' });
+                console.log(`[admin] ${id} 归属已变更，已推送中控热更新`);
+            }
             return jsonOk(res, { machine: machines[id] });
         } catch (error) {
             console.error('[admin] 更新设备失败:', error);
@@ -6395,10 +6405,14 @@ function attachAdmin(app, options = {}) {
                     // 小米盒子是 HA 设备；tv_box 只是它的 subtype，和自有 TV 端无关。
                     subtype: model.indexOf('xiaomi.tvbox.') === 0 ? 'tv_box' : '',
                     name: d.name || d.id,
+                    nameSource: 'ha',
                     home: d.home || '',
                     room: d.room || '',
                     areaName: d.areaName || '',
                     source: 'ha_area',
+                    // HA 设备不走 device.kind / device.fwTarget 判定，留空便于列表统一展示。
+                    kind: '',
+                    fwTarget: '',
                     version: '',
                     battery: d.battery || '',
                     entityCount: (d.entities || []).length,
@@ -6423,22 +6437,30 @@ function attachAdmin(app, options = {}) {
                     machineId: id,
                     category,
                     subtype: '',
-                    name: machine.name || id,
+                    // 未命名设备显示它自己上报的账号（如 board.home.47e8df5d0a7b7f90），
+                    // 比统一显示「未命名设备」更容易定位；nameSet 仍保留，备注优先级更高。
+                    name: machine.nameSet ? machine.name : (machine.commAccount || machine.name || id),
+                    nameSource: machine.nameSet ? 'remark' : (machine.commAccount ? 'commAccount' : 'unnamed'),
                     home: placement.home,
                     room: placement.room,
                     areaName: '',
                     source: 'placement',
+                    // 与判定规则一一对应：TV端 kind=tv；ESP 用 fwTarget 区分 S3/C6。
+                    kind: machine.kind || '',
+                    fwTarget,
                     version: machine.commVersion || machine.appVersion || '',
                     battery: machine.batteryMv ? `${(machine.batteryMv / 1000).toFixed(2)}V` : '',
                     entityCount: 1,
                     visible: hasVis(virtualId) ? visibility[virtualId] : null,
                     editable: true,
-                    fwTarget,
                 });
             }
 
             return jsonOk(res, {
                 devices,
+                // 供页面家庭/房间输入框做候选提示：HA 已有的家庭与房间，减少手填错字。
+                // 仍允许自定义输入，不限制用户填 HA 里尚不存在的归属。
+                homes: catalog.homes || [],
                 cached: catalog.cached === true,
                 updatedAt: Date.now(),
             });
@@ -6631,6 +6653,100 @@ function attachAdmin(app, options = {}) {
     });
 
     /**
+     * 把非 HA 的自有设备（TV端 kind=tv / ESP32-S3 / ESP32-C6）投影成虚拟实体，
+     * 供中控端公开接口下发。家庭/房间来自设备级 placement，不来自 HA area。
+     *
+     * 分类不硬编码：虚拟实体带 device.kind / device.fwTarget，交给后台规则引擎判定。
+     * 规则未命中时 typeKey 留空（不下发分类），后台建好对应类型后自动生效。
+     */
+    function buildOwnVirtualEntities(types) {
+        const rawMachines = readJson(machinesFile, {}) || {};
+        const visibility = haDeviceVisibilityService.publicMap();
+        const out = [];
+        for (const [id, raw] of Object.entries(rawMachines)) {
+            const machine = normalizeMachine(id, raw);
+            const fwTarget = String(machine.fwTarget || '').toLowerCase();
+            const isTv = (String(raw && raw.kind || '') === 'tv' || machine.kind === 'tv');
+            if (!isTv && fwTarget !== 'esp32s3' && fwTarget !== 'esp32c6') continue;
+            const placement = normalizePlacement(raw && raw.placement);
+            const group = isTv ? 'tv_terminal'
+                : (fwTarget === 'esp32s3' ? 'esp32_s3' : 'esp32_c6');
+            const entityId = `virtual.${group}_${id}`;
+            const deviceId = `vdev_${id}`;
+            const name = machine.nameSet ? machine.name : (machine.commAccount || machine.name || id);
+            const lastSeen = Number(raw && raw.lastSeen) || 0;
+            const online = lastSeen > 0 && nowMs() - lastSeen <= MACHINE_ONLINE_MS;
+            // 深睡从机：与 admin 设备列表同一口径（lastSeen + 自报 sleepSec，
+            // 再留 10 分钟宽限）。Home 端卡片据此显示「休眠」而不是「不可用」。
+            const sleepSec = Number(raw && raw.sleepSec) || 0;
+            const expectedWake = lastSeen > 0 && sleepSec > 0
+                ? lastSeen + sleepSec * 1000
+                : 0;
+            const sleeping = !online && expectedWake > 0 &&
+                nowMs() < expectedWake + 10 * 60 * 1000;
+            const attributes = {
+                friendly_name: name,
+                kind: isTv ? 'tv' : '',
+                fwTarget,
+                version: machine.commVersion || machine.appVersion || '',
+                battery: machine.batteryMv ? `${(machine.batteryMv / 1000).toFixed(2)}V` : '',
+                commAccount: machine.commAccount || '',
+                home: placement.home,
+                room: placement.room,
+                source: 'placement',
+                // 休眠语义 + 计时起点：App 卡片层用 lastSeen 作休眠宽限的
+                // lastKnownAt，避免从首次观察时刻起算而误判离线。
+                lastSeen,
+                sleepSec,
+                expectedWake,
+                sleeping,
+            };
+            // 形状对齐 HA catalog entity，直接送规则引擎；device.kind/fwTarget 是判定字段。
+            const entity = {
+                id: entityId,
+                domain: 'virtual',
+                name,
+                // 离线用 HA 约定的 unavailable，App 据此置灰 + 禁用交互，语义一致。
+                state: online ? 'online' : 'unavailable',
+                attrs: attributes,
+                device: {
+                    id: deviceId,
+                    name,
+                    kind: isTv ? 'tv' : '',
+                    fwTarget,
+                    model: fwTarget,
+                },
+            };
+            const hit = deviceTypes.classify([entity], types);
+            out.push({
+                entityId,
+                deviceId,
+                machineId: id,
+                group,
+                name,
+                nameSource: machine.nameSet ? 'remark' : (machine.commAccount ? 'commAccount' : 'unnamed'),
+                typeKey: hit ? hit.key : '',
+                home: placement.home,
+                room: placement.room,
+                // 与 App 端 VirtualDevice.areaName 保持一致：家庭/房间是结构化字段，
+                // 不用设备名兜底（设备名含空格会被拆成幽灵家庭/房间）；无家庭时
+                // 用不带空格的占位名归入「未分配」，只有家庭无房间补占位房间。
+                areaName: placement.home
+                    ? `${placement.home}${placement.room ? ' ' + placement.room : ' 未分配房间'}`
+                    : (placement.room || '未分配设备'),
+                state: entity.state,
+                lastSeen,
+                sleepSec,
+                sleeping,
+                attributes,
+                device: entity.device,
+                visible: Object.prototype.hasOwnProperty.call(visibility, deviceId) ? visibility[deviceId] : null,
+            });
+        }
+        return out;
+    }
+
+    /**
      * 设备类型字典（公开读，无敏感信息）：home 端据此解析设备展示字段。
      * 只包含类型规则（属性/模板/标签）+ 显式设备分类映射，不含 HA 令牌。
      * home 直连 HA WS 取实时状态，只把这里当「类型→字段」的规则源；
@@ -6664,19 +6780,88 @@ function attachAdmin(app, options = {}) {
                 console.warn('[deviceTypes] 自动分类取 HA 目录失败（不影响显式分类）:', error.message);
             }
 
+            // 自有设备（TV端 / ESP32-S3 / ESP32-C6）不是 HA 设备，不在 HA 目录里。
+            // 单独投影成虚拟实体下发，分类同样走规则引擎（device.kind / fwTarget），
+            // 让中控端按 placement 归属把它们当普通卡片显示与操作。
+            const virtualDevices = buildOwnVirtualEntities(types);
+            const virtualClasses = {};
+            for (const v of virtualDevices) {
+                if (v.typeKey) virtualClasses[v.deviceId] = v.typeKey;
+            }
+
             return jsonOk(res, {
                 types,
-                classification: Object.assign({}, auto, manual),
-                autoClassification: auto,
+                classification: Object.assign({}, auto, virtualClasses, manual),
+                autoClassification: Object.assign({}, auto, virtualClasses),
                 manualClassification: manual,
+                // 虚拟实体清单：home 端注入 registry + states，按 placement 分组显示。
+                // 与 HA 设备完全隔离：小米盒子只在 HA 目录里，不进这里。
+                virtualDevices,
                 ruleEngineEnabled: true,
                 genericCardTypes: deviceTypeService.genericCardTypes(),
                 // HA 设备「是否显示到中控屏」显式配置（deviceId -> bool）。
                 // home 端据此从首页网格过滤：false=隐藏；未出现的设备保持现状。
+                // 虚拟设备 id（vdev_xxx）也复用这份配置，放置页开关对它同样生效。
                 deviceVisibility: haDeviceVisibilityService.publicMap(),
                 // 真实字典版本号（保存后递增），App 可据此判断是否需要热更新布局。
                 updatedAt: deviceTypeService.version() || Date.now(),
             });
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
+    });
+
+    /**
+     * 中控端卡片按钮 → 自有设备命令中继（公开读级别，家庭内网互控）。
+     *
+     * 虚拟实体不是 HA 设备，卡片按钮不能走 callHaService。这里复用 ESP 遥控 /
+     * 场景的同款 cmd 帧通道：按目标机器通信账号把命令投给在线对端执行。
+     * 命令名严格走 REMOTE_COMMANDS 白名单，目标必须是在线 TV 端，不接收任意串。
+     *
+     * body: { deviceId: 'vdev_xxx' 或裸 machineId, cmd, args? }
+     */
+    app.post('/api/device/virtual-command', (req, res) => {
+        try {
+            const body = req.body || {};
+            let targetId = safeDeviceId(body.deviceId || body.machineId);
+            if (targetId && targetId.indexOf('vdev_') === 0) targetId = targetId.slice(5);
+            if (!targetId) return jsonFail(res, 'deviceId 无效');
+            const machines = readMachines();
+            const target = machines[targetId];
+            if (!target) return jsonFail(res, '目标设备不存在');
+            // 只有自有 TV 端（kind=tv）可被中控卡片遥控；小米盒子走 HA 域，不在这里。
+            const kind = String(target.kind || '');
+            if (kind !== 'tv') return jsonFail(res, '目标不是可遥控的 TV 端');
+            const cmd = String(body.cmd || '').trim();
+            if (!remoteCapabilities('tv').some((item) => item.cmd === cmd)) {
+                return jsonFail(res, `不支持的命令：${cmd}`);
+            }
+            const account = target.commAccount || '';
+            if (!account) return jsonFail(res, '目标设备缺少通信账号，请让它重新连接一次');
+            const lastSeen = Number(target.lastSeen) || 0;
+            if (!lastSeen || nowMs() - lastSeen > MACHINE_ONLINE_MS) {
+                return jsonFail(res, `${target.name || '目标设备'} 离线，暂时不能遥控`);
+            }
+            // 儿童模式开关：幂等写 device-local 并推配置，不投 cmd 帧。
+            if (cmd === 'parental_on' || cmd === 'parental_off') {
+                const mode = cmd === 'parental_on' ? 'on' : 'off';
+                familyStore.setDeviceLocal(targetId, { mode }, 'home-card');
+                pushConfigToMachine(target, { reason: 'home-card-parental' });
+                return jsonOk(res, { mode, target: targetId }, '已设置');
+            }
+            const args = (body.args && typeof body.args === 'object' && !Array.isArray(body.args))
+                ? body.args
+                : {};
+            const frame = {
+                t: 'msg',
+                from: 'home-card',
+                to: account,
+                body: JSON.stringify({ t: 'cmd', name: cmd, args }),
+                ts: nowMs(),
+            };
+            const delivered = pushRemoteCommand(account, frame) || 0;
+            if (!delivered) return jsonFail(res, '目标设备暂无在线连接');
+            return jsonOk(res, { delivered, cmd, args, target: targetId }, '已下发');
         } catch (error) {
             return jsonFail(res, error.message);
         }

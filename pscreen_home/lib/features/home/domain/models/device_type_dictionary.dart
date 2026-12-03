@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:pscreen_home/features/home/domain/models/card_layout.dart';
+import 'package:pscreen_home/features/home/domain/models/virtual_device.dart';
 
 /// 设备类型字典（home 端与 ESP 端共用的「规则源」在服务端）。
 ///
@@ -318,12 +319,14 @@ class DeviceTypeDictionary {
     Map<String, String>? manualClassification,
     Set<String>? genericCardTypes,
     Map<String, bool>? deviceVisibility,
+    List<VirtualDevice>? virtualDevices,
   })  : _rules = rules ?? _fallbackRules(),
         _classification = classification ?? const <String, String>{},
         _autoClassification = autoClassification ?? const <String, String>{},
         _manualClassification = manualClassification ?? const <String, String>{},
         _genericCardTypes = genericCardTypes ?? const <String>{},
-        _deviceVisibility = deviceVisibility ?? const <String, bool>{};
+        _deviceVisibility = deviceVisibility ?? const <String, bool>{},
+        _virtualDevices = virtualDevices ?? const <VirtualDevice>[];
 
   final Map<String, DeviceTypeRule> _rules;
   final Map<String, String> _classification;
@@ -340,6 +343,12 @@ class DeviceTypeDictionary {
   /// HA 设备「是否显示到中控屏」显式配置（device_id → bool）。
   /// 仅在后台显式设置过的设备才会出现在这个 map 里；未出现的设备保持现状。
   final Map<String, bool> _deviceVisibility;
+
+  /// 服务端下发的自有设备虚拟实体（TV端 / ESP32-S3 / ESP32-C6）。
+  /// HomeBloc 把它们注入首页 registry + states，按 placement 分组显示。
+  final List<VirtualDevice> _virtualDevices;
+
+  List<VirtualDevice> get virtualDevices => _virtualDevices;
 
   /// 设备在后台被显式设为「隐藏」。未配置（null）返回 false——保持现状，平滑过渡。
   bool isDeviceHidden(String deviceId) => _deviceVisibility[deviceId] == false;
@@ -460,6 +469,18 @@ class DeviceTypeDictionary {
         }
       });
     }
+    final List<VirtualDevice> virtuals = <VirtualDevice>[];
+    final dynamic rawVirtual = data['virtualDevices'];
+    if (rawVirtual is List) {
+      for (final dynamic item in rawVirtual) {
+        if (item is Map) {
+          virtuals.add(VirtualDevice.fromJson(item.map(
+            (dynamic k, dynamic v) => MapEntry<String, dynamic>('$k', v),
+          )));
+        }
+      }
+    }
+
     return DeviceTypeDictionary(
       rules: rules,
       classification: classification,
@@ -467,6 +488,7 @@ class DeviceTypeDictionary {
       manualClassification: parseMap('manualClassification'),
       genericCardTypes: generic,
       deviceVisibility: visibility,
+      virtualDevices: virtuals,
     );
   }
 
