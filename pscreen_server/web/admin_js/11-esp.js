@@ -53,7 +53,7 @@
   // 行为说明：紧跟在下拉下方展示，解决「名字看不出前置条件/实际行为」的问题。
   const ESP_REC_MODE_HINT = {
     record: '录完回放一次；回放中短按=再回放、长按=重录；回放完 10 秒内无操作自动发送。仅主机可用。',
-    quick: '回放或 10 秒等待期内按下=立即中断并发送；空闲时长按=直接录音、录完即发。仅主机可用；433 遥控槽位不支持录音。',
+    quick: '回放或 10 秒等待期内按下=立即中断并发送，本身不含录音；单击/双击/长按都可自由配置。仅主机可用。',
     send: '旧版「发送当前录音」，等价于「立即发送录音」；新配置请改用后者。',
     delete: '回放或 10 秒等待期内按下=立即中断并删除，可重新录制；空闲时按下无效果。',
     inbox: '打开新留言列表，按时间从旧到新依次播放全部未读；没有未读时只播最新一条。其它留言键会中断连播；已播的标为已读、没播的保持未读，下次按下接着播。仅主机可用。',
@@ -81,6 +81,106 @@
     ['record', '录音（回放+自动发）'],
     ['quick', '立即发送录音'],
   ];
+
+  // 三手势：单击是按键固有能力（不可关闭），双击 / 长按各自独立开关 + 独立动作。
+  // 双击 / 长按未勾选即不执行，即使动作字段里还留着上次配置的内容。
+  // 勾了双击，单击要等约 300ms 判定；双击 / 长按都不勾时按下即触发单击。
+  const ESP_GESTURE_LABELS = { single: '单击', double: '双击', long: '长按' };
+  const ESP_GESTURE_KEYS = ['single', 'double', 'long'];
+
+  function espEmptyGesture() {
+    return {
+      on: false, kind: 'ha', action: 'toggle', param: '',
+      entityId: '', sceneId: '', remoteTarget: '', recMode: '',
+    };
+  }
+
+  /** 旧配置没有 gestures 字段：补一份默认结构，避免渲染时到处判空。 */
+  function espEnsureGestures(button) {
+    if (!button.gestures || typeof button.gestures !== 'object') button.gestures = {};
+    const g = button.gestures;
+    if (!g.single || typeof g.single !== 'object') {
+      g.single = {
+        on: false, kind: button.kind || 'ha', action: button.action || 'toggle',
+        param: button.param || '', entityId: button.entityId || '',
+        sceneId: button.sceneId || '', remoteTarget: button.remoteTarget || '',
+        recMode: button.recMode || '',
+      };
+    }
+    if (!g.double || typeof g.double !== 'object') g.double = espEmptyGesture();
+    if (!g.long || typeof g.long !== 'object') g.long = espEmptyGesture();
+    // 单击固定开放：界面不提供关闭入口，旧配置回显时也强制打开。
+    g.single.on = true;
+    return g;
+  }
+
+  /**
+   * 长按被固件占用的只有「录音」本身（按住即开始采集，松手上传）。
+   * 其它语音动作——留言/录音列表、切条、重播、发送、丢弃——长按是普通手势，
+   * 应该允许配置；「立即发送录音」不含录音，长按完全按配置执行。
+   */
+  function espRecLongLocked(button) {
+    return !!button && button.kind === 'rec' && (button.recMode || 'record') === 'record';
+  }
+
+/** 单击动作以行内编辑器（顶层字段）为准，双击/长按用 gestures 里的副本。 */
+  function espGestureSpec(button, key) {
+    espEnsureGestures(button);
+    if (key === 'single') {
+      return {
+        on: !!button.gestures.single.on,
+        kind: button.kind || 'ha', action: button.action || 'toggle',
+        param: button.param || '', entityId: button.entityId || '',
+        sceneId: button.sceneId || '', remoteTarget: button.remoteTarget || '',
+        recMode: button.recMode || '',
+      };
+    }
+    return button.gestures[key];
+  }
+
+  /** 一句话描述某个手势会做什么，显示在按键行里。 */
+  function espGestureSummary(spec) {
+    if (!spec) return '未配置';
+    if (spec.kind === 'rec') {
+      const pair = ESP_REC_MODE_LABELS.find(([value]) => value === (spec.recMode || 'record'));
+      return `语音 · ${pair ? pair[1] : (spec.recMode || '录音')}`;
+    }
+    if (spec.kind === 'scene') {
+      const scene = espSceneOf(spec.sceneId);
+      return `手动控制 · ${scene ? scene.name : '未选择'}`;
+    }
+    if (spec.kind === 'remote') {
+      const dev = espRemoteDeviceOf(spec.remoteTarget || '');
+      const cap = dev && (dev.capabilities || []).find((item) => item.cmd === spec.action);
+      return `遥控 · ${cap ? cap.label : (spec.action || '未选择')}`;
+    }
+    if (spec.kind === 'sys') {
+      const pair = ESP_SYS_ACTION_LABELS.find(([value]) => value === spec.action);
+      return `系统 · ${pair ? pair[1] : spec.action}`;
+    }
+    const act = `${spec.action || '未选择'}${spec.param ? `(${spec.param})` : ''}`;
+    return spec.entityId ? `${act} · ${spec.entityId}` : act;
+  }
+
+  /** 手势动作的保存格式：与服务端 normalizeEspGestures 对齐。 */
+  function espGesturePayload(spec) {
+    const s = spec || espEmptyGesture();
+    return {
+      on: s.on === true,
+      kind: s.kind === 'sys' ? 'sys' : s.kind === 'remote' ? 'remote'
+        : s.kind === 'scene' ? 'scene' : s.kind === 'rec' ? 'rec' : 'ha',
+      sceneId: s.kind === 'scene' ? (s.sceneId || '') : '',
+      remoteTarget: s.kind === 'remote' ? (s.remoteTarget || '') : '',
+      action: s.kind === 'rec' ? (s.recMode || 'record')
+        : s.kind === 'remote' ? (s.action || '')
+          : s.kind === 'sys' ? (s.action || 'next_page')
+            : s.kind === 'scene' ? 'run'
+              : `${s.action || 'toggle'}${s.param ? `(${s.param})` : ''}`,
+      recMode: s.kind === 'rec' ? (s.recMode || 'record') : '',
+      param: s.kind === 'ha' ? (s.param || '') : '',
+      entityId: s.kind === 'ha' ? (s.entityId || '') : '',
+    };
+  }
 
   function espUid(prefix) {
     return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -937,6 +1037,7 @@
       const isScene = button.kind === 'scene';
       // 录音键：长按在设备本地采集，松开后上传到服务端，后台可试听。
       const isRec = button.kind === 'rec';
+      const recLongLocked = espRecLongLocked(button);
       const sceneObj = isScene ? espSceneOf(button.sceneId) : null;
       const pin = pinOf(button.slot);
       // 每个遥控按键各自绑定目标设备；旧配置按键没这字段时回退页面级 remoteTarget。
@@ -988,6 +1089,12 @@
           `<option value="${i + 1}" ${Number(button.slot) === i + 1 ? 'selected' : ''}>${i + 1}</option>`).join('')}</optgroup>`,
         rfGroup].join('');
       const total = (page.buttons || []).length;
+      // 三手势：单击固定开启；双击 / 长按按勾选展示动作摘要。
+      const g = espEnsureGestures(button);
+      const gestParts = ['单击'];
+      if (g.double.on) gestParts.push(`双击：${espGestureSummary(g.double)}`);
+      if (g.long.on) gestParts.push(`长按：${espGestureSummary(g.long)}`);
+      const gestSummary = gestParts.length > 1 ? gestParts.join(' · ') : '单击（按下立即触发）';
       return `<tr data-btn="${esc(button.id)}">
         <td class="slot-cell"><select data-f="slot">${slotOpts}</select>${
           typeof button.slot === 'number' && slotNames[String(button.slot)]
@@ -1017,6 +1124,17 @@
             placeholder="参数：+0.5 / -0.5 / 制冷"
             title="该动作必须填参数，否则 HA 会拒绝"
             style="${button.param ? '' : 'border-color:rgba(248,113,113,.65);'}">` : ''}
+          <div class="esp-gest-bar">
+            <span class="esp-gest-title">手势</span>
+            <label class="inline-check" title="单击是按键固有能力，不能关闭；短按松手触发上方动作">
+              <input type="checkbox" checked disabled>单击</label>
+            <label class="inline-check" title="勾选后单击需等约 300ms 判定双击，按键响应会变慢">
+              <input type="checkbox" data-gon="double" ${g.double.on ? 'checked' : ''}>双击</label>
+            <label class="inline-check" title="${recLongLocked ? '录音键长按固定为录音，不能绑定其它动作' : '按住约 0.7 秒触发长按动作'}">
+              <input type="checkbox" data-gon="long" ${g.long.on ? 'checked' : ''} ${recLongLocked ? 'disabled' : ''}>长按</label>
+            <button class="btn small" type="button" data-gestcfg="${esc(button.id)}">配置…</button>
+            <span class="esp-gest-sum" title="${esc(gestSummary)}">${esc(gestSummary)}</span>
+          </div>
         </div></td>
         <td><div class="esp-ent-cell">${isRemote ? paramCell : isScene ? espSceneCell(button, sceneObj) : isSys ? '<span class="hint">无需参数</span>' : isRec ? '<span class="hint">无需实体</span>' : `
           <input data-f="entity" value="${esc(button.entityId || '')}" placeholder="entity_id" autocomplete="off">
@@ -1624,6 +1742,34 @@
           });
         });
       }
+      // 三手势勾选：单击固定开启；双击 / 长按首次开启直接弹窗配动作。
+      tr.querySelectorAll('[data-gon]').forEach((el) => {
+        el.addEventListener('change', () => {
+          const key = el.dataset.gon;
+          const g = espEnsureGestures(button);
+          if (el.checked) {
+            // 首次开启双击会让单击变慢，先明确确认（小米式提示），再进配置。
+            if (!g[key].on && key === 'double'
+                && !window.confirm('开启双击后，单击需要等待约 300ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
+              el.checked = false;
+              return;
+            }
+            if (!g[key].on && key === 'long'
+                && !window.confirm('开启长按后，按住约 0.7 秒会触发长按动作；短按仍按单击处理。确定要开启吗？')) {
+              el.checked = false;
+              return;
+            }
+            // 先不写回：在弹窗里选好动作、点保存才真正开通；取消则保持原样。
+            el.checked = false;
+            espOpenGestureDialog(button.id, key);
+          } else {
+            g[key].on = false;
+            renderEspPageEditor();
+          }
+        });
+      });
+      const gestCfg = tr.querySelector('[data-gestcfg]');
+      if (gestCfg) gestCfg.addEventListener('click', () => espOpenGestureDialog(button.id));
       const del = tr.querySelector('[data-delbtn]');
       if (del) {
         del.addEventListener('click', () => {
@@ -2125,6 +2271,279 @@
     if (rfSave) rfSave.onclick = () => saveEspRf(id);
   }
 
+  /**
+   * 双击 / 长按动作编辑弹窗。
+   *
+   * 单击动作仍在上面的行内编辑；这里只编辑另外两个手势，避免表格被三个
+   * 动作编辑器撑得无法阅读。录音键的长按固定是录音，不开放编辑。
+   */
+  function espOpenGestureDialog(buttonId, initialKey) {
+    const page = espActivePage();
+    const button = page && (page.buttons || []).find((item) => item.id === buttonId);
+    if (!button) return;
+    espEnsureGestures(button);
+    // 先编辑副本，点保存才写回，避免取消后留下半套配置。
+    const draft = { double: { ...button.gestures.double }, long: { ...button.gestures.long } };
+    const longLocked = espRecLongLocked(button);
+    // 从行内勾选双击/长按进来时，先把该手势在副本里打开；取消不会写回。
+    if ((initialKey === 'double' || initialKey === 'long')
+        && !(initialKey === 'long' && longLocked)) {
+      draft[initialKey].on = true;
+    }
+
+    const root = $('dialog-root');
+    if (!root) return;
+    const layer = document.createElement('div');
+    layer.className = 'ent-pick-layer esp-gest-layer';
+    root.appendChild(layer);
+
+    const close = () => layer.remove();
+    const remoteDevices = () => state.espRemoteDevices || [];
+    const firstManualScene = () => (state.scenes || []).find((item) => item.kind === 'manual');
+
+    const resetAction = (spec, kind) => {
+      spec.kind = kind;
+      spec.param = '';
+      spec.entityId = '';
+      if (kind === 'ha') { spec.action = 'toggle'; }
+      else if (kind === 'sys') { spec.action = 'next_page'; }
+      else if (kind === 'scene') { spec.action = 'run'; spec.sceneId = (firstManualScene() || {}).id || ''; }
+      else if (kind === 'rec') { spec.action = 'record'; spec.recMode = 'record'; }
+      else if (kind === 'remote') {
+        const dev = remoteDevices()[0];
+        const cap = dev && (dev.capabilities || [])[0];
+        spec.remoteTarget = dev ? dev.deviceId : '';
+        spec.action = cap ? cap.cmd : '';
+        spec.param = espDefaultRemoteParam(cap);
+      }
+    };
+
+    const render = () => {
+      layer.innerHTML = `<div class="overlay">
+        <div class="card dialog wide esp-gest-dialog" role="dialog" aria-modal="true">
+          <div class="dialog-head">
+            <h3>手势动作 · ${esc(button.name || button.label || '按键')}</h3>
+            <button class="icon-btn" type="button" data-g-close>×</button>
+          </div>
+          <div class="dialog-body">
+            <p class="hint">单击固定生效；双击 / 长按可各自开关，未勾选即不执行（即使已填了动作）。勾了「双击」后，单击需要等约 300ms 确认没有第二下，响应会变慢。</p>
+            ${ESP_GESTURE_KEYS.filter((key) => key !== 'single').map((key) => {
+              const spec = draft[key];
+              const locked = key === 'long' && longLocked;
+              return `<div class="esp-gest-editor" data-gkey="${key}">
+                <div class="esp-gest-editor-head">
+                  <label class="inline-check"><input type="checkbox" data-g-on="${key}" ${spec.on ? 'checked' : ''} ${locked ? 'disabled' : ''}>${esc(ESP_GESTURE_LABELS[key])}动作</label>
+                  ${locked ? '<span class="hint">录音键长按固定为录音，不能绑定其它动作</span>' : ''}
+                </div>
+                ${renderGestureFields(key, spec)}
+              </div>`;
+            }).join('')}
+          </div>
+          <div class="dialog-foot">
+            <span class="hint">动作保存后随页面下发，设备下次心跳生效。</span>
+            <button class="btn" type="button" data-g-close>取消</button>
+            <button class="btn primary" type="button" data-g-save>保存手势</button>
+          </div>
+        </div>
+      </div>`;
+      bind();
+    };
+
+    const renderGestureFields = (key, spec) => {
+      const kind = spec.kind || 'ha';
+      const isRec = kind === 'rec';
+      const isSys = kind === 'sys';
+      const isScene = kind === 'scene';
+      const isRemote = kind === 'remote';
+      const remoteDev = isRemote ? espRemoteDeviceOf(spec.remoteTarget || '') : null;
+      const remoteSpec = isRemote && remoteDev
+        ? (remoteDev.capabilities || []).find((item) => item.cmd === spec.action) : null;
+      const remoteArg = remoteSpec && remoteSpec.args && remoteSpec.args[0];
+      const kindSel = `<select data-g-kind="${key}">
+        <option value="ha" ${kind === 'ha' ? 'selected' : ''}>HA 动作</option>
+        <option value="remote" ${isRemote ? 'selected' : ''}>设备遥控</option>
+        <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
+        <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
+        <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
+      </select>`;
+      if (isRec) {
+        return `<div class="esp-gest-fields">${kindSel}
+          <select data-g-rec="${key}">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
+            `<optgroup label="${esc(group)}">${values.map((value) => {
+              const pair = ESP_REC_MODE_LABELS.find(([v]) => v === value) || [value, value];
+              const rfOff = typeof button.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(value);
+              return `<option value="${value}" ${(spec.recMode || 'record') === value ? 'selected' : ''}${rfOff ? ' disabled' : ''}>${pair[1]}${rfOff ? '（433 不支持）' : ''}</option>`;
+            }).join('')}</optgroup>`).join('')}</select>
+          <span class="hint">录音类手势由固件本地执行；433 遥控槽位不支持录音。</span>
+        </div>`;
+      }
+      if (isScene) {
+        const manuals = (state.scenes || []).filter((item) => item.kind === 'manual');
+        const opts = manuals.map((item) => `<option value="${esc(item.id)}" ${item.id === spec.sceneId ? 'selected' : ''}>${esc(item.name)}</option>`).join('');
+        return `<div class="esp-gest-fields">${kindSel}
+          <select data-g-scene="${key}"><option value="">选择手动控制…</option>${opts}</select>
+        </div>`;
+      }
+      if (isSys) {
+        const opts = ESP_SYS_ACTION_LABELS.map(([value, label]) =>
+          `<option value="${esc(value)}" ${value === spec.action ? 'selected' : ''}>${esc(label)}</option>`).join('');
+        return `<div class="esp-gest-fields">${kindSel}<select data-g-action="${key}">${opts}</select></div>`;
+      }
+      if (isRemote) {
+        const devOpts = remoteDevices().map((dev) => {
+          const label = `${dev.name || ''}${dev.online === false ? ' · 离线' : ''}`;
+          return `<option value="${esc(dev.deviceId)}" ${dev.deviceId === spec.remoteTarget ? 'selected' : ''}>${esc(label)}</option>`;
+        }).join('');
+        const cmdOpts = remoteDev
+          ? (remoteDev.capabilities || []).map((item) => `<option value="${esc(item.cmd)}" ${item.cmd === spec.action ? 'selected' : ''}>${esc(item.label)}</option>`).join('')
+          : '';
+        let argField = '';
+        if (remoteArg) {
+          if (remoteArg.type === 'enum') {
+            argField = `<select data-g-param="${key}">${(remoteArg.options || []).map((opt) =>
+              `<option value="${esc(opt.value)}" ${opt.value === spec.param ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')}</select>`;
+          } else if (remoteArg.type === 'number') {
+            argField = `<input data-g-param="${key}" type="number" value="${esc(spec.param || '')}" placeholder="${esc(remoteArg.label || '参数')}">`;
+          } else {
+            argField = `<input data-g-param="${key}" type="text" value="${esc(spec.param || '')}" maxlength="40" placeholder="${esc(remoteArg.label || '参数')}">`;
+          }
+        }
+        return `<div class="esp-gest-fields">${kindSel}
+          <select data-g-target="${key}"><option value="">选择目标设备…</option>${devOpts}</select>
+          <select data-g-action="${key}" ${remoteDev ? '' : 'disabled'}>${cmdOpts || '<option value="">先选目标设备</option>'}</select>
+          ${argField}
+        </div>`;
+      }
+      // HA 动作：动作下拉 + 参数 + 实体 + 选择器。
+      const actionValue = `${spec.action || ''}${spec.param ? `(${spec.param})` : ''}`;
+      let actionOpts = ESP_HA_ACTIONS.map(([value, label]) =>
+        `<option value="${esc(value)}" ${value === actionValue ? 'selected' : ''}>${esc(label)}</option>`).join('');
+      if (!ESP_HA_ACTIONS.some(([value]) => value === actionValue)) {
+        actionOpts = `<option value="${esc(actionValue)}" selected>${esc(actionValue || '未选择')}</option>${actionOpts}`;
+      }
+      return `<div class="esp-gest-fields">${kindSel}
+        <select data-g-action="${key}">${actionOpts}</select>
+        <input data-g-param="${key}" value="${esc(spec.param || '')}" maxlength="40" placeholder="参数（可选，如 +0.5）">
+        <input data-g-entity="${key}" value="${esc(spec.entityId || '')}" placeholder="entity_id" autocomplete="off">
+        <button class="btn small" type="button" data-g-pick="${key}">选择实体</button>
+      </div>`;
+    };
+
+    const bind = () => {
+      layer.querySelectorAll('[data-g-close]').forEach((el) => el.addEventListener('click', close));
+      const overlay = layer.querySelector('.overlay');
+      if (overlay) overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+
+      layer.querySelectorAll('[data-g-on]').forEach((el) => el.addEventListener('change', () => {
+        const key = el.dataset.gOn;
+        const spec = draft[key];
+        if (!spec) return;
+        if (el.checked && !spec.on && key === 'double'
+            && !window.confirm('开启双击后，单击需要等待约 300ms 判断是否有第二下，按键响应会变慢。确定要开启吗？')) {
+          render();
+          return;
+        }
+        spec.on = el.checked;
+        render();
+      }));
+      layer.querySelectorAll('[data-g-kind]').forEach((el) => el.addEventListener('change', () => {
+        const key = el.dataset.gKind;
+        const spec = draft[key];
+        if (!spec) return;
+        resetAction(spec, el.value);
+        spec.on = true;
+        render();
+      }));
+      layer.querySelectorAll('[data-g-target]').forEach((el) => el.addEventListener('change', () => {
+        const key = el.dataset.gTarget;
+        const spec = draft[key];
+        const dev = espRemoteDeviceOf(el.value);
+        const cap = dev && (dev.capabilities || [])[0];
+        spec.remoteTarget = el.value;
+        spec.action = cap ? cap.cmd : '';
+        spec.param = espDefaultRemoteParam(cap);
+        render();
+      }));
+      layer.querySelectorAll('[data-g-action]').forEach((el) => el.addEventListener('change', () => {
+        const key = el.dataset.gAction;
+        const spec = draft[key];
+        if (spec.kind === 'remote') {
+          const dev = espRemoteDeviceOf(spec.remoteTarget || '');
+          const cap = dev && (dev.capabilities || []).find((item) => item.cmd === el.value);
+          spec.action = el.value;
+          spec.param = espDefaultRemoteParam(cap);
+        } else if (spec.kind === 'ha') {
+          const m = el.value.match(/^([a-z_]+)(?:\(([^)]*)\))?$/i);
+          spec.action = m ? m[1] : el.value;
+          spec.param = m && m[2] != null ? m[2] : '';
+        } else {
+          spec.action = el.value;
+        }
+        render();
+      }));
+      layer.querySelectorAll('[data-g-rec]').forEach((el) => el.addEventListener('change', () => {
+        const spec = draft[el.dataset.gRec];
+        spec.recMode = el.value;
+        spec.action = el.value;
+        render();
+      }));
+      layer.querySelectorAll('[data-g-scene]').forEach((el) => el.addEventListener('change', () => {
+        draft[el.dataset.gScene].sceneId = el.value;
+        render();
+      }));
+      layer.querySelectorAll('[data-g-param]').forEach((el) => {
+        const commit = () => { draft[el.dataset.gParam].param = el.value; };
+        el.addEventListener('input', commit);
+        el.addEventListener('change', commit);
+      });
+      layer.querySelectorAll('[data-g-entity]').forEach((el) => {
+        el.addEventListener('input', () => { draft[el.dataset.gEntity].entityId = el.value.trim(); });
+      });
+      layer.querySelectorAll('[data-g-pick]').forEach((el) => el.addEventListener('click', () => {
+        const key = el.dataset.gPick;
+        openEntityPicker({
+          title: `选择${ESP_GESTURE_LABELS[key]}动作实体${button.name ? ` · ${button.name}` : ''}`,
+          value: draft[key].entityId || '',
+          actionableOnly: true,
+          onPick: (entity) => {
+            draft[key].entityId = entity.id;
+            draft[key].on = true;
+            render();
+          },
+        });
+      }));
+      const save = layer.querySelector('[data-g-save]');
+      if (save) save.addEventListener('click', () => {
+        // 勾了开关却没配好动作 = 未开通；保存前拦一下，避免回显时又变回未勾选。
+        for (const key of ['double', 'long']) {
+          const spec = draft[key];
+          if (!spec.on) continue;
+          if (spec.kind === 'ha' && !String(spec.entityId || '').trim()) {
+            toast(`${ESP_GESTURE_LABELS[key]}动作还没选实体`, 'error');
+            return;
+          }
+          if (spec.kind === 'scene' && !String(spec.sceneId || '').trim()) {
+            toast(`${ESP_GESTURE_LABELS[key]}动作还没选手动控制`, 'error');
+            return;
+          }
+          if (spec.kind === 'remote' && (!String(spec.remoteTarget || '').trim() || !String(spec.action || '').trim())) {
+            toast(`${ESP_GESTURE_LABELS[key]}动作还没选遥控设备/命令`, 'error');
+            return;
+          }
+        }
+        button.gestures.double = { ...draft.double };
+        button.gestures.long = longLocked
+          ? { ...espEmptyGesture(), on: false }
+          : { ...draft.long };
+        renderEspPageEditor();
+        toast('手势动作已更新，点「保存」后生效', 'success');
+        close();
+      });
+    };
+
+    render();
+  }
+
   async function saveEspPages() {
     if (!espDevDraft) return;
     const activeId = espDevDraft.activePageId;
@@ -2185,6 +2604,15 @@
           entityId: button.kind === 'ha' ? (button.entityId || '') : '',
           slot: typeof button.slot === 'string' ? button.slot : (Number(button.slot) || 0),
           enabled: button.enabled !== false,
+          // 三手势：单击固定 on，双击 / 长按按勾选下发，未开通即执行 0。
+          gestures: (() => {
+            const g = espEnsureGestures(button);
+            return {
+              single: espGesturePayload({ ...espGestureSpec(button, 'single'), on: true }),
+              double: espGesturePayload(g.double),
+              long: espGesturePayload(g.long),
+            };
+          })(),
         })),
       })),
     };

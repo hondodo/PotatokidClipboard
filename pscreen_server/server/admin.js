@@ -575,16 +575,17 @@ function normalizeEspEntityValueMap(value) {
 }
 
 /**
- * 单个按键归一（白名单）。
+ * 单个「动作」字段归一：kind/action/param/entityId/sceneId/remoteTarget/recMode。
  *
- * `kind=sys` 是翻页/回首页这类系统动作，不需要实体；`kind=ha` 必须带合法
- * entity_id，且动作名落在白名单里。非法项直接丢弃，避免把设备变成任意
- * 服务调用器。`slot=0` 表示只在网页里点，不绑物理按键。
+ * 按键的单击动作与三个手势（单击/双击/长按）共用同一套白名单。
+ * `fallbackAction` 留给历史配置（没写 action 默认 toggle）；手势里不传，
+ * 缺少动作即视为无效（勾了开关但没选动作＝未开通）。
  */
-function normalizeEspButton(raw, index, usedSlots, rfIds) {
+function normalizeEspActionPart(raw, fallbackAction) {
     if (!raw || typeof raw !== 'object') return null;
+    const rawActionText = String(raw.action || fallbackAction || '').trim();
+    if (!rawActionText) return null;
     // 动作别名：原型里「回首页」写成 home，统一归一到 home_page。
-    const rawActionText = String(raw.action || 'toggle').trim();
     const rawAction = rawActionText === 'home' ? 'home_page' : rawActionText;
     // 手动控制（场景）：按下按键直接执行「智能」页里配好的那组动作，不用在
     // 自动化的按键触发里把动作再抄一遍。sceneId 只做格式校验——场景可能已被
@@ -623,9 +624,78 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
                 // 兼容「动作选 set_temperature、参数单独填」的配置。
                 : ((m && m[2] != null ? m[2].slice(0, 40) : '')
                     || String(raw.param || '').trim().slice(0, 40));
+    return {
+        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : 'ha'))),
+        // 只有手动控制按键带该字段；切到别的类型时自然清空，不留脏引用。
+        sceneId,
+        // 录音键细分模式（非录音键为空）。
+        recMode,
+        // 遥控按键各自的目标设备；非遥控按键不留该字段。
+        remoteTarget: isRemote && REMOTE_TARGET_RE.test(String(raw.remoteTarget || '').trim())
+            ? String(raw.remoteTarget).trim() : '',
+        action,
+        // 文本协议用 | 分隔，参数里的 | 会串段，统一换成空格。
+        param: String(param || '').replace(/[|\r\n]/g, ' ').trim(),
+        entityId: isSys || isRemote || isScene || isRec ? '' : entityId,
+    };
+}
+
+const ESP_EMPTY_ACTION = Object.freeze({
+    kind: 'ha', sceneId: '', recMode: '', remoteTarget: '', action: 'toggle', param: '', entityId: '',
+});
+
+/**
+ * 三手势归一：单击固定开放，双击 / 长按各自独立开关 + 独立动作。
+ *
+ * 「单击」是按键固有能力，不允许关闭：只要配置里带 gestures，就强制
+ * single.on=true。「双击 / 长按」未勾选（on=false）即不执行——哪怕动作字段
+ * 里还留着上次配置的内容。旧配置完全没有 gestures 字段时，三项一律关闭，
+ * 固件回落到「按下即单击」的旧路径（零延迟）。
+ */
+function normalizeEspGestures(raw, legacySpec) {
+    const rawG = raw && raw.gestures && typeof raw.gestures === 'object' ? raw.gestures : null;
+    const pick = (key, fallback) => {
+        const item = rawG && rawG[key];
+        const spec = item && typeof item === 'object' ? normalizeEspActionPart(item) : null;
+        return { on: Boolean(item && item.on === true && spec), ...(spec || fallback) };
+    };
+    const gestures = {
+        single: rawG && rawG.single && typeof rawG.single === 'object'
+            ? pick('single', legacySpec) : { on: false, ...legacySpec },
+        double: rawG && rawG.double && typeof rawG.double === 'object'
+            ? pick('double', ESP_EMPTY_ACTION) : { on: false, ...ESP_EMPTY_ACTION },
+        long: rawG && rawG.long && typeof rawG.long === 'object'
+            ? pick('long', ESP_EMPTY_ACTION) : { on: false, ...ESP_EMPTY_ACTION },
+    };
+    // 单击能力固定开启；旧配置（无 gestures）保持三项全关，走旧固件路径。
+    if (rawG) gestures.single.on = true;
+    // 只有「录音」模式的长按被固件占用（按住即采集）；其它语音动作
+    // （留言/录音列表、切条、重播、发送、丢弃）长按是普通手势，可以配置。
+    if (legacySpec.kind === 'rec' && (legacySpec.recMode || 'record') === 'record') {
+        gestures.long = { on: false, ...ESP_EMPTY_ACTION };
+    }
+    return gestures;
+}
+
+/**
+ * 单个按键归一（白名单）。
+ *
+ * `kind=sys` 是翻页/回首页这类系统动作，不需要实体；`kind=ha` 必须带合法
+ * entity_id，且动作名落在白名单里。非法项直接丢弃，避免把设备变成任意
+ * 服务调用器。`slot=0` 表示只在网页里点，不绑物理按键。
+ *
+ * 顶层动作字段 = 单击动作（旧固件/旧配置兼容）；三手势另存 gestures。
+ */
+function normalizeEspButton(raw, index, usedSlots, rfIds) {
+    if (!raw || typeof raw !== 'object') return null;
+    const legacySpec = normalizeEspActionPart(raw, 'toggle');
+    if (!legacySpec) return null;
+    const gestures = normalizeEspGestures(raw, legacySpec);
+    // 顶层镜像单击手势（即使单击开关没开，也保留动作给旧固件用）。
+    const top = gestures.single;
     let id = String(raw.id || '').trim();
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) id = `b${index + 1}`;
-    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || entityId || (isScene ? '手动控制' : (isRec ? ESP_REC_NAME[recMode] || '录音' : action));
+    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || top.entityId || (top.kind === 'scene' ? '手动控制' : (top.kind === 'rec' ? ESP_REC_NAME[top.recMode] || '录音' : top.action));
     // 名称就是屏幕上显示的文字，不再另存「短标签」：底部提示行本来就会按
     // 自己的节拍滚动，放不下时自动走马灯，不需要提前缩成两个字。
     // 旧数据里的 label 可能是被截断的短名，这里统一以完整 name 为准。
@@ -648,19 +718,16 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
         id,
         name,
         label,
-        entityId: isSys || isRemote || isScene || isRec ? '' : entityId,
-        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : 'ha'))),
-        // 只有手动控制按键带该字段；切到别的类型时自然清空，不留脏引用。
-        sceneId,
-        // 录音键细分模式（非录音键为空）。
-        recMode,
-        // 遥控按键各自的目标设备；非遥控按键不留该字段。
-        remoteTarget: isRemote && REMOTE_TARGET_RE.test(String(raw.remoteTarget || '').trim())
-            ? String(raw.remoteTarget).trim() : '',
-        action,
-        param,
+        entityId: top.entityId,
+        kind: top.kind,
+        sceneId: top.sceneId,
+        recMode: top.recMode,
+        remoteTarget: top.remoteTarget,
+        action: top.action,
+        param: top.param,
         slot,
         enabled: raw.enabled !== false,
+        gestures,
     };
 }
 
@@ -4739,6 +4806,38 @@ function attachAdmin(app, options = {}) {
             const lines = actions
                 .filter((item) => typeof item.slot === 'number' && item.slot >= 1)
                 .map((item) => [item.slot, item.label, item.name, item.entityId, item.action + (item.param ? `(${item.param})` : ''), item.id].join('|'));
+            // 三手势：G|slot|单击|双击|长按|单击动作|双击动作|长按动作（各 0/1）。
+            // 动作段只用于固件判断本地翻页/录音，实体动作仍由 /esp/press 按 gesture 解析。
+            // 老固件按 fieldAt(0).toInt() 解析，'G' → 0，直接跳过这一行。
+            const gestureText = (g) => {
+                if (!g || !g.action) return '';
+                return `${g.action}${g.param ? `(${g.param})` : ''}`.replace(/[|\r\n]/g, ' ');
+            };
+            const gestureLine = (g) => (g && g.on === true ? 1 : 0);
+            const gestureLines = actions
+                .filter((item) => typeof item.slot === 'number' && item.slot >= 1)
+                .map((item) => {
+                    const gs = item.gestures || {};
+                    return ['G', item.slot, gestureLine(gs.single), gestureLine(gs.double), gestureLine(gs.long),
+                        gestureText(gs.single), gestureText(gs.double), gestureText(gs.long)].join('|');
+                });
+            // 433 遥控键的三手势：遥控键是设备级实体，编码 → 当前页绑定的按键。
+            // RG|编码|名称|单击|双击|长按|单击动作|双击动作|长按动作
+            // 固件按当前页缓存，按点击节奏判断单击/双击/长按后再带 gesture 上报。
+            const rfById = new Map((machine.espRfKeys || []).map((key) => [key.id, key]));
+            const rfGestureLines = [];
+            for (const item of actions) {
+                if (typeof item.slot !== 'string') continue;
+                const key = rfById.get(item.slot);
+                if (!key) continue;
+                const gs = item.gestures || {};
+                const name = String(key.name || '').replace(/[|\r\n]/g, ' ').slice(0, 20);
+                for (const code of key.codes) {
+                    rfGestureLines.push(['RG', code, name,
+                        gestureLine(gs.single), gestureLine(gs.double), gestureLine(gs.long),
+                        gestureText(gs.single), gestureText(gs.double), gestureText(gs.long)].join('|'));
+                }
+            }
             // 图片（v0.5）：页面配了 {image} 且有数据时下发一行 IMG|id|base64|invert。
             // 第 4 段是新增的反色位；老固件只读前 3 段，仍按原样显示，兼容。
             const extra = [];
@@ -4750,7 +4849,8 @@ function attachAdmin(app, options = {}) {
                     pageObj.image.invert ? 1 : 0].join('|'));
             }
             return res.type('text/plain; charset=utf-8').send(
-                [pageLine, screenLine, barLine, timeLine, displayLine, rowsLine].concat(extra, lines).join('\n'));
+                [pageLine, screenLine, barLine, timeLine, displayLine, rowsLine]
+                    .concat(extra, gestureLines, rfGestureLines, lines).join('\n'));
         }
         return jsonOk(res, { deviceId: id, page, pageTotal, actions, display });
     });
@@ -5765,7 +5865,17 @@ function attachAdmin(app, options = {}) {
         }
         if (!action) return jsonFail(res, '该按键未配置动作，或尚未在后台启用', definds.code.FAILED, 403);
 
-        const result = await runEspAction(id, pageObj, pageNo, action, `第${pageNo}页 槽位${action.slot || '-'}`);
+        // 手势：固件按点击节奏判定后带上 gesture。老固件不带这个参数，按单击动作执行。
+        // 勾了开关但动作无效的手势在归一化时已置 on=false，这里直接拒绝，不误触。
+        let runAction = action;
+        const gestureKey = String(body.gesture || '').trim();
+        if (gestureKey === 'single' || gestureKey === 'double' || gestureKey === 'long') {
+            const g = action.gestures && action.gestures[gestureKey];
+            if (!g || g.on !== true) return jsonFail(res, '该手势未启用', definds.code.FAILED, 403);
+            runAction = { ...g, name: action.name, slot: action.slot };
+        }
+
+        const result = await runEspAction(id, pageObj, pageNo, runAction, `第${pageNo}页 槽位${action.slot || '-'}`);
         if (!result.ok) return jsonFail(res, result.msg);
         return jsonOk(res, result.data, result.msg);
     });
@@ -5818,10 +5928,18 @@ function attachAdmin(app, options = {}) {
             console.log(`[esp] ${id} 433 ${code}(${key.name}) 第${pageNo}页 未绑定`);
             return send('none');
         }
+        // 手势：新固件按点击节奏判定后带 gesture；老固件不带，按单击动作执行。
+        let runAction = action;
+        const gestureKey = String(q.gesture || '').trim();
+        if (gestureKey === 'single' || gestureKey === 'double' || gestureKey === 'long') {
+            const g = action.gestures && action.gestures[gestureKey];
+            if (!g || g.on !== true) return send('none');
+            runAction = { ...g, name: action.name, slot: action.slot };
+        }
         // 录音类按键由设备本地执行：把动作名回给固件，让它在本地打开列表/切条/播放。
         // 这样 433 遥控键和物理槽位一样可以自由绑定录音动作。
-        if (action.kind === 'rec') return send(`rec|${action.action}`);
-        const result = await runEspAction(id, pageObj, pageNo, action,
+        if (runAction.kind === 'rec') return send(`rec|${runAction.action}`);
+        const result = await runEspAction(id, pageObj, pageNo, runAction,
             `第${pageNo}页 遥控${key.name}`);
         // 失败原因跟着 fail| 回给固件，直接显示在屏幕上（去掉换行和分隔符）。
         if (!result.ok) {

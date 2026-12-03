@@ -207,7 +207,28 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-7.30：「新留言」打开即播全部未读（按旧→新依次播，其它键可中断），
 //           没有未读时只播最新一条；已播标已读、未播保持未读，下次按下接着播。
 //           屏显与文案统一去掉「家长/孩子」身份字样，改称「新留言」。
-static const char *APP_VER             = "oled-7.30";
+// oled-7.31：物理按键与 433 遥控键支持三手势（单击/双击/长按）——
+//           每个键三个独立开关 + 独立动作；都不开保持旧的「按下即单击、零延迟」；
+//           开双击后单击需等约 300ms 判定；长按阈值 700ms；
+//           遥控按「连续帧段」识别：120ms 空闲切段，段间 <300ms 为双击，
+//           同一段 >=700ms 为长按，连续 >5s 视为卡键只触发一次长按。
+//           防粘连常开：电平稳定 60ms 才认，必须检测到松开才允许下一次。
+//           手势随请求带给服务端（gesture=single|double|long），
+//           录音键长按固定为录音，只开放单击/双击。
+// oled-7.32：修复 oled-7.31 首帧应用快照时 loop 任务栈溢出导致的重启循环——
+//           loop 任务栈抬到 16KB，快照缓冲移出任务栈；网络任务栈同步抬到 16KB。
+// oled-7.33：修复 7.31/7.32 所有物理按键 100% 失效——按键请求 JSON 的右花括号
+//           写在 page 之后，gesture 被拼到对象外，服务端 body-parser 直接 400。
+// oled-7.34：OTA 失败重试加冷却——节点心跳里 queueOtaIfNeeded 原来不查
+//           otaTriedVer，失败后会每 20 秒重下一遍固件（服务端版本号与包内
+//           APP_VER 不一致时表现为无限重启下载），现在与自动更新路径共用冷却。
+// oled-7.35：语音键长按解禁——只有「录音」本身的长按被采集占用；留言/录音
+//           列表、切条、重播、发送、丢弃都允许配长按；长按动作选「录音」时
+//           在本地采集，不再只发一条空请求给服务端。
+// oled-7.36：修正 7.35 对「立即发送录音」的误解——它已不含录音，语义是
+//           中断试听 / 10 秒等待并立即发送，因此长按完全按配置分发；
+//           只有「录音」键保留长按采集。
+static const char *APP_VER             = "oled-7.36";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -233,10 +254,29 @@ uint32_t toastUntil = 0;
 String btnLabel[MAX_BTN + 1];   // 短标签（屏幕底部提示条用）
 String btnName[MAX_BTN + 1];    // 完整名称（按键反馈 / 设置页展示）
 String btnAction[MAX_BTN + 1];  // 服务端动作名：next_page/prev_page 等系统动作在固件本地执行
+// 三手势（G 行）：每个槽位三个独立开关 + 对应动作。三个都不开 = 旧的按下即单击、零延迟。
+bool   btnGSingle[MAX_BTN + 1];
+bool   btnGDouble[MAX_BTN + 1];
+bool   btnGLong[MAX_BTN + 1];
+String btnGSingleAct[MAX_BTN + 1];
+String btnGDoubleAct[MAX_BTN + 1];
+String btnGLongAct[MAX_BTN + 1];
+static const uint32_t BTN_LONG_MS      = 700;  // 按住多久算长按
+static const uint32_t BTN_DOUBLE_GAP_MS = 300; // 松手后等多久判定双击
 int btnCount = sizeof(DEFAULT_BTN_PINS) / sizeof(DEFAULT_BTN_PINS[0]);
 int btnPins[MAX_BTN] = {4, 5, 6, -1, -1, -1, -1, -1};
-struct BtnState { bool down; uint32_t changedAt; };
+struct BtnState {
+  bool down;
+  uint32_t changedAt;
+  uint8_t phase;       // 0=空闲 1=第一次按下 2=第二次按下（双击候选）
+  uint32_t downAt;
+  uint32_t releaseAt;
+  bool longFired;
+};
 BtnState buttons[MAX_BTN];
+// 防粘连：必须见过一次「松开」才允许下一次触发；上电就按住视为疑似粘连。
+bool btnArmed[MAX_BTN] = {false, false, false, false, false, false, false, false};
+bool btnStatesInit = false;
 
 // 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
 // 录完先试听一遍，再进 10 秒倒计时；无操作自动发送，期间可随时按「立即发送」或「丢弃」中断。
@@ -398,6 +438,20 @@ struct NetSnapshot {
   String label[MAX_BTN + 1];
   String name[MAX_BTN + 1];
   String action[MAX_BTN + 1];
+  // 三手势：开关 + 动作（G 行）；433 遥控当前页手势表（RG 行）。
+  bool gSingle[MAX_BTN + 1] = {};
+  bool gDouble[MAX_BTN + 1] = {};
+  bool gLong[MAX_BTN + 1] = {};
+  String gSingleAct[MAX_BTN + 1];
+  String gDoubleAct[MAX_BTN + 1];
+  String gLongAct[MAX_BTN + 1];
+  int rfGestureCount = 0;
+  struct RfGesture {
+    uint32_t code = 0;
+    String name;
+    bool single = false, dbl = false, lng = false;
+    String singleAct, doubleAct, longAct;
+  } rfGesture[16];
   bool fwAvailable = false;
   String fwVersion, fwNotes;
   uint32_t fwSize = 0;
@@ -459,8 +513,25 @@ struct PageCache {
   String label[MAX_BTN + 1];
   String name[MAX_BTN + 1];
   String action[MAX_BTN + 1];
+  bool gSingle[MAX_BTN + 1];
+  bool gDouble[MAX_BTN + 1];
+  bool gLong[MAX_BTN + 1];
+  String gSingleAct[MAX_BTN + 1];
+  String gDoubleAct[MAX_BTN + 1];
+  String gLongAct[MAX_BTN + 1];
 };
 PageCache pageCache[PAGE_CACHE_MAX];
+
+// 433 遥控手势表：服务端按当前页下发 RG 行（编码 → 三手势）。
+// 切页时清空，等新页的 /actions 回来再填；离线/未命中时退回旧的「一次按下=一次动作」。
+static const int RF_GESTURE_MAX = 16;
+struct RfGestureCfg {
+  uint32_t code = 0;
+  bool single = false, dbl = false, lng = false;
+  String name, singleAct, doubleAct, longAct;
+};
+RfGestureCfg rfGestures[RF_GESTURE_MAX];
+int rfGestureCount = 0;
 
 // oled-5.4：深睡会清空 RAM，把「当前正在看的这一页」持久化到 NVS，
 // PIR / 查看键唤醒时立刻显示缓存，不必等联网（也根本不开 WiFi）。
@@ -492,6 +563,13 @@ static void copyPersistStr(char *dst, const String &src) {
   if (n > PERSIST_STR - 1) n = PERSIST_STR - 1;
   if (n > 0) memcpy(dst, src.c_str(), n);
   dst[n] = 0;
+}
+
+static RfGestureCfg *rfGestureFind(uint32_t code) {
+  for (int i = 0; i < rfGestureCount; i++) {
+    if (rfGestures[i].code == code) return &rfGestures[i];
+  }
+  return nullptr;
 }
 
 // ---- 功放队列辅助函数 ----
@@ -635,6 +713,7 @@ static const uint32_t PEEK_MS = 5000;      // PIR 唤醒后显示缓存的时长
 // 30 秒一次只读引脚、不开射频，耗电远小于频繁开 WiFi。
 static const uint32_t PIR_POLL_SEC = 30;
 volatile int peekActionSlot = 0;            // PIR peek 期间按下动作键 → 升级执行
+String peekActionGesture = "single";         // 升级执行时保留识别出的手势
 
 uint8_t relayCh = 0;           // 主机所在 WiFi 信道（NVS 持久化）
 bool radioOnly = false;        // 本次唤醒不关联 AP，仅开射频
@@ -1597,7 +1676,12 @@ bool fetchActionsInto(int page, NetSnapshot &snap) {
   snap.hasImage = false;
   snap.imageInvert = false;
   for (int i = 0; i < 1024; i++) snap.imageBits[i] = 0;
-  for (int i = 0; i <= MAX_BTN; i++) { snap.label[i] = ""; snap.name[i] = ""; snap.action[i] = ""; }
+  for (int i = 0; i <= MAX_BTN; i++) {
+    snap.label[i] = ""; snap.name[i] = ""; snap.action[i] = "";
+    snap.gSingle[i] = false; snap.gDouble[i] = false; snap.gLong[i] = false;
+    snap.gSingleAct[i] = ""; snap.gDoubleAct[i] = ""; snap.gLongAct[i] = "";
+  }
+  snap.rfGestureCount = 0;
   if (WiFi.status() != WL_CONNECTED) return false;
   if (deviceId.isEmpty()) buildDeviceId();
   String text;
@@ -1685,6 +1769,41 @@ bool fetchActionsInto(int page, NetSnapshot &snap) {
       }
       snap.rowCount = n;
       gotDisplay = true;
+      continue;
+    }
+    // 三手势（v7.31）：G|slot|单击|双击|长按|单击动作|双击动作|长按动作。
+    // 三个开关都为 0 = 旧行为（按下即单击，零延迟）。
+    if (line.startsWith("G|")) {
+      int s = fieldAt(line, 1).toInt();
+      if (s >= 1 && s <= MAX_BTN) {
+        snap.gSingle[s] = fieldAt(line, 2) == "1";
+        snap.gDouble[s] = fieldAt(line, 3) == "1";
+        snap.gLong[s]   = fieldAt(line, 4) == "1";
+        snap.gSingleAct[s] = fieldAt(line, 5);
+        snap.gDoubleAct[s] = fieldAt(line, 6);
+        snap.gLongAct[s]   = fieldAt(line, 7);
+      }
+      continue;
+    }
+    // 433 遥控手势（v7.31）：RG|编码|名称|单击|双击|长按|三个动作。
+    // 只保留当前页绑定过的编码；切页后由新页的 /actions 重新填充。
+    if (line.startsWith("RG|")) {
+      if (snap.rfGestureCount < 16) {
+        String codeText = fieldAt(line, 1);
+        codeText.trim();
+        uint32_t code = (uint32_t)strtoul(codeText.c_str(), nullptr, 16);
+        if (code) {
+          NetSnapshot::RfGesture &g = snap.rfGesture[snap.rfGestureCount++];
+          g.code = code;
+          g.name = fieldAt(line, 2);
+          g.single = fieldAt(line, 3) == "1";
+          g.dbl    = fieldAt(line, 4) == "1";
+          g.lng    = fieldAt(line, 5) == "1";
+          g.singleAct = fieldAt(line, 6);
+          g.doubleAct = fieldAt(line, 7);
+          g.longAct   = fieldAt(line, 8);
+        }
+      }
       continue;
     }
     // 当前页按键：slot|短标签|完整名称|entityId|action|id
@@ -1877,6 +1996,10 @@ void handleServerVars() {
 void queueOtaIfNeeded() {
   if (!fwAvailable || autoOtaAt != 0) return;
   if (!autoUpdate && !fwPushForced) return;
+  // 同一版本失败过要冷却：这里每次心跳都会调用，不查 otaTriedVer 会变成
+  // 每 20 秒重下一遍固件（下载成功但包内版本没变时就是无限重启）。
+  if (!fwPushForced && otaTriedVer == fwVersion
+      && (millis() - otaTriedAt) <= OTA_RETRY_MS) return;
   autoOtaAt = millis() + 3000;
   Serial.println("[ota] queued");
 }
@@ -2023,17 +2146,37 @@ bool applySysActionLocal(const String &act) {
   return true;
 }
 
-void onButtonPress(int slot) {
+// 当前槽位是否开了任一新手势；全关 = 旧行为（按下即单击，零延迟）。
+static bool btnGestureActive(int slot) {
+  return btnGSingle[slot] || btnGDouble[slot] || btnGLong[slot];
+}
+
+// 取某手势对应的动作；单击没配时回落到旧的顶层动作（兼容旧配置）。
+static String gestureActionOf(int slot, const char *gesture) {
+  if (gesture && strcmp(gesture, "double") == 0) return btnGDoubleAct[slot];
+  if (gesture && strcmp(gesture, "long") == 0) return btnGLongAct[slot];
+  return btnGSingleAct[slot].length() ? btnGSingleAct[slot] : btnAction[slot];
+}
+
+static const char *gestureLabelOf(const char *gesture) {
+  if (gesture && strcmp(gesture, "double") == 0) return " · 双击";
+  if (gesture && strcmp(gesture, "long") == 0) return " · 长按";
+  return "";
+}
+
+void onButtonPress(int slot, const char *gesture = "single") {
+  const String act = gestureActionOf(slot, gesture);
   // 语音类按键（发送/删除/列表/上一条/下一条/播放）全部在本地处理，不发给服务端。
   // 放到最前面，避免列表页上的「上/下」被当成普通动作。
-  if (handleRecAction(btnAction[slot])) return;
+  if (handleRecAction(act)) return;
   // 其他按键一律退出语音列表覆盖，回到正常页面。
   if (voiceListMode) voiceListMode = 0;
 
   // PIR peek 期间（还没开射频）：把槽位交给主循环，由它决定开射频执行还是进后台。
   if (peekMode) {
     peekActionSlot = slot;
-    Serial.printf("[btn] peek -> execute (slot %d)\n", slot);
+    peekActionGesture = gesture ? gesture : "single";
+    Serial.printf("[btn] peek -> execute (slot %d %s)\n", slot, peekActionGesture.c_str());
     return;
   }
 
@@ -2042,17 +2185,26 @@ void onButtonPress(int slot) {
   lastActivityAt = millis();
   lastPresenceAt = millis();
   wakeScreen();
-  Serial.printf("[btn] slot %d pressed (page %d)\n", slot, currentPage);
+  Serial.printf("[btn] slot %d %s (page %d)\n", slot, gesture ? gesture : "single", currentPage);
 
   // 系统动作（翻页/回首页）完全在本地执行：不占用网络，按下即出内容。
   // 服务端随每页下发 action 段（next_page/prev_page/home_page），这里直接读缓存切页。
-  const String act = btnAction[slot];
   if (applySysActionLocal(act)) return;
 
   String shown = btnName[slot].length() ? btnName[slot] : (btnLabel[slot].length() ? btnLabel[slot] : "sending...");
+  shown += gestureLabelOf(gesture);
   oledToast(String("Slot ") + slot, shown);
+  // 注意右花括号必须最后补：7.31/7.32 写死在 page 后面，gesture 被拼到
+  // 对象外面（`...,"page":1},"gesture":"single"`），服务端 body-parser 全部 400。
   String body = "{\"deviceId\":\"" + deviceId + "\",\"slot\":" + String(slot)
-              + ",\"page\":" + String(currentPage) + "}";
+              + ",\"page\":" + String(currentPage);
+  // 只有开了新手势才带 gesture；全关时不带，服务端按旧的单击动作执行。
+  if (btnGestureActive(slot)) {
+    body += ",\"gesture\":\"";
+    body += (gesture && (strcmp(gesture, "double") == 0 || strcmp(gesture, "long") == 0)) ? gesture : "single";
+    body += "\"";
+  }
+  body += "}";
   String resp = pressAction(body);
   bool ok = resp.indexOf("\"code\":0") >= 0;
 
@@ -2081,6 +2233,43 @@ void onButtonPress(int slot) {
   if (ok) netRefreshAt = millis() + 700;
 }
 
+/**
+ * 按手势分发。
+ *
+ * 录音键的「单击」保持旧语义：动作仍是 record / record_quick 时，会话中短按
+ * = 重播 / 立即发送；用户给单击配了其它动作（例如打开留言列表）才走通用分发。
+ */
+static void fireButtonGesture(int slot, const char *gesture) {
+  const String act = gestureActionOf(slot, gesture);
+  if (!act.length()) return;
+  // 长按动作选了「录音」：和录音键一样在本地按住采集，不发服务端
+  //（服务端只会回「录音由设备本地处理」，并不会真的开始录音）。
+  // 「立即发送录音」不含录音，走通用分发，由 handleRecAction 中断并发送。
+  if (gesture && strcmp(gesture, "long") == 0 && act == "record") {
+    if (peekMode) return;   // peek 没开射频，录完也传不上去
+    recPendingSlot = 0;
+    if (recPhase != REC_IDLE) recDiscard(true);
+    voiceListMode = 0;
+    lastPresenceAt = millis();
+    lastActivityAt = millis();
+    wakeScreen();
+    recordAndUpload(slot, false);
+    return;
+  }
+  if (gesture && strcmp(gesture, "single") == 0) {
+    const String base = btnAction[slot];
+    if ((base == "record" || base == "record_quick")
+        && (act == "record" || act == "record_quick")) {
+      if (recPhase != REC_IDLE) {
+        if (base == "record_quick") recSendNow();
+        else recReplay();
+      }
+      return;
+    }
+  }
+  onButtonPress(slot, gesture);
+}
+
 // ------------------------------------------------------------ 433 遥控（串口模式）
 //
 // ASL430D 学习型接收板打卡「串口模式」后：D0(TX) 以 9600 8N1 输出 3 字节，
@@ -2103,13 +2292,14 @@ static void rfBegin() {
   Serial.printf("[rf] uart ready: GPIO%d @9600\n", PIN_RF433_DATA);
 }
 
-static bool postRfCode(const String &hex, String &out) {
+static bool postRfCode(const String &hex, String &out, const char *gesture = "") {
   if (WiFi.status() != WL_CONNECTED) return false;
   WiFiClient client;
   HTTPClient http;
   // 带上当前页：同一个遥控键在不同页面可以配置不同动作。
   String path = "/api/device/esp/rf?format=text&deviceId=" + deviceId + "&code=0x" + hex
                 + "&page=" + String(currentPage);
+  if (gesture && gesture[0]) path += "&gesture=" + String(gesture);
   if (!http.begin(client, serverBase + path)) return false;
   http.setTimeout(5000);
   int status = http.POST((uint8_t *)"", 0);
@@ -2119,19 +2309,23 @@ static bool postRfCode(const String &hex, String &out) {
   return ok;
 }
 
-static void handleRfCode(uint32_t code) {
+static void handleRfCode(uint32_t code, const char *gesture = "") {
   uint32_t now = millis();
-  if (code == rfLastCode && now - rfLastAt < RF_REPEAT_MS) { rfLastAt = now; return; }
+  // 旧路径（没配手势）保留 700ms 去重，防止按住时重复帧连续触发；
+  // 手势路径由 burst/长按状态机去重，双击的第二下必须放行。
+  if (!gesture || !gesture[0]) {
+    if (code == rfLastCode && now - rfLastAt < RF_REPEAT_MS) { rfLastAt = now; return; }
+  }
   rfLastCode = code;
   rfLastAt = now;
   if (deviceId.isEmpty()) buildDeviceId();
   char hex[9];
   snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
-  Serial.printf("[rf] code 0x%s\n", hex);
+  Serial.printf("[rf] code 0x%s %s\n", hex, gesture && gesture[0] ? gesture : "press");
   lastActivityAt = millis();
   wakeScreen();
   String resp;
-  if (!postRfCode(String(hex), resp)) {
+  if (!postRfCode(String(hex), resp, gesture)) {
     oledToast("433 遥控", String("0x") + hex, "网络不可用");
     return;
   }
@@ -2146,7 +2340,7 @@ static void handleRfCode(uint32_t code) {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
-    if (act == "record" || act == "record_quick") {
+    if (act == "record") {
       oledToast("433 遥控", String("0x") + hex, "录音需长按物理键");
       return;
     }
@@ -2177,6 +2371,44 @@ static uint32_t rfTallyCode[4];
 static uint8_t rfTallyCount[4];
 static uint8_t rfTallyLen = 0;
 static uint32_t rfBurstAt = 0;
+static uint32_t rfBurstStart = 0;      // 本段第一帧时间（长按计时）
+static bool rfBurstLongFired = false;  // 本段长按已触发
+static bool rfStuck = false;           // 连续 >5s 视为卡键
+static uint32_t rfTapCode = 0;         // 双击候选编码
+static uint32_t rfTapEndAt = 0;        // 上一段结束时间
+static bool rfTapSecond = false;       // 第二段已确认，松手后算双击
+
+static uint32_t rfTallyBest() {
+  uint8_t best = 0;
+  for (uint8_t i = 1; i < rfTallyLen; i++) {
+    if (rfTallyCount[i] > rfTallyCount[best]) best = i;
+  }
+  return rfTallyLen ? rfTallyCode[best] : 0;
+}
+
+/** 一段连续帧结束：按该编码的手势开关决定单击/等待双击/忽略。 */
+static void rfFireTap(uint32_t code) {
+  RfGestureCfg *g = rfGestureFind(code);
+  if (!g || (!g->single && !g->dbl && !g->lng)) {
+    // 未配置手势：沿用旧行为，一段帧 = 一次按下。
+    handleRfCode(code, "");
+    rfTapCode = 0;
+    return;
+  }
+  if (g->dbl) {
+    uint32_t now = millis();
+    if (rfTapCode == code && now - rfTapEndAt <= BTN_DOUBLE_GAP_MS) {
+      rfTapCode = 0;
+      handleRfCode(code, "double");
+      return;
+    }
+    // 第一下先挂起，等 300ms 内有没有第二下；没等到再补发单击。
+    rfTapCode = code;
+    rfTapEndAt = now;
+    return;
+  }
+  if (g->single) handleRfCode(code, "single");
+}
 
 static void rfTallyPush(uint32_t code) {
   for (uint8_t i = 0; i < rfTallyLen; i++) {
@@ -2200,7 +2432,19 @@ static void rfFlushBurst() {
   uint32_t code = rfTallyLen ? rfTallyCode[best] : 0;
   uint8_t times = rfTallyLen ? rfTallyCount[best] : 0;
   rfTallyLen = 0;
-  if (code != 0 && times >= 2) handleRfCode(code);
+  bool longFired = rfBurstLongFired;
+  rfBurstLongFired = false;
+  if (rfStuck) return;                      // 卡键：本段丢弃，等静默恢复
+  if (code == 0 || times < 2) return;
+  if (longFired) return;                    // 长按已触发，松开不再补单击
+  if (rfTapSecond && code == rfTapCode) {   // 第二段松手 → 双击
+    rfTapSecond = false;
+    rfTapCode = 0;
+    handleRfCode(code, "double");
+    return;
+  }
+  rfTapSecond = false;
+  rfFireTap(code);
 }
 
 static void pollRf() {
@@ -2211,8 +2455,14 @@ static void pollRf() {
     rfByteCount++;
     // 两个数据包之间一定有空闲，>60ms 就把缓冲清空重新对齐。
     if (rfLen > 0 && now - rfLastByteAt > 60) rfLen = 0;
+    // 卡键静默 1 秒后恢复：在刷新 rfBurstAt 之前判断上一段的结束时间。
+    if (rfTallyLen == 0 && rfStuck && now - rfBurstAt > 1000) rfStuck = false;
     rfLastByteAt = now;
     rfBurstAt = now;
+    if (rfTallyLen == 0) {                  // 新的一段
+      rfBurstStart = now;
+      rfBurstLongFired = false;
+    }
     rfBuf[rfLen++] = ch;
     if (rfLen >= 3) {
       rfLen = 0;
@@ -2220,8 +2470,38 @@ static void pollRf() {
       if (code != 0) rfTallyPush(code);
     }
   }
+
+  uint32_t now = millis();
+  // 第二段在双击窗口内出现：标记双击候选；等它松手再触发。
+  // 这样长按第二下、或第二段还没结束，都不会被「单击超时」提前补发。
+  if (rfTallyLen > 0 && rfTapCode != 0 && !rfTapSecond) {
+    uint32_t best = rfTallyBest();
+    if (best == rfTapCode && now - rfTapEndAt <= BTN_DOUBLE_GAP_MS) rfTapSecond = true;
+  }
+  // 长按：同一段连续帧持续 >=700ms，触发一次；连续 >5s 视为卡键。
+  if (rfTallyLen > 0 && now - rfBurstAt <= 120) {
+    if (now - rfBurstStart > 5000) rfStuck = true;
+    if (!rfBurstLongFired && !rfStuck) {
+      uint32_t code = rfTallyBest();
+      RfGestureCfg *g = rfGestureFind(code);
+      if (g && g->lng && now - rfBurstStart >= BTN_LONG_MS) {
+        rfBurstLongFired = true;
+        rfTapCode = 0;                      // 长按作废单击/双击候选
+        rfTapSecond = false;
+        handleRfCode(code, "long");
+      }
+    }
+  }
   // 一段帧结束（空闲 120ms）再投票，避免把错位帧当成真编码。
-  if (rfTallyLen > 0 && millis() - rfBurstAt > 120) rfFlushBurst();
+  if (rfTallyLen > 0 && now - rfBurstAt > 120) rfFlushBurst();
+  // 双击等待超时：没等到第二下，按单击补发（只开双击则不触发）。
+  // 第二段还在接收时（rfTallyLen > 0）不能补发，否则会先单击又双击。
+  if (rfTapCode && rfTallyLen == 0 && !rfTapSecond && now - rfTapEndAt >= BTN_DOUBLE_GAP_MS) {
+    uint32_t code = rfTapCode;
+    rfTapCode = 0;
+    RfGestureCfg *g = rfGestureFind(code);
+    if (g && g->single) handleRfCode(code, "single");
+  }
 }
 
 // ------------------------------------------------------------ 长按录音
@@ -2414,14 +2694,14 @@ void maybeStartRecording() {
   if (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0) { recPendingSlot = 0; return; }
   if (digitalRead(btnPins[slot - 1]) != LOW) return;
   const String act = btnAction[slot];
-  bool quick = (act == "record_quick");
-  if (!quick && act != "record") { recPendingSlot = 0; return; }
+  // 只有「录音」键用长按开始采集；「立即发送录音」不含录音，不在此列。
+  if (act != "record") { recPendingSlot = 0; return; }
   recPendingSlot = 0;
   // 上传/采集进行中不重入；试听中长按则是「丢弃当前录音并重录」。
   if (recBusy && recPhase == REC_IDLE) return;
   if (recPhase != REC_IDLE) recDiscard(true);
   voiceListMode = 0;
-  recordAndUpload(slot, quick);
+  recordAndUpload(slot, false);
 }
 
 // ------------------------------------------------------------ 录音试听与倒计时
@@ -3150,38 +3430,134 @@ bool handleRecAction(const String &act) {
 // 槽位表来自 NVS（btnCount / btnPins），未启用（-1）的槽位跳过。
 void pollButtons() {
   uint32_t now = millis();
+  // 首次轮询记录真实电平：上电就处于按下状态视为疑似粘连，先不触发，
+  // 等它松开一次（下面松手分支置 btnArmed）之后才恢复正常。
+  if (!btnStatesInit) {
+    for (int i = 0; i < btnCount; i++) {
+      if (btnPins[i] < 0) continue;
+      bool down = digitalRead(btnPins[i]) == LOW;
+      buttons[i].down = down;
+      buttons[i].changedAt = now;
+      buttons[i].phase = 0;
+      btnArmed[i] = !down;
+    }
+    btnStatesInit = true;
+  }
   for (int i = 0; i < btnCount; i++) {
     if (btnPins[i] < 0) continue;
+    const int slot = i + 1;
     bool down = digitalRead(btnPins[i]) == LOW;
-    if (down == buttons[i].down) continue;
-    if (now - buttons[i].changedAt < 60) continue;
-    buttons[i].down = down;
-    buttons[i].changedAt = now;
-    const String act = btnAction[i + 1];
-    if (down) {
-      // 录音键不执行普通动作：先记住按下时间，超时后由 maybeStartRecording 采集。
-      // 会话中短按：「录音」= 从头重播，「立即发送录音」= 中断并发送；长按 = 丢弃并重录。
-      // peek 模式不开射频，录完也传不上去，直接忽略。
-      if (act == "record" || act == "record_quick") {
-        if (peekMode) continue;
-        recPendingSlot = i + 1;
-        recPendingAt = now;
-        lastPresenceAt = now;
-        lastActivityAt = now;
-        wakeScreen();
-        oledShow("录音键", btnName[i + 1].length() ? btnName[i + 1] : String("Slot ") + (i + 1),
-                 recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
+    BtnState &b = buttons[i];
+    const String act = btnAction[slot];
+    bool recKey = (act == "record");
+    // 三个手势都没开 = 旧行为：按下即单击，零延迟。
+    bool gestureMode = btnGestureActive(slot);
+
+    // 防粘连常开：电平必须稳定 60ms 才认；上电就按住要等它松开才会响应。
+    if (down != b.down) {
+      if (now - b.changedAt < 60) continue;
+      // 没经历过松开（开机就按住/粘连）不响应按下；松开事件本身正常处理。
+      if (down && !btnArmed[i]) continue;
+      if (!down) btnArmed[i] = true;
+      b.down = down;
+      b.changedAt = now;
+
+      if (down) {
+        if (!gestureMode) {
+          // 录音键：先记住按下时间，超时后由 maybeStartRecording 采集。
+          // 会话中短按：「录音」= 从头重播，「立即发送录音」= 中断并发送。
+          // peek 模式不开射频，录完也传不上去，直接忽略。
+          if (recKey) {
+            if (peekMode) continue;
+            recPendingSlot = slot;
+            recPendingAt = now;
+            lastPresenceAt = now;
+            lastActivityAt = now;
+            wakeScreen();
+            oledShow("录音键", btnName[slot].length() ? btnName[slot] : String("Slot ") + slot,
+                     recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
+          } else {
+            onButtonPress(slot);
+          }
+          b.phase = 0;
+          continue;
+        }
+
+        // 手势模式：记录第一次/第二次按下。
+        if (b.phase == 2) {
+          b.phase = 3;          // 双击的第二下
+        } else {
+          b.phase = 1;
+        }
+        b.downAt = now;
+        b.longFired = false;
+        // 「录音」键：长按槽位留给采集，先记下候选交给 maybeStartRecording。
+        // 「立即发送录音」不含录音，和普通键一样按手势配置分发。
+        if (recKey && b.phase == 1) {
+          if (peekMode) { b.phase = 0; continue; }
+          recPendingSlot = slot;
+          recPendingAt = now;
+          lastPresenceAt = now;
+          lastActivityAt = now;
+          wakeScreen();
+          oledShow("录音键", btnName[slot].length() ? btnName[slot] : String("Slot ") + slot,
+                   recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
+        }
+        continue;
+      }
+
+      // ---- 松手 ----
+      if (!gestureMode) {
+        if (recPendingSlot == slot) {
+          recPendingSlot = 0;
+          if (recPhase != REC_IDLE) {
+            if (act == "record_quick") recSendNow();
+            else recReplay();
+          }
+        }
+        b.phase = 0;
+        continue;
+      }
+      if (b.phase == 3) {                 // 第二下松手 → 双击
+        b.phase = 0;
+        recPendingSlot = 0;
+        if (btnGDouble[slot]) fireButtonGesture(slot, "double");
+      } else if (b.phase == 1) {
+        if (b.longFired) {                // 长按已触发，不再补单击
+          b.phase = 0;
+          recPendingSlot = 0;
+        } else if (btnGDouble[slot]) {    // 等第二下判定
+          b.phase = 2;
+          b.releaseAt = now;
+          // 别让第一次按下遗留的录音候选在第二下长按时误触发录音。
+          recPendingSlot = 0;
+        } else {
+          b.phase = 0;
+          recPendingSlot = 0;
+          if (btnGSingle[slot]) fireButtonGesture(slot, "single");
+        }
       } else {
-        onButtonPress(i + 1);
+        b.phase = 0;
       }
-    } else if (recPendingSlot == i + 1) {
-      recPendingSlot = 0;
-      // 没到长按阈值就松开：会话中「立即发送录音」键 = 中断并发送，
-      // 普通「录音」键 = 从头重播；空闲时忽略。
-      if (recPhase != REC_IDLE) {
-        if (act == "record_quick") recSendNow();
-        else recReplay();
+      continue;
+    }
+
+    if (!gestureMode) continue;
+
+    // 长按：「录音」键保留采集语义（由 maybeStartRecording 采集）；
+    // 其它键（含「立即发送录音」）到点触发配置的长按动作。
+    if (b.down && b.phase == 1 && !b.longFired && now - b.downAt >= BTN_LONG_MS) {
+      if (recKey) {
+        b.longFired = true;
+      } else if (btnGLong[slot]) {
+        b.longFired = true;
+        fireButtonGesture(slot, "long");
       }
+    }
+    // 双击等待超时：没等到第二下，按单击处理。
+    if (!b.down && b.phase == 2 && now - b.releaseAt >= BTN_DOUBLE_GAP_MS) {
+      b.phase = 0;
+      if (btnGSingle[slot]) fireButtonGesture(slot, "single");
     }
   }
 }
@@ -3368,7 +3744,15 @@ void switchPageLocal(int target) {
       btnLabel[i]  = c.label[i];
       btnName[i]   = c.name[i];
       btnAction[i] = c.action[i];
+      btnGSingle[i] = c.gSingle[i];
+      btnGDouble[i] = c.gDouble[i];
+      btnGLong[i]   = c.gLong[i];
+      btnGSingleAct[i] = c.gSingleAct[i];
+      btnGDoubleAct[i] = c.gDoubleAct[i];
+      btnGLongAct[i]   = c.gLongAct[i];
     }
+    // 遥控手势表按页变化，切页先清空，等新页 /actions 回来再填。
+    rfGestureCount = 0;
     pageLoop = c.pageLoop;
     curStatusBar = c.statusBar;
     curHasImage  = c.hasImage;
@@ -3421,8 +3805,10 @@ void publishSnapshot(NetSnapshot &snap) {
  */
 void applyNetSnapshot() {
   if (!netMux) return;
+  // 3.3KB 的快照不放任务栈：loop 任务还要绘制，静态缓冲避免栈溢出。
+  static NetSnapshot snap;
   if (xSemaphoreTake(netMux, 0) != pdTRUE) return;
-  NetSnapshot snap = netPending;
+  snap = netPending;
   bool dirty = snap.valid || snap.fwKnown;
   netPending.valid = false;
   netPending.fwKnown = false;
@@ -3449,6 +3835,12 @@ void applyNetSnapshot() {
         c.label[i]  = snap.label[i];
         c.name[i]   = snap.name[i];
         c.action[i] = snap.action[i];
+        c.gSingle[i] = snap.gSingle[i];
+        c.gDouble[i] = snap.gDouble[i];
+        c.gLong[i]   = snap.gLong[i];
+        c.gSingleAct[i] = snap.gSingleAct[i];
+        c.gDoubleAct[i] = snap.gDoubleAct[i];
+        c.gLongAct[i]   = snap.gLongAct[i];
       }
     }
     // 只有「请求的就是当前页」（或服务端把页号收敛到当前页）时才更新屏幕；
@@ -3465,6 +3857,24 @@ void applyNetSnapshot() {
         btnLabel[i] = snap.label[i];
         btnName[i]  = snap.name[i];
         btnAction[i] = snap.action[i];
+        btnGSingle[i] = snap.gSingle[i];
+        btnGDouble[i] = snap.gDouble[i];
+        btnGLong[i]   = snap.gLong[i];
+        btnGSingleAct[i] = snap.gSingleAct[i];
+        btnGDoubleAct[i] = snap.gDoubleAct[i];
+        btnGLongAct[i]   = snap.gLongAct[i];
+      }
+      // 433 手势表只对当前页有效；预取邻页的手机表不能覆盖当前页。
+      rfGestureCount = snap.rfGestureCount;
+      for (int i = 0; i < rfGestureCount && i < RF_GESTURE_MAX; i++) {
+        rfGestures[i].code = snap.rfGesture[i].code;
+        rfGestures[i].name = snap.rfGesture[i].name;
+        rfGestures[i].single = snap.rfGesture[i].single;
+        rfGestures[i].dbl = snap.rfGesture[i].dbl;
+        rfGestures[i].lng = snap.rfGesture[i].lng;
+        rfGestures[i].singleAct = snap.rfGesture[i].singleAct;
+        rfGestures[i].doubleAct = snap.rfGesture[i].doubleAct;
+        rfGestures[i].longAct = snap.rfGesture[i].longAct;
       }
       pageCount   = snap.pageCount;
       pageIndex   = snap.pageIndex;
@@ -4276,12 +4686,12 @@ uint8_t detectWakeReason() {
  * 唤醒键直接执行动作：不等 pollButtons，所以"按一下"就能生效，无需按住。
  * 本地动作（翻页/回首页）连射频都不开；实体动作只开射频走主机中继。
  */
-void executeActionOnWake(int slot) {
+void executeActionOnWake(int slot, const char *gesture = "single") {
   screenOff = false;
   if (oledOk) u8g2.setPowerSave(0);
   if (haveDisplay) drawMain();
 
-  const String act = btnAction[slot];
+  const String act = gestureActionOf(slot, gesture);
   bool local = (act == "next_page" || act == "prev_page" || act == "home_page");
   if (!local) {
     // 实体动作要发给服务器：只开射频，不连 AP。
@@ -4290,7 +4700,7 @@ void executeActionOnWake(int slot) {
       if (connectSTA(STA_TIMEOUT_MS)) showConnected();
     }
   }
-  onButtonPress(slot);
+  onButtonPress(slot, gesture);
   actionSleepAt = millis() + ACTION_SLEEP_MS;
   Serial.printf("[wake] action slot %d done, sleep in %lums\n", slot, (unsigned long)ACTION_SLEEP_MS);
 }
@@ -4381,9 +4791,9 @@ void setup() {
   netMux = xSemaphoreCreateMutex();
   httpMux = xSemaphoreCreateMutex();
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-  xTaskCreate(netTask, "net", 12288, nullptr, 1, nullptr);
+  xTaskCreate(netTask, "net", 16384, nullptr, 1, nullptr);
 #else
-  xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 #endif
 
   // ① 定时唤醒：只查 OTA，不亮屏、不打扰。
@@ -4471,6 +4881,7 @@ void loop() {
     pollButtons();
     if (peekActionSlot != 0) {
       int slot = peekActionSlot;
+      const String gesture = peekActionGesture.length() ? peekActionGesture : String("single");
       peekActionSlot = 0;
       peekMode = false;
       if (netSlot > 0 && slot == netSlot) {
@@ -4484,9 +4895,9 @@ void loop() {
         // 没配联网键：保持旧行为（按键即联网），保证后台始终可达。
         if (!connectSTA(STA_TIMEOUT_MS)) startPortal();
         else showConnected();
-        onButtonPress(slot);
+        onButtonPress(slot, gesture.c_str());
       } else {
-        executeActionOnWake(slot);
+        executeActionOnWake(slot, gesture.c_str());
       }
     }
     if (peekMode && (int32_t)(millis() - peekUntil) >= 0) {
@@ -4606,3 +5017,10 @@ void loop() {
                   WiFi.RSSI(), (unsigned)ESP.getFreeHeap());
   }
 }
+
+// 手势配置让 NetSnapshot 涨到约 3.3KB，applyNetSnapshot 会整份拷贝。
+// 默认 loop 任务栈仅 8KB，首帧应用快照时溢出（Double exception → 重启循环）。
+// 必须放在文件末尾：函数定义若出现在前部，会把 Arduino 自动生成的函数原型
+// 插到结构体声明之前，导致大量 “cannot be used as a function” 编译错误。
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
