@@ -1117,7 +1117,7 @@
               const rfOff = typeof button.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(value);
               return `<option value="${value}" ${(button.recMode || 'record') === value ? 'selected' : ''}${rfOff ? ' disabled title="433 遥控键不支持录音，请绑到物理槽位"' : ''}>${pair[1]}${rfOff ? '（433 不支持）' : ''}</option>`;
             }).join('')}</optgroup>`).join('')}</select>
-            <span class="esp-rec-hint">${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}</span></div>`
+            <span class="esp-rec-hint" title="${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}（点击展开/收起）">${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}</span></div>`
             : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
               : `<select data-f="action">${actionOpts}</select>`}
           ${needsHaParam ? `<input data-f="param" class="esp-ha-param" value="${esc(button.param || '')}"
@@ -1126,13 +1126,16 @@
             style="${button.param ? '' : 'border-color:rgba(248,113,113,.65);'}">` : ''}
           <div class="esp-gest-bar">
             <span class="esp-gest-title">手势</span>
-            <label class="inline-check" title="单击是按键固有能力，不能关闭；短按松手触发上方动作">
-              <input type="checkbox" checked disabled>单击</label>
-            <label class="inline-check" title="勾选后单击需等约 500ms 判定双击，按键响应会变慢">
-              <input type="checkbox" data-gon="double" ${g.double.on ? 'checked' : ''}>双击</label>
-            <label class="inline-check" title="${recLongLocked ? '录音键长按固定为录音，不能绑定其它动作' : '按住约 0.7 秒触发长按动作'}">
-              <input type="checkbox" data-gon="long" ${g.long.on ? 'checked' : ''} ${recLongLocked ? 'disabled' : ''}>长按</label>
-            <button class="btn small" type="button" data-gestcfg="${esc(button.id)}">配置…</button>
+            <span class="esp-gest-checks">
+              <label class="inline-check" title="单击是按键固有能力，不能关闭；短按松手触发上方动作">
+                <input type="checkbox" checked disabled>单击</label>
+              <label class="inline-check" title="勾选后单击需等约 500ms 判定双击，按键响应会变慢">
+                <input type="checkbox" data-gon="double" ${g.double.on ? 'checked' : ''}>双击</label>
+              <label class="inline-check" title="${recLongLocked ? '录音键长按固定为录音，不能绑定其它动作' : '按住约 0.7 秒触发长按动作'}">
+                <input type="checkbox" data-gon="long" ${g.long.on ? 'checked' : ''} ${recLongLocked ? 'disabled' : ''}>长按</label>
+            </span>
+            <span class="esp-gest-break"></span>
+            <button class="btn small esp-gest-config" type="button" data-gestcfg="${esc(button.id)}" title="配置双击 / 长按的具体动作">配置手势</button>
             <span class="esp-gest-sum" title="${esc(gestSummary)}">${esc(gestSummary)}</span>
           </div>
         </div></td>
@@ -1170,7 +1173,7 @@
         : (button.sceneId ? '这条手动控制已被删除，请重新选择' : '请选择一条手动控制');
       return `<div class="esp-scene-cell">
         <select data-f="sceneId">${opts}</select>
-        <span class="esp-scene-desc">${esc(desc)}</span>
+        <span class="esp-scene-desc" title="${esc(desc)}（点击展开/收起）">${esc(desc)}</span>
       </div>`;
     };
 
@@ -1770,6 +1773,10 @@
       });
       const gestCfg = tr.querySelector('[data-gestcfg]');
       if (gestCfg) gestCfg.addEventListener('click', () => espOpenGestureDialog(button.id));
+      // 行为说明默认收起，点一下展开全文；不改配置、不触发重绘。
+      tr.querySelectorAll('.esp-rec-hint, .esp-scene-desc').forEach((hint) => {
+        hint.addEventListener('click', () => hint.classList.toggle('expanded'));
+      });
       const del = tr.querySelector('[data-delbtn]');
       if (del) {
         del.addEventListener('click', () => {

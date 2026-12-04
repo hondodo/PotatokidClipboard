@@ -372,7 +372,7 @@
     .esp-btn-table th:nth-child(1) { width: 60px; }   /* 槽位 */
     .esp-btn-table th:nth-child(2) { width: 78px; }   /* 板上 GPIO */
     .esp-btn-table th:nth-child(3) { width: 104px; }  /* 按键名称 */
-    .esp-btn-table th:nth-child(4) { width: 204px; }  /* 行为：类型 + 目标设备/动作，约 5 个汉字宽 */
+    .esp-btn-table th:nth-child(4) { width: 268px; }  /* 行为：类型 + 动作 + 手势条，窄了会把「配置手势」挤出可视区 */
     /* 第 5 列「实体」不设宽：吃掉剩余空间 */
     .esp-btn-table th:nth-child(6) { width: 92px; }   /* 操作 */
     .esp-btn-table td { padding: 5px; border-bottom: 1px solid rgba(34,48,63,.5); vertical-align: middle; overflow-wrap: anywhere; }
@@ -399,14 +399,25 @@
     .esp-action-cell select:last-child,
     .esp-action-cell select[data-f="action"] { flex: 1 1 96px; min-width: 96px; }
     .esp-action-cell .esp-ha-param { flex: 1 1 100%; min-width: 0; }
-    /* 三手势勾选条：放在动作编辑器下方，不额外占一列。 */
+    .esp-rec-cell { flex: 1 1 100%; display: grid; gap: 5px; min-width: 0; }
+    /* 三手势勾选条：放在动作编辑器下方，不额外占一列。
+       第二行固定放「配置手势」+摘要，避免按钮被挤到单元格边缘后裁掉。 */
     .esp-gest-bar {
-      flex: 1 1 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+      flex: 1 1 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
       padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px;
     }
     .esp-gest-title { color: var(--muted); }
+    .esp-gest-checks { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .esp-gest-bar .inline-check { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-    .esp-gest-sum { flex: 1 1 140px; min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .esp-gest-break { flex: 0 0 100%; height: 0; }
+    .esp-gest-bar .esp-gest-config {
+      flex: 0 0 auto; padding: 5px 10px; font-weight: 600;
+      border-color: rgba(95, 211, 196, .55); background: rgba(95, 211, 196, .1); color: var(--accent);
+    }
+    .esp-gest-bar .esp-gest-config:hover {
+      background: rgba(95, 211, 196, .2); border-color: var(--accent);
+    }
+    .esp-gest-sum { flex: 1 1 60px; min-width: 0; font-size: 11px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     /* 手势动作弹窗：双击/长按各一块，字段顺序与行内编辑器一致。 */
     .esp-gest-dialog .dialog-body { gap: 12px; }
     .esp-gest-editor { border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: grid; gap: 8px; }
@@ -730,10 +741,16 @@
     .esp-ent-cell { display: flex; gap: 6px; align-items: center; }
     .esp-ent-cell input { flex: 1 1 auto; min-width: 0; }
     .esp-ent-cell .btn { flex: 0 0 auto; }
-    /* 手动控制按键：场景下拉 + 动作摘要（摘要要能换行，不能省略号截断） */
+    /* 手动控制按键：场景下拉 + 动作摘要 */
     .esp-scene-cell { display: grid; gap: 5px; min-width: 0; width: 100%; }
     .esp-scene-cell select { max-width: 100%; }
-    .esp-scene-desc { font-size: 11px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+    /* 行为说明默认只露两行、弱化处理；点击展开全文（title 里也带全文）。 */
+    .esp-rec-hint, .esp-scene-desc {
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; overflow-wrap: anywhere; margin-top: 2px; font-size: 11px; line-height: 1.45;
+      color: var(--muted-2); cursor: help;
+    }
+    .esp-rec-hint.expanded, .esp-scene-desc.expanded { display: block; -webkit-line-clamp: unset; color: var(--muted); }
     .esp-scene-hint { font-size: 11px; color: var(--muted); white-space: nowrap; }
     .esp-audio-panel { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
     .esp-audio-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
