@@ -787,6 +787,7 @@
           } else if (action.type === 'ha') {
             action.entityId = action.entityId || '';
             action.action = 'turn_on';
+            action.custom = false;
             delete action.seconds; delete action.target; delete action.sceneId;
           } else if (action.type === 'scene') {
             delete action.seconds; delete action.entityId; delete action.target;
@@ -981,23 +982,31 @@
       const actionSel = actions.querySelector('[data-a="action"]');
       const paramInput = actions.querySelector('[data-a="param"]');
       const known = SMART_HA_ACTIONS.some(([value]) => value === action.action);
-      actionSel.value = known ? action.action : (action.action ? '__custom' : 'turn_on');
-      if (!known && action.action) {
+      // 刚切到「自定义…」时 action.action 是空串，必须靠 action.custom 记住这次选择；
+      // 只看 action.action 会被下面的兜底重置成 turn_on，下拉又弹回「开」。
+      const custom = !known && (action.custom === true || Boolean(action.action));
+      actionSel.value = custom ? '__custom' : (action.action || 'turn_on');
+      if (custom) {
         // 自定义动作：补一个输入框回显原值，不让它被静默改成 turn_on。
-        const custom = document.createElement('input');
-        custom.placeholder = '自定义 service，例如 set_hvac_mode';
-        custom.value = action.action;
-        custom.className = 'smart-custom-action';
-        actions.prepend(custom);
-        custom.addEventListener('input', (event) => { action.action = event.target.value.trim(); });
+        const customInput = document.createElement('input');
+        customInput.placeholder = '自定义 service，例如 set_hvac_mode / select_option';
+        customInput.value = action.action || '';
+        customInput.className = 'smart-custom-action';
+        actions.prepend(customInput);
+        customInput.addEventListener('input', (event) => {
+          action.custom = true;
+          action.action = event.target.value.trim();
+        });
       }
-      if (!action.action) action.action = 'turn_on';
+      if (!custom && !action.action) action.action = 'turn_on';
       actionSel.addEventListener('change', (event) => {
         if (event.target.value === '__custom') {
+          action.custom = true;
           action.action = '';
           renderActionBody(box, action);
           return;
         }
+        action.custom = false;
         action.action = event.target.value;
       });
       paramInput.addEventListener('input', (event) => { action.param = event.target.value; });
