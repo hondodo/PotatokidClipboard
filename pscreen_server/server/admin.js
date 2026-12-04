@@ -4336,6 +4336,20 @@ function attachAdmin(app, options = {}) {
         return sent;
     }
 
+    /**
+     * 语音留言未读数变化会改变虚拟实体 attrs（卡片角标），但字典内容没变。
+     * 仅递增字典版本号并推 config 帧，让在线中控端重拉字典刷新角标，
+     * 无需重启 App；离线中控端下次心跳看到更新的 deviceTypesUpdatedAt 也会重拉。
+     */
+    function notifyInboxChanged(id) {
+        if (!deviceTypeService) return 0;
+        deviceTypeService.touch();
+        const unread = espInboxUnreadCount(id);
+        const sent = pushConfigForDeviceTypes({ reason: 'inbox', deviceId: id, unread });
+        console.log(`[esp] 留言未读数变更 ${id} -> ${unread}，config 推送 ${sent} 台`);
+        return sent;
+    }
+
     app.post('/api/device/register', (req, res) => {
         try {
             const machine = upsertMachine(req, req.body || {});
@@ -5612,6 +5626,7 @@ function attachAdmin(app, options = {}) {
             map[id] = list;
             writeInbox(map);
             console.log(`[esp] ${id} 收到新留言 ${msgId}（${buf.length} 字节，来自 ${operator.name}）`);
+            notifyInboxChanged(id);
             return jsonOk(res, { id: msgId, size: buf.length, unread: list.filter((it) => !it.read).length }, '已发送');
         });
 
@@ -5661,6 +5676,8 @@ function attachAdmin(app, options = {}) {
         if (item) {
             item.read = true;
             writeInbox(map);
+            // 设备听完一条后角标要立即减一：递增字典版本 + 推 config 帧刷新中控卡片。
+            notifyInboxChanged(id);
         }
         return jsonOk(res, { found: !!item, unread: espInboxUnreadCount(id) });
     });
@@ -6770,6 +6787,33 @@ function attachAdmin(app, options = {}) {
         }
     });
 
+    /** 毫秒时间戳 → 屏幕时间：当天 HH:mm:ss，跨天 MM-DD HH:mm:ss。0/无效返回空。 */
+    function formatEspClock(ts) {
+        const value = Number(ts) || 0;
+        if (value <= 0) return '';
+        const d = new Date(value);
+        const pad = (n) => String(n).padStart(2, '0');
+        const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        const today = new Date();
+        const sameDay = d.getFullYear() === today.getFullYear()
+            && d.getMonth() === today.getMonth()
+            && d.getDate() === today.getDate();
+        return sameDay ? clock : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock}`;
+    }
+
+    /** 毫秒时间戳 → 相对时间文案；阈值与 admin 设备列表「x 分钟前」一致。 */
+    function formatEspAgo(ts) {
+        const value = Number(ts) || 0;
+        if (value <= 0) return '';
+        const diffSec = Math.max(0, Math.floor((Date.now() - value) / 1000));
+        if (diffSec < 60) return '刚刚';
+        const min = Math.floor(diffSec / 60);
+        if (min < 60) return `${min} 分钟前`;
+        const hour = Math.floor(min / 60);
+        if (hour < 24) return `${hour} 小时前`;
+        return `${Math.floor(hour / 24)} 天前`;
+    }
+
     /**
      * 把非 HA 的自有设备（TV端 kind=tv / ESP32-S3 / ESP32-C6）投影成虚拟实体，
      * 供中控端公开接口下发。家庭/房间来自设备级 placement，不来自 HA area。
@@ -6802,6 +6846,37 @@ function attachAdmin(app, options = {}) {
                 : 0;
             const sleeping = !online && expectedWake > 0 &&
                 nowMs() < expectedWake + 10 * 60 * 1000;
+            // ESP 屏幕状态（主机/从机、页数、人体感应、离开/进入时间）在服务端
+            // 格式化成可直接展示的字符串：卡片层只做 {attr.*} 取值，不写任何
+            // 设备判断或时间计算逻辑，App 无需重编即可随字典热更新生效。
+            // 明细字段（数字/英文码）与文案字段同时下发，便于 visibleWhen /
+            // colorMap 按原始值匹配。TV 端没有这些语义，一律留空。
+            const espPresence = machine.espPresence;
+            const isEsp = fwTarget === 'esp32s3' || fwTarget === 'esp32c6';
+            const espState = isEsp ? {
+                roleCode: machine.role === 'slave' ? 'slave' : 'master',
+                roleText: machine.role === 'slave' ? '从机' : '主机',
+                pageCount: (machine.espPages || []).length,
+                // 人体感应原始态（仅供后台/明细，卡片不直接用它判在线）。
+                pirCode: espPresence ? (espPresence.present ? 'present' : 'absent') : 'unknown',
+                pirText: espPresence ? (espPresence.present ? '有人' : '无人') : '未接',
+                // 卡片胶囊用的「设备态」：以服务端在线/休眠判定为准（比 App 的
+                // sleepGraceSeconds 更准，深睡从机不会被误判「离线」）。
+                // 在线→有人/无人；休眠→休眠；超时离线→离线。
+                presenceCode: sleeping ? 'sleeping'
+                    : (online ? (espPresence && espPresence.present ? 'present' : 'absent') : 'offline'),
+                presenceText: sleeping ? '休眠'
+                    : (online ? (espPresence && espPresence.present ? '有人' : '无人') : '离线'),
+                enterAt: espPresence ? espPresence.lastEnterAt : 0,
+                leaveAt: espPresence ? espPresence.lastLeaveAt : 0,
+                enterClock: espPresence ? formatEspClock(espPresence.lastEnterAt) : '',
+                leaveClock: espPresence ? formatEspClock(espPresence.lastLeaveAt) : '',
+                enterAgo: espPresence ? formatEspAgo(espPresence.lastEnterAt) : '',
+                leaveAgo: espPresence ? formatEspAgo(espPresence.lastLeaveAt) : '',
+                // 未读语音留言条数：与 ESP 心跳下发的 inbox 同源，卡片用它显示「新留言 N 条」
+                // 角标。数值类型下发，App 转字符串后 visibleWhen 的 >0 比较仍按数值处理。
+                unreadCount: espInboxUnreadCount(machine.id),
+            } : {};
             const attributes = {
                 friendly_name: name,
                 kind: isTv ? 'tv' : '',
@@ -6818,14 +6893,18 @@ function attachAdmin(app, options = {}) {
                 sleepSec,
                 expectedWake,
                 sleeping,
+                ...espState,
             };
             // 形状对齐 HA catalog entity，直接送规则引擎；device.kind/fwTarget 是判定字段。
             const entity = {
                 id: entityId,
                 domain: 'virtual',
                 name,
-                // 离线用 HA 约定的 unavailable，App 据此置灰 + 禁用交互，语义一致。
-                state: online ? 'online' : 'unavailable',
+                // 深睡从机（sleeping）虽然心跳超时，但属于正常休眠而非故障：
+                // 下发非 unavailable 的 sleeping，让卡片保持可用态、不整卡置灰；
+                // 只有超过「上次上报 + sleepSec + 10 分钟宽限」的真离线才发
+                // unavailable（App 据此禁用交互），语义与 admin 设备列表一致。
+                state: online ? 'online' : (sleeping ? 'sleeping' : 'unavailable'),
                 attrs: attributes,
                 device: {
                     id: deviceId,
