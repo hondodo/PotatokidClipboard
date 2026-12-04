@@ -37,7 +37,7 @@ TRAFFIC_INBOUND = os.environ.get("RELAY_TRAFFIC_INBOUND", "auto").lower()
 SS_BIN = shutil.which("ss") or "/usr/bin/ss"
 # =========================================================================
 ALLOW_HOST_API = os.environ.get(
-    "ALLOW_HOST_API", "http://YYY.YYY.YYY.YYY:EFGH/api/allow_reply_host")
+    "ALLOW_HOST_API", "http://8.163.140.176:3000/api/allow_reply_host")
 ALLOW_HOST_CACHE = os.environ.get(
     "ALLOW_HOST_CACHE",
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
