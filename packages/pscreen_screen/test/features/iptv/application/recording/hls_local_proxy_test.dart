@@ -21,6 +21,10 @@ class _FakeOrigin {
   /// 前 N 次分片请求返回 500，用于验证预热失败后的有界重试。
   int failSegFirstN = 0;
 
+  /// 分片行本身带逐次变化的签名（模拟央广 wsSession 微秒时间戳）。
+  bool signedSegmentMode = false;
+  int _segmentSignSeq = 0;
+
   /// 所有分片返回相同字节，模拟「同一段广告插播到不同序号的分片」。
   String? sameSegmentBytes;
 
@@ -47,10 +51,15 @@ class _FakeOrigin {
       }
       if (path == '/real/live.m3u8' && redirectMode) {
         // 相对分片路径，模拟广电源 gdxw/segment_N.ts
+        // signedSegmentMode：分片行带逐次变化的 wsSession 签名（央广实测形态）。
+        final String sign =
+            signedSegmentMode
+                ? '?wsSession=4f19d3-${_segmentSignSeq++}&wsIPSercert=0a2f&wsBindIP=2&wsserid=11682&wsApp=HLS'
+                : '';
         final String body =
             '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
-            '#EXTINF:2.0,\nseg/segment_1.ts\n'
-            '#EXTINF:2.0,\nseg/segment_2.ts\n';
+            '#EXTINF:2.0,\nseg/segment_1.ts$sign\n'
+            '#EXTINF:2.0,\nseg/segment_2.ts$sign\n';
         req.response.headers.contentType = ContentType(
           'application',
           'vnd.apple.mpegurl',
@@ -417,6 +426,117 @@ void main() {
           ),
     );
     expect(totalSegmentHits(), beforeReload);
+  });
+
+  test('分片行带逐次变化的 wsSession 签名时 hash 仍稳定、不重复回源（央广故障回归）',
+      () async {
+    origin.redirectMode = true;
+    origin.signedSegmentMode = true;
+    proxy.bind('${origin.baseUrl}/live.m3u8');
+
+    String segHash(String body) => body
+        .split('\n')
+        .map((String l) => l.trim())
+        .firstWhere(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
+        .split('/seg/')
+        .last;
+
+    final String firstBody = await getLocalPlaylist();
+    await waitWarmup(2);
+    final int beforeReload = totalSegmentHits();
+    final String hash1 = segHash(firstBody);
+
+    // 两次刷新：签名 wsSession 每次递增，但同一分片的 hash 必须不变。
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    final String secondBody = await getLocalPlaylist();
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    final String thirdBody = await getLocalPlaylist();
+    expect(segHash(secondBody), hash1);
+    expect(segHash(thirdBody), hash1);
+    expect(origin.playlistHits, greaterThanOrEqualTo(3));
+
+    // 三个不同签名版本指向同一 hash → 全部命中缓存，不重复回源。
+    await fetchSegment(secondBody
+        .split('\n')
+        .map((String l) => l.trim())
+        .firstWhere(
+          (String l) =>
+              l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        ));
+    await fetchSegment(thirdBody
+        .split('\n')
+        .map((String l) => l.trim())
+        .firstWhere(
+          (String l) =>
+              l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        ));
+    expect(totalSegmentHits(), beforeReload);
+  });
+
+  test('短窗口整窗换新、缓存全未命中时仍完整暴露窗口，绝不下发空 m3u8（广播断流回归）',
+      () async {
+    // 首轮默认 2 片，起播并预热进缓存。
+    await getLocalPlaylist();
+    await waitWarmup(2);
+
+    // 换成一个全新的 2 片窗口（文件名不同 → 旧缓存全部对不上），
+    // 模拟央广广播源 mediaSequence 前跳、整窗刷新的场景。
+    origin.playlistBody =
+        '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+        '#EXTINF:2.0,\n${origin.baseUrl}/fresh_a.ts\n'
+        '#EXTINF:2.0,\n${origin.baseUrl}/fresh_b.ts\n';
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    final String body = await getLocalPlaylist();
+
+    final int segCount = body
+        .split('\n')
+        .map((String l) => l.trim())
+        .where(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
+        .length;
+    expect(
+      segCount,
+      2,
+      reason: '短窗口必须完整透传：播放器要能预取下一片，不能一片一停，'
+          '更不能下发 0 片 m3u8 导致判 completed 切台',
+    );
+  });
+
+  test('短窗口只有 1 片已缓存时也暴露 2 片，消除每次 playlist 刷新的短停顿',
+      () async {
+    // 首轮 2 片窗口起播并预热完成。
+    await getLocalPlaylist();
+    await waitWarmup(2);
+
+    // 下一轮窗口只换新一片：第一片仍命中缓存，第二片是新片（done=1 现场形态）。
+    origin.playlistBody =
+        '#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+        '#EXTINF:2.0,\n${origin.baseUrl}/seg2.ts\n'
+        '#EXTINF:2.0,\n${origin.baseUrl}/fresh.ts\n';
+    await Future<void>.delayed(const Duration(milliseconds: 1100));
+    final String body = await getLocalPlaylist();
+
+    final List<String> segUrls = body
+        .split('\n')
+        .map((String l) => l.trim())
+        .where(
+          (String l) => l.startsWith('http://127.0.0.1') && l.contains('/seg/'),
+        )
+        .toList();
+    expect(
+      segUrls.length,
+      2,
+      reason: 'vis 必须为 2，播放器才能在播当前片时预取下一片；'
+          'vis=1 会让每次 playlist rewritten 都对应一次可感知的停顿',
+    );
+    // 标签与分片行不能错位。
+    expect(
+      body.split('\n').where((String l) => l.trim().startsWith('#EXTINF')).length,
+      2,
+    );
   });
 
   test('切台时旧源 playlist 请求不会回写成新源内容', () async {

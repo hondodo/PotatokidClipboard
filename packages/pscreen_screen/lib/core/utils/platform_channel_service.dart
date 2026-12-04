@@ -2,8 +2,14 @@ import 'package:flutter/services.dart';
 import 'package:pscreen_screen/features/msg/application/message_command_executor.dart'
     show VolumeControl;
 
+/// 音量/静音读取抽象（生产由 [PlatformChannelService] 实现，测试可注入假实现）。
+abstract class AudioStateProbe {
+  Future<int?> getVolume();
+  Future<bool?> isMuted();
+}
+
 /// 系统音量/设备型号通道（Android MethodChannel）。
-class PlatformChannelService implements VolumeControl {
+class PlatformChannelService implements VolumeControl, AudioStateProbe {
   PlatformChannelService._();
 
   static final PlatformChannelService instance = PlatformChannelService._();
@@ -42,6 +48,16 @@ class PlatformChannelService implements VolumeControl {
     try {
       final int? volume = await _channel.invokeMethod<int>('getVolume');
       if (volume != null) return volume.clamp(0, 100);
+    } catch (e) {
+      // 忽略
+    }
+    return null;
+  }
+
+  /// 当前媒体是否静音；取不到（非 Android / 原生未实现）返回 null。
+  Future<bool?> isMuted() async {
+    try {
+      return await _channel.invokeMethod<bool>('isMuted');
     } catch (e) {
       // 忽略
     }

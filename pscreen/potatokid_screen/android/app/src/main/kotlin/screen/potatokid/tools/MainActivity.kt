@@ -61,6 +61,10 @@ class MainActivity : FlutterActivity() {
                         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                         result.success(if (max > 0) current * 100 / max else 0)
                     }
+                    // 当前媒体是否静音，供遥控端卡片显示静音状态。
+                    "isMuted" -> {
+                        result.success(audio.isStreamMute(AudioManager.STREAM_MUSIC))
+                    }
                     "getDeviceModel" -> {
                         result.success(Build.MODEL ?: "Android TV")
                     }

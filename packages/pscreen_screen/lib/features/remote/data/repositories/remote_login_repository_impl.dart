@@ -6,6 +6,7 @@ import 'package:pscreen_screen/core/utils/desktop_device_model.dart';
 import 'package:pscreen_screen/core/utils/device_credentials.dart';
 import 'package:pscreen_screen/core/utils/platform_channel_service.dart';
 import 'package:pscreen_screen/core/utils/ptools_util.dart';
+import 'package:pscreen_screen/core/utils/system_platform.dart';
 import 'package:pscreen_screen/features/remote/domain/repositories/remote_login_repository.dart';
 
 /// [RemoteLoginRepository] 实现：封装 RealtimeChannel（WebSocket）与 AppSettings（账号持久化）。
@@ -106,8 +107,10 @@ class RemoteLoginRepositoryImpl implements RemoteLoginRepository {
         version: info.version,
         build: info.build,
         // 型号/平台只随连接上报一次，心跳与 report 不重复携带。
+        // platform 用统一标识（windows/android/ios/ubuntu/linux/macos/web）：
+        // defaultTargetPlatform.name 只能给出 linux，分不出 Ubuntu。
         model: await _deviceModel(),
-        platform: kIsWeb ? 'web' : defaultTargetPlatform.name,
+        platform: detectSystemPlatform(),
       );
     } on RealtimeException catch (e) {
       throw RemoteLoginException(e.code, e.message);

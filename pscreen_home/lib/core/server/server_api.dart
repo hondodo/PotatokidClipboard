@@ -234,6 +234,7 @@ class ServerApiClient {
   Future<ServerDeviceConfig> heartbeat({
     required String deviceId,
     required String appVersion,
+    String platform = '',
     List<String> knownHomes = const <String>[],
     String currentHome = '',
     bool haConnected = false,
@@ -244,6 +245,7 @@ class ServerApiClient {
       body: <String, dynamic>{
         'deviceId': deviceId,
         'appVersion': appVersion,
+        if (platform.isNotEmpty) 'platform': platform,
         'knownHomes': knownHomes,
         'currentHome': currentHome,
         'haConnected': haConnected,

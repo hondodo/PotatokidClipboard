@@ -204,6 +204,9 @@ class RealtimeDeviceState {
   /// 当前媒体音量（0-100，scene 顶层 `volume` 字段）；未上报时为 null。
   int? get sceneVolume => (scene['volume'] as num?)?.toInt();
 
+  /// 当前媒体是否静音（scene 顶层 `muted` 字段）；未上报时为 null。
+  bool? get sceneMuted => scene['muted'] as bool?;
+
   /// 当前播放频道名（直播场景才有）。
   String get channelName => '${scene['channelName'] ?? ''}';
 

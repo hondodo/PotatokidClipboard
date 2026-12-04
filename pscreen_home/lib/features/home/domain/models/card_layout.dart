@@ -488,6 +488,11 @@ class CardEvalContext {
   String resolve(String raw, [Map<String, String>? valueMap, Map<String, String>? replaceMap]) {
     return raw.replaceAllMapped(RegExp(r'\{([^}]+)\}'), (Match m) {
       final String full = m.group(1)!.trim();
+      // JSON 对象参数（virtcmd@ 的 {"digit":1} / {"name":"珠江台"}）不是占位符。
+      // 若在这里按未知占位符清空，命令会退化成无参形式，App 侧 jsonDecode('')
+      // 失败后静默拒绝，表现就是「按钮完全没反应」。JSON 键必须以引号开头，
+      // 与现有占位符前缀（attr:/s:/a:/id:/draft:/gang. 等）不冲突。
+      if (full.startsWith('"') || full.startsWith("'")) return m.group(0)!;
       // 内联规则：{s:后缀|on=已开机,off=待机中}、{a:后缀.brightness|pct}。
       // 竖线后是本占位符专属的转换/映射，先于节点级 replace/map 生效，
       // 让一行文本里不同实体各用各的 on/off 文案、亮度单独转百分比。
@@ -1123,7 +1128,9 @@ class CardEvalContext {
     // 长操作符优先，避免 ">=" 被当成 ">" 或 "=" 提前截断。
     for (final String op in <String>['>=', '<=', '!=', '==', '>', '<', '=']) {
       final int idx = resolved.indexOf(op);
-      if (idx <= 0) continue;
+      // 左侧为空（属性未上报）时也必须走比较：空串 `=1` / `=0` 应都为 false，
+      // 否则会落到末尾的真值兜底而被判为 true，导致两条互斥 visibleWhen 同时成立。
+      if (idx < 0) continue;
       final String left = resolved.substring(0, idx).trim();
       final String right = _unquote(resolved.substring(idx + op.length).trim());
       final num? ln = num.tryParse(left.trim());

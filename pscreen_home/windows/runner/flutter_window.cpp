@@ -67,6 +67,18 @@ std::optional<int> GetVolumePercent() {
       std::lround(std::clamp(level, 0.0f, 1.0f) * 100.0f));
 }
 
+// 当前是否静音（与 Android isStreamMute(STREAM_MUSIC) 对齐）。
+// 取不到默认播放设备时返回 nullopt，Dart 侧收到 null = 未上报。
+std::optional<bool> IsMuted() {
+  IAudioEndpointVolume* volume = nullptr;
+  if (!GetEndpointVolume(&volume)) return std::nullopt;
+  BOOL muted = FALSE;
+  HRESULT hr = volume->GetMute(&muted);
+  volume->Release();
+  if (FAILED(hr)) return std::nullopt;
+  return muted != FALSE;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -117,6 +129,13 @@ bool FlutterWindow::OnCreate() {
           std::optional<int> percent = GetVolumePercent();
           if (percent.has_value()) {
             result->Success(flutter::EncodableValue(*percent));
+          } else {
+            result->Error("NO_AUDIO", "No default audio endpoint.");
+          }
+        } else if (method == "isMuted") {
+          std::optional<bool> muted = IsMuted();
+          if (muted.has_value()) {
+            result->Success(flutter::EncodableValue(*muted));
           } else {
             result->Error("NO_AUDIO", "No default audio endpoint.");
           }

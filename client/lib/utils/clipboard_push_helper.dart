@@ -16,7 +16,8 @@ class ClipBoardPushHelper {
   }
 
   Future syncClipboardNotPostToServer() async {
-    return Clipboard.getData(Clipboard.kTextPlain).then((value) {
+    // 走统一串行队列，禁止直接 Clipboard.getData（原生层并发是锁泄漏根因）。
+    return ClipboardUtils.getData().then((value) {
       if (value != null && value.text != null) {
         String text = value.text!;
         if (text.isNotEmpty && _lastClipboardText != text) {
@@ -41,7 +42,7 @@ class ClipBoardPushHelper {
   /// 检查剪贴板内容
   Future<void> checkClipboard() async {
     try {
-      final ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
+      final ClipboardData? data = await ClipboardUtils.getData();
       if (data != null && data.text != null) {
         String text = data.text!;
         if (text.isNotEmpty && _lastClipboardText != text) {

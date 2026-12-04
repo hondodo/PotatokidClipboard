@@ -640,6 +640,32 @@ class HlsLocalProxy {
     return u.queryParameters['f'] ?? u.pathSegments.last;
   }
 
+  /// 分片的稳定逻辑身份：剔除动态签名与重定向 IP，保证同一分片每次刷新 hash 不变。
+  ///
+  /// 央广/广电系源把 wsSession（含微秒时间戳）等签名直接挂在分片行上，若把整行
+  /// 原文算 hash，签名一变缓存 key 就变，会出现「cache=5 但 done=0、vis=0、
+  /// 播放器拿到空 m3u8 → Failed to recognize file format」的故障。只保留：
+  /// - path：含分片文件名（央广 1796333877.ts；relay 的文件名在 f 参数里）；
+  /// - 非签名 query：按 key 排序后拼接，签名参数（_authParamKeys 及 ws* 前缀）剔除；
+  /// - 不含 host：广电源 302 到不同 IP，host 参与会让 hash 随重定向漂移。
+  static String _logicalSegmentKey(String segmentLine, Uri base) {
+    final Uri abs = base.resolve(segmentLine);
+    final Map<String, String> stable = <String, String>{};
+    abs.queryParameters.forEach((String k, String v) {
+      final String lower = k.toLowerCase();
+      if (_authParamKeys.contains(lower) || lower.startsWith('ws')) return;
+      stable[k] = v;
+    });
+    final List<String> keys = stable.keys.toList()..sort();
+    final String query = keys
+        .map(
+          (String k) =>
+              '${Uri.encodeQueryComponent(k)}=${Uri.encodeQueryComponent(stable[k]!)}',
+        )
+        .join('&');
+    return '${abs.path}${query.isEmpty ? '' : '?$query'}';
+  }
+
   /// 把 m3u8 里的分片 URL 重写为本地 seg URL 并登记 hash→上游，其他行原样保留。
   ///
   /// [base] 必须是重定向后的真实地址（见 [_fetchAndRewritePlaylist]）。分片的
@@ -664,7 +690,9 @@ class HlsLocalProxy {
         pending.add(line);
         continue;
       }
-      final String logical = '$configured|$trimmed';
+      // 用稳定逻辑身份算 hash：剔除分片行上的动态签名与重定向 IP，
+      // 否则央广 wsSession 这类逐刷新的签名会让缓存 key 永不命中。
+      final String logical = '$configured|${_logicalSegmentKey(trimmed, base)}';
       final String hash = md5.convert(utf8.encode(logical)).toString();
       final Uri abs = _withAuthQuery(base.resolve(trimmed), base);
       _hashToUrl[hash] = abs.toString();
@@ -679,12 +707,28 @@ class HlsLocalProxy {
     final int completedPrefix = ordered
         .takeWhile(_segmentCache.containsKey)
         .length;
-    final int visibleCount = !safeForPlayback
-        ? ordered.length
-        : (completedPrefix >= _startupMinSegments + _playbackSafetySegments &&
+    // 播放侧可见片数：
+    // - 上游窗口本身就短（广播源常只有 2 片、每片 1~2 秒）：完整透传。
+    //   之前按「完成前缀」裁剪到 1 片，播放器播完当前片就必须重新拉 m3u8、
+    //   再等新片下载完成，现场表现是「每打印一行 playlist rewritten 就短停一次」；
+    //   把整个短窗口交给播放器，它能在当前片播放期间预取下一片，消除短停顿。
+    //   即使新片尚未缓存，播放器请求 /seg/ 时会由 single-flight 同步拉取兜底，
+    //   远好过只给 1 片或下发空 m3u8。
+    // - 长窗口（relay 12 片）：完成前缀够长时隐藏尾部安全水位，吸收抖动；
+    //   整窗换新时保底至少 1 片，绝不下发空 m3u8。
+    final int visibleCount;
+    if (!safeForPlayback ||
+        ordered.isEmpty ||
+        ordered.length < _startupMinSegments + _playbackSafetySegments) {
+      visibleCount = ordered.length;
+    } else {
+      final int trimmed =
+          completedPrefix >= _startupMinSegments + _playbackSafetySegments &&
                   _startupReady
               ? completedPrefix - _playbackSafetySegments
-              : completedPrefix);
+              : completedPrefix;
+      visibleCount = _startupReady && trimmed < 1 ? 1 : trimmed;
+    }
     for (int i = 0; i < blocks.length; i++) {
       if (i < visibleCount || i >= ordered.length) {
         for (final String line in blocks[i]) out.writeln(line);

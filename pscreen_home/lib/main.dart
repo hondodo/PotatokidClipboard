@@ -30,6 +30,7 @@ import 'package:pscreen_screen/core/update/app_update_models.dart';
 import 'package:pscreen_screen/core/utils/app_version.dart';
 import 'package:pscreen_screen/core/utils/client_info.dart';
 import 'package:pscreen_screen/core/utils/device_credentials.dart';
+import 'package:pscreen_screen/core/utils/system_platform.dart';
 import 'package:pscreen_screen/features/iptv/application/bloc/iptv_bloc.dart';
 import 'package:pscreen_screen/features/iptv/application/bloc/iptv_event.dart';
 import 'package:pscreen_screen/features/weather/application/bloc/weather_bloc.dart';
@@ -173,7 +174,7 @@ void main() {
             // 型号/平台只随连接上报一次，服务端回写 admin 设备表并刷新
             // 「最后连接时间」；心跳与 report 不重复携带。
             model: await DeviceIdentity.model(),
-            platform: kIsWeb ? 'web' : defaultTargetPlatform.name,
+            platform: detectSystemPlatform(),
           );
           ControlLog.i('[实时通道] 已连接 $channel${principal.isNotEmpty ? '（家长号 $principal）' : ''}');
         } catch (e) {

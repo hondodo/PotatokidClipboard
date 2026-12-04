@@ -3,6 +3,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
+import 'package:pscreen_screen/core/utils/platform_channel_service.dart';
 import 'package:pscreen_screen/features/iptv/application/channel_info_provider.dart';
 import 'package:pscreen_screen/features/iptv/application/recording/recording_controller.dart';
 import 'package:pscreen_screen/features/iptv/domain/models/iptv_channel.dart';
@@ -20,6 +21,18 @@ class _FakeSceneProvider extends CurrentSceneProvider {
 
   @override
   SceneSnapshot snapshot() => _value;
+}
+
+/// 假音量/静音探针：避免依赖 Android MethodChannel。
+class _FakeAudio implements AudioStateProbe {
+  int? volume = 42;
+  bool? muted = false;
+
+  @override
+  Future<int?> getVolume() async => volume;
+
+  @override
+  Future<bool?> isMuted() async => muted;
 }
 
 /// 假通道：记录 `sendState` 的 playback 字段，`kind` 可切换（home / tv）。
@@ -78,6 +91,7 @@ void main() {
 
   late _FakeChannel channel;
   late _FakeSceneProvider scene;
+  late _FakeAudio audio;
   late DeviceStateReporter reporter;
 
   Map<String, Object?>? lastPlayback() => channel.frames.isEmpty
@@ -93,7 +107,12 @@ void main() {
     PlaybackStateProvider.instance.clear();
     channel = _FakeChannel();
     scene = _FakeSceneProvider(_screensaver);
-    reporter = DeviceStateReporter(channel: channel, sceneProvider: scene);
+    audio = _FakeAudio();
+    reporter = DeviceStateReporter(
+      channel: channel,
+      sceneProvider: scene,
+      audioProbe: audio,
+    );
     ChannelInfoProvider.instance.setChannels(<IptvChannel>[
       const IptvChannel(name: 'CCTV-1', sources: <String>['a']),
     ]);
@@ -276,6 +295,26 @@ void main() {
         elapsed: Duration(seconds: 50),
       );
       expect(channel.frames.length, before + 2);
+    });
+  });
+
+  group('DeviceStateReporter 静音状态上报', () {
+    test('scene.muted 跟随系统静音变化，命令后补推一帧', () async {
+      channel.kindValue = 'tv';
+      scene.value = _screensaver;
+      audio.muted = true;
+      reporter.start();
+      await pumpEventQueue();
+
+      expect(lastSceneJson()['muted'], isTrue);
+
+      audio.muted = false;
+      reporter.requestPush();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await pumpEventQueue();
+
+      expect(lastSceneJson()['muted'], isFalse,
+          reason: '取消静音后必须立即把新状态推给控制端');
     });
   });
 }

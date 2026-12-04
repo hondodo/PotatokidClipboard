@@ -1,6 +1,7 @@
 import 'package:pscreen_home/app/config/ha_config.dart';
 import 'package:pscreen_home/core/di/get_it.dart';
 import 'package:pscreen_screen/core/logging/log_service.dart';
+import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_home/core/network/ha_ws_client.dart';
 import 'package:pscreen_home/core/server/server_api.dart';
 import 'package:pscreen_home/core/storage/settings_store.dart';
@@ -80,6 +81,8 @@ class HomeModule {
         connection: getIt<ConnectionRepository>(),
         actionReporter: getIt<HaActionReporter>(),
         sceneProvider: getIt<CurrentSceneProvider>(),
+        // 共享包已在 ScreenModules 阶段注册；TV 卡片状态跟随靠它。
+        realtime: getIt<RealtimeChannel>(),
       ),
     );
   }

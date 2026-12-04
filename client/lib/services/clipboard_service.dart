@@ -48,15 +48,12 @@ class ClipboardService extends GetxService {
   /// 绝不能再发起第二个并发读取，否则会在原生层堆积 OpenClipboard 调用。
   bool _checking = false;
 
-  /// 单次轮询读取的超时。比 ClipboardUtils 内部队列超时(3s)更宽松，
-  /// 让内层先超时返回；若仍超时说明底层确实卡在剪贴板锁上，必须熔断。
-  static const Duration _checkTimeout = Duration(seconds: 5);
-
-  /// 连续失败达到阈值后暂停轮询一段时间，让系统剪贴板有机会恢复。
-  static const int _maxConsecutiveFailures = 3;
-  static const Duration _pollCooldown = Duration(seconds: 10);
-  int _consecutivePollFailures = 0;
-  DateTime? _pollCooldownUntil;
+  /// 注意：失败计数与冷却统一由 ClipboardUtils 管理（真实 platform 调用结果驱动）。
+  /// 这里曾有一套自己的计数 + timeout，失败被清零导致冷却永不生效，已删除。
+  /// 自动写回节流：同一内容在窗口内只写一次系统剪贴板，切断回声环。
+  static const Duration _writeThrottle = Duration(seconds: 3);
+  String _lastWrittenText = '';
+  DateTime? _lastWrittenAt;
 
   ClipboardService() {
     syncClipboardNotPostToServer();
@@ -85,10 +82,23 @@ class ClipboardService extends GetxService {
     if (text.isEmpty) {
       return;
     }
+    final now = DateTime.now();
+    final normalized = normalizeLineEndings(text);
+
+    // 节流：WS 推送高峰或回声环下，同一内容会被反复写回系统剪贴板；
+    // 每次 setData 都要 OpenClipboard，是原生锁泄漏的直接诱因。
+    // 同一内容在窗口内只写一次，切断 A→服务端→B→A 的循环。
+    if (normalized == _lastWrittenText &&
+        _lastWrittenAt != null &&
+        now.difference(_lastWrittenAt!) < _writeThrottle) {
+      return;
+    }
+    _lastWrittenText = normalized;
+    _lastWrittenAt = now;
+
     // 只记录写入意图，不更新 _lastObservedText：
     // 系统剪贴板的实际值由轮询读回确认，写入未生效期间不会产生误判
-    final now = DateTime.now();
-    _recentLocalWrites.add(_LocalWrite(normalizeLineEndings(text), now));
+    _recentLocalWrites.add(_LocalWrite(normalized, now));
     if (_recentLocalWrites.length > _maxRecentLocalWrites) {
       _recentLocalWrites.removeAt(0);
     }
@@ -119,8 +129,7 @@ class ClipboardService extends GetxService {
     }
 
     _isMonitoring = true;
-    _consecutivePollFailures = 0;
-    _pollCooldownUntil = null;
+    ClipboardUtils.resetFailures();
     Log.d('ClipboardService] 启动剪贴板监控（使用轮询机制）');
     syncClipboardNotPostToServer();
     _startPolling();
@@ -157,31 +166,22 @@ class ClipboardService extends GetxService {
     Log.d('ClipboardService] 轮询机制已停止');
   }
 
-  /// 带防重入 / 超时 / 冷却保护的轮询入口。
+  /// 带防重入 + 冷却保护的轮询入口。
   ///
-  /// 这是防止"剪贴板被本进程独占"的关键：一旦某次读取卡在原生层，
-  /// _checking 会保持 true，后续定时器全部跳过，不会堆积并发读取；
-  /// 超时后再进入冷却期，彻底停止对系统剪贴板的访问直到窗口结束。
+  /// 防重入：某次读取卡在原生层时 _checking 保持 true，后续定时器全部跳过，
+  /// 不会堆积并发读取。冷却：由 ClipboardUtils 按真实调用结果触发，这里只读取
+  /// 状态并跳过，不再自己计数（旧实现在这里计数，被内层 fallback 清零而失效）。
   void _safeCheckClipboard() {
-    if (!_isMonitoring || _checking) {
-      return;
-    }
-    final cooldown = _pollCooldownUntil;
-    if (cooldown != null && DateTime.now().isBefore(cooldown)) {
+    if (!_isMonitoring || _checking || ClipboardUtils.isCoolingDown) {
       return;
     }
     _checking = true;
-    _checkClipboard().timeout(_checkTimeout).then((_) {
+    // 纯串行、无 timeout：绝不用 Future.timeout 伪造"完成"推进队列。
+    _checkClipboard().then((_) {
       _checking = false;
-      _consecutivePollFailures = 0;
     }).catchError((e) {
       _checking = false;
-      _consecutivePollFailures++;
-      Log.e('ClipboardService] 轮询检查剪贴板失败($e)，连续第$_consecutivePollFailures次');
-      if (_consecutivePollFailures >= _maxConsecutiveFailures) {
-        _pollCooldownUntil = DateTime.now().add(_pollCooldown);
-        Log.w('ClipboardService] 暂停轮询 ${_pollCooldown.inSeconds}s，避免持续占用系统剪贴板');
-      }
+      // 失败计数与冷却已在 ClipboardUtils 内部处理，这里不再刷屏日志。
     });
   }
 

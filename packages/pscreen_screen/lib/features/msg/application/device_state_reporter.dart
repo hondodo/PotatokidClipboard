@@ -16,23 +16,27 @@ import 'package:pscreen_screen/features/msg/application/playback_state_provider.
 /// - 场景变化：防抖后推送场景快照（~几百字节）；
 /// - 频道列表：只有版本（FNV-1a 摘要）变化时才随 `state` 下发完整名单，
 ///   首次连接/服务端重启后整体重发一次；
-/// - 音量（0-100）并进 scene 快照：命令后 [requestPush] 立即刷新，
-///   另有周期轮询兜底（设备本机调音量也要能同步给遥控端）；
+/// - 音量（0-100）与静音状态并进 scene 快照：命令后 [requestPush] 立即刷新，
+///   另有周期轮询兜底（设备本机调音量/静音也要能同步给遥控端）；
 /// - 断线期间不缓存，重连成功立即整体重发。
 ///
 /// 控制端通过 `watch` 订阅后由服务端转发，不需要向设备反查。
+
 class DeviceStateReporter {
   DeviceStateReporter({
     required this.channel,
     required this.sceneProvider,
     this.listCheckInterval = const Duration(seconds: 10),
-  });
+    AudioStateProbe? audioProbe,
+  }) : _audio = audioProbe ?? PlatformChannelService.instance;
 
   final RealtimeChannel channel;
   final CurrentSceneProvider sceneProvider;
 
   /// 列表变化轮询间隔（频道列表加载通常不伴随场景变化）。
   final Duration listCheckInterval;
+
+  final AudioStateProbe _audio;
 
   /// 场景切换防抖：路由 push/pop 常连续触发，只推送最终落点。
   static const Duration sceneDebounce = Duration(milliseconds: 250);
@@ -50,6 +54,9 @@ class DeviceStateReporter {
 
   /// 最近一次读到的媒体音量（0-100）；null = 尚未读到（非 Android 等）。
   int? _volume;
+
+  /// 最近一次读到的媒体静音状态；null = 尚未读到（原生未实现）。
+  bool? _muted;
 
   /// 最近一次上报的定时状态签名（开启与否 + 剩余整秒），轮询时据此判断
   /// 是否要补推一帧，让 ESP 屏幕的「定时剩余」标签按 ~10s 精度刷新。
@@ -110,6 +117,7 @@ class DeviceStateReporter {
     RecordingController.instance.state.removeListener(_onRecordingChanged);
     _lastListVersion = null;
     _volume = null;
+    _muted = null;
     _lastPlayback = null;
     _lastSleepSig = '';
     _lastRecordingSig = '';
@@ -169,12 +177,12 @@ class DeviceStateReporter {
     _listTimer = Timer.periodic(listCheckInterval, (Timer timer) async {
       if (!channel.isConnected) return;
       // 音量可能被设备本机按键改掉：变了也要推一次（遥控端音量胶囊跟随）。
-      final bool volumeChanged = await _refreshVolume();
+      final bool audioChanged = await _refreshAudio();
       final String version = _versionOf(_channelNames());
       // 定时剩余随时间变化：签名不同也补推一帧（ESP 屏幕标签按轮询精度刷新）。
       final bool sleepChanged =
           _sleepSignature(SleepTimerController.instance) != _lastSleepSig;
-      if (!volumeChanged && !sleepChanged && version == _lastListVersion) return;
+      if (!audioChanged && !sleepChanged && version == _lastListVersion) return;
       _push();
     });
   }
@@ -188,21 +196,33 @@ class DeviceStateReporter {
   String _sleepSignature(SleepTimerController sleep) =>
       '${sleep.active ? 1 : 0}:${sleep.active ? sleep.remaining.inSeconds : 0}';
 
-  /// 读一次系统音量；返回是否发生变化（变了才值得触发上报）。
-  Future<bool> _refreshVolume() async {
+  /// 读一次系统音量与静音状态；返回是否发生变化（变了才值得触发上报）。
+  Future<bool> _refreshAudio() async {
+    bool changed = false;
     try {
-      final int? volume = await PlatformChannelService.instance.getVolume();
-      if (volume == null || volume == _volume) return false;
-      _volume = volume;
-      return true;
+      final int? volume = await _audio.getVolume();
+      if (volume != null && volume != _volume) {
+        _volume = volume;
+        changed = true;
+      }
     } catch (_) {
-      return false;
+      // 取不到就保留上次值，不阻断后续上报
     }
+    try {
+      final bool? muted = await _audio.isMuted();
+      if (muted != null && muted != _muted) {
+        _muted = muted;
+        changed = true;
+      }
+    } catch (_) {
+      // 同上
+    }
+    return changed;
   }
 
   /// 先刷新音量再推送（命令/场景变化的统一入口）。
   Future<void> _pushWithVolume({bool full = false}) async {
-    await _refreshVolume();
+    await _refreshAudio();
     _push(full: full);
   }
 
@@ -218,6 +238,8 @@ class DeviceStateReporter {
       final Map<String, Object?> sceneJson = scene.toJson();
       final int? volume = _volume;
       if (volume != null) sceneJson['volume'] = volume;
+      final bool? muted = _muted;
+      if (muted != null) sceneJson['muted'] = muted;
       // 定时关闭状态并入 scene（供 ESP 遥控页模板的「定时开关/剩余」标签用）。
       final SleepTimerController sleep = SleepTimerController.instance;
       final Map<String, Object?> sleepJson = <String, Object?>{

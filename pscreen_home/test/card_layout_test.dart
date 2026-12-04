@@ -130,6 +130,22 @@ void main() {
       expect(withPrimary.evalCondition("{gangOnCount} = '9'"), isFalse);
     });
 
+    test('占位符为空时比较条件不恒真（互斥 visibleWhen 不会同时成立）', () {
+      final HaDeviceGroup tvGroup = HaDeviceGroup(
+        deviceId: 'dev.tv',
+        title: '客厅',
+        entities: <HaEntityStateModel>[_entity('virtual.tv_terminal_t1', 'online')],
+      );
+      final CardEvalContext ctx = CardEvalContext(group: tvGroup, card: const DeviceCardConfig());
+      // attr.muted 未上报 → resolve 后条件左侧为空，必须正常比较而不是走真值兜底。
+      expect(ctx.evalCondition('{attr.muted}=1'), isFalse);
+      expect(ctx.evalCondition('{attr.muted}=0'), isFalse);
+      expect(ctx.evalCondition('{attr.muted}!=0'), isTrue);
+      // 想给未上报状态兜底时，用 blank= 显式指定默认值。
+      expect(ctx.evalCondition('{attr.muted|blank=0}=1'), isFalse);
+      expect(ctx.evalCondition('{attr.muted|blank=0}=0'), isTrue);
+    });
+
     test('三元表达式求值', () {
       final CardEvalContext ctx = CardEvalContext(
         group: switchGroup,
@@ -138,6 +154,35 @@ void main() {
         itemValues: <String, String>{'isOn': 'true'},
       );
       expect(ctx.resolve("{gang.isOn ? '开' : '关'}"), '开');
+    });
+
+    test('onClick 里的 JSON 对象参数不被当成占位符清空', () {
+      final HaDeviceGroup tvGroup = HaDeviceGroup(
+        deviceId: 'dev_tv',
+        title: '测试TV',
+        entities: <HaEntityStateModel>[
+          HaEntityStateModel(
+            entityId: 'media_player.tv',
+            state: 'playing',
+            attributes: <String, dynamic>{
+              'friendly_name': 'TV',
+              'machine_id': 'tv-1',
+            },
+          ),
+        ],
+      );
+      final CardEvalContext ctx =
+          CardEvalContext(group: tvGroup, card: const DeviceCardConfig());
+      expect(
+        ctx.resolve('virtcmd@{attr.machine_id}:channel_digit:{"digit":1}'),
+        'virtcmd@tv-1:channel_digit:{"digit":1}',
+        reason: '数字键参数必须原样保留，否则 App 解析 JSON 失败',
+      );
+      expect(
+        ctx.resolve('virtcmd@{attr.machine_id}:channel:{"name":"珠江台"}'),
+        'virtcmd@tv-1:channel:{"name":"珠江台"}',
+        reason: '快捷跳台参数同理',
+      );
     });
   });
 

@@ -5,30 +5,29 @@ import 'package:potatokid_clipboard/framework/utils/app_log.dart';
 
 /// 系统剪贴板访问工具。所有读 / 写都必须经过同一条串行队列。
 ///
-/// 历史故障：`potatokid_clipboard.exe` 运行几天后，整个 Windows 的复制粘贴
-/// 失效，杀进程才恢复。实测 GetOpenClipboardWindow() 归属本进程——即本进程
-/// OpenClipboard 后未 Close。根因在于读（Clipboard.getData，500ms 定时）
-/// 与写（Clipboard.setData，自动同步）是两条独立路径，在原生层并发交错，
-/// 加上无限串联的 Future 链，一旦某次平台调用挂起就永久卡死。
+/// 历史故障：potatokid_clipboard.exe 运行一段时间后，整个 Windows 的复制粘贴
+/// 失效，GetOpenClipboardWindow() 归属本进程——OpenClipboard 后未 Close。
 ///
-/// 加固措施：
-/// 1. 所有读写统一走一条串行队列，原生层同一时刻只有一个剪贴板调用；
-/// 2. 单次调用超时熔断，队列待处理数有上限；
-/// 3. 连续失败进入冷却，避免锁被占时疯狂重试；
-/// 4. 队列本体吞掉异常，任何一次失败都不会污染后续调用。
+/// 根因（12-04 现场日志定位）：曾用 Dart 的 `Future.timeout()` 包住 platform
+/// channel 调用做"熔断"。但 timeout 只停止 Dart 等待，**不会取消已发到原生层的
+/// 调用**；队列把超时 Future 当成"已完成"立刻推进下一次 setData，于是原生层
+/// 出现交错的 OpenClipboard / CloseClipboard，锁最终不再配对而泄漏。锁一旦泄漏
+/// 在进程内无法自愈——现场日志显示 code 5 连续失败 737 次，冷却只会刷日志。
+///
+/// 铁律，不可再犯：
+/// 1. 只用纯 await 串行，绝不用 timeout 伪造"完成"；
+/// 2. 不重试写入——code 5（被占用）时重试只会加剧原生层竞争；
+/// 3. 成功/失败计数由真实 platform 调用结果驱动，冷却中的 fallback 不计数；
+/// 4. 所有剪贴板访问（含 push_helper / 计算器 / 时间戳页）都走这里，不许绕过。
 class ClipboardUtils {
-  /// 单次剪贴板调用的超时。平台通道因锁被独占而挂起时必须熔断。
-  static const Duration _opTimeout = Duration(seconds: 3);
-
-  /// 仅针对"剪贴板被占用"(code 5) 的写入重试次数。
-  static const int _maxAttempts = 3;
-
   /// 队列中最多挂几个待处理操作，超过直接丢弃，防止自动写回风暴堆积。
-  static const int _maxPending = 6;
+  static const int _maxPending = 12;
 
-  /// 连续失败达到阈值后短暂冷却，避免在锁被占时加剧竞争。
+  /// 连续失败达到阈值后冷却，避免锁被占时疯狂重试刷日志。
+  /// 注意：冷却不能修复已泄漏的锁，只能减少无效调用；真正解法是不并发。
   static const int _maxConsecutiveFailures = 3;
-  static const Duration _failureCooldown = Duration(seconds: 5);
+  static const Duration _baseCooldown = Duration(seconds: 10);
+  static const Duration _maxCooldown = Duration(seconds: 60);
 
   /// 队列只负责串行化，不携带操作结果（读/写结果类型不同）。
   static Future<void> _queue = Future<void>.value();
@@ -38,95 +37,95 @@ class ClipboardUtils {
 
   ClipboardUtils._();
 
-  /// 把任意剪贴板操作串行化到同一队列，保证原生层不会并发访问剪贴板。
-  ///
-  /// [fallback] 用于超时/异常时返回，泛型结果由调用方决定。
+  /// 是否处于冷却期（service 据此跳过轮询）。
+  static bool get isCoolingDown {
+    final cooldown = _cooldownUntil;
+    return cooldown != null && DateTime.now().isBefore(cooldown);
+  }
+
+  /// 连续失败次数（日志用）。
+  static int get consecutiveFailures => _consecutiveFailures;
+
+  /// 把操作串行化到同一队列：等上一个真正完成，本次也 await 到真正结束，
+  /// 才允许下一个开始。绝不使用 Future.timeout——它会制造假完成信号。
   static Future<T> _enqueue<T>(Future<T> Function() action, {
     required T fallback,
-    required String label,
   }) {
-    final now = DateTime.now();
-    final cooldown = _cooldownUntil;
-    if (cooldown != null && now.isBefore(cooldown)) {
-      Log.w('ClipboardUtils] 冷却中，丢弃$label: ${_labelPreview(label)}');
+    if (isCoolingDown || _pending >= _maxPending) {
       return Future<T>.value(fallback);
     }
-    if (_pending >= _maxPending) {
-      Log.w('ClipboardUtils] 队列已满($_pending)，丢弃$label: ${_labelPreview(label)}');
-      return Future<T>.value(fallback);
-    }
-
     _pending++;
-    final operation = _queue.then((_) => action()).timeout(
-      _opTimeout,
-      onTimeout: () {
-        Log.e('ClipboardUtils] $label 超时（剪贴板可能被独占）');
-        _recordFailure();
-        return fallback;
-      },
-    ).whenComplete(() => _pending--);
-    // 队列本体吞掉所有错误，保证任何一次异常都不会污染后续链。
-    _queue = operation.then((_) {}).catchError((_) {});
+    final operation = _queue.then((_) => action()).whenComplete(() {
+      _pending--;
+    });
+    // 队列本体吞掉所有错误，保证一次失败不污染后续链；
+    // 调用方拿到的 operation 仍携带原始异常，可自行处理。
+    _queue = operation.then((_) {}, onError: (_) {});
     return operation;
   }
 
-  static String _labelPreview(String label) => label;
-
-  /// 读取系统剪贴板文本。失败/超时返回 null，由调用方按"无变化"处理。
+  /// 读取系统剪贴板文本。异常向上传播，由调用方决定如何处理。
   static Future<ClipboardData?> getData() {
     return _enqueue<ClipboardData?>(
-      () => Clipboard.getData(Clipboard.kTextPlain),
+      () async {
+        try {
+          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          _recordSuccess();
+          return data;
+        } catch (e) {
+          _recordFailure();
+          rethrow;
+        }
+      },
       fallback: null,
-      label: '读取剪贴板',
     );
   }
 
-  /// 写入系统剪贴板文本。
+  /// 写入系统剪贴板文本。失败返回 false（不抛，避免 unawaited 未处理异常）。
   static Future<bool> setText(String text) {
     return _enqueue<bool>(
-      () => _setTextWithRetry(text),
+      () async {
+        try {
+          await Clipboard.setData(ClipboardData(text: text));
+          _recordSuccess();
+          return true;
+        } catch (e) {
+          _recordFailure();
+          return false;
+        }
+      },
       fallback: false,
-      label: '写入剪贴板 ${_preview(text)}',
     );
   }
 
-  static String _preview(String text) =>
-      text.length > 40 ? '${text.substring(0, 40)}...' : text;
+  /// 应用重新进入前台等场景可手动清零冷却，尝试恢复。
+  static void resetFailures() {
+    _consecutiveFailures = 0;
+    _cooldownUntil = null;
+  }
 
-  static Future<bool> _setTextWithRetry(String text) async {
-    for (var attempt = 1; attempt <= _maxAttempts; attempt++) {
-      try {
-        await Clipboard.setData(ClipboardData(text: text));
-        _consecutiveFailures = 0;
-        return true;
-      } on PlatformException catch (error) {
-        final isClipboardBusy =
-            error.code == 'Clipboard error' && error.details?.toString() == '5';
-        if (!isClipboardBusy) {
-          Log.e('ClipboardUtils] 设置剪贴板失败: $error');
-          _recordFailure();
-          return false;
-        }
-        if (attempt == _maxAttempts) {
-          Log.e('ClipboardUtils] 设置剪贴板失败（被占用，已重试$_maxAttempts次）');
-          _recordFailure();
-          return false;
-        }
-        await Future<void>.delayed(Duration(milliseconds: attempt * 50));
-      } catch (error) {
-        Log.e('ClipboardUtils] 设置剪贴板失败: $error');
-        _recordFailure();
-        return false;
-      }
+  static void _recordSuccess() {
+    if (_consecutiveFailures >= _maxConsecutiveFailures) {
+      Log.d('ClipboardUtils] 剪贴板访问已恢复');
     }
-    return false;
+    _consecutiveFailures = 0;
+    _cooldownUntil = null;
   }
 
   static void _recordFailure() {
     _consecutiveFailures++;
-    if (_consecutiveFailures >= _maxConsecutiveFailures) {
-      _cooldownUntil = DateTime.now().add(_failureCooldown);
-      Log.w('ClipboardUtils] 连续失败$_consecutiveFailures次，冷却${_failureCooldown.inSeconds}s');
+    if (_consecutiveFailures < _maxConsecutiveFailures) return;
+    // 指数退避：10s → 15s → ... → 60s，避免像现场那样每 10s 刷一次日志。
+    final step = _consecutiveFailures - _maxConsecutiveFailures;
+    final seconds = (_baseCooldown.inSeconds + step * 5).clamp(
+      _baseCooldown.inSeconds,
+      _maxCooldown.inSeconds,
+    );
+    _cooldownUntil = DateTime.now().add(Duration(seconds: seconds));
+    // 日志降频：阈值处与每 10 次各打一条，不再每次失败都刷屏。
+    if (_consecutiveFailures == _maxConsecutiveFailures ||
+        _consecutiveFailures % 10 == 0) {
+      Log.w('ClipboardUtils] 剪贴板访问连续失败$_consecutiveFailures次，暂停${seconds}s（锁可能被独占；若持续失败需重启应用）');
     }
   }
 }

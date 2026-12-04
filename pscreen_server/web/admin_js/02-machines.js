@@ -187,6 +187,12 @@
     const sleep = online ? null : sleepStatus(machine);
     const statusText = online ? '在线' : (sleep ? sleep.text : '离线');
     const statusClass = online ? 'on' : (sleep ? 'sleep' : '');
+    // 版本/平台以客户端实际上报为准：WS 握手的 commVersion+commBuild 最准，
+    // HTTP 心跳的 appVersion 在只走 WS 的设备上会滞后，仅在无握手版本时回落并标注。
+    const reportedVersion = machine.commVersion
+      ? `v${esc(machine.commVersion)}${machine.commBuild ? '+' + esc(machine.commBuild) : ''}（WS上报）`
+      : (machine.appVersion ? `${esc(machine.appVersion)}（HTTP上报，可能滞后）` : '未上报');
+    const reportedPlatform = machine.platform ? esc(machine.platform) : '未上报';
     return [
       `<span class="dot ${online ? 'on' : 'off'}"></span><span class="status-text ${statusClass}">${statusText}</span>`,
       `
@@ -196,7 +202,8 @@
           <span class="mono">${esc(machine.id)}</span>
           <span class="muted">设备备注：${machine.nameSet ? esc(machine.name) : '未设置'}</span>
           ${aliasNotes(machine)}
-          <span class="muted">型号：${esc(machine.model || machine.platform || '未知设备')}${machine.appVersion ? ` · v${esc(machine.appVersion)}` : ''}</span>
+          <span class="muted">型号：${esc(machine.model || '未知设备')}</span>
+          <span class="muted">客户端上报：${reportedPlatform} · ${reportedVersion}</span>
         </div>`,
       kindBadge(machine),
       ownerSelect(machine),

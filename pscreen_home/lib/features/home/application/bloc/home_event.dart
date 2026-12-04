@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:pscreen_home/features/home/domain/models/ha_entity_state_model.dart';
+import 'package:pscreen_screen/core/network/realtime_channel.dart';
 
 /// 主页状态机事件基类。
 abstract class HomeEvent {
@@ -327,4 +328,30 @@ class ClearHomeError extends HomeEvent {
 /// DeviceTypeDictionary.active 是静态字段，赋值本身不会 rebuild，需借这个事件 emit 新 state。
 class DeviceTypesReloaded extends HomeEvent {
   const DeviceTypesReloaded();
+}
+
+/// 实时通道推送的一台被控设备状态（scene / playback）。
+///
+/// 只接纳与虚拟 TV 实体 `attributes.commAccount` 对得上的账号，用于卡片
+/// 状态行实时跟随。TV 主动上报本身就是在线证据：字典快照可能滞后
+/// （先开中控、后开 TV），收到帧可把滞后的 unavailable 纠正为 online；
+/// 停止上报超过期限后仍回退到字典判定，不会让掉线设备卡在在线态。
+class HomeRealtimeStateChanged extends HomeEvent {
+  const HomeRealtimeStateChanged(this.state);
+
+  final RealtimeDeviceState state;
+}
+
+/// 内部节流事件：把缓存的实时属性批量写回虚拟实体。
+///
+/// 收到 [HomeRealtimeStateChanged] 只更新缓存，最多每 800ms emit 一次，
+/// 避免 TV 高频 state 帧把首页上千个实体反复序列化重建。
+class FlushHomeRealtimeAttrs extends HomeEvent {
+  const FlushHomeRealtimeAttrs();
+}
+
+/// 内部定时事件：TV 停止上报后，把本地纠正的在线态回退到字典判定。
+/// 只重建展示数据，不下发任何指令。
+class RecoverVirtualPresence extends HomeEvent {
+  const RecoverVirtualPresence();
 }

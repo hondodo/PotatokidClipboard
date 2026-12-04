@@ -5,6 +5,7 @@ import 'package:pscreen_home/app/config/ha_config.dart';
 import 'package:pscreen_home/core/di/get_it.dart';
 import 'package:pscreen_home/core/storage/settings_store.dart';
 import 'package:pscreen_screen/core/logging/log_service.dart';
+import 'package:pscreen_screen/core/network/realtime_channel.dart';
 import 'package:pscreen_home/core/network/ha_net_exceptions.dart';
 import 'package:pscreen_home/core/network/ha_ws_client.dart';
 import 'package:pscreen_home/features/connection/domain/repositories/connection_repository.dart';
@@ -696,6 +697,52 @@ void main() {
         reason: '虚拟设备的房间在 HA registry 里本就不存在，刷新不能误判为失效',
       );
       expect(bloc.state.effectiveAreaId, virtualAreaId);
+    });
+
+    test('虚拟设备归属与 HA 同名区域合并为一个房间，不出现两个客厅', () async {
+      final DeviceTypeDictionary previous = DeviceTypeDictionary.active;
+      DeviceTypeDictionary.active = DeviceTypeDictionary.fromApiJson(
+        <String, dynamic>{
+          'virtualDevices': <dynamic>[
+            <String, dynamic>{
+              'entityId': 'virtual.tv_terminal_m2',
+              'deviceId': 'vdev_m2',
+              'machineId': 'm2',
+              'group': 'tv_terminal',
+              'name': '虚拟电视2',
+              'typeKey': 'tv_terminal',
+              'home': '棠德304',
+              'room': '客厅',
+              'state': 'online',
+            },
+          ],
+        },
+      );
+      addTearDown(() => DeviceTypeDictionary.active = previous);
+
+      // HA 已有「棠德304 客厅」，虚拟设备 placement 也指向它。
+      repo.registry = const HaRegistry(
+        areas: <HaArea>[
+          HaArea(areaId: 'area.td_living', name: '棠德304 客厅'),
+        ],
+        areaIdByEntity: <String, String>{
+          'light.ha_living': 'area.td_living',
+        },
+      );
+      repo.states = <HaEntityStateModel>[_entity('light.ha_living', 'on')];
+      expect(await _load(bloc), isTrue);
+
+      final List<HaArea> livingAreas = bloc.state.availableAreas
+          .where((HaArea a) => a.name == '棠德304 客厅')
+          .toList();
+      expect(livingAreas.length, 1, reason: '同名房间只能有一个 chip');
+      expect(livingAreas.single.areaId, 'area.td_living');
+      expect(
+        bloc.state.registry.areaIdOf('virtual.tv_terminal_m2'),
+        'area.td_living',
+        reason: '虚拟实体必须并入 HA 同区域，计数才会合并',
+      );
+      expect(bloc.state.areaCount('area.td_living'), 2);
     });
   });
 
@@ -2444,6 +2491,226 @@ void main() {
       expect(state.deviceGroups, isEmpty);
     });
   });
+
+  group('HomeBloc 卡片状态实时跟随', () {
+    late _FakeHomeRepository repo;
+    late _FakeRealtimeChannel channel;
+    late HomeBloc bloc;
+    late DeviceTypeDictionary previousDict;
+
+    const String tvAccount = 'tv.tv.abc123';
+    const String tvEntityId = 'virtual.tv_terminal_t1';
+
+    DeviceTypeDictionary buildDict({String state = 'online'}) =>
+        DeviceTypeDictionary.fromApiJson(
+      <String, dynamic>{
+        'virtualDevices': <dynamic>[
+          <String, dynamic>{
+            'entityId': tvEntityId,
+            'deviceId': 'vdev_t1',
+            'machineId': 't1',
+            'group': 'tv_terminal',
+            'name': '客厅电视',
+            'typeKey': 'tv_terminal',
+            'home': '棠德304',
+            'room': '客厅',
+            'state': state,
+            'attributes': <String, dynamic>{'commAccount': tvAccount},
+          },
+          <String, dynamic>{
+            'entityId': 'virtual.esp32_c6_e1',
+            'deviceId': 'vdev_e1',
+            'machineId': 'e1',
+            'group': 'esp32_c6',
+            'name': 'C6 从机',
+            'typeKey': 'esp32_c6',
+            'home': '棠德304',
+            'room': '卧室',
+            'state': 'unavailable',
+            'attributes': <String, dynamic>{'commAccount': 'esp.esp.abc'},
+          },
+        ],
+      },
+    );
+
+    RealtimeDeviceState tvState({
+      String account = tvAccount,
+      String kind = 'tv',
+      String name = '珠江台',
+      int? volume = 42,
+      bool? muted,
+      String label = '播放正常',
+      Map<String, Object?>? recording,
+    }) =>
+        RealtimeDeviceState(
+          account: account,
+          kind: kind,
+          scene: <String, Object?>{
+            'kind': 'live',
+            'channelName': name,
+            if (volume != null) 'volume': volume,
+            if (muted != null) 'muted': muted,
+            if (recording != null) 'recording': recording,
+          },
+          playback: <String, Object?>{
+            'label': label,
+            'state': 'play_ok',
+            'channel': name,
+          },
+        );
+
+    setUp(() {
+      previousDict = DeviceTypeDictionary.active;
+      DeviceTypeDictionary.active = buildDict();
+      channel = _FakeRealtimeChannel();
+      repo = _FakeHomeRepository(states: <HaEntityStateModel>[
+        _entity('light.living', 'on'),
+      ]);
+      bloc = HomeBloc(
+        repository: repo,
+        sampler: _powerSampler(),
+        realtime: channel,
+        tvFramePresenceTimeout: const Duration(milliseconds: 200),
+      );
+    });
+
+    tearDown(() async {
+      await bloc.close();
+      await channel.dispose();
+      DeviceTypeDictionary.active = previousDict;
+    });
+
+    test('先开中控后开 TV：上报帧把字典里滞后的 unavailable 纠正为在线', () async {
+      DeviceTypeDictionary.active = buildDict(state: 'unavailable');
+      expect(await _load(bloc), isTrue);
+      expect(bloc.state.entities[tvEntityId]!.state, 'unavailable');
+
+      channel.push(tvState());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.state, 'online',
+          reason: 'TV 主动上报就是在线证据，卡片不应停在旧字典的离线态');
+    });
+
+    test('TV 停止上报后在线态回退到字典判定，不会卡在在线', () async {
+      DeviceTypeDictionary.active = buildDict(state: 'unavailable');
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.state, 'online');
+
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      bloc.add(const RecoverVirtualPresence());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.state, 'unavailable',
+          reason: '帧已超时，应按服务端字典判定离线并禁用按钮');
+    });
+
+    test('全量加载后只 watch TV 端账号，ESP 不订阅', () async {
+      expect(await _load(bloc), isTrue);
+      expect(channel.watched, <String>[tvAccount]);
+      expect(channel.watched, isNot(contains('esp.esp.abc')));
+    });
+
+    test('实时 scene/playback 写入虚拟实体属性，不改在线态', () async {
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final HaEntityStateModel entity = bloc.state.entities[tvEntityId]!;
+      expect(entity.attributes['channel'], '珠江台');
+      expect(entity.attributes['volume'], 42);
+      expect(entity.attributes['playback_label'], '播放正常');
+      expect(entity.attributes['playback_state'], 'play_ok');
+      expect(entity.state, 'online', reason: '实时状态不得覆盖在线态');
+    });
+
+    test('静音状态写入 muted 属性，未上报时按未静音处理', () async {
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState(muted: true));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.attributes['muted'], '1');
+
+      channel.push(tvState(muted: false));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      bloc.add(const FlushHomeRealtimeAttrs());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.attributes['muted'], '0');
+      expect(bloc.state.entities[tvEntityId]!.state, 'online',
+          reason: '静音帧不得覆盖在线态');
+
+      channel.push(tvState());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      bloc.add(const FlushHomeRealtimeAttrs());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.attributes['muted'], '0',
+          reason: '未上报静音时按未静音处理，避免互斥 visibleWhen 同时成立');
+    });
+
+    test('录制状态写入 recording_* 属性，停止后清空', () async {
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState(recording: <String, Object?>{
+        'active': true,
+        'channel': '翡翠台',
+        'elapsed': 125,
+        'label': '02:05',
+      }));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final HaEntityStateModel recording = bloc.state.entities[tvEntityId]!;
+      expect(recording.attributes['recording_active'], '1');
+      expect(recording.attributes['recording_channel'], '翡翠台');
+      expect(recording.attributes['recording_label'], '02:05');
+      expect(recording.attributes['recording_elapsed'], 125);
+      expect(recording.state, 'online', reason: '录制帧不得覆盖在线态');
+
+      // 停止录制后 TV 端仍上报 recording 快照（active=false、空文案），
+      // 卡片必须立刻回到未录制态，不能残留上一次的频道和时长。
+      channel.push(tvState());
+      // 先让实时帧事件把缓存更新；第二帧落在 800ms 节流窗口内，
+      // 所以再手动触发一次 flush 立即写回，避免测试干等计时器。
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      bloc.add(const FlushHomeRealtimeAttrs());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final HaEntityStateModel stopped = bloc.state.entities[tvEntityId]!;
+      expect(stopped.attributes['recording_active'], '0');
+      expect(stopped.attributes['recording_channel'], '');
+      expect(stopped.attributes['recording_label'], '');
+      expect(stopped.attributes['recording_elapsed'], 0);
+    });
+
+    test('字典热更新后动态属性仍保留', () async {
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState(name: '广州新闻'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(bloc.state.entities[tvEntityId]!.attributes['channel'], '广州新闻');
+
+      bloc.add(const DeviceTypesReloaded());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(
+        bloc.state.entities[tvEntityId]!.attributes['channel'],
+        '广州新闻',
+        reason: '字典 merge 不能把实时状态冲掉',
+      );
+      expect(bloc.state.entities[tvEntityId]!.attributes['volume'], 42);
+    });
+
+    test('未知账号和非 TV kind 的帧被忽略', () async {
+      expect(await _load(bloc), isTrue);
+      channel.push(tvState(account: 'unknown.account'));
+      channel.push(tvState(kind: 'home'));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(
+        bloc.state.entities[tvEntityId]!.attributes.containsKey('channel'),
+        isFalse,
+      );
+    });
+
+    test('close 时释放 watch 引用', () async {
+      expect(await _load(bloc), isTrue);
+      await bloc.close();
+      expect(channel.unwatched, contains(tvAccount));
+    });
+  });
 }
 
 /// 可控连接状态：只提供 HomeBloc 需要的当前连接信息。
@@ -2493,5 +2760,36 @@ class _FakeRegistryCache implements RegistryCache {
   @override
   Future<void> write(HaRegistry registry) async {
     this.registry = registry;
+  }
+}
+
+/// 可控实时通道：只替换状态流与 watch/unwatch，不建立任何连接。
+class _FakeRealtimeChannel extends RealtimeChannel {
+  _FakeRealtimeChannel() : super(url: 'ws://127.0.0.1:1');
+
+  final StreamController<RealtimeDeviceState> _states =
+      StreamController<RealtimeDeviceState>.broadcast();
+  final List<String> watched = <String>[];
+  final List<String> unwatched = <String>[];
+
+  @override
+  Stream<RealtimeDeviceState> get deviceStates => _states.stream;
+
+  @override
+  Future<bool> watch(String account) async {
+    watched.add(account);
+    return true;
+  }
+
+  @override
+  void unwatch(String account) {
+    unwatched.add(account);
+  }
+
+  void push(RealtimeDeviceState state) => _states.add(state);
+
+  @override
+  Future<void> dispose() async {
+    await _states.close();
   }
 }

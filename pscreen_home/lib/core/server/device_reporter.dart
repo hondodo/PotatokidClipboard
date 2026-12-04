@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pscreen_home/app/config/ha_config.dart';
 import 'package:pscreen_home/core/device/device_identity.dart';
@@ -12,6 +11,7 @@ import 'package:pscreen_home/features/home/application/bloc/home_event.dart';
 import 'package:pscreen_home/features/home/data/device_type_store.dart';
 import 'package:pscreen_screen/core/logging/log_service.dart';
 import 'package:pscreen_screen/core/network/realtime_channel.dart';
+import 'package:pscreen_screen/core/utils/system_platform.dart';
 import 'package:pscreen_screen/features/iptv/application/bloc/iptv_bloc.dart';
 import 'package:pscreen_screen/features/iptv/application/bloc/iptv_event.dart';
 import 'package:pscreen_screen/features/iptv/application/relay_policy.dart';
@@ -80,7 +80,7 @@ class DeviceReporter {
       final ServerDeviceConfig config = await _client!.registerDevice(
         deviceId: _deviceId,
         name: model,
-        platform: kIsWeb ? 'web' : defaultTargetPlatform.name,
+        platform: detectSystemPlatform(),
         model: model,
         appVersion: _appVersion,
       );
@@ -214,6 +214,7 @@ class DeviceReporter {
       final ServerDeviceConfig config = await client.heartbeat(
         deviceId: _deviceId,
         appVersion: _appVersion,
+        platform: detectSystemPlatform(),
         knownHomes: _knownHomes(),
         currentHome: _currentHome(),
         haConnected: _haConnected(),
