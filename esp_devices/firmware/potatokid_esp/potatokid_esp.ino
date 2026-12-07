@@ -235,7 +235,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.39";
+static const char *APP_VER             = "oled-7.41";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -311,9 +311,32 @@ uint32_t recMs = 0;           // 实际录音时长
 int      recSlot = 0;
 size_t   recPlayPos = 0;      // 试听已写出的 PCM 字节数（不含头）
 bool     recAmpOpen = false;  // 试听期间保持 I2S 打开，跨 loop 分块写入
+// 远程录音测试：后台下发令牌（时间戳），心跳里看到新的就录一段固定时长并上传。
+// 由 netTask 置 pending，主循环消费（采集阻塞，必须在 loop 里跑）。
+volatile uint64_t recTestSeen = 0;
+volatile bool     recRemotePending = false;
+volatile uint32_t recRemoteSec = 5;     // 后台可带 sec 参数，默认 5 秒，上限 30
 uint32_t recPhaseUiAt = 0;
 uint32_t recCountdownEnd = 0;
+uint32_t recCountdownMs = 10000;   // 试听后等待时长：留言 10 秒 / 采集 5 秒
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
+
+// ---- 训练采集（oled-7.41）----
+// 采集词表从后台配置下发（kwsv/kws），存 NVS；固件只按 id 翻页，显示名下发时已在屏幕外。
+#define KWS_WORD_MAX 32
+#define KWS_WORD_ID_MAX 24
+char     kwsWords[KWS_WORD_MAX][KWS_WORD_ID_MAX + 1] = {0};
+uint8_t  kwsWordCount = 0;
+uint32_t kwsWordsVer = 0;
+uint8_t  kwsSel = 0;              // 当前选中的采集词索引
+// 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
+bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
+bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
+bool     recIsKws = false;        // 本次采集是否训练样本（true=上传 kws 通道）
+uint8_t *recCapBuf = nullptr;     // 采集中的 WAV 缓冲（44 头 + PCM）
+size_t   recCapLen = 0;           // 已写入的 PCM 字节数
+uint32_t recCapStartAt = 0;
+bool     recCapMicOpen = false;
 
 // 新留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
 int  inboxUnread = 0;
@@ -403,6 +426,14 @@ struct AmpWavInfo {
 
 // 前向声明：ampFinishPlay 在播完一条后要接着投递下一条未读的下载请求。
 static void requestVoiceItem(int idx, bool playNow);
+// 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
+void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
+// 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
+void kwsStartCapture();
+void kwsStepCapture();
+void kwsFinishCapture();
+void kwsSelectWord(int delta);
+bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
 
 // ---- 后台网络任务 ----
 // 心跳 / 拉配置 / 查 OTA 以前都塞在 loop 里同步执行，每次 HTTP 会阻塞
@@ -1111,6 +1142,16 @@ void loadCreds() {
   if (screenColor < 0 || screenColor > 2) screenColor = 0;
   recMaxSec = prefs.getInt("recsec", 30);
   if (recMaxSec != 10 && recMaxSec != 20 && recMaxSec != 30) recMaxSec = 30;
+  kwsWordsVer = prefs.getUInt("kwsv", 0);
+  kwsWordCount = prefs.getUChar("kwsn", 0);
+  if (kwsWordCount > KWS_WORD_MAX) kwsWordCount = 0;
+  for (uint8_t i = 0; i < kwsWordCount; i++) {
+    String key = "kw" + String(i);
+    String val = prefs.getString(key.c_str(), "");
+    strncpy(kwsWords[i], val.c_str(), KWS_WORD_ID_MAX);
+    kwsWords[i][KWS_WORD_ID_MAX] = '\0';
+  }
+  kwsSel = 0;
   autoUpdate = prefs.getBool("auto", true);
   deviceRole = prefs.getString("role", "master");
   if (deviceRole != "slave") deviceRole = "master";
@@ -1973,6 +2014,83 @@ void handleServerVars() {
     }
   }
 
+  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.41）。
+  {
+    int wp = lastPostResp.indexOf("\"kwsVer\"");
+    if (wp >= 0) {
+      int wc = lastPostResp.indexOf(':', wp);
+      if (wc >= 0) {
+        uint32_t wver = (uint32_t)strtoul(lastPostResp.c_str() + wc + 1, nullptr, 10);
+        if (wver > 0 && wver != kwsWordsVer) {
+          String wtext;
+          if (getText("/api/device/esp/config?format=text&deviceId=" + deviceId, wtext)) {
+            uint8_t n = 0;
+            int pos = 0;
+            while (pos < (int)wtext.length() && n < KWS_WORD_MAX) {
+              int e = wtext.indexOf('\n', pos);
+              if (e < 0) e = wtext.length();
+              String line = wtext.substring(pos, e);
+              pos = e + 1;
+              line.trim();
+              if (!line.startsWith("kws=")) continue;
+              String v = line.substring(4);
+              int vp2 = 0;
+              while (vp2 < (int)v.length() && n < KWS_WORD_MAX) {
+                int bar = v.indexOf('|', vp2);
+                if (bar < 0) bar = v.length();
+                String id = v.substring(vp2, bar);
+                id.trim();
+                if (id.length() && id.length() <= KWS_WORD_ID_MAX) {
+                  strncpy(kwsWords[n], id.c_str(), KWS_WORD_ID_MAX);
+                  kwsWords[n][KWS_WORD_ID_MAX] = '\0';
+                  n += 1;
+                }
+                vp2 = bar + 1;
+              }
+            }
+            kwsWordCount = n;
+            if (kwsSel >= kwsWordCount) kwsSel = 0;
+            kwsWordsVer = wver;
+            prefs.begin("cfg", false);
+            prefs.putUInt("kwsv", kwsWordsVer);
+            prefs.putUChar("kwsn", kwsWordCount);
+            for (uint8_t i = 0; i < kwsWordCount; i++) {
+              String key = "kw" + String(i);
+              prefs.putString(key.c_str(), kwsWords[i]);
+            }
+            prefs.end();
+            Serial.printf("[kws] words synced ver=%lu n=%d\n", (unsigned long)kwsWordsVer, kwsWordCount);
+          }
+        }
+      }
+    }
+  }
+
+  // 远程录音测试：令牌单调递增，只有比上次处理的新才触发一次，避免每次心跳重录。
+  int tp = lastPostResp.indexOf("\"recTest\"");
+  if (tp >= 0) {
+    int tc = lastPostResp.indexOf(':', tp);
+    if (tc >= 0) {
+      uint64_t t = strtoull(lastPostResp.c_str() + tc + 1, nullptr, 10);
+      if (t > 0 && t > recTestSeen) {
+        recTestSeen = t;
+        int sp = lastPostResp.indexOf("\"recTestSec\"");
+        uint32_t sec = 5;
+        if (sp >= 0) {
+          int sc = lastPostResp.indexOf(':', sp);
+          if (sc >= 0) {
+            uint32_t v = lastPostResp.substring(sc + 1).toInt();
+            if (v >= 1 && v <= 30) sec = v;
+          }
+        }
+        recRemoteSec = sec;
+        recRemotePending = true;
+        Serial.printf("[rec] remote test token %llu sec %u\n",
+                      (unsigned long long)t, (unsigned)sec);
+      }
+    }
+  }
+
   // 新留言未读数：比上次多就播短提示音 + 横幅；角标常驻状态栏右上角。
   int ip = lastPostResp.indexOf("\"inbox\"");
   if (ip >= 0) {
@@ -2080,6 +2198,26 @@ bool applyDeviceConfig(const String &text) {
       if (d >= 1 && d <= 10) batd = d;
     } else if (k == "npins") {
       count = v.toInt();
+    } else if (k == "kwsv") {
+      kwsWordsVer = (uint32_t)strtoul(v.c_str(), nullptr, 10);
+    } else if (k == "kws") {
+      // 采集词表：id1|id2|...，只存 id（显示名不进固件，屏幕直接显示 id）。
+      uint8_t n = 0;
+      int pos = 0;
+      while (pos < (int)v.length() && n < KWS_WORD_MAX) {
+        int bar = v.indexOf('|', pos);
+        if (bar < 0) bar = v.length();
+        String id = v.substring(pos, bar);
+        id.trim();
+        if (id.length() && id.length() <= KWS_WORD_ID_MAX) {
+          strncpy(kwsWords[n], id.c_str(), KWS_WORD_ID_MAX);
+          kwsWords[n][KWS_WORD_ID_MAX] = '\0';
+          n += 1;
+        }
+        pos = bar + 1;
+      }
+      kwsWordCount = n;
+      if (kwsSel >= kwsWordCount) kwsSel = 0;
     } else if (k.length() >= 2 && k[0] == 'p' && isdigit((unsigned char)k[1])) {
       int idx = k.substring(1).toInt() - 1;
       if (idx >= 0 && idx < MAX_BTN) {
@@ -2106,6 +2244,12 @@ bool applyDeviceConfig(const String &text) {
   prefs.putUInt("otachk", otaCheckSec);
   prefs.putInt("recsec", recs);
   prefs.putUInt("cfgver", ver);
+  prefs.putUInt("kwsv", kwsWordsVer);
+  prefs.putUChar("kwsn", kwsWordCount);
+  for (uint8_t i = 0; i < kwsWordCount; i++) {
+    String key = "kw" + String(i);
+    prefs.putString(key.c_str(), kwsWords[i]);
+  }
   prefs.end();
   prefs.begin("btns", false);
   prefs.putInt("n", count);
@@ -2256,31 +2400,8 @@ void onButtonPress(int slot, const char *gesture = "single") {
 static void fireButtonGesture(int slot, const char *gesture) {
   const String act = gestureActionOf(slot, gesture);
   if (!act.length()) return;
-  // 长按动作选了「录音」：和录音键一样在本地按住采集，不发服务端
-  //（服务端只会回「录音由设备本地处理」，并不会真的开始录音）。
-  // 「立即发送录音」不含录音，走通用分发，由 handleRecAction 中断并发送。
-  if (gesture && strcmp(gesture, "long") == 0 && act == "record") {
-    if (peekMode) return;   // peek 没开射频，录完也传不上去
-    recPendingSlot = 0;
-    if (recPhase != REC_IDLE) recDiscard(true);
-    voiceListMode = 0;
-    lastPresenceAt = millis();
-    lastActivityAt = millis();
-    wakeScreen();
-    recordAndUpload(slot, false);
-    return;
-  }
-  if (gesture && strcmp(gesture, "single") == 0) {
-    const String base = btnAction[slot];
-    if ((base == "record" || base == "record_quick")
-        && (act == "record" || act == "record_quick")) {
-      if (recPhase != REC_IDLE) {
-        if (base == "record_quick") recSendNow();
-        else recReplay();
-      }
-      return;
-    }
-  }
+  // oled-7.41：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
+  // 不再有「长按才开始录音」的特殊分支。
   onButtonPress(slot, gesture);
 }
 
@@ -2354,10 +2475,7 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
-    if (act == "record") {
-      oledToast("433 遥控", String("0x") + hex, "录音需长按物理键");
-      return;
-    }
+    // oled-7.41：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
     return;
@@ -2568,8 +2686,12 @@ static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
   return code == 200;
 }
 
-void recordAndUpload(int slot, bool quick) {
-  if (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0) return;
+// fixedSec > 0 时按固定时长采集（远程录音测试），不依赖按键松开；录完直接上传，
+// 不走试听 / 倒计时。fixedSec == 0 保持原交互：按住说话、松开上传、先试听。
+void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
+  bool remote = fixedSec > 0;
+  // 远程录音没有物理槽位：slot 传 0 跳过按键校验，用固定时长替代松手判定。
+  if (!remote && (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0)) return;
   if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
     oledToast("录音", "本机没有麦克风", "请用 S3 板");
     return;
@@ -2578,7 +2700,8 @@ void recordAndUpload(int slot, bool quick) {
     oledToast("录音", "从机暂不支持", "请在主机上录音");
     return;
   }
-  const size_t dataCap = (size_t)REC_RATE * 2 * recMaxSec;
+  uint32_t capSec = remote ? constrain(fixedSec, 1U, 30U) : (uint32_t)recMaxSec;
+  const size_t dataCap = (size_t)REC_RATE * 2 * capSec;
   uint8_t *buf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!buf) {
     oledToast("录音", "内存不足", "PSRAM 分配失败");
@@ -2593,8 +2716,9 @@ void recordAndUpload(int slot, bool quick) {
   wakeScreen();
   lastPresenceAt = millis();
   lastActivityAt = lastPresenceAt;
-  oledShow("录音中", String("槽位 ") + slot,
-           String("按住说话，最长 ") + recMaxSec + " 秒");
+  oledShow(remote ? "远程录音" : "录音中",
+           remote ? String("采样 ") + capSec + " 秒" : String("槽位 ") + slot,
+           remote ? "录完自动上传" : String("按住说话，最长 ") + recMaxSec + " 秒");
 
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
   // INMP441 是 24bit 器件，必须给满 32bit 时隙（每帧 64 个 SCK）。用 16bit 时隙时
@@ -2620,7 +2744,8 @@ void recordAndUpload(int slot, bool quick) {
     }
   }
 
-  int pin = btnPins[slot - 1];
+  // 远程录音没有按键可判松手：pin = -1，循环里跳过按键去抖。
+  int pin = remote ? -1 : btnPins[slot - 1];
   size_t len = 0;                 // 输出的 16bit PCM 字节数
   uint32_t startedAt = millis();
   uint32_t releasedAt = 0;
@@ -2643,24 +2768,50 @@ void recordAndUpload(int slot, bool quick) {
       oledShow("录音中", String("槽位 ") + slot,
                String((now - startedAt) / 1000.0f, 1) + "s / " + recMaxSec + "s");
     }
-    // 80ms 去抖：按住期间偶尔的毛刺不提前结束录音。
-    if (digitalRead(pin) != LOW) {
-      if (!releasedAt) releasedAt = now;
-      else if (now - releasedAt >= 80) break;
+    if (remote) {
+      // 远程：按固定时长结束，不看按键（手机上没人按）。
+      if (now - startedAt >= capSec * 1000) break;
     } else {
-      releasedAt = 0;
+      // 80ms 去抖：按住期间偶尔的毛刺不提前结束录音。
+      if (digitalRead(pin) != LOW) {
+        if (!releasedAt) releasedAt = now;
+        else if (now - releasedAt >= 80) break;
+      } else {
+        releasedAt = 0;
+      }
+      if (now - startedAt >= (uint32_t)recMaxSec * 1000) break;
     }
-    if (now - startedAt >= (uint32_t)recMaxSec * 1000) break;
     if (!frames) delay(1);
   }
   i2sMic.end();
 
-  // 峰值归一化：说话声普遍偏小，整体放大到约 -0.7dBFS（最多 16 倍 / +24dB），
-  // 超过上限才削顶；安静录音不再需要贴近麦克风。手机上外放偏小，故目标
-  // 从 -2dBFS/8 倍上调，保留 1dB 余量避免削顶。
+  // 录音后处理：必须先去直流，再按峰值归一化。
+  // INMP441 + DMA 启动后残留一个缓慢衰减的直流偏置（实测开头均值 ~18500、
+  // 5 秒后仍有 ~700、全程过零率为 0），它既在喇叭上形成低频「呜呜」，又
+  // 占满归一化峰值、把真正语音的增益压死。所以高通必须放在算 peak 之前。
   if (len >= 4) {
     size_t count = len / 2;
     int16_t *pcm = (int16_t *)(buf + 44);
+
+    // 一阶高通（截止 40Hz）：y[n] = a*(y[n-1] + x[n] - x[n-1])
+    // a = 1/(1 + 2πfc/fs)，fc=40Hz、fs=16000 → a≈0.9845。
+    // xPrev 用首样本初始化，避免首帧产生阶跃冲击；结果就地截断回 int16。
+    const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+    float   yPrev = 0.0f;
+    int32_t xPrev = pcm[0];
+    for (size_t i = 0; i < count; i++) {
+      int32_t x = pcm[i];
+      float y = hpA * (yPrev + (float)x - (float)xPrev);
+      xPrev = x;
+      yPrev = y;
+      int32_t v = (int32_t)y;
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      pcm[i] = (int16_t)v;
+    }
+
+    // 峰值归一化：把语音抬到约 -0.7dBFS。去 DC 后语音峰值大幅下降，
+    // 原 16 倍上限不够（实测偏小 ~12dB），上调到 64 倍；保留 1dB 余量。
     int32_t peak = 1;
     for (size_t i = 0; i < count; i++) {
       int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
@@ -2668,7 +2819,7 @@ void recordAndUpload(int slot, bool quick) {
     }
     if (peak < 30000) {
       float gain = 30000.0f / (float)peak;
-      if (gain > 16.0f) gain = 16.0f;
+      if (gain > 64.0f) gain = 64.0f;
       for (size_t i = 0; i < count; i++) {
         int32_t v = (int32_t)(pcm[i] * gain);
         if (v > 32767) v = 32767;
@@ -2703,7 +2854,212 @@ void recordAndUpload(int slot, bool quick) {
   recLen = len + 44;
   recMs = recordedMs;
   recSlot = slot;
+  recIsKws = false;
+  recCountdownMs = 10000;
   startRecPreview();
+}
+
+// ------------------------------------------------------------ 训练采集（非阻塞）
+// 与留言录音共用同一套采样/后处理，但由主循环分片驱动，物理键和 433 的停止信号
+// 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
+//
+// 录音后处理：必须先去直流，再按峰值归一化（与 recordAndUpload 完全一致）。
+static void recPostProcess(uint8_t *buf, size_t len) {
+  if (len < 4) return;
+  size_t count = len / 2;
+  int16_t *pcm = (int16_t *)(buf + 44);
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  float   yPrev = 0.0f;
+  int32_t xPrev = pcm[0];
+  for (size_t i = 0; i < count; i++) {
+    int32_t x = pcm[i];
+    float y = hpA * (yPrev + (float)x - (float)xPrev);
+    xPrev = x;
+    yPrev = y;
+    int32_t v = (int32_t)y;
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    pcm[i] = (int16_t)v;
+  }
+  int32_t peak = 1;
+  for (size_t i = 0; i < count; i++) {
+    int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
+    if (v > peak) peak = v;
+  }
+  if (peak < 30000) {
+    float gain = 30000.0f / (float)peak;
+    if (gain > 64.0f) gain = 64.0f;
+    for (size_t i = 0; i < count; i++) {
+      int32_t v = (int32_t)(pcm[i] * gain);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      pcm[i] = (int16_t)v;
+    }
+  }
+}
+
+// 选词：delta = -1 上一个 / +1 下一个，循环。
+void kwsSelectWord(int delta) {
+  if (kwsWordCount == 0) {
+    oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
+    return;
+  }
+  int next = (int)kwsSel + delta;
+  if (next < 0) next = kwsWordCount - 1;
+  if (next >= kwsWordCount) next = 0;
+  kwsSel = (uint8_t)next;
+  oledShow("采集词", String(kwsSel + 1) + "/" + String(kwsWordCount),
+           String(kwsWords[kwsSel]));
+}
+
+// 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
+void kwsStartCapture(bool isKws = true) {
+  if (deviceRole == "slave") {
+    oledToast(isKws ? "采集" : "录音", "从机不支持", "请在主机上操作");
+    return;
+  }
+  if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
+    oledToast(isKws ? "采集" : "录音", "本机没有麦克风", "请用 S3 板");
+    return;
+  }
+  if (isKws && kwsWordCount == 0) {
+    oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
+    return;
+  }
+  if (recBusy || recPhase != REC_IDLE) {
+    oledToast(isKws ? "采集" : "录音", "请先处理当前录音", "发送或丢弃后再操作");
+    return;
+  }
+  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
+  recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
+  if (!recCapBuf) {
+    oledToast("采集", "内存不足", "PSRAM 分配失败");
+    return;
+  }
+  ampStopPlay();
+  cancelInboxBatch();
+  voiceListMode = 0;
+  recCapLen = 0;
+  recStopReq = false;
+  kwsDiscardPending = false;
+  recIsKws = isKws;
+  recCapStartAt = millis();
+  recBusy = true;
+  wakeScreen();
+  lastPresenceAt = millis();
+  lastActivityAt = millis();
+  i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+  if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
+    free(recCapBuf);
+    recCapBuf = nullptr;
+    recBusy = false;
+    oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
+    return;
+  }
+  recCapMicOpen = true;
+  // 丢启动瞬态毛刺。
+  static uint8_t dump[REC_READ_FRAMES * 8];
+  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
+  while (drop) {
+    size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
+    size_t got = i2sMic.readBytes((char *)dump, want);
+    if (!got) { delay(1); continue; }
+    drop -= got;
+  }
+  recCapStartAt = millis();   // 丢完毛刺再计时
+  oledShow(isKws ? "采集中" : "录音中",
+           isKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
+           "再按一下停止");
+}
+
+// 主循环每轮调用：读一块 PCM；收到停止请求或超时则收尾。
+void kwsStepCapture() {
+  if (!recBusy || !recIsKws || !recCapBuf || !recCapMicOpen) return;
+  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
+  if (recCapLen >= dataCap) { recStopReq = true; }
+  static int32_t raw[REC_READ_FRAMES * 2];
+  size_t framesWant = (dataCap - recCapLen) / 2;
+  if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
+  if (framesWant) {
+    size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
+    got -= got % 8;
+    size_t frames = got / 8;
+    int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
+    for (size_t f = 0; f < frames; f++) dst[f] = (int16_t)(raw[f * 2] >> 16);
+    recCapLen += frames * 2;
+  }
+  uint32_t elapsed = millis() - recCapStartAt;
+  oledShow(recIsKws ? "采集中" : "录音中",
+           recIsKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
+           String(elapsed / 1000.0f, 1) + "s · 再按停止");
+  // 到上限自动收尾；停止请求由按键/433 设置。
+  if (elapsed >= (uint32_t)recMaxSec * 1000) recStopReq = true;
+  if (recStopReq) kwsFinishCapture();
+}
+
+// 停止采集：关 I2S → 后处理 → 进试听（复用留言试听/倒计时/上传流程，但上传走 kws 通道）。
+void kwsFinishCapture() {
+  if (!recCapMicOpen) return;
+  recCapMicOpen = false;
+  i2sMic.end();
+  bool isKws = recIsKws;   // 保留启动时的通道选择
+  recStopReq = false;
+  bool discard = kwsDiscardPending;
+  kwsDiscardPending = false;
+  uint32_t recordedMs = millis() - recCapStartAt;
+  if (discard) {
+    free(recCapBuf);
+    recCapBuf = nullptr;
+    recCapLen = 0;
+    recBusy = false;
+    recIsKws = false;
+    oledToast(isKws ? "采集" : "录音", "已丢弃", "可以重新录制");
+    drawMain();
+    return;
+  }
+  if (recCapLen < REC_RATE / 4) {   // < 250ms 视为误触
+    free(recCapBuf);
+    recCapBuf = nullptr;
+    recCapLen = 0;
+    recBusy = false;
+    recIsKws = false;
+    oledToast(isKws ? "采集" : "录音", "太短未保存", "按开始后再说");
+    drawMain();
+    return;
+  }
+  recPostProcess(recCapBuf, recCapLen);
+  recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
+  // 复用留言试听会话：recBuf/recLen/recMs 赋值后走同一套试听→倒计时。
+  recBuf = recCapBuf;
+  recLen = recCapLen + 44;
+  recMs = recordedMs;
+  recSlot = 0;
+  recCapBuf = nullptr;
+  recCapLen = 0;
+  // 通道标记保留给 recSendNow；采集等 5 秒，留言等 10 秒。
+  recIsKws = isKws;
+  recCountdownMs = isKws ? 5000 : 10000;
+  startRecPreview();
+}
+
+// 采集上传：POST /api/device/kws/sample?deviceId=&label=&ms=  （裸 WAV）。
+bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) {
+  if (deviceId.isEmpty()) buildDeviceId();
+  String path = "/api/device/kws/sample?deviceId=" + deviceId
+              + "&label=" + label + "&ms=" + String(ms);
+  oledShow("上传采集", String((unsigned)(len / 1024)) + " KB", "请稍候…");
+  if (WiFi.status() != WL_CONNECTED) return false;
+  String url = serverBase + path;
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(20000);
+  if (!http.begin(client, url)) return false;
+  http.addHeader("Content-Type", "audio/wav");
+  int code = http.POST((uint8_t *)data, len);
+  String body = code > 0 ? http.getString() : String();
+  http.end();
+  Serial.printf("[kws] upload %u bytes -> HTTP %d %s\n", (unsigned)len, code, body.c_str());
+  return code == 200;
 }
 
 // 在 loop 里调用：按住录音键达到阈值后启动一次采集（阻塞到松开/超时）。
@@ -2721,7 +3077,7 @@ void maybeStartRecording() {
   if (recBusy && recPhase == REC_IDLE) return;
   if (recPhase != REC_IDLE) recDiscard(true);
   voiceListMode = 0;
-  recordAndUpload(slot, false);
+  recordAndUpload(slot, false, 0);
 }
 
 // ------------------------------------------------------------ 录音试听与倒计时
@@ -2746,16 +3102,18 @@ void startRecPreview() {
     }
     recAmpOpen = true;
   }
-  oledShow("试听录音", "短按重播 · 长按重录", "试听后 10 秒自动发送");
+  oledShow(recIsKws ? "试听采集" : "试听录音", "重播 · 丢弃键可放弃",
+           String(recCountdownMs / 1000) + " 秒后自动上传");
 }
 
 void finishRecPreview() {
   if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
   recPhase = REC_COUNTDOWN;
-  recCountdownEnd = millis() + REC_COUNTDOWN_MS;
+  recCountdownEnd = millis() + recCountdownMs;
   recPhaseUiAt = millis();
   recCountdownShown = -1;
-  oledShow("待发送", "10 秒后自动发送", "短按重播 · 长按重录");
+  oledShow(recIsKws ? "待上传采集" : "待发送",
+           String(recCountdownMs / 1000) + " 秒后自动上传", "丢弃键可放弃");
 }
 
 void recDiscard(bool quiet) {
@@ -2765,7 +3123,9 @@ void recDiscard(bool quiet) {
   recMs = 0;
   recPhase = REC_IDLE;
   recBusy = false;
-  if (!quiet) oledToast("录音", "已丢弃", "可以重新录制");
+  bool wasKws = recIsKws;
+  recIsKws = false;
+  if (!quiet) oledToast(wasKws ? "采集" : "录音", "已丢弃", "可以重新录制");
   else drawMain();
 }
 
@@ -2782,16 +3142,23 @@ void recSendNow() {
   size_t len = recLen;
   int slot = recSlot;
   uint32_t ms = recMs;
-  oledShow("上传录音", String((unsigned)((len - 44) / 1024)) + " KB", "请稍候…");
-  bool ok = recUpload(recBuf, len, slot, ms);
+  bool isKws = recIsKws;
+  recIsKws = false;   // 一次性标记，取值后立即清除
+  bool ok;
+  if (isKws) {
+    ok = kwsUpload(recBuf, len, ms, kwsWords[kwsSel]);
+  } else {
+    oledShow("上传录音", String((unsigned)((len - 44) / 1024)) + " KB", "请稍候…");
+    ok = recUpload(recBuf, len, slot, ms);
+  }
   free(recBuf);
   recBuf = nullptr;
   recLen = 0;
   recMs = 0;
   recBusy = false;
   lastActivityAt = millis();
-  oledToast("录音", ok ? "已上传" : "上传失败",
-            ok ? "后台可试听" : "检查 WiFi / 主机地址");
+  oledToast(isKws ? "采集" : "录音", ok ? "已上传" : "上传失败",
+            ok ? (isKws ? "后台训练集可查" : "后台可试听") : "检查 WiFi / 主机地址");
   if (ok) netRefreshAt = millis() + 300;
 }
 
@@ -3416,6 +3783,17 @@ bool handleRecAction(const String &act) {
   // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
+  // 「录音」点按切换（oled-7.41）：空闲→开始非阻塞录音；录音中→停止进试听。
+  // 采集中也响应停止（留言通道与采集通道互斥，同一时刻只有一个会话）。
+  if (act == "record") {
+    if (recBusy && recCapMicOpen) { recStopReq = true; return true; }
+    if (recBusy || recPhase != REC_IDLE) {
+      oledToast("录音", "请先处理当前录音", "发送或丢弃后再录");
+      return true;
+    }
+    kwsStartCapture(false);
+    return true;
+  }
   // 「立即发送」：回放或 10 秒倒计时中也能中断并发送（recSendNow 内部会先 end I2S）。
   // rec_send 是旧配置里的「发送当前录音」，语义相同，保留兼容。
   if (act == "rec_send" || act == "record_quick") {
@@ -3451,6 +3829,33 @@ bool handleRecAction(const String &act) {
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
+  // ---- 训练采集（oled-7.41）----
+  if (act == "rec_kws_prev") { kwsSelectWord(-1); return true; }
+  if (act == "rec_kws_next") { kwsSelectWord(1); return true; }
+  if (act == "rec_kws_toggle") {
+    // 采集中 → 请求停止；空闲 → 开始新采集。
+    if (recBusy && recIsKws && recCapMicOpen) { recStopReq = true; return true; }
+    if (recPhase != REC_IDLE || recBusy) {
+      oledToast("采集", "请先处理当前录音", "发送或丢弃后再采");
+      return true;
+    }
+    kwsStartCapture();
+    return true;
+  }
+  if (act == "rec_kws_send") {
+    if (recBuf && recIsKws) recSendNow();
+    else oledToast("发送采集", "没有待发送的采集", "先按开始/停止采集");
+    return true;
+  }
+  if (act == "rec_kws_delete") {
+    if (recBuf && recIsKws) recDiscard(false);
+    else if (recBusy && recIsKws && recCapMicOpen) {  // 采集进行中也能丢弃
+      recStopReq = true;
+      // 丢弃标记：让 finishCapture 直接丢弃而非进试听。
+      kwsDiscardPending = true;
+    } else oledToast("丢弃采集", "没有可丢弃的采集", "先按开始/停止采集");
+    return true;
+  }
   return false;
 }
 
@@ -3476,8 +3881,6 @@ void pollButtons() {
     const int slot = i + 1;
     bool down = digitalRead(btnPins[i]) == LOW;
     BtnState &b = buttons[i];
-    const String act = btnAction[slot];
-    bool recKey = (act == "record");
     // 三个手势都没开 = 旧行为：按下即单击，零延迟。
     bool gestureMode = btnGestureActive(slot);
 
@@ -3492,21 +3895,10 @@ void pollButtons() {
 
       if (down) {
         if (!gestureMode) {
-          // 录音键：先记住按下时间，超时后由 maybeStartRecording 采集。
-          // 会话中短按：「录音」= 从头重播，「立即发送录音」= 中断并发送。
-          // peek 模式不开射频，录完也传不上去，直接忽略。
-          if (recKey) {
-            if (peekMode) continue;
-            recPendingSlot = slot;
-            recPendingAt = now;
-            lastPresenceAt = now;
-            lastActivityAt = now;
-            wakeScreen();
-            oledShow("录音键", btnName[slot].length() ? btnName[slot] : String("Slot ") + slot,
-                     recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
-          } else {
-            onButtonPress(slot);
-          }
+          // oled-7.41：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
+          // 非语音键照旧按下即触发。
+          if (peekMode) continue;
+          onButtonPress(slot);
           b.phase = 0;
           continue;
         }
@@ -3519,49 +3911,26 @@ void pollButtons() {
         }
         b.downAt = now;
         b.longFired = false;
-        // 「录音」键：长按槽位留给采集，先记下候选交给 maybeStartRecording。
-        // 「立即发送录音」不含录音，和普通键一样按手势配置分发。
-        if (recKey && b.phase == 1) {
-          if (peekMode) { b.phase = 0; continue; }
-          recPendingSlot = slot;
-          recPendingAt = now;
-          lastPresenceAt = now;
-          lastActivityAt = now;
-          wakeScreen();
-          oledShow("录音键", btnName[slot].length() ? btnName[slot] : String("Slot ") + slot,
-                   recPhase == REC_IDLE ? "长按开始录音" : "短按重播 · 长按重录");
-        }
+        // oled-7.41：录音键不再占用长按槽位，和其它键一样按手势配置分发。
         continue;
       }
 
       // ---- 松手 ----
       if (!gestureMode) {
-        if (recPendingSlot == slot) {
-          recPendingSlot = 0;
-          if (recPhase != REC_IDLE) {
-            if (act == "record_quick") recSendNow();
-            else recReplay();
-          }
-        }
         b.phase = 0;
         continue;
       }
       if (b.phase == 3) {                 // 第二下松手 → 双击
         b.phase = 0;
-        recPendingSlot = 0;
         if (btnGDouble[slot]) fireButtonGesture(slot, "double");
       } else if (b.phase == 1) {
         if (b.longFired) {                // 长按已触发，不再补单击
           b.phase = 0;
-          recPendingSlot = 0;
         } else if (btnGDouble[slot]) {    // 等第二下判定
           b.phase = 2;
           b.releaseAt = now;
-          // 别让第一次按下遗留的录音候选在第二下长按时误触发录音。
-          recPendingSlot = 0;
         } else {
           b.phase = 0;
-          recPendingSlot = 0;
           if (btnGSingle[slot]) fireButtonGesture(slot, "single");
         }
       } else {
@@ -3572,12 +3941,9 @@ void pollButtons() {
 
     if (!gestureMode) continue;
 
-    // 长按：「录音」键保留采集语义（由 maybeStartRecording 采集）；
-    // 其它键（含「立即发送录音」）到点触发配置的长按动作。
+    // 长按：到点触发配置的长按动作（oled-7.41 起录音键也按配置分发）。
     if (b.down && b.phase == 1 && !b.longFired && now - b.downAt >= BTN_LONG_MS) {
-      if (recKey) {
-        b.longFired = true;
-      } else if (btnGLong[slot]) {
+      if (btnGLong[slot]) {
         b.longFired = true;
         fireButtonGesture(slot, "long");
       }
@@ -3593,8 +3959,9 @@ void pollButtons() {
 // 录音会话（试听 / 10 秒倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
 // 否则会和常规页来回切换，看起来像屏幕在闪。
 void drawRecSession() {
+  const char *title = recIsKws ? "试听采集" : "试听录音";
   if (recPhase == REC_PREVIEW) {
-    oledShow("试听录音", "短按重播 · 长按重录", "试听后 10 秒自动发送");
+    oledShow(title, "丢弃键可放弃", String(recCountdownMs / 1000) + " 秒后自动上传");
     return;
   }
   if (recPhase == REC_COUNTDOWN) {
@@ -3602,7 +3969,8 @@ void drawRecSession() {
     if (left < 0) left = 0;
     if ((int)left == recCountdownShown) return;   // 秒数没变，不重复刷屏
     recCountdownShown = (int)left;
-    oledShow("待发送", String(left) + " 秒后自动发送", "短按重播 · 长按重录");
+    oledShow(recIsKws ? "待上传采集" : "待发送",
+             String(left) + " 秒后自动上传", "丢弃键可放弃");
   }
 }
 
@@ -4953,7 +5321,17 @@ void loop() {
   lostSince = 0;
   pollButtons();
   pollRf();
-  maybeStartRecording();
+  // 远程录音测试：netTask 在心跳里置 pending，这里消费。采集阻塞主循环，
+  // 必须等当前会话空闲再做；pending 保留到能执行为止（不会因忙碌丢失命令）。
+  if (recRemotePending && recPhase == REC_IDLE && !recBusy && !otaInProgress) {
+    recRemotePending = false;
+    uint32_t sec = recRemoteSec;
+    wakeScreen();
+    lastPresenceAt = millis();
+    lastActivityAt = lastPresenceAt;
+    recordAndUpload(0, true, sec);   // quick=true：录完直接上传，不试听不倒计时
+  }
+  kwsStepCapture();     // 训练采集 / 点按录音：非阻塞分块读 I2S
   serviceRecSession();
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。

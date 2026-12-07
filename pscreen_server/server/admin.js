@@ -30,6 +30,7 @@ const deviceTypes = require('./deviceTypes');
 const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
 const { createEspSys, lunarText } = require('./esp_sys');
+const { attachKwsDataset } = require('./kws_dataset');
 
 // D-02 家庭级主档案模型：测试阶段全局强制启用，不再兼容旧 machine.parental 读路径。
 
@@ -108,6 +109,12 @@ const ESP_REC_MODES = new Map([
     ['prev', 'rec_prev'],
     ['next', 'rec_next'],
     ['play', 'rec_play'],
+    // 训练采集：切换词表 + 点按开始/停止采集 + 立即发送/丢弃当前采集。
+    ['kws_prev', 'rec_kws_prev'],
+    ['kws_next', 'rec_kws_next'],
+    ['kws_toggle', 'rec_kws_toggle'],
+    ['kws_send', 'rec_kws_send'],
+    ['kws_delete', 'rec_kws_delete'],
 ]);
 // 屏显短名：与后台 ESP_REC_MODE_LABELS 对齐，用户没填名称时用它（受屏幕宽度限制，取短名）。
 const ESP_REC_NAME = {
@@ -126,6 +133,11 @@ const ESP_REC_NAME = {
     prev: '上一条',
     next: '下一条',
     play: '重播',
+    kws_prev: '上个采集词',
+    kws_next: '下个采集词',
+    kws_toggle: '开始/停采集',
+    kws_send: '发送采集',
+    kws_delete: '丢弃采集',
 };
 
 // 433 遥控（接收板串口模式）：每个按键一个 24bit 编码（20 位地址 + 4 位按键码），
@@ -1653,6 +1665,10 @@ function attachAdmin(app, options = {}) {
             // 远程更新：后台点「远程更新」写入的时间戳，随心跳/注册下发。
             // 设备据此强制检查并安装固件（即使本机把「自动更新」关了）。
             fwPushAt: Number(machine.fwPushAt) || 0,
+            // 远程录音测试：后台下发的令牌与时长，随心跳下发；令牌单调递增，
+            // 设备看到新的就录一段固定时长并上传。
+            espRecTestAt: Number(machine.espRecTestAt) || 0,
+            espRecTestSec: Number(machine.espRecTestSec) || 5,
             // 设备自报的 OTA 轨道（esp32s3 / esp32c6）：后台据此找对应的发布版本。
             fwTarget: typeof machine.fwTarget === 'string' ? machine.fwTarget.slice(0, 16) : '',
             // 深睡从机自报的定时唤醒间隔（秒）：后台据此显示「预计唤醒时间」。
@@ -2147,6 +2163,19 @@ function attachAdmin(app, options = {}) {
         req.adminUser = operator;
         next();
     }
+
+    // KWS 训练样本库：独立于留言录音通道，供 admin 页导入/标注/导出 EI zip。
+    const kwsDataset = attachKwsDataset(app, {
+        adminDir,
+        requireAdmin,
+        readJson,
+        writeJson,
+        jsonOk,
+        jsonFail,
+        safeDeviceId,
+        espMachineOrFail,
+        log: (msg) => console.log(msg),
+    });
 
     // 节目编辑：全局一份，仅 admin 可读写。数据目录沿用线上 screen/datas。
     const programs = attachPrograms(app, {
@@ -4031,6 +4060,30 @@ function attachAdmin(app, options = {}) {
         return jsonOk(res, { fwPushAt: machine.fwPushAt }, '已下发远程更新标记');
     });
 
+    /**
+     * 远程录音测试：给设备下一次心跳带去一个录音令牌（时间戳）。
+     * 设备收到后录一段固定时长（固件里写死 5 秒），录完直接上传，
+     * 不经过设备本地试听 / 10 秒倒计时，方便人不在线时采样排查。
+     * 只对 S3 主机有效（从机无麦克风 / 功放）。
+     */
+    app.post('/api/admin/machines/:id/esp/record-test', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        if (!id) return jsonFail(res, '设备 ID 无效');
+        const machines = readMachines();
+        const machine = machines[id];
+        if (!machine) return jsonFail(res, '设备不存在');
+        if (machine.platform !== 'esp32') return jsonFail(res, '只有 ESP 屏幕设备支持远程录音');
+        const sec = [5, 10, 15, 20, 30].includes(Number(req.query.sec))
+            ? Number(req.query.sec) : 5;
+        const token = Date.now();
+        machine.espRecTestAt = token;
+        machine.espRecTestSec = sec;
+        machines[id] = machine;
+        saveMachines(machines);
+        console.log(`[esp] ${id} 远程录音令牌已下发：${token} / ${sec}s`);
+        return jsonOk(res, { token, sec }, '已下发远程录音，设备下次心跳后执行');
+    });
+
     app.put('/api/admin/layouts/:key', requireAdmin, (req, res) => {
         try {
             const key = String(req.params.key || '').trim();
@@ -4217,6 +4270,13 @@ function attachAdmin(app, options = {}) {
                 recSec: normalizeEspRecSec(machine.espRecSec),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
+                // 远程录音测试令牌：后台点「远程录音」时写入时间戳，设备心跳看到比
+                // 上一次处理的更新就录一段固定时长并上传；令牌单调递增，重按也会触发。
+                recTest: Number(machine.espRecTestAt) || 0,
+                recTestSec: Number(machine.espRecTestSec) || 5,
+                // KWS 采集词表：全局一份，admin 页可编辑；固件按 id 翻页选词。
+                kwsVer: kwsDataset.readWords().ver,
+                kwsWords: kwsDataset.readWords().words,
             },
         };
     }
@@ -6052,6 +6112,9 @@ function attachAdmin(app, options = {}) {
             `batdiv=${cfg.batDiv}`,
             `npins=${cfg.pins.length}`,
             `recsec=${normalizeEspRecSec(machine.espRecSec)}`,
+            // KWS 采集词表（全局）：固件按 | 分隔翻页选词；ver 变化时才知道要刷新。
+            `kwsv=${kwsDataset.readWords().ver}`,
+            `kws=${kwsDataset.readWords().words.map((w) => w.id).join('|')}`,
         ];
         cfg.pins.forEach((pin, index) => lines.push(`p${index + 1}=${pin}`));
         res.setHeader('Cache-Control', 'no-store');

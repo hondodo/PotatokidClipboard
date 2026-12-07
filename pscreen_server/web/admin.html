@@ -60,6 +60,7 @@
       <button class="tab" type="button" data-tab="esp-devices">ESP 设备分类</button>
       <button class="tab" type="button" data-tab="device-placements">软硬件设备归属</button>
       <button class="tab" type="button" data-tab="smart">智能</button>
+      <button class="tab" type="button" data-tab="kws">语音训练集</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -611,6 +612,7 @@
                   <div class="esp-audio-tools">
                     <input type="file" id="espdev-speech-file" accept=".wav,audio/wav" hidden>
                     <button class="btn small" type="button" id="espdev-speech-tone">测试音</button>
+                    <button class="btn small" type="button" id="espdev-record-test" title="远程下发一次 5 秒录音，设备下次心跳（约 20 秒）后执行并自动上传，录完列表自动刷新">远程录音 5 秒</button>
                     <button class="btn small" type="button" id="espdev-speech-upload">上传 WAV 播放</button>
                     <button class="btn small" type="button" id="espdev-audio-refresh">刷新</button>
                   </div>
@@ -712,6 +714,89 @@
       </div>
       <div id="smart-body"><div class="empty">加载中…</div></div>
     </section>
+
+    <section id="tab-kws" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>语音训练集</h2>
+          <p>粤语关键词识别（KWS）的训练样本库。流程：用 wav_capture + capture.py 采集 → 这里批量导入 → 试听/改标签 → 导出 zip → 上传 Edge Impulse 训练。</p>
+          <p class="hint">文件名第一段即标签（wake / c1~c6 / noise / unknown）；导出的 zip 按标签分文件夹，Edge Impulse 会自动按文件夹名归类，无需手动标注。样本只存这里，与留言录音通道互不影响。</p>
+          <p class="hint" id="kws-meta">—</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="kws-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label>批量导入 WAV
+            <input id="kws-file-input" type="file" accept=".wav,audio/wav" multiple style="display:block;margin-top:4px">
+          </label>
+          <label>兜底标签（文件名无前缀时用）
+            <select id="kws-fallback-label" style="display:block;margin-top:4px">
+              <option value="">不指定</option>
+              <option value="wake">唤醒词</option>
+              <option value="c1">录留言</option>
+              <option value="c2">播留言</option>
+              <option value="c3">开灯</option>
+              <option value="c4">关灯</option>
+              <option value="c5">播音乐</option>
+              <option value="c6">停住</option>
+              <option value="noise">噪声</option>
+              <option value="unknown">其它粤语</option>
+            </select>
+          </label>
+          <button class="btn small primary" id="kws-upload-btn" type="button">批量导入 WAV</button>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:12px">
+          <label>筛选类别
+            <select id="kws-filter-label" style="display:block;margin-top:4px"></select>
+          </label>
+          <label>文件名搜索
+            <input id="kws-filter-keyword" type="text" placeholder="如 s01 或 quiet" style="display:block;margin-top:4px">
+          </label>
+          <label>导出范围
+            <select id="kws-export-label" style="display:block;margin-top:4px"></select>
+          </label>
+          <button class="btn small primary" id="kws-export-btn" type="button">导出 EI 格式 zip</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div class="panel-head" style="margin-bottom:8px">
+          <div>
+            <h3 style="margin:0">采集词表</h3>
+            <p class="hint" style="margin:4px 0 0">设备上「上个采集词 / 下个采集词」按这个顺序翻。标签 id 是 Edge Impulse 的分类名，屏幕显示名可随时改，保存后设备下次心跳自动同步、不用重编译固件。</p>
+            <p class="hint" id="kws-words-meta" style="margin:4px 0 0">—</p>
+          </div>
+          <div class="panel-actions">
+            <button class="btn small" id="kws-word-add" type="button">+ 添加词</button>
+            <button class="btn small" id="kws-word-reset" type="button">恢复默认</button>
+          </div>
+        </div>
+        <div id="kws-words-body"></div>
+      </div>
+
+      <div id="kws-stats" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px"></div>
+
+      <div class="table-wrap" id="kws-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>文件名</th>
+              <th style="width:110px">标签</th>
+              <th style="width:70px">说话人</th>
+              <th style="width:70px">距离</th>
+              <th style="width:80px">环境</th>
+              <th style="width:80px">时长</th>
+              <th style="width:200px">试听</th>
+              <th style="width:180px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="kws-body"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -731,6 +816,7 @@
   <script src="admin_js/11-esp.js"></script>
   <script src="admin_js/12-smart.js"></script>
   <script src="admin_js/13-device-placements.js"></script>
+  <script src="admin_js/14-kws.js"></script>
   <script src="admin_js/99-boot.js"></script>
 </body>
 </html>

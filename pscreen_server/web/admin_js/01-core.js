@@ -120,7 +120,7 @@
   function applyRoleLayout() {
     const parent = isParentRole();
     document.querySelectorAll('[data-tab]').forEach((btn) => {
-      const adminOnly = ['machines', 'users', 'layouts', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices'].includes(btn.dataset.tab);
+      const adminOnly = ['machines', 'users', 'layouts', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'kws'].includes(btn.dataset.tab);
       btn.hidden = parent && adminOnly;
     });
     $('stats').hidden = parent;

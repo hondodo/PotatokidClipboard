@@ -49,6 +49,11 @@
     ['list_prev', '录音上一条（切条即播）'],
     ['list_next', '录音下一条（切条即播）'],
     ['list_play', '重播当前录音'],
+    ['kws_prev', '上一个采集词'],
+    ['kws_next', '下一个采集词'],
+    ['kws_toggle', '开始/停止采集'],
+    ['kws_send', '立即发送采集'],
+    ['kws_delete', '丢弃当前采集'],
   ];
   // 行为说明：紧跟在下拉下方展示，解决「名字看不出前置条件/实际行为」的问题。
   const ESP_REC_MODE_HINT = {
@@ -64,6 +69,11 @@
     list_prev: '切到本机录音上一条并立即播放。不在录音列表时会自动打开并播最新一条。仅主机可用。',
     list_next: '切到本机录音下一条并立即播放。不在录音列表时会自动打开并播最新一条。仅主机可用。',
     list_play: '重播当前这条本机录音（不切条）。不在录音列表时会自动打开并播最新一条。仅主机可用。',
+    kws_prev: '切到上一个采集词（按 admin「语音训练集」里的词表顺序循环），屏幕显示当前词。',
+    kws_next: '切到下一个采集词，循环。采集前先用这两个键选到要录的词。',
+    kws_toggle: '点按切换：第一下开始采集录音，第二下停止并回放，回放后 5 秒自动上传到训练集。物理键和 433 遥控都能用。仅主机可用。',
+    kws_send: '采集回放/等待期内按下=立即上传到训练集，不用等 5 秒。空闲时按下无效果。',
+    kws_delete: '采集回放/等待期内按下=丢弃当前采集，可重新录。空闲时按下无效果。',
   };
   // 下拉分组：留言 / 录音各自成套（打开+上一条+下一条+重播），录音与发送单独一组。
   // 旧的通用 prev/next/play 保留服务端解析兼容老配置，但不再在下拉里展示。
@@ -71,6 +81,7 @@
     ['收听留言', ['inbox', 'inbox_prev', 'inbox_next', 'inbox_play']],
     ['收听录音', ['list', 'list_prev', 'list_next', 'list_play']],
     ['录音与发送', ['record', 'quick', 'delete']],
+    ['训练采集', ['kws_prev', 'kws_next', 'kws_toggle', 'kws_send', 'kws_delete']],
   ];
   // 433 遥控槽位不支持录音（固件直接拒绝），配置层置灰并说明原因。
   const ESP_REC_MODE_RF_DISABLED = new Set(['record', 'quick']);
@@ -1903,6 +1914,48 @@
     }
   }
 
+  /**
+   * 远程录音测试：后台下发一个令牌，设备下次心跳（约 20 秒）后录一段固定时长
+   * 并直接上传（不经设备本地试听/倒计时）。录完自动刷新列表。
+   */
+  let espRecordWatchTimer = 0;
+  async function queueEspRecordTest(deviceId, btn) {
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id) return;
+    if (btn) { btn.disabled = true; btn.textContent = '已下发…'; }
+    try {
+      const r = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/record-test?sec=5`,
+        { method: 'POST' });
+      toast(`已下发 ${(r && r.sec) || 5} 秒远程录音，设备约 20 秒后执行，请稍候`, 'success');
+      // 轮询录音列表：条数变多就说明新录音已上传（最多等 90 秒）。
+      let tries = 0;
+      const before = Number(($('espdev-audio-count') || {}).textContent?.match(/\d+/)?.[0]) || 0;
+      if (espRecordWatchTimer) clearInterval(espRecordWatchTimer);
+      espRecordWatchTimer = setInterval(async () => {
+        tries++;
+        try {
+          const cfg = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/audio`);
+          const n = ((cfg && cfg.files) || []).length;
+          if (n > before) {
+            clearInterval(espRecordWatchTimer); espRecordWatchTimer = 0;
+            loadEspAudio(id);
+            toast('新录音已上传，可在列表里试听', 'success');
+            if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
+            return;
+          }
+        } catch (_) { /* 下一轮重试 */ }
+        if (tries >= 45 || !$('espdev-record-test')) {
+          clearInterval(espRecordWatchTimer); espRecordWatchTimer = 0;
+          if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
+          if (tries >= 45) toast('等待超时：设备可能离线或录音失败，请检查在线状态', 'error');
+        }
+      }, 2000);
+    } catch (error) {
+      toast('下发失败：' + error.message, 'error');
+      if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
+    }
+  }
+
   /** 发一段服务端合成的测试音，用来排查功放接线（不依赖录音/上传）。 */
   async function queueEspTone(deviceId) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
@@ -2261,6 +2314,8 @@
     const speechFile = $('espdev-speech-file');
     const speechTone = $('espdev-speech-tone');
     if (speechTone) speechTone.onclick = () => queueEspTone(id);
+    const recordTest = $('espdev-record-test');
+    if (recordTest) recordTest.onclick = () => queueEspRecordTest(id, recordTest);
     if (speechUpload && speechFile) {
       speechUpload.onclick = () => speechFile.click();
       speechFile.onchange = () => {
