@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.46";
+static const char *APP_VER             = "oled-7.47";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -5606,32 +5606,48 @@ void setup() {
   // C6 为单核，不能指定 core 1，直接创建普通任务。
   netMux = xSemaphoreCreateMutex();
   httpMux = xSemaphoreCreateMutex();
-  // oled-7.46：netTask 栈 16KB→48KB（单位 bytes，ESP-IDF 的 xTaskCreate 栈单位是字节）。
-  // 原因是整段兜底路径 ampMp3ToWav() 在 netTask 上解码，minimp3 单帧 scratch ~16KB，
-  // 叠加 decode 调用链，16KB 栈会溢出重启。
+  // oled-7.47：netTask 栈定为 40KB。
+  // ESP-IDF 的 xTaskCreate 栈单位是字节。minimp3 单帧 scratch ~16KB + 解码调用链
+  // 需要 >32KB，所以 16KB 不够；但 7.46 的 48KB 也偏大——全局已占 159KB(48%)，
+  // 剩余堆约 168KB，两个任务栈不能无限加。40KB 足够整段兜底解码且留有heap余量。
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-  xTaskCreate(netTask, "net", 49152, nullptr, 1, nullptr);
+  xTaskCreate(netTask, "net", 40960, nullptr, 1, nullptr);
 #else
-  xTaskCreatePinnedToCore(netTask, "net", 49152, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, nullptr, 0);
 #endif
 
-  // oled-7.46 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
-  // 【7.45 重启根因】原注释误以为栈单位是 words，实际 ESP-IDF 是 bytes：
-  // 32768 只有 32KB，而 minimp3 单帧 scratch ~16KB + 解码调用链 + HTTPClient 局部，
-  // 播几帧就栈溢出 panic 重启。这里提到 96KB，并把大局部数组挪到 static 彻底让出栈。
+  // oled-7.47 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
+  // 【7.46 没声音根因】7.46 把 stream 栈提到 96KB，与 netTask 48KB 合计 144KB，
+  // 加上系统任务栈(WiFi/tcpip/loop/idle ~28KB)超过剩余堆 ~168KB，连续 96KB 块分配失败，
+  // xTaskCreate 返回 errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY；旧代码没检查返回值照打印
+  // "ring ready"，投递播放后 streamTask 根本没跑、缓冲永远空 → 没声音也不重启。
+  // 7.47 降到 48KB（够 scratch 16KB + 解码链 + HTTPClient），并严格检查返回值：
+  // 创建失败就释放 streamRing 并置空，播放自动回退到整段下载兜底路径（仍有声音）。
   // 只有带功放的主机需要；从机/C6 无播放能力则不创建，省内存。
   if (PIN_I2S_AMP_BCLK >= 0 && PIN_I2S_AMP_DIN >= 0) {
     streamRing = (uint8_t *)ps_malloc(STREAM_CAP);
     if (streamRing) {
       streamGo = xSemaphoreCreateBinary();
       streamHead = streamTail = 0;
-      const uint32_t streamStack = 98304;
+      const uint32_t streamStack = 49152;
+      BaseType_t created = pdFAIL;
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-      xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr);
+      created = xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr);
 #else
-      xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr, 0);
+      created = xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr, 0);
 #endif
-      Serial.printf("[stream] ring %uKB ready\n", (unsigned)(STREAM_CAP / 1024));
+      if (created == pdPASS) {
+        Serial.printf("[stream] ring %uKB ready, stack %uB\n",
+                      (unsigned)(STREAM_CAP / 1024), (unsigned)streamStack);
+      } else {
+        // 栈分配失败：不能留一个没人消费的 ring，否则播放投递后永远无声。
+        // 释放并置空，让 serviceAmpRequests 走整段 ampDownload 兜底。
+        Serial.println("[stream] task create FAILED, fallback to whole-download");
+        vSemaphoreDelete(streamGo);
+        streamGo = nullptr;
+        free(streamRing);
+        streamRing = nullptr;
+      }
     } else {
       Serial.println("[stream] ps_malloc failed, fallback to whole-download");
     }
