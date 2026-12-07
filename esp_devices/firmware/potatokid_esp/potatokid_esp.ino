@@ -235,7 +235,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.42";
+static const char *APP_VER             = "oled-7.43";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -286,7 +286,7 @@ bool btnArmed[MAX_BTN] = {false, false, false, false, false, false, false, false
 bool btnStatesInit = false;
 
 // 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
-// 录完先试听一遍，再进 10 秒倒计时；无操作自动发送，期间可随时按「立即发送」或「丢弃」中断。
+// 录完先试听一遍，再进 5 秒倒计时；无操作自动发送，期间可随时按「立即发送」或「丢弃」中断。
 // 不再倒计时强发——孩子还在犹豫就发出去是旧交互的痛点。
 // 30 秒 × 16kHz × 16bit ≈ 960KB，放 PSRAM；不占用内部 RAM。
 static const uint32_t REC_LONG_PRESS_MS   = 700;
@@ -300,10 +300,10 @@ uint32_t recPendingAt = 0;
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
-// 录音会话：录完先放进 PSRAM 试听一遍，试听结束进入 10 秒倒计时，无操作自动发送。
+// 录音会话：录完先放进 PSRAM 试听一遍，试听结束进入 5 秒倒计时，无操作自动发送。
 // 回放/倒计时期间短按录音键重播、长按重录；「立即发送」「丢弃」键随时中断。
 enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
-static const uint32_t REC_COUNTDOWN_MS   = 10000;  // 试听后自动发送倒计时
+static const uint32_t REC_COUNTDOWN_MS   = 5000;   // 试听后自动发送倒计时（oled-7.43：10→5 秒）
 RecPhase recPhase = REC_IDLE;
 uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
 size_t   recLen = 0;
@@ -318,10 +318,10 @@ volatile bool     recRemotePending = false;
 volatile uint32_t recRemoteSec = 5;     // 后台可带 sec 参数，默认 5 秒，上限 30
 uint32_t recPhaseUiAt = 0;
 uint32_t recCountdownEnd = 0;
-uint32_t recCountdownMs = 10000;   // 试听后等待时长：留言 10 秒 / 采集 5 秒
+uint32_t recCountdownMs = 5000;    // 试听后等待时长：留言与采集统一 5 秒（oled-7.43）
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
-// ---- 训练采集（oled-7.42）----
+// ---- 训练采集（oled-7.43）----
 // 采集词表从后台配置下发（kwsv/kws），存 NVS；固件只按 id 翻页，显示名下发时已在屏幕外。
 #define KWS_WORD_MAX 32
 #define KWS_WORD_ID_MAX 24
@@ -2014,7 +2014,7 @@ void handleServerVars() {
     }
   }
 
-  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.42）。
+  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.43）。
   {
     int wp = lastPostResp.indexOf("\"kwsVer\"");
     if (wp >= 0) {
@@ -2400,7 +2400,7 @@ void onButtonPress(int slot, const char *gesture = "single") {
 static void fireButtonGesture(int slot, const char *gesture) {
   const String act = gestureActionOf(slot, gesture);
   if (!act.length()) return;
-  // oled-7.42：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
+  // oled-7.43：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
   // 不再有「长按才开始录音」的特殊分支。
   onButtonPress(slot, gesture);
 }
@@ -2475,7 +2475,7 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
-    // oled-7.42：433 点按也能录音/采集（toggle），不再要求长按物理键。
+    // oled-7.43：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
     return;
@@ -2849,13 +2849,13 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
     if (ok) netRefreshAt = millis() + 300;
     return;
   }
-  // 普通录音：先留在内存里试听，10 秒倒计时结束自动发送。
+  // 普通录音：先留在内存里试听，5 秒倒计时结束自动发送。
   recBuf = buf;
   recLen = len + 44;
   recMs = recordedMs;
   recSlot = slot;
   recIsKws = false;
-  recCountdownMs = 10000;
+  recCountdownMs = 5000;
   startRecPreview();
 }
 
@@ -3036,9 +3036,9 @@ void kwsFinishCapture() {
   recSlot = 0;
   recCapBuf = nullptr;
   recCapLen = 0;
-  // 通道标记保留给 recSendNow；采集等 5 秒，留言等 10 秒。
+  // 通道标记保留给 recSendNow；留言与采集统一等 5 秒。
   recIsKws = isKws;
-  recCountdownMs = isKws ? 5000 : 10000;
+  recCountdownMs = 5000;
   startRecPreview();
 }
 
@@ -3083,7 +3083,7 @@ void maybeStartRecording() {
 // ------------------------------------------------------------ 录音试听与倒计时
 //
 // 录完不立刻上传：先把 WAV 留在 PSRAM，用功放试听一遍；试听结束后进入
-// 10 秒倒计时，期间短按录音键从头重播、长按丢弃重录、发送/删除键立即生效，
+// 5 秒倒计时，期间短按录音键从头重播、长按丢弃重录、发送/删除键立即生效，
 // 倒计时归零自动发送。
 
 void startRecPreview() {
@@ -3783,7 +3783,7 @@ bool handleRecAction(const String &act) {
   // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
-  // 「录音」点按切换（oled-7.42）：空闲→开始非阻塞录音；录音中→停止进试听。
+  // 「录音」点按切换（oled-7.43）：空闲→开始非阻塞录音；录音中→停止进试听。
   // 采集中也响应停止（留言通道与采集通道互斥，同一时刻只有一个会话）。
   if (act == "record") {
     if (recBusy && recCapMicOpen) { recStopReq = true; return true; }
@@ -3794,7 +3794,7 @@ bool handleRecAction(const String &act) {
     kwsStartCapture(false);
     return true;
   }
-  // 「立即发送」：回放或 10 秒倒计时中也能中断并发送（recSendNow 内部会先 end I2S）。
+  // 「立即发送」：回放或 5 秒倒计时中也能中断并发送（recSendNow 内部会先 end I2S）。
   // rec_send 是旧配置里的「发送当前录音」，语义相同，保留兼容。
   if (act == "rec_send" || act == "record_quick") {
     if (recBuf) recSendNow();
@@ -3829,7 +3829,7 @@ bool handleRecAction(const String &act) {
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
-  // ---- 训练采集（oled-7.42）----
+  // ---- 训练采集（oled-7.43）----
   if (act == "rec_kws_prev") { kwsSelectWord(-1); return true; }
   if (act == "rec_kws_next") { kwsSelectWord(1); return true; }
   if (act == "rec_kws_toggle") {
@@ -3895,7 +3895,7 @@ void pollButtons() {
 
       if (down) {
         if (!gestureMode) {
-          // oled-7.42：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
+          // oled-7.43：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
           // 非语音键照旧按下即触发。
           if (peekMode) continue;
           onButtonPress(slot);
@@ -3911,7 +3911,7 @@ void pollButtons() {
         }
         b.downAt = now;
         b.longFired = false;
-        // oled-7.42：录音键不再占用长按槽位，和其它键一样按手势配置分发。
+        // oled-7.43：录音键不再占用长按槽位，和其它键一样按手势配置分发。
         continue;
       }
 
@@ -3941,7 +3941,7 @@ void pollButtons() {
 
     if (!gestureMode) continue;
 
-    // 长按：到点触发配置的长按动作（oled-7.42 起录音键也按配置分发）。
+    // 长按：到点触发配置的长按动作（oled-7.43 起录音键也按配置分发）。
     if (b.down && b.phase == 1 && !b.longFired && now - b.downAt >= BTN_LONG_MS) {
       if (btnGLong[slot]) {
         b.longFired = true;
@@ -3956,7 +3956,7 @@ void pollButtons() {
   }
 }
 
-// 录音会话（试听 / 10 秒倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
+// 录音会话（试听 / 5 秒倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
 // 否则会和常规页来回切换，看起来像屏幕在闪。
 void drawRecSession() {
   const char *title = recIsKws ? "试听采集" : "试听录音";

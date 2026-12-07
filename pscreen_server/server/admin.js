@@ -4063,7 +4063,7 @@ function attachAdmin(app, options = {}) {
     /**
      * 远程录音测试：给设备下一次心跳带去一个录音令牌（时间戳）。
      * 设备收到后录一段固定时长（固件里写死 5 秒），录完直接上传，
-     * 不经过设备本地试听 / 10 秒倒计时，方便人不在线时采样排查。
+     * 不经过设备本地试听 / 5 秒倒计时，方便人不在线时采样排查。
      * 只对 S3 主机有效（从机无麦克风 / 功放）。
      */
     app.post('/api/admin/machines/:id/esp/record-test', requireAdmin, (req, res) => {
