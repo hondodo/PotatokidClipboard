@@ -57,7 +57,7 @@
   ];
   // 行为说明：紧跟在下拉下方展示，解决「名字看不出前置条件/实际行为」的问题。
   const ESP_REC_MODE_HINT = {
-    record: '录完回放一次；回放中短按=再回放、长按=重录；回放完 10 秒内无操作自动发送。仅主机可用。',
+    record: '点按切换：第一下开始录音，第二下停止并回放，回放完 10 秒自动发送；等待期可用「立即发送录音」或「丢弃当前录音」提前处理。物理键和 433 遥控都能用。仅主机可用。',
     quick: '回放或 10 秒等待期内按下=立即中断并发送，本身不含录音；单击/双击/长按都可自由配置。仅主机可用。',
     send: '旧版「发送当前录音」，等价于「立即发送录音」；新配置请改用后者。',
     delete: '回放或 10 秒等待期内按下=立即中断并删除，可重新录制；空闲时按下无效果。',
@@ -83,8 +83,9 @@
     ['录音与发送', ['record', 'quick', 'delete']],
     ['训练采集', ['kws_prev', 'kws_next', 'kws_toggle', 'kws_send', 'kws_delete']],
   ];
-  // 433 遥控槽位不支持录音（固件直接拒绝），配置层置灰并说明原因。
-  const ESP_REC_MODE_RF_DISABLED = new Set(['record', 'quick']);
+  // 433 遥控槽位录音限制：oled-7.42 起固件已支持点按录音/采集（不再要求长按物理键），
+  // 故清空此集合放开配置。保留结构与判断分支，未来若需重新限制只需把动作码加回集合。
+  const ESP_REC_MODE_RF_DISABLED = new Set();
   // 语音 4 键推荐布局：一次配齐「听留言 + 下一条 + 录音 + 发送」，免去理解依赖关系。
   const ESP_VOICE_LAYOUT = [
     ['inbox', '听新留言'],
@@ -2436,7 +2437,7 @@
               const rfOff = typeof button.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(value);
               return `<option value="${value}" ${(spec.recMode || 'record') === value ? 'selected' : ''}${rfOff ? ' disabled' : ''}>${pair[1]}${rfOff ? '（433 不支持）' : ''}</option>`;
             }).join('')}</optgroup>`).join('')}</select>
-          <span class="hint">录音类手势由固件本地执行；433 遥控槽位不支持录音。</span>
+          <span class="hint">录音类手势由固件本地执行；433 遥控槽位也可点按录音（需固件 oled-7.42+）。</span>
         </div>`;
       }
       if (isScene) {
