@@ -1895,7 +1895,8 @@
   }
 
   /**
-   * 把一段音频排进设备的播放队列：上传的 WAV 直接 POST 原始字节，
+   * 把一段音频排进设备的播放队列：上传文件直接 POST 原始字节，
+   * 服务端按 rate 自动转成 PCM16 WAV（mp3/m4a/flac/ogg/MIDI 均可）。
    * 列表里的录音传文件名让服务端直接复用，不用浏览器再读一遍。
    */
   async function queueEspSpeech(deviceId, recName, btn) {
@@ -1973,13 +1974,17 @@
   async function uploadEspSpeech(deviceId, file) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
     if (!id || !file) return;
+    const rateEl = $('espdev-speech-rate');
+    const rate = rateEl ? rateEl.value : '32000';
     try {
-      await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/speech?name=${encodeURIComponent(file.name)}`, {
+      const r = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/speech`
+        + `?name=${encodeURIComponent(file.name)}&rate=${encodeURIComponent(rate)}&ch=1`, {
         method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
+        headers: { 'Content-Type': 'application/octet-stream' },
         body: file,
       });
-      toast('已加入播放队列，设备在线时几秒内播放', 'success');
+      const info = r && r.rate ? `${Number(r.rate) / 1000}kHz · ` : '';
+      toast(`已加入播放队列（${info}设备在线时几秒内播放）`, 'success');
       // 上传成功后立刻刷新列表和播放状态，不用手动点刷新。
       loadEspAudio(id);
       refreshEspSpeechStatus(id);

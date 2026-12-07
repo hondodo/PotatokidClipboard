@@ -31,6 +31,7 @@ const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
 const { createEspSys, lunarText } = require('./esp_sys');
 const { attachKwsDataset } = require('./kws_dataset');
+const { prepareEspAudio, isEspPlayable } = require('./esp_audio_transcode');
 
 // D-02 家庭级主档案模型：测试阶段全局强制启用，不再兼容旧 machine.parental 读路径。
 
@@ -5307,10 +5308,12 @@ function attachAdmin(app, options = {}) {
         return job;
     }
 
-    // 后台：上传 WAV（原始请求体），或用 ?rec=<录音文件名> 把设备刚录的音发回去播放。
+    // 后台：上传任意音频（mp3/m4a/flac/ogg/MIDI…）自动转成固件可播的 PCM16 WAV，
+    // 或用 ?rec=<录音文件名> 把设备刚录的音发回去播放。
+    // 采样率 ?rate=source|16000|22050|32000|44100|48000（默认 32000），?ch=1|2（默认 1）。
     // 录音与上传文件都先放 yuntu，设备拿签名直链下载；转发失败才用本地副本。
     app.post('/api/admin/machines/:id/esp/speech', requireAdmin,
-        express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
+        express.raw({ type: ['audio/wav', 'audio/*', 'application/octet-stream'], limit: '100mb' }),
         async (req, res) => {
             const id = safeDeviceId(req.params.id);
             if (!id) return jsonFail(res, '设备 id 无效');
@@ -5343,13 +5346,27 @@ function attachAdmin(app, options = {}) {
                 }
                 label = '录音回放';
             }
+            let audioInfo = null;
             if (!fileUrl) {
-                if (!buf || buf.length < 200) return jsonFail(res, '音频数据为空或过短');
-                if (buf.length > ESP_AUDIO_MAX_BYTES) return jsonFail(res, '音频文件过大（上限 2MB）');
-                if (buf.slice(0, 4).toString('ascii') !== 'RIFF'
-                    || buf.slice(8, 12).toString('ascii') !== 'WAVE') {
-                    return jsonFail(res, '只支持 PCM WAV（RIFF/WAVE）');
+                if (!buf || buf.length < 20) return jsonFail(res, '音频数据为空或过短');
+                // MIDI 文件本身可以很小（几十字节的短曲），不要用 WAV 的最小长度误拒。
+                const midiUpload = buf.toString('ascii', 0, 4) === 'MThd' || /\.(mid|midi)$/i.test(label);
+                if (!midiUpload && buf.length < 200) return jsonFail(res, '音频数据为空或过短');
+                if (buf.length > 100 * 1024 * 1024) return jsonFail(res, '音频文件过大（上限 100MB）');
+                try {
+                    audioInfo = await prepareEspAudio(buf, {
+                        name: label,
+                        rate: String(req.query.rate || '32000'),
+                        channels: String(req.query.ch || '1'),
+                    });
+                    buf = audioInfo.buf;
+                    if (audioInfo.via !== 'passthrough') {
+                        console.log(`[esp] 音频转码 ${label || '上传'} → ${audioInfo.rate}Hz/${audioInfo.channels}ch via ${audioInfo.via}`);
+                    }
+                } catch (error) {
+                    return jsonFail(res, `音频处理失败：${error.message}`);
                 }
+                if (!isEspPlayable(buf)) return jsonFail(res, '转码结果固件无法播放');
             }
             const jobId = crypto.randomBytes(6).toString('hex');
             const file = `speech_${jobId}.wav`;
@@ -5383,6 +5400,9 @@ function attachAdmin(app, options = {}) {
                 fileUrl,
                 name: label,
                 size: buf ? buf.length : 0,
+                rate: audioInfo ? audioInfo.rate : 0,
+                channels: audioInfo ? audioInfo.channels : 0,
+                via: audioInfo ? audioInfo.via : '',
                 createdAt: nowMs(),
                 state: 'queued',
                 updatedAt: nowMs(),
@@ -5397,7 +5417,14 @@ function attachAdmin(app, options = {}) {
             jobs[id] = list;
             writeSpeechJobs(jobs);
             console.log(`[esp] ${id} 语音已排队：${jobId}（${fileUrl ? 'yuntu' : '本地'}）`);
-            return jsonOk(res, { id: jobId, size: buf ? buf.length : 0, queued: list.length }, '已加入播放队列');
+            return jsonOk(res, {
+                id: jobId,
+                size: buf ? buf.length : 0,
+                rate: audioInfo ? audioInfo.rate : 0,
+                channels: audioInfo ? audioInfo.channels : 0,
+                via: audioInfo ? audioInfo.via : '',
+                queued: list.length,
+            }, '已加入播放队列');
         });
 
     // 设备：取当前待播放任务；文本格式 `id|url`，没有任务时返回空。

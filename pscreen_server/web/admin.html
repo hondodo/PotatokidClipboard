@@ -610,10 +610,18 @@
                 <div class="esp-audio-head">
                   <h4>最近录音 <span class="muted" id="espdev-audio-count"></span></h4>
                   <div class="esp-audio-tools">
-                    <input type="file" id="espdev-speech-file" accept=".wav,audio/wav" hidden>
+                    <input type="file" id="espdev-speech-file" accept=".wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,.mid,.midi,audio/*" hidden>
                     <button class="btn small" type="button" id="espdev-speech-tone">测试音</button>
                     <button class="btn small" type="button" id="espdev-record-test" title="远程下发一次 5 秒录音，设备下次心跳（约 20 秒）后执行并自动上传，录完列表自动刷新">远程录音 5 秒</button>
-                    <button class="btn small" type="button" id="espdev-speech-upload">上传 WAV 播放</button>
+                    <select class="btn small" id="espdev-speech-rate" title="转码后的采样率。固件原生支持 8k~48kHz，默认 32kHz 比 16kHz 细腻；MIDI 也按此采样率渲染为单声道 WAV">
+                      <option value="32000">32kHz 推荐</option>
+                      <option value="source">保持原采样率</option>
+                      <option value="16000">16kHz</option>
+                      <option value="22050">22.05kHz</option>
+                      <option value="44100">44.1kHz</option>
+                      <option value="48000">48kHz</option>
+                    </select>
+                    <button class="btn small" type="button" id="espdev-speech-upload" title="支持 mp3/m4a/flac/ogg/wav/MIDI 等，自动转码为固件可播的 PCM WAV，最大 100MB">上传音频播放</button>
                     <button class="btn small" type="button" id="espdev-audio-refresh">刷新</button>
                   </div>
                 </div>
