@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.54";
+static const char *APP_VER             = "oled-7.55";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -3753,7 +3753,6 @@ static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch) {
     mp3dec_frame_info_t info;
     memset(&info, 0, sizeof(info));
     int samples = mp3dec_decode_frame(&mp3Dec, mp3In, (int)mp3InLen, mp3Pcm, &info);
-    int used = info.frame_bytes;
     if (samples > 0 && info.channels >= 1 && info.channels <= 2
         && info.hz >= 8000 && info.hz <= 48000) {
       if (!*gotHeader) {
@@ -3764,16 +3763,24 @@ static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch) {
       size_t wrote = streamWrite((const uint8_t *)mp3Pcm, (size_t)samples * info.channels * 2);
       diagDecodedFrames++;
       diagPcmBytes += (uint32_t)wrote;
-    }
-    if (used <= 0) {                 // 数据不足以定帧：缓冲将满则丢前段留 4 字节
+      // 只有真正解出 PCM 才按 frame_bytes 消费输入。
+      int used = info.frame_bytes;
+      if (used >= (int)mp3InLen) mp3InLen = 0;
+      else { memmove(mp3In, mp3In + used, mp3InLen - used); mp3InLen -= used; }
+    } else {
+      // oled-7.55 根因修复：samples<=0 时 minimp3 仍可能已填入 frame_bytes
+      //（找到帧头但 reservoir/bitstream 尚未就绪，或仍在跳 ID3/前导同步）。
+      // 此时该帧 PCM 并未输出，若照旧按 frame_bytes 消费输入，就等于静默丢掉
+      // 整帧音频。网络块越碎丢得越多 → 起播瞬间 TCP 小包丢帧 → 快进+噪音跳变，
+      // 待 TCP 窗口打开块变大后才恢复正常，正好对应用户描述。
+      // 修法：解不出帧时保留全部暂存字节，等后续数据让解码器在更完整的
+      // 缓冲上重新定帧；仅当暂存确实写满才留尾部 4 字节，防止损坏流死锁。
       if (mp3InLen >= sizeof(mp3In)) {
         memmove(mp3In, mp3In + mp3InLen - 4, 4);
         mp3InLen = 4;
       }
       break;
     }
-    if (used >= (int)mp3InLen) mp3InLen = 0;
-    else { memmove(mp3In, mp3In + used, mp3InLen - used); mp3InLen -= used; }
   }
 }
 
