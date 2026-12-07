@@ -139,7 +139,16 @@ MAX98357：
 
 ## 3. 开发环境
 
-本机已装好 `arduino-cli 1.6.0` + ESP32 core `3.3.12` + `U8g2 2.36.19`，正常的编译烧录不需要联网。
+**Arduino 工具位置（编译必须在 Ubuntu 那台机上做，Windows 本机没有 arduino-cli）**：
+
+1. 如果当前在 Windows，先 `ssh 100.83.142.107` 进入 Ubuntu 编译机；
+2. 如果已经在 Ubuntu 这台机（100.83.142.107），直接在该机执行下面命令即可。
+
+工具链位于 `~/.local/bin/arduino-cli`（v1.6.0），源码位于
+`/home/honghao/codes/PotatokidClipboard/esp_devices/firmware/potatokid_esp`。
+注意：`aliyun` 那台机器上**没有** arduino-cli，不要把编译命令发到那台。
+
+Ubuntu 编译机已装好 `arduino-cli 1.6.0` + ESP32 core `3.3.12` + `U8g2 2.36.19`，正常的编译烧录不需要联网。
 
 国内网络直连 GitHub 基本不可用（工具链下载会超时）。重装环境时用代理索引 + 只装 S3 需要的工具：
 

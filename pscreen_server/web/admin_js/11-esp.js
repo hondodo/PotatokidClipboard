@@ -1996,48 +1996,6 @@
     }
   }
 
-  /**
-   * 远程录音测试：后台下发一个令牌，设备下次心跳（约 20 秒）后录一段固定时长
-   * 并直接上传（不经设备本地试听/倒计时）。录完自动刷新列表。
-   */
-  let espRecordWatchTimer = 0;
-  async function queueEspRecordTest(deviceId, btn) {
-    const id = deviceId || (espDevDraft && espDevDraft.id);
-    if (!id) return;
-    if (btn) { btn.disabled = true; btn.textContent = '已下发…'; }
-    try {
-      const r = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/record-test?sec=5`,
-        { method: 'POST' });
-      toast(`已下发 ${(r && r.sec) || 5} 秒远程录音，设备约 20 秒后执行，请稍候`, 'success');
-      // 轮询录音列表：条数变多就说明新录音已上传（最多等 90 秒）。
-      let tries = 0;
-      const before = Number(($('espdev-audio-count') || {}).textContent?.match(/\d+/)?.[0]) || 0;
-      if (espRecordWatchTimer) clearInterval(espRecordWatchTimer);
-      espRecordWatchTimer = setInterval(async () => {
-        tries++;
-        try {
-          const cfg = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/audio`);
-          const n = ((cfg && cfg.files) || []).length;
-          if (n > before) {
-            clearInterval(espRecordWatchTimer); espRecordWatchTimer = 0;
-            loadEspAudio(id);
-            toast('新录音已上传，可在列表里试听', 'success');
-            if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
-            return;
-          }
-        } catch (_) { /* 下一轮重试 */ }
-        if (tries >= 45 || !$('espdev-record-test')) {
-          clearInterval(espRecordWatchTimer); espRecordWatchTimer = 0;
-          if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
-          if (tries >= 45) toast('等待超时：设备可能离线或录音失败，请检查在线状态', 'error');
-        }
-      }, 2000);
-    } catch (error) {
-      toast('下发失败：' + error.message, 'error');
-      if (btn) { btn.disabled = false; btn.textContent = '远程录音 5 秒'; }
-    }
-  }
-
   /** 发一段服务端合成的测试音，用来排查功放接线（不依赖录音/上传）。 */
   async function queueEspTone(deviceId) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
@@ -2488,8 +2446,6 @@
     const speechFile = $('espdev-speech-file');
     const speechTone = $('espdev-speech-tone');
     if (speechTone) speechTone.onclick = () => queueEspTone(id);
-    const recordTest = $('espdev-record-test');
-    if (recordTest) recordTest.onclick = () => queueEspRecordTest(id, recordTest);
     if (speechUpload && speechFile) {
       speechUpload.onclick = () => speechFile.click();
       speechFile.onchange = () => {

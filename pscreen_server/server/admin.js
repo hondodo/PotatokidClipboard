@@ -1679,10 +1679,6 @@ function attachAdmin(app, options = {}) {
             // 远程更新：后台点「远程更新」写入的时间戳，随心跳/注册下发。
             // 设备据此强制检查并安装固件（即使本机把「自动更新」关了）。
             fwPushAt: Number(machine.fwPushAt) || 0,
-            // 远程录音测试：后台下发的令牌与时长，随心跳下发；令牌单调递增，
-            // 设备看到新的就录一段固定时长并上传。
-            espRecTestAt: Number(machine.espRecTestAt) || 0,
-            espRecTestSec: Number(machine.espRecTestSec) || 5,
             // 设备自报的 OTA 轨道（esp32s3 / esp32c6）：后台据此找对应的发布版本。
             fwTarget: typeof machine.fwTarget === 'string' ? machine.fwTarget.slice(0, 16) : '',
             // 深睡从机自报的定时唤醒间隔（秒）：后台据此显示「预计唤醒时间」。
@@ -4074,30 +4070,6 @@ function attachAdmin(app, options = {}) {
         return jsonOk(res, { fwPushAt: machine.fwPushAt }, '已下发远程更新标记');
     });
 
-    /**
-     * 远程录音测试：给设备下一次心跳带去一个录音令牌（时间戳）。
-     * 设备收到后录一段固定时长（固件里写死 5 秒），录完直接上传，
-     * 不经过设备本地试听 / 5 秒倒计时，方便人不在线时采样排查。
-     * 只对 S3 主机有效（从机无麦克风 / 功放）。
-     */
-    app.post('/api/admin/machines/:id/esp/record-test', requireAdmin, (req, res) => {
-        const id = safeDeviceId(req.params.id);
-        if (!id) return jsonFail(res, '设备 ID 无效');
-        const machines = readMachines();
-        const machine = machines[id];
-        if (!machine) return jsonFail(res, '设备不存在');
-        if (machine.platform !== 'esp32') return jsonFail(res, '只有 ESP 屏幕设备支持远程录音');
-        const sec = [5, 10, 15, 20, 30].includes(Number(req.query.sec))
-            ? Number(req.query.sec) : 5;
-        const token = Date.now();
-        machine.espRecTestAt = token;
-        machine.espRecTestSec = sec;
-        machines[id] = machine;
-        saveMachines(machines);
-        console.log(`[esp] ${id} 远程录音令牌已下发：${token} / ${sec}s`);
-        return jsonOk(res, { token, sec }, '已下发远程录音，设备下次心跳后执行');
-    });
-
     app.put('/api/admin/layouts/:key', requireAdmin, (req, res) => {
         try {
             const key = String(req.params.key || '').trim();
@@ -4284,10 +4256,6 @@ function attachAdmin(app, options = {}) {
                 recSec: normalizeEspRecSec(machine.espRecSec),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
-                // 远程录音测试令牌：后台点「远程录音」时写入时间戳，设备心跳看到比
-                // 上一次处理的更新就录一段固定时长并上传；令牌单调递增，重按也会触发。
-                recTest: Number(machine.espRecTestAt) || 0,
-                recTestSec: Number(machine.espRecTestSec) || 5,
                 // KWS 采集词表：全局一份，admin 页可编辑；固件按 id 翻页选词。
                 kwsVer: kwsDataset.readWords().ver,
                 kwsWords: kwsDataset.readWords().words,
