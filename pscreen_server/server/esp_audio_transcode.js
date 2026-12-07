@@ -1,13 +1,14 @@
-// ESP 语音播放：后台音频转码 / MIDI 渲染。
+// ESP 语音播放：后台音频转码 / MIDI 渲染（oled-7.45：统一输出 MP3）。
 //
-// 目标格式固定为固件可播的 PCM 16bit WAV（8k~48kHz，单/双声道）。
+// 目标格式固定为 MP3：96kbps / 44100Hz / 单声道。设备端 minimp3 软解后写 I2S。
+// 相比 PCM16 WAV（32k mono ≈ 64kbps，48k mono ≈ 96KB/s），MP3 省 4~8 倍流量，
+// 直接解决 aliyun 按流量计费、长音乐占用大的痛点。
 // - mp3/m4a/flac/ogg/wav(8bit/24bit/float/越界采样率) 等：ffmpeg 转码；
-// - .mid/.midi：fluidsynth + GM SoundFont 渲染成音频，再统一转 PCM WAV；
-// - 已经是合法 PCM16 且采样率在范围内的 WAV：原样透传（「保持原采样率」时）。
+// - .mid/.midi：fluidsynth + GM SoundFont 渲染成 WAV，按峰值自动归一化后编码 MP3；
+// - 已是 PCM16 WAV 也重编码成 MP3（统一格式，设备端只需一套播放链路）。
+// 旧 WAV 留言/录音固件仍兼容（魔数自动识别），存量批量重编码见部署脚本。
 //
-// 采样率默认 32000：固件 ampParseWav()/streamTask 直接读 WAV 头并用该速率开 I2S，
-// 8k~48k 都支持；16k 录音听起来发闷是音源本身，不是播放被锁在 16k。
-// 通过 rate 参数可选 source / 16000 / 22050 / 32000 / 44100 / 48000。
+// 采样率/码率固定常量，rate 参数仅为兼容旧前端保留（忽略）。
 
 'use strict';
 
@@ -24,11 +25,11 @@ const FFMPEG_BIN = process.env.PK_ES_FFMPEG
   || (fs.existsSync(path.join(TOOL_ROOT, 'bin/ffmpeg')) ? path.join(TOOL_ROOT, 'bin/ffmpeg') : 'ffmpeg');
 const FLUIDSYNTH_BIN = process.env.PK_ES_FLUIDSYNTH
   || (fs.existsSync(path.join(TOOL_ROOT, 'bin/fluidsynth')) ? path.join(TOOL_ROOT, 'bin/fluidsynth') : 'fluidsynth');
-const MIN_RATE = 8000;
-const MAX_RATE = 48000;
-const DEFAULT_RATE = 32000;
-const OUTPUT_LIMIT = 100 * 1024 * 1024; // 100MB：流式播放已无整段 1.5MB 限制
-const ALLOWED_RATES = new Set([8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000]);
+
+const OUTPUT_RATE = 44100;          // MP3 采样率：设备解出后 I2S 用此速率
+const OUTPUT_CH = 1;                // 单声道：省流量，设备播放也合成单声道
+const OUTPUT_BITRATE = '96k';       // 96kbps：5 分钟约 3.6MB（WAV 32k 要 18MB）
+const OUTPUT_LIMIT = 100 * 1024 * 1024; // 100MB：流式播放无整段上限，防内存爆
 const INPUT_EXT_RE = /\.(mid|midi|mp3|mp2|m4a|aac|ogg|oga|opus|flac|wav|wave|webm|wma|aiff|aif|mpga|3gp)$/i;
 
 /** 解析 WAV 头；返回 null 表示不是可解析的 RIFF/WAVE。 */
@@ -58,29 +59,28 @@ function parseWav(buf) {
   return { format, rate, bits, channels, pcmOffset, pcmLen };
 }
 
-/** 固件可直接播放：PCM16 + 8k~48k + 1/2 声道。 */
+/** 固件可播：MP3 魔数（ID3 或 MPEG 同步字）或合法 PCM16 WAV（旧存量兼容）。 */
 function isEspPlayable(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return false;
+  if (buf.toString('ascii', 0, 3) === 'ID3') return true;
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return true;
   const w = parseWav(buf);
   return !!w && w.format === 1 && w.bits === 16
-    && w.channels >= 1 && w.channels <= 2
-    && w.rate >= MIN_RATE && w.rate <= MAX_RATE;
+    && w.channels >= 1 && w.channels <= 2 && w.rate >= 8000 && w.rate <= 48000;
 }
 
-function normalizeRate(value, sourceRate) {
-  if (value === undefined || value === null || value === '' || value === 'source' || value === '0') {
-    return sourceRate >= MIN_RATE && sourceRate <= MAX_RATE ? sourceRate : DEFAULT_RATE;
-  }
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < MIN_RATE || n > MAX_RATE) {
-    throw new Error(`不支持的采样率：${value}（可选 8000~48000）`);
-  }
-  return n;
+/** 是否 MP3 字节流（设备端魔数判断的镜像）。 */
+function isMp3(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 4
+    && (buf.toString('ascii', 0, 3) === 'ID3'
+      || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0));
 }
 
-function normalizeChannels(value) {
-  const n = value === undefined || value === null || value === '' ? 1 : Number(value);
-  if (n !== 1 && n !== 2) throw new Error('声道数只能是 1 或 2');
-  return n;
+/** WAV 的时长毫秒。 */
+function wavDurationMs(buf) {
+  const w = parseWav(buf);
+  if (!w || !w.rate) return 0;
+  return Math.round(w.pcmLen * 1000 / (w.rate * w.channels * 2));
 }
 
 function runCommand(cmd, args, timeoutMs) {
@@ -119,7 +119,7 @@ function runCommand(cmd, args, timeoutMs) {
   });
 }
 
-/** PCM16 WAV 的峰值（0~32767）；用于渲染后自动归一化，避免 FluidSynth 默认增益 0.2 导致音量过小。 */
+/** PCM16 WAV 的峰值（0~32767），用于 MIDI 渲染后自动归一化。 */
 function wavPeak(buf, w) {
   if (!w || w.bits !== 16 || !w.pcmLen) return 0;
   let peak = 0;
@@ -159,10 +159,10 @@ function findSoundFont() {
 }
 
 /**
- * 把任意上传音频 prepare 成固件可播的 PCM16 WAV。
+ * 把任意上传音频 prepare 成设备可播的 MP3（96k/44.1k/mono）。
  * @param {Buffer} input 原始上传字节
- * @param {object} opts { name, rate, channels, timeoutMs }
- * @returns {Promise<{buf:Buffer,rate:number,channels:number,via:string}>}
+ * @param {object} opts { name, rate(兼容忽略), channels(兼容忽略), timeoutMs }
+ * @returns {Promise<{buf:Buffer,rate:number,channels:number,durationMs:number,via:string,gainDb:number}>}
  */
 async function prepareEspAudio(input, opts) {
   if (!Buffer.isBuffer(input) || !input.length) throw new Error('音频数据为空');
@@ -172,31 +172,14 @@ async function prepareEspAudio(input, opts) {
   const sourceWav = parseWav(input);
   const isMidi = input.toString('ascii', 0, 4) === 'MThd' || /\.(mid|midi)$/i.test(name);
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 180000;
-  const requestedRate = String(options.rate || 'source');
-  const channels = normalizeChannels(options.channels);
-
-  // 合法 PCM16 WAV + 保持原采样率 + 源已经是单声道（或允许双声道）→ 零转码。
-  if (!isMidi && isEspPlayable(input)
-      && (requestedRate === 'source' || requestedRate === '0' || requestedRate === '')
-      && ((channels === 1 && sourceWav.channels === 1) || channels === 2)) {
-    return {
-      buf: input,
-      rate: sourceWav.rate,
-      channels: sourceWav.channels,
-      via: 'passthrough',
-    };
-  }
-
-  const outRate = requestedRate === 'source' || requestedRate === '0' || requestedRate === ''
-    ? normalizeRate(requestedRate, sourceWav ? sourceWav.rate : 0)
-    : normalizeRate(requestedRate, 0);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-esp-audio-'));
   try {
     const ext = (name.match(INPUT_EXT_RE) || [, '.bin'])[1].toLowerCase();
     const inFile = path.join(tmp, `input${ext}`);
     const midFile = path.join(tmp, 'rendered.wav');
-    const outFile = path.join(tmp, 'output.wav');
+    const pcmFile = path.join(tmp, 'pcm.wav');
+    const outFile = path.join(tmp, 'output.mp3');
     fs.writeFileSync(inFile, input);
 
     let decodeInput = inFile;
@@ -205,46 +188,61 @@ async function prepareEspAudio(input, opts) {
       if (!sf2) throw new Error('MIDI 渲染需要服务端安装 FluidSynth 与 GM 音色库');
       await runCommand(FLUIDSYNTH_BIN, [
         '-n', '-i', '-q',
-        '-o', `synth.sample-rate=${outRate}`,
-        '-F', midFile, '-r', String(outRate),
+        '-o', `synth.sample-rate=${OUTPUT_RATE}`,
+        '-F', midFile, '-r', String(OUTPUT_RATE),
         sf2, inFile,
       ], timeoutMs);
       decodeInput = midFile;
     }
 
-    const ffmpegArgs = [
+    // 第一步：解码成 PCM16 WAV（统一 44.1k mono），用于算时长和 MIDI 归一化测峰值。
+    const pcmArgs = [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-      '-i', decodeInput,
-      '-vn', '-map', '0:a:0',
+      '-i', decodeInput, '-vn', '-map', '0:a:0',
     ];
-    // FluidSynth 默认 synth.gain=0.2，渲染峰值常在 -20dB 以下；按峰值抬到 -1dBFS，
-    // 比固定调增益安全（力度大的 MIDI 不会因为固定增益而削波）。
     let gainDb = 0;
     if (isMidi) {
       const rendered = fs.readFileSync(midFile);
       const rw = parseWav(rendered);
       gainDb = gainDbForPeak(wavPeak(rendered, rw), -1);
-      if (gainDb >= 0.1) ffmpegArgs.push('-af', `volume=${gainDb.toFixed(2)}dB`);
+      if (gainDb >= 0.1) pcmArgs.push('-af', `volume=${gainDb.toFixed(2)}dB`);
     }
-    ffmpegArgs.push(
-      '-ac', String(channels),
-      '-ar', String(outRate),
-      '-c:a', 'pcm_s16le', '-f', 'wav', outFile,
+    pcmArgs.push(
+      '-ac', String(OUTPUT_CH), '-ar', String(OUTPUT_RATE),
+      '-c:a', 'pcm_s16le', '-f', 'wav', pcmFile,
     );
-    await runCommand(FFMPEG_BIN, ffmpegArgs, timeoutMs);
+    await runCommand(FFMPEG_BIN, pcmArgs, timeoutMs);
+
+    const pcmBuf = fs.readFileSync(pcmFile);
+    const w = parseWav(pcmBuf);
+    if (!w || w.format !== 1 || w.bits !== 16 || w.rate !== OUTPUT_RATE
+        || w.channels !== OUTPUT_CH || w.pcmLen <= 0) {
+      throw new Error('转码中间结果不是合法的 PCM16 WAV');
+    }
+    const durationMs = wavDurationMs(pcmBuf);
+
+    // 第二步：编码成 MP3（96kbps/44.1k/mono），写 Xing 头便于播放器显示时长。
+    await runCommand(FFMPEG_BIN, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-i', pcmFile, '-vn', '-map', '0:a:0',
+      '-c:a', 'libmp3lame', '-b:a', OUTPUT_BITRATE,
+      '-ac', String(OUTPUT_CH), '-ar', String(OUTPUT_RATE),
+      '-f', 'mp3', outFile,
+    ], timeoutMs);
 
     const outSize = fs.statSync(outFile).size;
-    if (outSize > OUTPUT_LIMIT) throw new Error('转码后的 WAV 超过 100MB，请缩短音频或更换格式');
+    if (outSize > OUTPUT_LIMIT) throw new Error('转码后的 MP3 超过 100MB，请缩短音频或更换格式');
     const buf = fs.readFileSync(outFile);
-    const w = parseWav(buf);
-    if (!w || w.format !== 1 || w.bits !== 16 || w.rate !== outRate
-        || w.channels !== channels || w.pcmLen <= 0) {
-      throw new Error('转码结果不是合法的 PCM16 WAV');
-    }
+    if (!isMp3(buf)) throw new Error('转码结果不是合法的 MP3');
+
     return {
-      buf, rate: w.rate, channels: w.channels,
+      buf,
+      rate: OUTPUT_RATE,
+      channels: OUTPUT_CH,
+      durationMs,
       via: isMidi ? 'fluidsynth' : 'ffmpeg',
       gainDb: isMidi ? Number(gainDb.toFixed(2)) : 0,
+      ext: 'mp3',
     };
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* 忽略清理失败 */ }
@@ -254,10 +252,14 @@ async function prepareEspAudio(input, opts) {
 module.exports = {
   parseWav,
   isEspPlayable,
+  isMp3,
   wavPeak,
+  wavDurationMs,
   gainDbForPeak,
   prepareEspAudio,
   findSoundFont,
-  DEFAULT_RATE,
+  OUTPUT_RATE,
+  OUTPUT_BITRATE,
+  OUTPUT_CH,
   OUTPUT_LIMIT,
 };

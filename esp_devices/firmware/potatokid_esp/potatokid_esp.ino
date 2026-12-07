@@ -28,6 +28,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
 
 // 芯片分流：S3 与 C6 共用同一份固件逻辑，仅引脚、设备 ID、型号和可用 GPIO 不同。
@@ -235,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.44";
+static const char *APP_VER             = "oled-7.45";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -3539,7 +3540,61 @@ static void serviceAmpPlayback() {
   if (ampFramePos >= ampFrames) ampFinishPlay(true);
 }
 
-// 下载一个播放任务的 WAV 到 PSRAM；失败返回 nullptr。调用方负责 free。
+// 整段 MP3 → 标准 44 字节 PCM16 WAV（oled-7.45，供预取/无 PSRAM 兜底路径）。
+// 解码在 netTask 栈（16K words）上完成；成功返回新分配 buffer，失败返回 nullptr。
+static uint8_t *ampMp3ToWav(const uint8_t *mp3, size_t len) {
+  if (len < 4 || len > AMP_MAX_BYTES) return nullptr;
+  static mp3dec_t dec;
+  mp3dec_init(&dec);
+  static int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+  const uint32_t MAX_PCM = AMP_MAX_BYTES - 64;
+  uint8_t *out = (uint8_t *)ps_malloc(44 + MAX_PCM);
+  if (!out) return nullptr;
+  size_t off = 0, pcmBytes = 0;
+  uint32_t rate = 0;
+  uint8_t ch = 0;
+  while (off + 4 <= len && pcmBytes + MINIMP3_MAX_SAMPLES_PER_FRAME * 2 <= MAX_PCM) {
+    mp3dec_frame_info_t info;
+    memset(&info, 0, sizeof(info));
+    int samples = mp3dec_decode_frame(&dec, mp3 + off, (int)(len - off), pcm, &info);
+    if (info.frame_bytes <= 0) { off++; continue; }  // 跳过 ID3/坏字节
+    off += info.frame_bytes;
+    if (samples > 0 && info.channels >= 1 && info.channels <= 2
+        && info.hz >= 8000 && info.hz <= 48000) {
+      if (!rate) { rate = (uint32_t)info.hz; ch = (uint8_t)info.channels; }
+      size_t n = (size_t)samples * info.channels * 2;
+      if (pcmBytes + n <= MAX_PCM) {
+        memcpy(out + 44 + pcmBytes, pcm, n);
+        pcmBytes += n;
+      }
+    }
+  }
+  if (!rate || !pcmBytes) { free(out); return nullptr; }
+  // 写标准 44 字节 WAV 头
+  const uint32_t byteRate = rate * ch * 2;
+  memcpy(out, "RIFF", 4);
+  out[4] = (uint8_t)(36 + pcmBytes); out[5] = (uint8_t)((36 + pcmBytes) >> 8);
+  out[6] = (uint8_t)((36 + pcmBytes) >> 16); out[7] = (uint8_t)((36 + pcmBytes) >> 24);
+  memcpy(out + 8, "WAVEfmt ", 8);
+  out[16] = 16; out[17] = 0; out[18] = 0; out[19] = 0;      // fmt chunk size
+  out[20] = 1; out[21] = 0;                                  // PCM
+  out[22] = ch; out[23] = 0;
+  out[24] = (uint8_t)rate; out[25] = (uint8_t)(rate >> 8);
+  out[26] = (uint8_t)(rate >> 16); out[27] = (uint8_t)(rate >> 24);
+  out[28] = (uint8_t)byteRate; out[29] = (uint8_t)(byteRate >> 8);
+  out[30] = (uint8_t)(byteRate >> 16); out[31] = (uint8_t)(byteRate >> 24);
+  out[32] = (uint8_t)(ch * 2); out[33] = (uint8_t)((ch * 2) >> 8);
+  out[34] = 16; out[35] = 0;
+  memcpy(out + 36, "data", 4);
+  out[40] = (uint8_t)pcmBytes; out[41] = (uint8_t)(pcmBytes >> 8);
+  out[42] = (uint8_t)(pcmBytes >> 16); out[43] = (uint8_t)(pcmBytes >> 24);
+  Serial.printf("[amp] mp3 decoded %u bytes -> %u Hz/%dch %uB pcm\n", (unsigned)len,
+                (unsigned)rate, (int)ch, (unsigned)pcmBytes);
+  return out;
+}
+
+// 下载一个播放任务的音频（WAV 或 MP3）到 PSRAM；MP3 整段解码成 WAV。失败返回 nullptr。
+// 调用方负责 free。
 static uint8_t *ampDownload(const String &path, int *outLen) {
   *outLen = 0;
   WiFiClient client;
@@ -3591,11 +3646,58 @@ static uint8_t *ampDownload(const String &path, int *outLen) {
     return nullptr;
   }
   Serial.printf("[amp] downloaded %u/%d bytes\n", (unsigned)got, size);
+  // oled-7.45：整段兜底路径也支持 MP3——解码成标准 WAV 后交给原 ampParseWav。
+  if (memcmp(buf, "RIFF", 4) != 0) {
+    uint8_t *wav = ampMp3ToWav(buf, got);
+    free(buf);
+    if (!wav) return nullptr;
+    *outLen = (int)(44 + ((uint32_t)wav[40] | ((uint32_t)wav[41] << 8)
+               | ((uint32_t)wav[42] << 16) | ((uint32_t)wav[43] << 24)));
+    return wav;
+  }
   *outLen = (int)got;
   return buf;
 }
 
-// 流式下载任务（oled-7.44）：专职 HTTP，把 WAV 的 PCM 数据持续写入环形缓冲。
+// ---- MP3 软解（oled-7.45）：minimp3 增量解码，输出 PCM 写同一环形缓冲 ----
+// 解码器状态只在 streamTask 内使用（单生产者）；scratch 在 decode 内部栈上，故 streamTask 栈需加大。
+static mp3dec_t mp3Dec;
+static uint8_t mp3In[6144];                          // 跨网络块的输入暂存（一帧<=1441 字节，留足 ID3 跳跃余量）
+static size_t mp3InLen = 0;
+static int16_t mp3Pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; // 1152 帧 × 2 声道
+
+/** 把暂存缓冲里的 MP3 字节尽量解成 PCM 写环形缓冲；采样率/声道由首帧回传。
+ *  环形缓冲剩余空间不足一帧时不消费输入（留待外层让出 CPU 后重试），避免丢帧出杂音。 */
+static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch) {
+  const uint32_t FRAME_PCM_MAX = MINIMP3_MAX_SAMPLES_PER_FRAME * 2; // 1152×2ch×2B
+  while (mp3InLen >= 4 && !streamAbort) {
+    if (STREAM_CAP - streamUsed() < FRAME_PCM_MAX) break;  // 空间不足，保留本帧输入
+    mp3dec_frame_info_t info;
+    memset(&info, 0, sizeof(info));
+    int samples = mp3dec_decode_frame(&mp3Dec, mp3In, (int)mp3InLen, mp3Pcm, &info);
+    int used = info.frame_bytes;
+    if (samples > 0 && info.channels >= 1 && info.channels <= 2
+        && info.hz >= 8000 && info.hz <= 48000) {
+      if (!*gotHeader) {
+        *rate = (uint32_t)info.hz;
+        *ch = (uint8_t)info.channels;
+        *gotHeader = true;
+      }
+      streamWrite((const uint8_t *)mp3Pcm, (size_t)samples * info.channels * 2);
+    }
+    if (used <= 0) {                 // 数据不足以定帧：缓冲将满则丢前段留 4 字节
+      if (mp3InLen >= sizeof(mp3In)) {
+        memmove(mp3In, mp3In + mp3InLen - 4, 4);
+        mp3InLen = 4;
+      }
+      break;
+    }
+    if (used >= (int)mp3InLen) mp3InLen = 0;
+    else { memmove(mp3In, mp3In + used, mp3InLen - used); mp3InLen -= used; }
+  }
+}
+
+// 流式下载任务（oled-7.45）：专职 HTTP，按魔数自动选 WAV/MP3，把解码后的 PCM 持续写入环形缓冲。
 // 不碰 I2S、不做心跳——这些在主循环/netTask。缓冲满时让出 CPU 等主循环消费。
 void ampStreamTask(void *) {
   for (;;) {
@@ -3627,93 +3729,123 @@ void ampStreamTask(void *) {
     }
 
     WiFiClient *net = http.getStreamPtr();
-    // 读 WAV 头：先读 44 字节基础头，再按 RIFF chunk 结构找到 data 段的偏移。
-    // 后台渲染的 WAV 是标准 44 字节头，但保留 chunk 遍历以兼容带 LIST/fact 的文件。
-    uint8_t header[1024];
+    // 嗅探前 4 字节：RIFF=WAV；ID3 或 MPEG 同步字(0xFF + 0xE0 掩码)=MP3。
+    uint8_t head[4];
     size_t hlen = 0;
     uint32_t hStart = millis();
-    while (hlen < 44 && !streamAbort) {
+    while (hlen < 4 && !streamAbort) {
       size_t avail = net->available();
       if (avail) {
-        size_t want = 44 - hlen;
-        if (want > avail) want = avail;
-        if (want > sizeof(header) - hlen) want = sizeof(header) - hlen;
-        int n = net->readBytes(header + hlen, want);
+        int n = net->readBytes(head + hlen, avail > (4 - hlen) ? (4 - hlen) : avail);
         if (n > 0) { hlen += n; hStart = millis(); }
-      } else if (millis() - hStart > 8000) {
-        break;
-      } else {
-        vTaskDelay(1);
-      }
+      } else if (millis() - hStart > 8000) break;
+      else vTaskDelay(1);
     }
-    if (hlen < 44 || streamAbort) {
-      http.end();
-      streamFail = true;
-      continue;
+    if (hlen < 4 || streamAbort) { http.end(); streamFail = true; continue; }
+    bool isMp3 = memcmp(head, "RIFF", 4) != 0;
+    if (isMp3 && !(head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)
+        && memcmp(head, "ID3", 3) != 0) {
+      Serial.printf("[stream] unknown magic %02x %02x %02x %02x\n", head[0], head[1], head[2], head[3]);
+      http.end(); streamFail = true; continue;
     }
-    if (memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0) {
-      http.end();
-      streamFail = true;
-      continue;
-    }
-    uint16_t channels = ampLe16(header + 22);
-    uint32_t rate = ampLe32(header + 24);
-    uint16_t bits = ampLe16(header + 34);
-    // 找 data chunk：标准头在 36 处是 "data"；若有额外 chunk 则遍历（最多读到 header 缓冲上限）
-    size_t dataOff = 0;
-    size_t pos = 12;
-    while (pos + 8 <= hlen) {
-      uint32_t csize = ampLe32(header + pos + 4);
-      if (memcmp(header + pos, "data", 4) == 0) {
-        dataOff = pos + 8;
-        break;
-      }
-      if (csize == 0 || pos + 8 + csize > sizeof(header)) break;
-      pos += 8 + csize + (csize & 1);
-    }
-    if (!dataOff || !rate || bits != 16 || (channels != 1 && channels != 2)
-        || rate < 8000 || rate > 48000) {
-      Serial.printf("[stream] bad header rate=%u bits=%u ch=%u off=%u\n", rate, bits, channels, (unsigned)dataOff);
-      http.end();
-      streamFail = true;
-      continue;
-    }
-    streamRate = rate;
-    streamCh = (uint8_t)channels;
-    // 已读进 header 的 PCM 部分（dataOff 之后）先写入环形缓冲
-    if (hlen > dataOff) streamWrite(header + dataOff, hlen - dataOff);
 
-    // 持续读 PCM 填缓冲：缓冲满则让出等消费，读到 EOF/abort 为止（无总长上限）
+    uint32_t rate = 0;
+    uint8_t channels = 0;
+    if (!isMp3) {
+      // === WAV 路径：按 RIFF chunk 结构找 data 段 ===
+      uint8_t header[1024];
+      memcpy(header, head, 4);
+      size_t wlen = 4;
+      hStart = millis();
+      while (wlen < 44 && !streamAbort) {
+        size_t avail = net->available();
+        if (avail) {
+          size_t want = 44 - wlen;
+          if (want > avail) want = avail;
+          if (want > sizeof(header) - wlen) want = sizeof(header) - wlen;
+          int n = net->readBytes(header + wlen, want);
+          if (n > 0) { wlen += n; hStart = millis(); }
+        } else if (millis() - hStart > 8000) break;
+        else vTaskDelay(1);
+      }
+      if (wlen < 44 || streamAbort || memcmp(header + 8, "WAVE", 4) != 0) {
+        http.end(); streamFail = true; continue;
+      }
+      uint16_t bits = ampLe16(header + 34);
+      size_t dataOff = 0;
+      size_t pos = 12;
+      while (pos + 8 <= wlen) {
+        uint32_t csize = ampLe32(header + pos + 4);
+        if (memcmp(header + pos, "data", 4) == 0) { dataOff = pos + 8; break; }
+        if (csize == 0 || pos + 8 + csize > sizeof(header)) break;
+        pos += 8 + csize + (csize & 1);
+      }
+      rate = ampLe32(header + 24);
+      channels = ampLe16(header + 22);
+      if (!dataOff || !rate || bits != 16 || (channels != 1 && channels != 2)
+          || rate < 8000 || rate > 48000) {
+        Serial.printf("[stream] bad wav rate=%u bits=%u ch=%u off=%u\n", rate, bits, channels, (unsigned)dataOff);
+        http.end(); streamFail = true; continue;
+      }
+      streamRate = rate; streamCh = channels;
+      if (wlen > dataOff) streamWrite(header + dataOff, wlen - dataOff);
+    } else {
+      // === MP3 路径：初始化解码器，喂首 4 字节后增量解码 ===
+      mp3dec_init(&mp3Dec);
+      mp3InLen = 0;
+      memcpy(mp3In, head, 4); mp3InLen = 4;
+      bool gotHeader = false;
+      mp3Drain(&gotHeader, &rate, &channels);
+      if (gotHeader) { streamRate = rate; streamCh = channels; }
+    }
+
+    // 持续读字节填缓冲：WAV 直接写 PCM；MP3 先暂存再解码。满则让出等消费。
     uint8_t chunk[2048];
     uint32_t lastData = millis();
+    bool gotHeader = (rate != 0);
     while (!streamAbort && streamActive) {
       size_t avail = net->available();
       if (avail) {
         uint32_t used = streamUsed();
         uint32_t space = STREAM_CAP - used;
-        if (space == 0) {
-          vTaskDelay(5);            // 缓冲满，等主循环消费（TCP 背压自然生效）
-          lastData = millis();
-          continue;
-        }
+        if (space == 0) { vTaskDelay(5); lastData = millis(); continue; }
         size_t want = avail;
         if (want > sizeof(chunk)) want = sizeof(chunk);
         if (want > space) want = space;
         int n = net->readBytes(chunk, want);
-        if (n > 0) { streamWrite(chunk, n); lastData = millis(); }
+        if (n > 0) {
+          lastData = millis();
+          if (isMp3) {
+            // 暂存满了先解一批，再决定是否继续塞
+            if (mp3InLen + (size_t)n > sizeof(mp3In)) mp3Drain(&gotHeader, &rate, &channels);
+            if (mp3InLen + (size_t)n <= sizeof(mp3In)) {
+              memcpy(mp3In + mp3InLen, chunk, n);
+              mp3InLen += n;
+            }
+            mp3Drain(&gotHeader, &rate, &channels);
+            if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
+          } else {
+            streamWrite(chunk, n);
+          }
+        }
       } else {
         int connected = net->connected();
-        if (!connected) break;      // 服务端关闭 → 下载完成
-        if (millis() - lastData > 10000) {
-          Serial.println("[stream] stalled 10s");
-          break;
-        }
+        if (!connected) break;
+        if (millis() - lastData > 10000) { Serial.println("[stream] stalled 10s"); break; }
         vTaskDelay(2);
+      }
+    }
+    if (isMp3) {
+      // 收尾：把暂存里剩余帧解出。主循环持续消费缓冲，等空间腾出即可解完。
+      while (mp3InLen >= 4 && !streamAbort) {
+        size_t before = mp3InLen;
+        mp3Drain(&gotHeader, &rate, &channels);
+        if (mp3InLen >= before) { vTaskDelay(2); continue; } // 空间不足，等消费
       }
     }
     http.end();
     streamEof = true;               // 主循环播完缓冲后收尾
-    Serial.printf("[stream] done id=%s eof\n", streamId);
+    Serial.printf("[stream] done %s id=%s eof\n", isMp3 ? "mp3" : "wav", streamId);
   }
 }
 
@@ -5504,17 +5636,19 @@ void setup() {
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 #endif
 
-  // oled-7.44 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
+  // oled-7.45 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
+  // MP3 软解 scratch 在 decode 栈上约 15KB，栈加到 32KB（单位 words）。
   // 只有带功放的主机需要；从机/C6 无播放能力则不创建，省内存。
   if (PIN_I2S_AMP_BCLK >= 0 && PIN_I2S_AMP_DIN >= 0) {
     streamRing = (uint8_t *)ps_malloc(STREAM_CAP);
     if (streamRing) {
       streamGo = xSemaphoreCreateBinary();
       streamHead = streamTail = 0;
+      const uint32_t streamStack = 32768;
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-      xTaskCreate(ampStreamTask, "stream", 8192, nullptr, 1, nullptr);
+      xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr);
 #else
-      xTaskCreatePinnedToCore(ampStreamTask, "stream", 8192, nullptr, 1, nullptr, 0);
+      xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr, 0);
 #endif
       Serial.printf("[stream] ring %uKB ready\n", (unsigned)(STREAM_CAP / 1024));
     } else {

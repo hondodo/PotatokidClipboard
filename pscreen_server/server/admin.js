@@ -31,7 +31,20 @@ const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
 const { createEspSys, lunarText } = require('./esp_sys');
 const { attachKwsDataset } = require('./kws_dataset');
-const { prepareEspAudio, isEspPlayable } = require('./esp_audio_transcode');
+const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
+
+/** 按文件魔数给下载响应设置正确 Content-Type（MP3 与存量 WAV 混用）。 */
+function setAudioContentType(res, file) {
+    try {
+        const fd = require('fs').openSync(file, 'r');
+        const head = Buffer.alloc(4);
+        require('fs').readSync(fd, head, 0, 4, 0);
+        require('fs').closeSync(fd);
+        res.type(isMp3(head) ? 'audio/mpeg' : 'audio/wav');
+    } catch (_) {
+        res.type(/\.mp3$/i.test(file) ? 'audio/mpeg' : 'audio/wav');
+    }
+}
 
 // D-02 家庭级主档案模型：测试阶段全局强制启用，不再兼容旧 machine.parental 读路径。
 
@@ -4936,7 +4949,8 @@ function attachAdmin(app, options = {}) {
     // 后台「ESP 设备分类」页可试听。每台设备只保留最近 20 条，避免占满磁盘。
     const espAudioDir = path.join(datasDir, 'esp_audio');
     fs.mkdirSync(espAudioDir, { recursive: true });
-    const ESP_AUDIO_FILE_RE = /^[A-Za-z0-9_-]+_\d{10,16}_\d{1,2}\.wav$/;
+    // oled-7.45：录音/留言/队列新文件统一 .mp3；正则兼容存量 .wav（固件按魔数播放）。
+    const ESP_AUDIO_FILE_RE = /^[A-Za-z0-9_-]+_\d{10,16}_\d{1,2}\.(wav|mp3)$/;
     const ESP_AUDIO_MAX_BYTES = 2 * 1024 * 1024;
     const ESP_AUDIO_KEEP = 20;
 
@@ -4993,7 +5007,13 @@ function attachAdmin(app, options = {}) {
         return Boolean(readAudioDeleted()[`${safeId}/${name}`]);
     }
 
-    /** PCM WAV 按数据长度换算时长；rate 缺省 16k（设备录音/家长留言），32k 上传要传 rate。 */
+    /** 时长毫秒：优先用入库时记录的 durationMs（MP3 精确），否则按 WAV 长度估算。 */
+    function storedMsOrWav(item, rate) {
+        if (item && Number(item.durationMs) > 0) return Number(item.durationMs);
+        const bytesPerSec = (Number(rate || (item && item.rate)) || 16000) * 2;
+        return Math.max(0, Math.round(((Number(item && item.size) || 0) - 44) * 1000 / bytesPerSec));
+    }
+    /** WAV 按长度估算（设备录音 16k mono 无 durationMs 字段时用）。 */
     function audioMsFromSize(size, rate) {
         const bytesPerSec = (Number(rate) || 16000) * 2;
         return Math.max(0, Math.round(((Number(size) || 0) - 44) * 1000 / bytesPerSec));
@@ -5230,7 +5250,7 @@ function attachAdmin(app, options = {}) {
         const file = path.join(espAudioDir, name);
         if (!fs.existsSync(file)) return res.status(404).end();
         res.setHeader('Cache-Control', 'no-store');
-        res.type('audio/wav');
+        setAudioContentType(res, file);
         return res.sendFile(file);
     });
 
@@ -5242,7 +5262,7 @@ function attachAdmin(app, options = {}) {
         const file = path.join(espAudioDir, name);
         if (!fs.existsSync(file)) return res.status(404).end();
         res.setHeader('Cache-Control', 'no-store');
-        res.type('audio/wav');
+        setAudioContentType(res, file);
         return res.sendFile(file);
     });
 
@@ -5255,7 +5275,7 @@ function attachAdmin(app, options = {}) {
     const espSpeechJobsFile = path.join(espSpeechDir, 'jobs.json');
     const ESP_SPEECH_KEEP = 5;                 // 每台设备最多排队条数
     const ESP_SPEECH_TTL_MS = 10 * 60 * 1000;  // 没被取走就过期，避免设备离线时无限堆积
-    const ESP_SPEECH_FILE_RE = /^speech_[a-f0-9]{12}\.wav$/;
+    const ESP_SPEECH_FILE_RE = /^speech_[a-f0-9]{12}\.(wav|mp3)$/;
 
     /** 生成一段 PCM WAV 测试音（16kHz 单声道 16bit），用来排查接线。 */
     function makeToneWav(ms, hz, volume) {
@@ -5312,7 +5332,7 @@ function attachAdmin(app, options = {}) {
     // 后台：上传任意音频（mp3/m4a/flac/ogg/MIDI…）自动转成 PCM16 WAV 后写成一条「新留言」
     // 进持久收件箱，设备心跳后按留言机制播放（不会重复播）。
     // ?rec=<录音文件名> / ?inbox=<留言 id> / ?tone=1 仍是原来的即时播放队列（重播用）。
-    // 采样率 ?rate=source|16000|22050|32000|44100|48000（默认 32000），?ch=1|2（默认 1）。
+    // oled-7.45：上传统一转 MP3（96kbps/44.1kHz/mono），?rate/?ch 参数保留兼容但后端忽略。
     app.post('/api/admin/machines/:id/esp/speech', requireAdmin,
         express.raw({ type: ['audio/wav', 'audio/*', 'application/octet-stream'], limit: '100mb' }),
         async (req, res) => {
@@ -5372,7 +5392,7 @@ function attachAdmin(app, options = {}) {
                 try {
                     audioInfo = await prepareEspAudio(buf, {
                         name: label,
-                        rate: String(req.query.rate || '32000'),
+                        rate: String(req.query.rate || '44100'),
                         channels: String(req.query.ch || '1'),
                     });
                     buf = audioInfo.buf;
@@ -5393,6 +5413,8 @@ function attachAdmin(app, options = {}) {
                         rate: audioInfo ? audioInfo.rate : 0,
                         channels: audioInfo ? audioInfo.channels : 0,
                         via: audioInfo ? audioInfo.via : '',
+                        durationMs: audioInfo ? audioInfo.durationMs : 0,
+                        ext: 'mp3',
                     });
                     return jsonOk(res, {
                         id: saved.id,
@@ -5407,7 +5429,7 @@ function attachAdmin(app, options = {}) {
                 }
             }
             const jobId = crypto.randomBytes(6).toString('hex');
-            const file = `speech_${jobId}.wav`;
+            const file = `speech_${jobId}.mp3`;
             let localFile = '';
             if (!fileUrl && buf) {
                 try {
@@ -5502,6 +5524,8 @@ function attachAdmin(app, options = {}) {
                 rate: audioInfo.rate,
                 channels: audioInfo.channels,
                 via: audioInfo.via,
+                durationMs: audioInfo.durationMs,
+                ext: 'mp3',
             });
             setConvertTask(taskId, {
                 state: 'done', phase: '完成', progress: 100,
@@ -5511,6 +5535,7 @@ function attachAdmin(app, options = {}) {
                     rate: audioInfo.rate,
                     channels: audioInfo.channels,
                     via: audioInfo.via,
+                    durationMs: audioInfo.durationMs,
                     unread: saved.unread,
                 },
             });
@@ -5551,7 +5576,7 @@ function attachAdmin(app, options = {}) {
             setImmediate(() => runEspUploadTask(taskId, id, buf, {
                 name: espConvertTasks.get(taskId).name,
                 from: (req.adminUser && req.adminUser.name) || '管理员',
-                rate: String(req.query.rate || '32000'),
+                rate: String(req.query.rate || '44100'),
                 channels: String(req.query.ch || '1'),
             }));
             return undefined;
@@ -5615,7 +5640,7 @@ function attachAdmin(app, options = {}) {
         const file = path.join(espSpeechDir, job.file);
         if (!fs.existsSync(file)) return res.status(404).end();
         res.setHeader('Cache-Control', 'no-store');
-        res.type('audio/wav');
+        setAudioContentType(res, file);
         return res.sendFile(file);
     });
 
@@ -5671,7 +5696,7 @@ function attachAdmin(app, options = {}) {
     const espInboxIndexFile = path.join(espInboxDir, 'index.json');
     const ESP_INBOX_KEEP = 20;                       // 每台设备最多保留条数
     const ESP_INBOX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 天未读也清理，避免无限堆积
-    const ESP_INBOX_FILE_RE = /^inbox_[a-f0-9]{12}\.wav$/;
+    const ESP_INBOX_FILE_RE = /^inbox_[a-f0-9]{12}\.(wav|mp3)$/;
 
     function readInbox() {
         const raw = readJson(espInboxIndexFile, {});
@@ -5696,7 +5721,9 @@ function attachAdmin(app, options = {}) {
         const o = opts || {};
         const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
         const msgId = crypto.randomBytes(6).toString('hex');
-        const file = `inbox_${msgId}.wav`;
+        // oled-7.45：后台上传走这里，统一 MP3；家长端 WAV 上传走独立路径写死 .wav。
+        const ext = String(o.ext || 'wav');  // 后台调用方显式传 'mp3'
+        const file = `inbox_${msgId}.${ext}`;
         const localFile = path.join(espInboxDir, file);
         fs.writeFileSync(localFile, buf);
         let fileUrl = '';
@@ -5723,6 +5750,7 @@ function attachAdmin(app, options = {}) {
             rate: Number(o.rate) || 0,
             channels: Number(o.channels) || 0,
             via: String(o.via || ''),
+            durationMs: Number(o.durationMs) || 0,
             createdAt: nowMs(),
             read: false,
         });
@@ -5925,7 +5953,7 @@ function attachAdmin(app, options = {}) {
         const items = list.map((item) => ({
             id: item.id,
             ts: Number(item.createdAt) || 0,
-            ms: audioMsFromSize(item.size),
+            ms: storedMsOrWav(item),
             size: Number(item.size) || 0,
             read: item.read === true,
             url: inboxAudioUrl(id, item),
@@ -5947,7 +5975,7 @@ function attachAdmin(app, options = {}) {
         const file = path.join(espInboxDir, item.file);
         if (!fs.existsSync(file)) return res.status(404).end();
         res.setHeader('Cache-Control', 'no-store');
-        res.type('audio/wav');
+        setAudioContentType(res, file);
         return res.sendFile(file);
     });
 
@@ -5979,7 +6007,7 @@ function attachAdmin(app, options = {}) {
             .map((item) => ({
                 id: item.id,
                 ts: Number(item.createdAt) || 0,
-                ms: audioMsFromSize(item.size, item.rate),
+                ms: storedMsOrWav(item),
                 size: Number(item.size) || 0,
                 rate: Number(item.rate) || 0,
                 read: item.read === true,
@@ -6023,7 +6051,7 @@ function attachAdmin(app, options = {}) {
             .map((item) => ({
                 id: item.id,
                 ts: Number(item.createdAt) || 0,
-                ms: audioMsFromSize(item.size),
+                ms: storedMsOrWav(item),
                 size: Number(item.size) || 0,
                 read: item.read === true,
                 from: item.from || '',

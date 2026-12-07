@@ -2108,7 +2108,7 @@
     const id = deviceId || (espDevDraft && espDevDraft.id);
     if (!id || !file) return;
     const rateEl = $('espdev-speech-rate');
-    const rate = rateEl ? rateEl.value : '32000';
+    const rate = rateEl ? rateEl.value : '44100';
     const uploadBtn = $('espdev-speech-upload');
     if (uploadBtn) uploadBtn.disabled = true;
     showEspUploadProgress(0, '正在上传 0%');
