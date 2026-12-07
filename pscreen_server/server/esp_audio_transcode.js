@@ -119,6 +119,26 @@ function runCommand(cmd, args, timeoutMs) {
   });
 }
 
+/** PCM16 WAV 的峰值（0~32767）；用于渲染后自动归一化，避免 FluidSynth 默认增益 0.2 导致音量过小。 */
+function wavPeak(buf, w) {
+  if (!w || w.bits !== 16 || !w.pcmLen) return 0;
+  let peak = 0;
+  const end = w.pcmOffset + w.pcmLen;
+  for (let p = w.pcmOffset; p + 1 < end; p += 2) {
+    const v = buf.readInt16LE(p);
+    const a = v < 0 ? -v : v;
+    if (a > peak) peak = a;
+  }
+  return peak;
+}
+
+/** 计算把峰值抬到 targetDb 所需的增益 dB；上限 30dB、下限 0dB（只放大不衰减）。 */
+function gainDbForPeak(peak, targetDb) {
+  if (!peak) return 0;
+  const peakDb = 20 * Math.log10(peak / 32768);
+  return Math.max(0, Math.min(30, targetDb - peakDb));
+}
+
 function findSoundFont() {
   if (process.env.PK_ES_SOUNDFONT && fs.existsSync(process.env.PK_ES_SOUNDFONT)) {
     return process.env.PK_ES_SOUNDFONT;
@@ -192,14 +212,26 @@ async function prepareEspAudio(input, opts) {
       decodeInput = midFile;
     }
 
-    await runCommand(FFMPEG_BIN, [
+    const ffmpegArgs = [
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-i', decodeInput,
       '-vn', '-map', '0:a:0',
+    ];
+    // FluidSynth 默认 synth.gain=0.2，渲染峰值常在 -20dB 以下；按峰值抬到 -1dBFS，
+    // 比固定调增益安全（力度大的 MIDI 不会因为固定增益而削波）。
+    let gainDb = 0;
+    if (isMidi) {
+      const rendered = fs.readFileSync(midFile);
+      const rw = parseWav(rendered);
+      gainDb = gainDbForPeak(wavPeak(rendered, rw), -1);
+      if (gainDb >= 0.1) ffmpegArgs.push('-af', `volume=${gainDb.toFixed(2)}dB`);
+    }
+    ffmpegArgs.push(
       '-ac', String(channels),
       '-ar', String(outRate),
       '-c:a', 'pcm_s16le', '-f', 'wav', outFile,
-    ], timeoutMs);
+    );
+    await runCommand(FFMPEG_BIN, ffmpegArgs, timeoutMs);
 
     const outSize = fs.statSync(outFile).size;
     if (outSize > OUTPUT_LIMIT) throw new Error('转码后的 WAV 超过 100MB，请缩短音频或更换格式');
@@ -209,7 +241,11 @@ async function prepareEspAudio(input, opts) {
         || w.channels !== channels || w.pcmLen <= 0) {
       throw new Error('转码结果不是合法的 PCM16 WAV');
     }
-    return { buf, rate: w.rate, channels: w.channels, via: isMidi ? 'fluidsynth' : 'ffmpeg' };
+    return {
+      buf, rate: w.rate, channels: w.channels,
+      via: isMidi ? 'fluidsynth' : 'ffmpeg',
+      gainDb: isMidi ? Number(gainDb.toFixed(2)) : 0,
+    };
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* 忽略清理失败 */ }
   }
@@ -218,6 +254,8 @@ async function prepareEspAudio(input, opts) {
 module.exports = {
   parseWav,
   isEspPlayable,
+  wavPeak,
+  gainDbForPeak,
   prepareEspAudio,
   findSoundFont,
   DEFAULT_RATE,
