@@ -429,7 +429,7 @@ static void requestVoiceItem(int idx, bool playNow);
 // 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
 void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
 // 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
-void kwsStartCapture();
+void kwsStartCapture(bool isKws);
 void kwsStepCapture();
 void kwsFinishCapture();
 void kwsSelectWord(int delta);
@@ -2913,7 +2913,7 @@ void kwsSelectWord(int delta) {
 }
 
 // 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
-void kwsStartCapture(bool isKws = true) {
+void kwsStartCapture(bool isKws) {
   if (deviceRole == "slave") {
     oledToast(isKws ? "采集" : "录音", "从机不支持", "请在主机上操作");
     return;
@@ -3839,7 +3839,7 @@ bool handleRecAction(const String &act) {
       oledToast("采集", "请先处理当前录音", "发送或丢弃后再采");
       return true;
     }
-    kwsStartCapture();
+    kwsStartCapture(true);
     return true;
   }
   if (act == "rec_kws_send") {
