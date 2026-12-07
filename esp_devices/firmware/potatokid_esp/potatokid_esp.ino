@@ -235,7 +235,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.41";
+static const char *APP_VER             = "oled-7.42";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -321,7 +321,7 @@ uint32_t recCountdownEnd = 0;
 uint32_t recCountdownMs = 10000;   // 试听后等待时长：留言 10 秒 / 采集 5 秒
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
-// ---- 训练采集（oled-7.41）----
+// ---- 训练采集（oled-7.42）----
 // 采集词表从后台配置下发（kwsv/kws），存 NVS；固件只按 id 翻页，显示名下发时已在屏幕外。
 #define KWS_WORD_MAX 32
 #define KWS_WORD_ID_MAX 24
@@ -2014,7 +2014,7 @@ void handleServerVars() {
     }
   }
 
-  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.41）。
+  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.42）。
   {
     int wp = lastPostResp.indexOf("\"kwsVer\"");
     if (wp >= 0) {
@@ -2400,7 +2400,7 @@ void onButtonPress(int slot, const char *gesture = "single") {
 static void fireButtonGesture(int slot, const char *gesture) {
   const String act = gestureActionOf(slot, gesture);
   if (!act.length()) return;
-  // oled-7.41：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
+  // oled-7.42：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
   // 不再有「长按才开始录音」的特殊分支。
   onButtonPress(slot, gesture);
 }
@@ -2475,7 +2475,7 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
-    // oled-7.41：433 点按也能录音/采集（toggle），不再要求长按物理键。
+    // oled-7.42：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
     return;
@@ -3783,7 +3783,7 @@ bool handleRecAction(const String &act) {
   // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
-  // 「录音」点按切换（oled-7.41）：空闲→开始非阻塞录音；录音中→停止进试听。
+  // 「录音」点按切换（oled-7.42）：空闲→开始非阻塞录音；录音中→停止进试听。
   // 采集中也响应停止（留言通道与采集通道互斥，同一时刻只有一个会话）。
   if (act == "record") {
     if (recBusy && recCapMicOpen) { recStopReq = true; return true; }
@@ -3829,7 +3829,7 @@ bool handleRecAction(const String &act) {
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
-  // ---- 训练采集（oled-7.41）----
+  // ---- 训练采集（oled-7.42）----
   if (act == "rec_kws_prev") { kwsSelectWord(-1); return true; }
   if (act == "rec_kws_next") { kwsSelectWord(1); return true; }
   if (act == "rec_kws_toggle") {
@@ -3895,7 +3895,7 @@ void pollButtons() {
 
       if (down) {
         if (!gestureMode) {
-          // oled-7.41：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
+          // oled-7.42：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
           // 非语音键照旧按下即触发。
           if (peekMode) continue;
           onButtonPress(slot);
@@ -3911,7 +3911,7 @@ void pollButtons() {
         }
         b.downAt = now;
         b.longFired = false;
-        // oled-7.41：录音键不再占用长按槽位，和其它键一样按手势配置分发。
+        // oled-7.42：录音键不再占用长按槽位，和其它键一样按手势配置分发。
         continue;
       }
 
@@ -3941,7 +3941,7 @@ void pollButtons() {
 
     if (!gestureMode) continue;
 
-    // 长按：到点触发配置的长按动作（oled-7.41 起录音键也按配置分发）。
+    // 长按：到点触发配置的长按动作（oled-7.42 起录音键也按配置分发）。
     if (b.down && b.phase == 1 && !b.longFired && now - b.downAt >= BTN_LONG_MS) {
       if (btnGLong[slot]) {
         b.longFired = true;
