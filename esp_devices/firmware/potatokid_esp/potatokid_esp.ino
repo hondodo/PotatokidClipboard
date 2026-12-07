@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.51";
+static const char *APP_VER             = "oled-7.52";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -422,6 +422,18 @@ static volatile uint32_t diagPlayStartMs = 0;         // 开播时刻
 static volatile uint32_t diagMaxWriteGapMs = 0;       // 相邻两次写 I2S 的最大间隔
 static volatile uint32_t diagSlowWrites = 0;          // 间隔 >10ms 的写次数
 static volatile uint32_t diagLastWriteMs = 0;
+// oled-7.52 起播窗口探针（只读，不改播放逻辑）：
+// 用户反馈每首留言开头 1~2 秒"偏快"。累计 pf/pms 会被心跳采样时刻稀释，
+// 无法定位开头窗口；这里在开播前 2 秒和播完瞬间各冻结一份快照。
+// wf/wms = 前 2 秒写入帧数/墙钟（应≈44100），wu = 该窗口补静音帧数；
+// ef/ems = 播完时总帧数/墙钟，eu = 总补静音帧数。
+static volatile uint32_t diagWinFrames = 0;
+static volatile uint32_t diagWinMs = 0;
+static volatile uint32_t diagWinUnderrun = 0;
+static volatile bool     diagWinDone = false;
+static volatile uint32_t diagEndFrames = 0;
+static volatile uint32_t diagEndMs = 0;
+static volatile uint32_t diagEndUnderrun = 0;
 
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
@@ -1713,7 +1725,14 @@ void reportToServer(bool isRegister) {
           ",\"pf\":" + String((unsigned long)diagPlayFrames) +
           ",\"pms\":" + String((unsigned long)(diagPlayStartMs ? (millis() - diagPlayStartMs) : 0)) +
           ",\"gap\":" + String((unsigned long)diagMaxWriteGapMs) +
-          ",\"slow\":" + String((unsigned long)diagSlowWrites) + "}";
+          ",\"slow\":" + String((unsigned long)diagSlowWrites) +
+          // oled-7.52 起播窗口 / 播完总账（只读探针）
+          ",\"wf\":" + String((unsigned long)diagWinFrames) +
+          ",\"wms\":" + String((unsigned long)diagWinMs) +
+          ",\"wu\":" + String((unsigned long)diagWinUnderrun) +
+          ",\"ef\":" + String((unsigned long)diagEndFrames) +
+          ",\"ems\":" + String((unsigned long)diagEndMs) +
+          ",\"eu\":" + String((unsigned long)diagEndUnderrun) + "}";
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -3384,6 +3403,10 @@ static bool ampStartStream(const AmpJob &j) {
   diagMaxWriteGapMs = 0;
   diagSlowWrites = 0;
   diagLastWriteMs = 0;
+  // oled-7.52 起播窗口探针：每次开播清零
+  diagWinFrames = diagWinMs = diagWinUnderrun = 0;
+  diagWinDone = false;
+  diagEndFrames = diagEndMs = diagEndUnderrun = 0;
   ampCur = j;
   ampCur.wav = nullptr;         // 流式不持有 wav 指针
   ampPcm = nullptr;
@@ -3997,7 +4020,21 @@ void ampI2sTask(void *) {
       }
       diagLastWriteMs = nowMs;
       diagPlayFrames += 256;
+      // oled-7.52：开播前 2 秒窗口，第一次跨过 2000ms 时冻结（只记一次）
+      if (!diagWinDone && diagPlayStartMs) {
+        uint32_t el = millis() - diagPlayStartMs;
+        if (el >= 2000) {
+          diagWinFrames = diagPlayFrames;
+          diagWinMs = el;
+          diagWinUnderrun = diagUnderrun;
+          diagWinDone = true;
+        }
+      }
     }
+    // oled-7.52：播完瞬间冻结总账，避免心跳在播放结束后才采到导致 pms 虚高
+    diagEndFrames = diagPlayFrames;
+    diagEndMs = diagPlayStartMs ? (millis() - diagPlayStartMs) : 0;
+    diagEndUnderrun = diagUnderrun;
     ampI2sRun = false;
     ampPlayDone = true;                       // 通知主循环做收尾（UI/队列/回报留在主循环）
   }
