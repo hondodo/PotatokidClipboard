@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.47";
+static const char *APP_VER             = "oled-7.48";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -381,7 +381,7 @@ I2SClass i2sAmp;
 // 流式后体积与音频总长无关，只占固定缓冲。streamTask 专职 HTTP（不阻塞 netTask 心跳），
 // 主循环从环形缓冲取 PCM 写 I2S（保持 I2S 仲裁，不与录音试听叠音）。
 static const uint32_t STREAM_CAP = 256 * 1024;       // 环形缓冲容量（16k 单声道 ≈ 8 秒）
-static const uint32_t STREAM_PREFILL = 32 * 1024;    // 开播前预缓冲（≈1 秒），吸收网络抖动
+static const uint32_t STREAM_PREFILL = 64 * 1024;    // 开播前预缓冲（44.1k 单声道≈0.74秒），吸收网络抖动；7.48 从 32KB 提升
 static uint8_t  *streamRing = nullptr;               // PSRAM，setup 里分配，全局复用
 static volatile uint32_t streamHead = 0, streamTail = 0;  // 单调递增计数，head-tail=已用字节
 static portMUX_TYPE streamMux = portMUX_INITIALIZER_UNLOCKED;
@@ -397,6 +397,15 @@ static char streamId[40] = {0};
 static uint8_t streamKind = 0;  // AmpKind：不为 0 表示待播（AMP_NONE=0，枚举在下方定义）
 static uint32_t streamListSel = 0;
 static SemaphoreHandle_t streamGo = nullptr;         // 主循环/netTask → streamTask 的启动信号
+
+// oled-7.48 播放诊断：随心跳上报，用来定位「只播一小节/很快/卡顿」真因，不猜。
+// 全部为累计快照，ampStartStream 时清零；跨任务读取无需精确，够定位即可。
+static volatile uint32_t diagDecodedFrames = 0;       // mp3Drain 成功解出的帧数
+static volatile uint32_t diagDownloadBytes = 0;       // HTTP 实际下载的压缩字节数
+static volatile uint32_t diagPcmBytes = 0;            // 实际写入环形缓冲的 PCM 字节数
+static volatile uint32_t diagUnderrun = 0;            // streamRead 补静音的帧数（卡顿程度）
+static volatile uint8_t  diagEofReason = 0;           // 0=未结束 1=超时 2=abort 3=内容长度到 4=流关闭
+static volatile int32_t  diagI2sBegin = -99;          // i2sAmp.begin 返回值
 
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
@@ -1674,6 +1683,16 @@ void reportToServer(bool isRegister) {
           ",\"ext1\":" + String((unsigned long)rtcExt1Mask) + "}";
   // 433 串口累计字节数：用来判断接收板到底有没有往 GPIO21 吐数据。
   body += ",\"rfBytes\":" + String((unsigned long)rfByteCount);
+  // 播放诊断（oled-7.48）：定位「播一小节/快/卡顿」。rate/ch 是 I2S 实际配置，
+  // frames/bytes/pcmBytes/underrun 是最近一次播放累计，eofReason 是下载结束原因。
+  body += ",\"playDiag\":{\"rate\":" + String((unsigned long)streamRate) +
+          ",\"ch\":" + String((unsigned)streamCh) +
+          ",\"frames\":" + String((unsigned long)diagDecodedFrames) +
+          ",\"dl\":" + String((unsigned long)diagDownloadBytes) +
+          ",\"pcm\":" + String((unsigned long)diagPcmBytes) +
+          ",\"underrun\":" + String((unsigned long)diagUnderrun) +
+          ",\"eof\":" + String((unsigned)diagEofReason) +
+          ",\"i2s\":" + String((long)diagI2sBegin) + "}";
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -3267,6 +3286,7 @@ static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch) {
       dst[k] = (int16_t)v;
     } else {
       dst[k] = 0;                   // 缓冲空 → 静音帧，避免 I2S underflow
+      diagUnderrun++;               // 计入卡顿：I2S 在等数据、这里补静音
     }
   }
   return gotFrames;
@@ -3329,9 +3349,14 @@ static bool ampStartPlay(AmpJob &j) {
 static bool ampStartStream(const AmpJob &j) {
   if (!streamRing || !streamRate || (streamCh != 1 && streamCh != 2)) return false;
   i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
-  if (!i2sAmp.begin(I2S_MODE_STD, streamRate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+  bool begun = i2sAmp.begin(I2S_MODE_STD, streamRate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+  diagI2sBegin = begun ? 1 : 0;
+  if (!begun) {
     return false;
   }
+  // 每次开播清零诊断累计（rate/ch 保留本条实际值）
+  diagDecodedFrames = diagDownloadBytes = diagPcmBytes = diagUnderrun = 0;
+  diagEofReason = 0;
   ampCur = j;
   ampCur.wav = nullptr;         // 流式不持有 wav 指针
   ampPcm = nullptr;
@@ -3655,7 +3680,9 @@ static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch) {
         *ch = (uint8_t)info.channels;
         *gotHeader = true;
       }
-      streamWrite((const uint8_t *)mp3Pcm, (size_t)samples * info.channels * 2);
+      size_t wrote = streamWrite((const uint8_t *)mp3Pcm, (size_t)samples * info.channels * 2);
+      diagDecodedFrames++;
+      diagPcmBytes += (uint32_t)wrote;
     }
     if (used <= 0) {                 // 数据不足以定帧：缓冲将满则丢前段留 4 字节
       if (mp3InLen >= sizeof(mp3In)) {
@@ -3779,6 +3806,11 @@ void ampStreamTask(void *) {
     uint8_t *chunk = streamChunk;
     uint32_t lastData = millis();
     bool gotHeader = (rate != 0);
+    // oled-7.48：用 Content-Length 判断下载完成，不再依赖 net->connected()——
+    // HTTP 数据间隙里 connected() 会短暂返回 false，旧代码据此 break 提前置 eof，
+    // 导致只播开头一小节。收到内容长度全部字节才算下载完。
+    int64_t contentLen = http.getSize();
+    uint32_t downloaded = (uint32_t)hlen;   // 已嗅探的 4 字节也算
     while (!streamAbort && streamActive) {
       size_t avail = net->available();
       if (avail) {
@@ -3790,6 +3822,8 @@ void ampStreamTask(void *) {
         if (want > space) want = space;
         int n = net->readBytes(chunk, want);
         if (n > 0) {
+          downloaded += (uint32_t)n;
+          diagDownloadBytes = downloaded;
           lastData = millis();
           if (isMp3) {
             // 暂存满了先解一批，再决定是否继续塞
@@ -3805,23 +3839,40 @@ void ampStreamTask(void *) {
           }
         }
       } else {
-        int connected = net->connected();
-        if (!connected) break;
-        if (millis() - lastData > 10000) { Serial.println("[stream] stalled 10s"); break; }
+        // 没有可读字节：优先用内容长度判断完成（最可靠）。
+        if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
+        if (millis() - lastData > 15000) {
+          diagEofReason = 1;
+          Serial.printf("[stream] stalled 15s dl=%u/%lld\n", downloaded, (long long)contentLen);
+          break;
+        }
         vTaskDelay(2);
       }
     }
+    if (streamAbort || !streamActive) diagEofReason = 2;
     if (isMp3) {
       // 收尾：把暂存里剩余帧解出。主循环持续消费缓冲，等空间腾出即可解完。
+      // 加无进展保护：若暂存不足以成一帧且下载已结束，避免死循环卡住任务。
+      uint32_t noProgress = 0;
       while (mp3InLen >= 4 && !streamAbort) {
         size_t before = mp3InLen;
         mp3Drain(&gotHeader, &rate, &channels);
-        if (mp3InLen >= before) { vTaskDelay(2); continue; } // 空间不足，等消费
+        if (mp3InLen >= before) {
+          if (++noProgress > 100) {   // 连续 100 轮无进展（~200ms）→ 丢弃残帧退出
+            Serial.println("[stream] drain stuck, drop tail");
+            break;
+          }
+          vTaskDelay(2);
+          continue;
+        }
+        noProgress = 0;
       }
     }
     http.end();
     streamEof = true;               // 主循环播完缓冲后收尾
-    Serial.printf("[stream] done %s id=%s eof\n", isMp3 ? "mp3" : "wav", streamId);
+    Serial.printf("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u\n",
+                  isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
+                  (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
   }
 }
 

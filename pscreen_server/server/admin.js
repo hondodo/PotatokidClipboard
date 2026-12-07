@@ -4163,6 +4163,9 @@ function attachAdmin(app, options = {}) {
         if (body.diag && typeof body.diag === 'object') machine.diag = body.diag;
         // 433 串口累计字节数：排查「接收板到底有没有输出」用的只读计数。
         if (Number.isFinite(Number(body.rfBytes))) machine.rfBytes = Math.round(Number(body.rfBytes));
+        // 播放诊断（oled-7.48）：定位 ESP「只播一小节/播得快/卡顿」，
+        // rate/ch=I2S 实际配置，frames/dl/pcm/underrun=最近一次播放累计，eof=下载结束原因。
+        if (body.playDiag && typeof body.playDiag === 'object') machine.playDiag = body.playDiag;
         // ESP 设备每次注册/心跳上报本机槽位→GPIO 映射；后台据此展示实际引脚，
         // 并提示「后台配了槽位但本机没启用」的情况。
         if (Array.isArray(body.espButtons)) {
