@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.50";
+static const char *APP_VER             = "oled-7.51";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -390,6 +390,15 @@ static volatile bool streamFail = false;             // 建连/解析失败
 static volatile bool streamAbort = false;            // 主循环请求中止（切条/录音打断）
 static volatile bool streamActive = false;           // streamTask 正在下载/待播
 static bool ampStreaming = false;                    // 当前 ampCur 的数据来自环形缓冲
+// oled-7.51：独立 I2S 播放任务。7.50 实测 gap=74ms（主循环两次喂 I2S 的最大间隔）
+// 远超 ESP_I2S 的 DMA 缓冲(~32ms)，主循环被 OLED I2C/按键/心跳拖住就断供→卡顿。
+// 流式播放的 I2S 写入改由独立高优先级任务持续进行，硬件时钟自然形成节奏；
+// 主循环只做状态机（启动/收尾），不再每轮写 I2S。
+static SemaphoreHandle_t ampI2sGo = nullptr;         // ampStartStream → ampI2sTask 的启动信号
+static SemaphoreHandle_t ampI2sMux = nullptr;        // 保护 i2sAmp.write 与 end() 不并发
+static volatile bool ampI2sRun = false;              // 独立任务写 I2S 的开关
+static volatile bool ampPlayDone = false;            // 独立任务播完置位，主循环收尾
+static TaskHandle_t ampI2sTaskH = nullptr;           // 任务创建失败时降级回主循环写
 static uint32_t streamRate = 16000;
 static uint8_t  streamCh = 1;
 static char streamUrl[384] = {0};
@@ -468,6 +477,7 @@ static size_t streamWrite(const uint8_t *src, size_t len);
 static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch);
 static bool ampStartStream(const AmpJob &j);
 void ampStreamTask(void *);
+void ampI2sTask(void *);   // oled-7.51：专职流式 I2S 写入的高优先级任务
 // 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
 void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
 // 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
@@ -3382,15 +3392,35 @@ static bool ampStartStream(const AmpJob &j) {
   ampCh = streamCh;
   ampI2sOpen = true;
   ampStreaming = true;
+  // oled-7.51：把 I2S 写入交给独立任务；主循环只做状态机，不再每轮写 256 帧。
+  if (ampI2sTaskH && ampI2sGo) {
+    ampPlayDone = false;
+    ampI2sRun = true;
+    xSemaphoreGive(ampI2sGo);
+  } else {
+    // 任务创建失败降级：保留 ampI2sRun=false，由主循环 serviceAmpPlayback 写（兜底）
+    ampPlayDone = false;
+  }
   ampSetUi(2);
   postSpeechState(String(j.id), "playing");
   return true;
 }
 
+// oled-7.51：关闭 I2S 前先停独立任务并取锁，确保 ampI2sTask 当前写入完成后再 end。
+// 任务在 ampI2sRun=false 后最多再写 256 帧（几 ms），取锁会等它退出临界区。
+static void ampI2sClose() {
+  ampI2sRun = false;
+  if (!ampI2sOpen) return;
+  if (ampI2sMux) xSemaphoreTake(ampI2sMux, portMAX_DELAY);
+  i2sAmp.end();
+  ampI2sOpen = false;
+  if (ampI2sMux) xSemaphoreGive(ampI2sMux);
+}
+
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
-  if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
+  ampI2sClose();
   ampStreaming = false;
   streamTail = streamHead;      // 丢弃缓冲里可能残留的尾帧
   ampCur = AmpJob();
@@ -3441,7 +3471,7 @@ static void ampStopPlay() {
   streamActive = false;
   ampStreaming = false;
   if (streamRing) { streamTail = streamHead; }
-  if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
+  ampI2sClose();                       // oled-7.51：先停独立任务再 end I2S
   if (ampCur.wav) { free(ampCur.wav); ampCur.wav = nullptr; }
   ampCur = AmpJob();
   ampPcm = nullptr;
@@ -3517,7 +3547,17 @@ static void serviceAmpPlayback() {
 
   static int16_t out[256 * 2];
   if (ampStreaming) {
-    // 流式：streamRead 把环形缓冲的交错 PCM 合成单声道写入 mono[0..255]
+    // oled-7.51：正常情况由 ampI2sTask 专职写 I2S，主循环只检测播完并收尾。
+    // 只有独立任务创建失败（降级）时才回到这里的原写法。
+    if (ampI2sTaskH) {
+      if (ampPlayDone) {
+        ampPlayDone = false;
+        streamActive = false;
+        ampFinishPlay(true);
+      }
+      return;
+    }
+    // ---- 降级路径：任务创建失败，主循环自己写（可能卡顿，但能出声）----
     static int16_t mono[256];
     streamRead(mono, 256, ampCh);
     for (uint32_t k = 0; k < 256; k++) {
@@ -3527,22 +3567,9 @@ static void serviceAmpPlayback() {
       out[k * 2] = (int16_t)v;
       out[k * 2 + 1] = (int16_t)v;
     }
+    if (ampI2sMux) xSemaphoreTake(ampI2sMux, portMAX_DELAY);
     i2sAmp.write((uint8_t *)out, 256 * 4);
-    // oled-7.50 节拍诊断：累计写入帧数 + 两次写的墙钟间隔。
-    // 写入是阻塞的，正常节奏下间隔≈256帧/采样率≈5.8ms@44.1k；若主循环被
-    // 别的任务拖住，间隔会明显变大，DMA 断供 → 听感卡顿/忽快忽慢。
-    {
-      uint32_t nowMs = millis();
-      if (diagPlayStartMs == 0) diagPlayStartMs = nowMs;
-      else {
-        uint32_t gap = nowMs - diagLastWriteMs;
-        if (gap > diagMaxWriteGapMs) diagMaxWriteGapMs = gap;
-        if (gap > 10) diagSlowWrites++;
-      }
-      diagLastWriteMs = nowMs;
-      diagPlayFrames += 256;
-    }
-    // 下载结束且缓冲耗尽 → 播完
+    if (ampI2sMux) xSemaphoreGive(ampI2sMux);
     if (streamEof && streamUsed() == 0) {
       streamActive = false;
       ampFinishPlay(true);
@@ -3915,10 +3942,64 @@ void ampStreamTask(void *) {
       }
     }
     http.end();
-    streamEof = true;               // 主循环播完缓冲后收尾
+    streamEof = true;               // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
     Serial.printf("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u\n",
                   isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
                   (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
+  }
+}
+
+// oled-7.51 独立 I2S 播放任务（根治卡顿）：
+// 7.50 实测 gap=74ms（主循环两次喂 I2S 的最大间隔）远超 ESP_I2S 的 DMA 缓冲(~32ms)，
+// 主循环被 OLED I2C/按键/心跳拖住时 I2S 断供 → 卡顿/忽快忽慢。
+// 这里专职流式播放的 I2S 写入：一直在独立任务里循环写，i2s_channel_write 阻塞等待
+// DMA 腾位，硬件时钟自然形成恒定节奏，不受主循环调度影响。
+// 与录音试听/切条共用 i2sAmp：ampI2sMux 保护 write，结束/停止前先关 ampI2sRun 再取锁。
+void ampI2sTask(void *) {
+  static int16_t mono[256];
+  static int16_t out[256 * 2];
+  for (;;) {
+    if (ampI2sGo) xSemaphoreTake(ampI2sGo, portMAX_DELAY);
+    else { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+
+    // 本轮播放：持续写，直到流结束或外部中止（录音/切条会置 ampI2sRun=false）
+    while (ampI2sRun && ampI2sOpen && ampStreaming && !streamAbort
+           && !recBusy && recPhase == REC_IDLE) {
+      uint32_t used = streamUsed();
+      if (!used) {
+        if (streamEof) break;                 // 下载完且缓冲空 → 播完
+        vTaskDelay(1);                        // 缓冲暂时空，等 streamTask 填
+        continue;
+      }
+      streamRead(mono, 256, ampCh);
+      for (uint32_t k = 0; k < 256; k++) {
+        int32_t v = (int32_t)mono[k] * ampVolume / 100;
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        out[k * 2] = (int16_t)v;
+        out[k * 2 + 1] = (int16_t)v;
+      }
+      xSemaphoreTake(ampI2sMux, portMAX_DELAY);
+      if (!ampI2sRun || !ampI2sOpen) {        // 等锁期间被停止，放弃本次写入
+        xSemaphoreGive(ampI2sMux);
+        break;
+      }
+      i2sAmp.write((uint8_t *)out, 256 * 4);
+      xSemaphoreGive(ampI2sMux);
+
+      // 节拍诊断（写入节奏现在由本任务保证，不再受主循环影响）
+      uint32_t nowMs = millis();
+      if (diagPlayStartMs == 0) diagPlayStartMs = nowMs;
+      else {
+        uint32_t g = nowMs - diagLastWriteMs;
+        if (g > diagMaxWriteGapMs) diagMaxWriteGapMs = g;
+        if (g > 10) diagSlowWrites++;
+      }
+      diagLastWriteMs = nowMs;
+      diagPlayFrames += 256;
+    }
+    ampI2sRun = false;
+    ampPlayDone = true;                       // 通知主循环做收尾（UI/队列/回报留在主循环）
   }
 }
 
@@ -5747,6 +5828,29 @@ void setup() {
       }
     } else {
       Serial.println("[stream] ps_malloc failed, fallback to whole-download");
+    }
+
+    // oled-7.51 独立 I2S 播放任务：专职流式写入，根治主循环调度导致的 DMA 断供卡顿。
+    // 栈 12KB（只 streamRead + i2sAmp.write，不解码），优先级 2 高于 net/stream 的 1，
+    // 保证喂 I2S 不被抢占。内存账：net 40K + stream 48K + i2s 12K + 系统 ~28K = 128K
+    // < 剩余堆 ~168K，安全。音频任务放 core 0，主循环(I2C/OLED/按键)留 core 1。
+    ampI2sMux = xSemaphoreCreateMutex();
+    ampI2sGo = xSemaphoreCreateBinary();
+    if (ampI2sMux && ampI2sGo) {
+      BaseType_t ic = pdFAIL;
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+      ic = xTaskCreate(ampI2sTask, "ampi2s", 12288, nullptr, 2, &ampI2sTaskH);
+#else
+      ic = xTaskCreatePinnedToCore(ampI2sTask, "ampi2s", 12288, nullptr, 2, &ampI2sTaskH, 0);
+#endif
+      if (ic == pdPASS) {
+        Serial.println("[ampi2s] task ready");
+      } else {
+        // 创建失败：释放信号量和锁，ampI2sTaskH 保持 nullptr → serviceAmpPlayback 走降级路径
+        Serial.println("[ampi2s] task create FAILED, fallback to main-loop write");
+        vSemaphoreDelete(ampI2sGo); vSemaphoreDelete(ampI2sMux);
+        ampI2sGo = nullptr; ampI2sMux = nullptr; ampI2sTaskH = nullptr;
+      }
     }
   }
 
