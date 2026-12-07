@@ -1880,6 +1880,86 @@
     }
   }
 
+  /**
+   * 后台「最近留言 20 条」：家长语音留言 + 后台上传音频共用一个收件箱。
+   * 列表可试听、重新推给设备播放、删除。
+   */
+  async function loadEspInbox(deviceId) {
+    const box = $('espdev-inbox');
+    if (!box) return;
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id) {
+      box.innerHTML = '<span class="hint">请选择左侧设备</span>';
+      return;
+    }
+    box.innerHTML = '<span class="hint">加载中…</span>';
+    const count = $('espdev-inbox-count');
+    if (count) count.textContent = '';
+    try {
+      const cfg = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/inbox`);
+      const items = (cfg && cfg.items) || [];
+      const unread = Number(cfg && cfg.unread) || 0;
+      if (count) count.textContent = items.length ? `${items.length} 条${unread ? ` · ${unread} 未读` : ''}` : '';
+      if (!items.length) {
+        box.innerHTML = '<span class="hint">还没有留言。上传音频或家长端发语音后会出现在这里。</span>';
+        return;
+      }
+      const pad = (n) => String(n).padStart(2, '0');
+      box.innerHTML = items.map((item) => {
+        const at = new Date(Number(item.ts) || 0);
+        const when = `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+        const kb = Math.max(1, Math.round((Number(item.size) || 0) / 1024));
+        const ms = Number(item.ms) || 0;
+        const durText = ms ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)} 秒` : '';
+        const who = item.name || item.from || '语音留言';
+        const state = item.read ? '已读' : '未读';
+        return `<div class="esp-audio-item">
+          <div class="esp-audio-meta"><b>${esc(when)} · ${esc(who)}</b><span>${esc(state)}${durText ? ` · ${durText}` : ''} · ${kb} KB</span></div>
+          <audio controls preload="none" src="${esc(item.url)}"></audio>
+          <button class="btn small" type="button" data-replay-inbox="${esc(item.id)}">设备播放</button>
+          <button class="btn small danger" type="button" data-del-inbox="${esc(item.id)}">删除</button>
+        </div>`;
+      }).join('');
+      box.querySelectorAll('[data-replay-inbox]').forEach((btn) => {
+        btn.onclick = () => replayEspInbox(id, btn.getAttribute('data-replay-inbox'), btn);
+      });
+      box.querySelectorAll('[data-del-inbox]').forEach((btn) => {
+        btn.onclick = () => deleteEspInbox(id, btn.getAttribute('data-del-inbox'));
+      });
+    } catch (error) {
+      box.innerHTML = `<span class="hint">加载失败：${esc(error.message)}</span>`;
+    }
+  }
+
+  /** 把一条留言重新排进即时播放队列（设备几秒内播放，不改动留言本身）。 */
+  async function replayEspInbox(deviceId, msgId, btn) {
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id || !msgId) return;
+    if (btn) { btn.disabled = true; btn.textContent = '已排队'; }
+    try {
+      await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/speech?inbox=${encodeURIComponent(msgId)}`, { method: 'POST' });
+      toast('已加入播放队列，设备在线时几秒内播放', 'success');
+      refreshEspSpeechStatus(id);
+    } catch (error) {
+      toast('重播失败：' + error.message, 'error');
+    } finally {
+      if (btn) setTimeout(() => { btn.disabled = false; btn.textContent = '设备播放'; }, 3000);
+    }
+  }
+
+  async function deleteEspInbox(deviceId, msgId) {
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id || !msgId) return;
+    if (!window.confirm('删除这条留言？设备将不再收到它。')) return;
+    try {
+      await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/inbox/${encodeURIComponent(msgId)}`, { method: 'DELETE' });
+      toast('已删除', 'success');
+      loadEspInbox(id);
+    } catch (error) {
+      toast('删除失败：' + error.message, 'error');
+    }
+  }
+
   /** 删除一条录音（软删除）：后台列表、设备列表、家长端都不再显示。 */
   async function deleteEspAudio(deviceId, name) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
@@ -1896,7 +1976,7 @@
 
   /**
    * 把一段音频排进设备的播放队列：上传文件直接 POST 原始字节，
-   * 服务端按 rate 自动转成 PCM16 WAV（mp3/m4a/flac/ogg/MIDI 均可）。
+   * 服务端按 rate 自动转成 PCM16 WAV（mp3/m4a/flac/ogg/MIDI 均可），并写成一条新留言。
    * 列表里的录音传文件名让服务端直接复用，不用浏览器再读一遍。
    */
   async function queueEspSpeech(deviceId, recName, btn) {
@@ -1984,9 +2064,9 @@
         body: file,
       });
       const info = r && r.rate ? `${Number(r.rate) / 1000}kHz · ` : '';
-      toast(`已加入播放队列（${info}设备在线时几秒内播放）`, 'success');
-      // 上传成功后立刻刷新列表和播放状态，不用手动点刷新。
-      loadEspAudio(id);
+      toast(`已作为新留言发送（${info}设备心跳后播放）`, 'success');
+      // 上传后刷新留言列表；播放状态只针对测试音/录音回放。
+      loadEspInbox(id);
       refreshEspSpeechStatus(id);
     } catch (error) {
       toast('上传失败：' + error.message, 'error');
@@ -2316,6 +2396,8 @@
     renderEspRf();
     const audioRefresh = $('espdev-audio-refresh');
     if (audioRefresh) audioRefresh.onclick = () => loadEspAudio(id);
+    const inboxRefresh = $('espdev-inbox-refresh');
+    if (inboxRefresh) inboxRefresh.onclick = () => loadEspInbox(id);
     const speechUpload = $('espdev-speech-upload');
     const speechFile = $('espdev-speech-file');
     const speechTone = $('espdev-speech-tone');
@@ -2331,6 +2413,7 @@
       };
     }
     loadEspAudio(id);
+    loadEspInbox(id);
     startEspSpeechWatch(id);
     espRfEditId = id;
     const rfLearn = $('espdev-rf-learn');

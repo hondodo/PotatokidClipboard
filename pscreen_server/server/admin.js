@@ -4993,9 +4993,10 @@ function attachAdmin(app, options = {}) {
         return Boolean(readAudioDeleted()[`${safeId}/${name}`]);
     }
 
-    /** PCM WAV（16k/16bit/单声道）按数据长度换算时长，老录音也能显示秒数。 */
-    function audioMsFromSize(size) {
-        return Math.max(0, Math.round(((Number(size) || 0) - 44) / 32));
+    /** PCM WAV 按数据长度换算时长；rate 缺省 16k（设备录音/家长留言），32k 上传要传 rate。 */
+    function audioMsFromSize(size, rate) {
+        const bytesPerSec = (Number(rate) || 16000) * 2;
+        return Math.max(0, Math.round(((Number(size) || 0) - 44) * 1000 / bytesPerSec));
     }
 
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
@@ -5308,10 +5309,10 @@ function attachAdmin(app, options = {}) {
         return job;
     }
 
-    // 后台：上传任意音频（mp3/m4a/flac/ogg/MIDI…）自动转成固件可播的 PCM16 WAV，
-    // 或用 ?rec=<录音文件名> 把设备刚录的音发回去播放。
+    // 后台：上传任意音频（mp3/m4a/flac/ogg/MIDI…）自动转成 PCM16 WAV 后写成一条「新留言」
+    // 进持久收件箱，设备心跳后按留言机制播放（不会重复播）。
+    // ?rec=<录音文件名> / ?inbox=<留言 id> / ?tone=1 仍是原来的即时播放队列（重播用）。
     // 采样率 ?rate=source|16000|22050|32000|44100|48000（默认 32000），?ch=1|2（默认 1）。
-    // 录音与上传文件都先放 yuntu，设备拿签名直链下载；转发失败才用本地副本。
     app.post('/api/admin/machines/:id/esp/speech', requireAdmin,
         express.raw({ type: ['audio/wav', 'audio/*', 'application/octet-stream'], limit: '100mb' }),
         async (req, res) => {
@@ -5328,6 +5329,8 @@ function attachAdmin(app, options = {}) {
                 }
             }
             const recName = String(req.query.rec || '');
+            const inboxId = String(req.query.inbox || '');
+            let skipTranscode = false;
             let buf = Buffer.isBuffer(req.body) ? req.body : null;
             let label = String(req.query.name || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40) || '语音';
             let fileUrl = '';
@@ -5345,9 +5348,22 @@ function attachAdmin(app, options = {}) {
                     buf = fs.readFileSync(src);
                 }
                 label = '录音回放';
+            } else if (inboxId) {
+                if (!/^[a-f0-9]{12}$/.test(inboxId)) return jsonFail(res, '留言 id 无效');
+                const item = espInboxListFor(id).find((it) => it.id === inboxId);
+                if (!item) return jsonFail(res, '留言不存在');
+                if (item.fileUrl) fileUrl = item.fileUrl;
+                else {
+                    if (!ESP_INBOX_FILE_RE.test(item.file || '')) return jsonFail(res, '留言文件无效');
+                    const src = path.join(espInboxDir, item.file);
+                    if (!fs.existsSync(src)) return jsonFail(res, '留言文件不存在');
+                    buf = fs.readFileSync(src);
+                }
+                label = String(item.name || '留言回放').slice(0, 40);
+                skipTranscode = true; // 收件箱里已经是固件可播的 PCM16 WAV
             }
             let audioInfo = null;
-            if (!fileUrl) {
+            if (!fileUrl && !skipTranscode) {
                 if (!buf || buf.length < 20) return jsonFail(res, '音频数据为空或过短');
                 // MIDI 文件本身可以很小（几十字节的短曲），不要用 WAV 的最小长度误拒。
                 const midiUpload = buf.toString('ascii', 0, 4) === 'MThd' || /\.(mid|midi)$/i.test(label);
@@ -5367,6 +5383,28 @@ function attachAdmin(app, options = {}) {
                     return jsonFail(res, `音频处理失败：${error.message}`);
                 }
                 if (!isEspPlayable(buf)) return jsonFail(res, '转码结果固件无法播放');
+            }
+            // 后台上传（非测试音/录音回放/留言回放）不再进临时队列，写成一条持久留言。
+            if (!recName && !inboxId && String(req.query.tone || '') !== '1') {
+                try {
+                    const saved = await appendInboxMessage(id, buf, {
+                        name: label,
+                        from: (req.adminUser && req.adminUser.name) || '管理员',
+                        rate: audioInfo ? audioInfo.rate : 0,
+                        channels: audioInfo ? audioInfo.channels : 0,
+                        via: audioInfo ? audioInfo.via : '',
+                    });
+                    return jsonOk(res, {
+                        id: saved.id,
+                        size: buf.length,
+                        rate: audioInfo ? audioInfo.rate : 0,
+                        channels: audioInfo ? audioInfo.channels : 0,
+                        via: audioInfo ? audioInfo.via : '',
+                        unread: saved.unread,
+                    }, '已作为新留言发送');
+                } catch (error) {
+                    return jsonFail(res, `留言保存失败：${error.message}`);
+                }
             }
             const jobId = crypto.randomBytes(6).toString('hex');
             const file = `speech_${jobId}.wav`;
@@ -5539,6 +5577,58 @@ function attachAdmin(app, options = {}) {
         const list = Array.isArray(readInbox()[id]) ? readInbox()[id] : [];
         const now = nowMs();
         return list.filter((item) => now - (Number(item.createdAt) || 0) <= ESP_INBOX_TTL_MS);
+    }
+
+    /**
+     * 写入一条持久留言（后台上传走这里；家长端原有上传保持独立路径）。
+     * 转发 yuntu 失败时保留本地副本；写入后推送 config 让设备心跳看到未读变化。
+     */
+    async function appendInboxMessage(id, buf, opts) {
+        const o = opts || {};
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        const msgId = crypto.randomBytes(6).toString('hex');
+        const file = `inbox_${msgId}.wav`;
+        const localFile = path.join(espInboxDir, file);
+        fs.writeFileSync(localFile, buf);
+        let fileUrl = '';
+        if (forward && readYuntuConfig().audioEnabled) {
+            try {
+                const result = await forward.mirrorAndWait(localFile, `esp_inbox/${safeId}/${file}`);
+                if (result && result.id) {
+                    fileUrl = yuntuAudioUrl(result.id);
+                    try { fs.rmSync(localFile, { force: true }); } catch (_) { /* 已转发 */ }
+                }
+            } catch (error) {
+                console.warn('[esp] 留言转发 yuntu 失败，保留本地副本:', error.message);
+            }
+        }
+        const map = readInbox();
+        const list = Array.isArray(map[id]) ? map[id] : [];
+        list.push({
+            id: msgId,
+            file: fileUrl ? '' : file,
+            fileUrl,
+            name: String(o.name || '语音留言').slice(0, 40),
+            from: String(o.from || '').slice(0, 40),
+            size: buf.length,
+            rate: Number(o.rate) || 0,
+            channels: Number(o.channels) || 0,
+            via: String(o.via || ''),
+            createdAt: nowMs(),
+            read: false,
+        });
+        // 超上限先丢最旧的（含本地文件）。
+        while (list.length > ESP_INBOX_KEEP) {
+            const old = list.shift();
+            if (old && ESP_INBOX_FILE_RE.test(old.file || '')) {
+                try { fs.rmSync(path.join(espInboxDir, old.file), { force: true }); } catch (_) { /* 忽略 */ }
+            }
+        }
+        map[id] = list;
+        writeInbox(map);
+        console.log(`[esp] ${id} 收到新留言 ${msgId}（${buf.length} 字节，来自 ${o.from || '未知'}）`);
+        notifyInboxChanged(id);
+        return { id: msgId, unread: list.filter((it) => !it.read).length };
     }
 
     /** 心跳下发用：未读条数（只读，不写盘）。 */
@@ -5767,6 +5857,47 @@ function attachAdmin(app, options = {}) {
             notifyInboxChanged(id);
         }
         return jsonOk(res, { found: !!item, unread: espInboxUnreadCount(id) });
+    });
+
+    // admin：后台「最近留言 20 条」列表（家长留言 + 后台上传，统一收件箱）。
+    app.get('/api/admin/machines/:id/esp/inbox', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        if (!id) return jsonFail(res, '设备 id 无效');
+        const items = espInboxListFor(id)
+            .slice()
+            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+            .slice(0, ESP_INBOX_KEEP)
+            .map((item) => ({
+                id: item.id,
+                ts: Number(item.createdAt) || 0,
+                ms: audioMsFromSize(item.size, item.rate),
+                size: Number(item.size) || 0,
+                rate: Number(item.rate) || 0,
+                read: item.read === true,
+                name: String(item.name || ''),
+                from: String(item.from || ''),
+                url: inboxAudioUrl(id, item),
+            }));
+        return jsonOk(res, { items, unread: espInboxUnreadCount(id) });
+    });
+
+    // admin：删除一条留言（后台列表里的「删除」）。
+    app.delete('/api/admin/machines/:id/esp/inbox/:msgId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        const msgId = String(req.params.msgId || '');
+        if (!id || !/^[a-f0-9]{12}$/.test(msgId)) return jsonFail(res, '参数无效');
+        const map = readInbox();
+        const list = Array.isArray(map[id]) ? map[id] : [];
+        const item = list.find((it) => it.id === msgId);
+        if (!item) return jsonFail(res, '留言不存在');
+        map[id] = list.filter((it) => it.id !== msgId);
+        if (!map[id].length) delete map[id];
+        writeInbox(map);
+        if (item.file && ESP_INBOX_FILE_RE.test(item.file)) {
+            try { fs.rmSync(path.join(espInboxDir, item.file), { force: true }); } catch (_) { /* 忽略 */ }
+        }
+        notifyInboxChanged(id);
+        return jsonOk(res, { removed: true, unread: espInboxUnreadCount(id) });
     });
 
     // 家长端：看自己发到这台设备的留言（含已读状态，便于确认设备是否听过）。

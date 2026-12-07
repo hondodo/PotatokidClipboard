@@ -621,12 +621,21 @@
                       <option value="44100">44.1kHz</option>
                       <option value="48000">48kHz</option>
                     </select>
-                    <button class="btn small" type="button" id="espdev-speech-upload" title="支持 mp3/m4a/flac/ogg/wav/MIDI 等，自动转码为固件可播的 PCM WAV，最大 100MB">上传音频播放</button>
+                    <button class="btn small" type="button" id="espdev-speech-upload" title="支持 mp3/m4a/flac/ogg/wav/MIDI 等，自动转码为 PCM WAV 并作为一条新留言发给设备，最大 100MB">上传音频播放</button>
                     <button class="btn small" type="button" id="espdev-audio-refresh">刷新</button>
                   </div>
                 </div>
                 <div class="esp-audio-status" id="espdev-speech-status" hidden></div>
                 <div class="esp-audio-list" id="espdev-audio"><span class="hint">选择设备后显示</span></div>
+              </div>
+              <div class="esp-audio-panel">
+                <div class="esp-audio-head">
+                  <h4>最近留言 20 条 <span class="muted" id="espdev-inbox-count"></span></h4>
+                  <div class="esp-audio-tools">
+                    <button class="btn small" type="button" id="espdev-inbox-refresh">刷新</button>
+                  </div>
+                </div>
+                <div class="esp-audio-list" id="espdev-inbox"><span class="hint">选择设备后显示</span></div>
               </div>
               <div class="esp-audio-panel esp-rf-panel">
                 <div class="esp-audio-head">
