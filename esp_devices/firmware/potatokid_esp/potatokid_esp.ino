@@ -243,7 +243,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ③ 每轮只读 16ms 采样、屏幕重绘又拖慢主循环，I2S DMA 溢出丢样本，
 //           墙钟录了几秒但实际 WAV 只有 1~2 秒且断续噪声；改为按墙钟补齐采样
 //           并打印 wall/captured 总账，便于继续定位。
-static const char *APP_VER             = "oled-7.58";
+// oled-7.59：本机录音/新留言列表的时间固定显示 01-26 04:31——后台下发 13 位
+//           毫秒时间戳，String::toInt() 是 32 位有符号，溢出夹到 INT32_MAX，
+//           换算后正好是 1970-01-26 04:31；ts 改 uint64_t + strtoull 解析。
+static const char *APP_VER             = "oled-7.59";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -354,7 +357,7 @@ struct VoiceItem {
   String id;     // 留言 id（本机录音为空）
   String name;   // 录音文件名
   String url;    // 播放地址（yuntu 绝对地址或服务端相对路径）
-  uint32_t ts = 0;
+  uint64_t ts = 0;   // 后台下发毫秒时间戳（13 位），32 位会溢出夹到 INT32_MAX
   uint32_t ms = 0;
   uint32_t size = 0;
   bool read = false;
@@ -4222,8 +4225,9 @@ static int splitPipe(const String &line, String *out, int maxParts) {
   return n;
 }
 
-static String voiceWhen(uint32_t ts) {
+static String voiceWhen(uint64_t ts) {
   if (!ts) return "--";
+  if (ts < 100000000000ULL) ts *= 1000;        // 兼容旧版秒级时间戳
   time_t t = (time_t)(ts / 1000) + 8 * 3600;   // 设备不存时区，固定按北京时间显示
   struct tm tmv;
   gmtime_r(&t, &tmv);
@@ -4274,13 +4278,17 @@ static void addVoiceLine(const String &line, int mode) {
   VoiceItem &it = voiceList[voiceListCount];
   if (mode == 1) {
     it.name = parts[0];
-    it.ts = (uint32_t)parts[1].toInt();
+    // 13 位毫秒时间戳必须 64 位解析；toInt() 32 位会夹到 INT32_MAX，
+    // 列表时间固定显示 1970-01-26 04:31（7.59 修复）。
+    it.ts = strtoull(parts[1].c_str(), nullptr, 10);
     it.ms = (uint32_t)parts[2].toInt();
     it.size = (uint32_t)parts[3].toInt();
     it.url = parts[4];
   } else {
     it.id = parts[0];
-    it.ts = (uint32_t)parts[1].toInt();
+    // 13 位毫秒时间戳必须 64 位解析；toInt() 32 位会夹到 INT32_MAX，
+    // 列表时间固定显示 1970-01-26 04:31（7.59 修复）。
+    it.ts = strtoull(parts[1].c_str(), nullptr, 10);
     it.ms = (uint32_t)parts[2].toInt();
     it.size = (uint32_t)parts[3].toInt();
     it.read = parts[4].toInt() != 0;
