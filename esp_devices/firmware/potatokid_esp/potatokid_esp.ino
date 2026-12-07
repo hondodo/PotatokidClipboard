@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.53";
+static const char *APP_VER             = "oled-7.54";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -389,11 +389,6 @@ static volatile bool streamEof = false;              // 下载结束
 static volatile bool streamFail = false;             // 建连/解析失败
 static volatile bool streamAbort = false;            // 主循环请求中止（切条/录音打断）
 static volatile bool streamActive = false;           // streamTask 正在下载/待播
-// oled-7.53：起播延迟试验。用户反馈开头 1~2 秒"真快+噪音跳变"，7.52 探针证明
-// I2S 帧率是 44100 且无补静音，怀疑起播瞬间 streamTask 解码/TCP 突发与主循环抢资源。
-// 先等 1.5 秒再让 I2S 起播，让下载/解码提前把环形缓冲灌满，观察开头是否还跳。
-static const uint32_t STREAM_START_DELAY_MS = 1500;
-static volatile uint32_t streamStartMs = 0;          // 本条流请求受理时刻（诊断 sdl）
 static bool ampStreaming = false;                    // 当前 ampCur 的数据来自环形缓冲
 // oled-7.51：独立 I2S 播放任务。7.50 实测 gap=74ms（主循环两次喂 I2S 的最大间隔）
 // 远超 ESP_I2S 的 DMA 缓冲(~32ms)，主循环被 OLED I2C/按键/心跳拖住就断供→卡顿。
@@ -1737,9 +1732,7 @@ void reportToServer(bool isRegister) {
           ",\"wu\":" + String((unsigned long)diagWinUnderrun) +
           ",\"ef\":" + String((unsigned long)diagEndFrames) +
           ",\"ems\":" + String((unsigned long)diagEndMs) +
-          ",\"eu\":" + String((unsigned long)diagEndUnderrun) +
-          ",\"sdl\":" + String((unsigned long)(diagPlayStartMs && streamStartMs
-              ? (diagPlayStartMs - streamStartMs) : 0)) + "}";  // oled-7.53 实际起播延迟
+          ",\"eu\":" + String((unsigned long)diagEndUnderrun) + "}";
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -3524,9 +3517,7 @@ static void serviceAmpPlayback() {
   if (recBusy || recPhase != REC_IDLE) return;
   if (ampCur.kind == AMP_NONE) {
     // 流式就绪：streamTask 已解析头且预缓冲足够 → 启动流式播放
-    // oled-7.53：预缓冲够了还再等 1.5 秒，躲开起播瞬间的解码/TCP 突发。
-    if (streamActive && !streamAbort && !streamFail && streamUsed() >= STREAM_PREFILL
-        && (streamStartMs == 0 || millis() - streamStartMs >= STREAM_START_DELAY_MS)) {
+    if (streamActive && !streamAbort && !streamFail && streamUsed() >= STREAM_PREFILL) {
       AmpJob j;
       j.kind = streamKind;
       j.type = AMPREQ_DOWNLOAD;
@@ -4109,7 +4100,6 @@ static void serviceAmpRequests() {
       streamFail = false;
       streamAbort = false;
       streamHead = streamTail = 0;
-      streamStartMs = millis();                      // oled-7.53：起播延迟计时起点
       streamActive = true;
       if (streamGo) xSemaphoreGive(streamGo);
       continue;                                       // streamTask 异步处理，不在此等待
