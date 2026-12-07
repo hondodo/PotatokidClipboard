@@ -235,7 +235,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.43";
+static const char *APP_VER             = "oled-7.44";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -303,7 +303,7 @@ I2SClass i2sMic;
 // 录音会话：录完先放进 PSRAM 试听一遍，试听结束进入 5 秒倒计时，无操作自动发送。
 // 回放/倒计时期间短按录音键重播、长按重录；「立即发送」「丢弃」键随时中断。
 enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
-static const uint32_t REC_COUNTDOWN_MS   = 5000;   // 试听后自动发送倒计时（oled-7.43：10→5 秒）
+static const uint32_t REC_COUNTDOWN_MS   = 5000;   // 试听后自动发送倒计时（oled-7.44：10→5 秒）
 RecPhase recPhase = REC_IDLE;
 uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
 size_t   recLen = 0;
@@ -318,10 +318,10 @@ volatile bool     recRemotePending = false;
 volatile uint32_t recRemoteSec = 5;     // 后台可带 sec 参数，默认 5 秒，上限 30
 uint32_t recPhaseUiAt = 0;
 uint32_t recCountdownEnd = 0;
-uint32_t recCountdownMs = 5000;    // 试听后等待时长：留言与采集统一 5 秒（oled-7.43）
+uint32_t recCountdownMs = 5000;    // 试听后等待时长：留言与采集统一 5 秒（oled-7.44）
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
-// ---- 训练采集（oled-7.43）----
+// ---- 训练采集（oled-7.44）----
 // 采集词表从后台配置下发（kwsv/kws），存 NVS；固件只按 id 翻页，显示名下发时已在屏幕外。
 #define KWS_WORD_MAX 32
 #define KWS_WORD_ID_MAX 24
@@ -378,6 +378,28 @@ volatile uint8_t ampUiState = 0;   // 0 空闲 / 1 下载中 / 2 播放中（主
 volatile uint32_t ampUiSeq = 0;
 I2SClass i2sAmp;
 
+// ---- 流式播放（oled-7.44）：独立 streamTask 下载 + PSRAM 环形缓冲 + 主循环边下边播 ----
+// 背景：原 ampDownload 整段下载到 PSRAM，1.5MB 上限；长音乐/渲染曲放不下。
+// 流式后体积与音频总长无关，只占固定缓冲。streamTask 专职 HTTP（不阻塞 netTask 心跳），
+// 主循环从环形缓冲取 PCM 写 I2S（保持 I2S 仲裁，不与录音试听叠音）。
+static const uint32_t STREAM_CAP = 256 * 1024;       // 环形缓冲容量（16k 单声道 ≈ 8 秒）
+static const uint32_t STREAM_PREFILL = 32 * 1024;    // 开播前预缓冲（≈1 秒），吸收网络抖动
+static uint8_t  *streamRing = nullptr;               // PSRAM，setup 里分配，全局复用
+static volatile uint32_t streamHead = 0, streamTail = 0;  // 单调递增计数，head-tail=已用字节
+static portMUX_TYPE streamMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool streamEof = false;              // 下载结束
+static volatile bool streamFail = false;             // 建连/解析失败
+static volatile bool streamAbort = false;            // 主循环请求中止（切条/录音打断）
+static volatile bool streamActive = false;           // streamTask 正在下载/待播
+static bool ampStreaming = false;                    // 当前 ampCur 的数据来自环形缓冲
+static uint32_t streamRate = 16000;
+static uint8_t  streamCh = 1;
+static char streamUrl[384] = {0};
+static char streamId[40] = {0};
+static uint8_t streamKind = 0;  // AmpKind：不为 0 表示待播（AMP_NONE=0，枚举在下方定义）
+static uint32_t streamListSel = 0;
+static SemaphoreHandle_t streamGo = nullptr;         // 主循环/netTask → streamTask 的启动信号
+
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
 // 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
@@ -426,6 +448,12 @@ struct AmpWavInfo {
 
 // 前向声明：ampFinishPlay 在播完一条后要接着投递下一条未读的下载请求。
 static void requestVoiceItem(int idx, bool playNow);
+// 流式播放：streamTask 专职下载填环形缓冲，主循环从缓冲取 PCM 写 I2S。
+static uint32_t streamUsed();
+static size_t streamWrite(const uint8_t *src, size_t len);
+static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch);
+static bool ampStartStream(const AmpJob &j);
+void ampStreamTask(void *);
 // 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
 void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
 // 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
@@ -2014,7 +2042,7 @@ void handleServerVars() {
     }
   }
 
-  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.43）。
+  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
   {
     int wp = lastPostResp.indexOf("\"kwsVer\"");
     if (wp >= 0) {
@@ -2400,7 +2428,7 @@ void onButtonPress(int slot, const char *gesture = "single") {
 static void fireButtonGesture(int slot, const char *gesture) {
   const String act = gestureActionOf(slot, gesture);
   if (!act.length()) return;
-  // oled-7.43：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
+  // oled-7.44：录音/采集动作统一走 handleRecAction 的点按 toggle 逻辑，
   // 不再有「长按才开始录音」的特殊分支。
   onButtonPress(slot, gesture);
 }
@@ -2475,7 +2503,7 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
-    // oled-7.43：433 点按也能录音/采集（toggle），不再要求长按物理键。
+    // oled-7.44：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
     return;
@@ -3211,6 +3239,66 @@ static uint32_t ampLe32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+// ---- 流式环形缓冲：streamTask 写（生产），主循环读（消费），单生产者单消费者 ----
+static uint32_t streamUsed() {
+  uint32_t h, t;
+  taskENTER_CRITICAL(&streamMux);
+  h = streamHead; t = streamTail;
+  taskEXIT_CRITICAL(&streamMux);
+  return h - t;   // 单调递增，回绕差值仍正确（容量远小于 2^32）
+}
+
+// 写入最多 len 字节，返回实际写入（缓冲满时部分写，调用方需重试）
+static size_t streamWrite(const uint8_t *src, size_t len) {
+  if (!streamRing || !len) return 0;
+  size_t done = 0;
+  taskENTER_CRITICAL(&streamMux);
+  uint32_t used = streamHead - streamTail;
+  uint32_t space = STREAM_CAP - used;
+  if (space > len) space = len;
+  uint32_t h = streamHead % STREAM_CAP;
+  uint32_t first = STREAM_CAP - h;
+  if (first > space) first = space;
+  memcpy(streamRing + h, src, first);
+  if (space > first) memcpy(streamRing, src + first, space - first);
+  streamHead += space;
+  done = space;
+  taskEXIT_CRITICAL(&streamMux);
+  return done;
+}
+
+// 读取 frames 帧（每帧合成单声道一个 int16，放在 dst[k]），不足补 0（静音）。
+// 环形缓冲里是 WAV 原始交错 PCM；这里就地按 ch 混合，主循环拿到即单声道。
+static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch) {
+  if (!streamRing || !frames) return 0;
+  uint32_t wantBytes = frames * ch * 2;
+  int16_t raw[512];                 // 256 帧 × 2 声道
+  if (wantBytes > sizeof(raw)) return 0;
+  uint32_t got = 0;
+  taskENTER_CRITICAL(&streamMux);
+  uint32_t used = streamHead - streamTail;
+  if (used > wantBytes) used = wantBytes;
+  uint32_t t = streamTail % STREAM_CAP;
+  uint32_t first = STREAM_CAP - t;
+  if (first > used) first = used;
+  memcpy(raw, streamRing + t, first);
+  if (used > first) memcpy((uint8_t *)raw + first, streamRing, used - first);
+  streamTail += used;
+  got = used;
+  taskEXIT_CRITICAL(&streamMux);
+  uint32_t gotFrames = got / (ch * 2);
+  for (uint32_t k = 0; k < frames; k++) {
+    if (k < gotFrames) {
+      int32_t v = raw[k * ch];
+      if (ch == 2) v = (v + raw[k * 2 + 1]) / 2;
+      dst[k] = (int16_t)v;
+    } else {
+      dst[k] = 0;                   // 缓冲空 → 静音帧，避免 I2S underflow
+    }
+  }
+  return gotFrames;
+}
+
 // 只解析 WAV 头，得到 PCM 位置/帧数；不碰 I2S，可在任意任务调用。
 static bool ampParseWav(const uint8_t *wav, size_t len, AmpWavInfo *out) {
   if (len < 44 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) return false;
@@ -3263,10 +3351,33 @@ static bool ampStartPlay(AmpJob &j) {
   return true;
 }
 
+// 流式启动：WAV 头已由 streamTask 解析（streamRate/streamCh），PCM 从环形缓冲来。
+// 复用 ampCur 承载 kind/id/listSel，收尾仍走 ampFinishPlay。
+static bool ampStartStream(const AmpJob &j) {
+  if (!streamRing || !streamRate || (streamCh != 1 && streamCh != 2)) return false;
+  i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
+  if (!i2sAmp.begin(I2S_MODE_STD, streamRate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    return false;
+  }
+  ampCur = j;
+  ampCur.wav = nullptr;         // 流式不持有 wav 指针
+  ampPcm = nullptr;
+  ampFrames = ampFramePos = 0;
+  ampRate = streamRate;
+  ampCh = streamCh;
+  ampI2sOpen = true;
+  ampStreaming = true;
+  ampSetUi(2);
+  postSpeechState(String(j.id), "playing");
+  return true;
+}
+
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
   if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
+  ampStreaming = false;
+  streamTail = streamHead;      // 丢弃缓冲里可能残留的尾帧
   ampCur = AmpJob();
   ampPcm = nullptr;
   ampFrames = ampFramePos = 0;
@@ -3310,6 +3421,11 @@ static void ampFinishPlay(bool ok) {
 // 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
 static void ampStopPlay() {
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
+  // 流式：通知 streamTask 停下载，作废进行中的流
+  streamAbort = true;
+  streamActive = false;
+  ampStreaming = false;
+  if (streamRing) { streamTail = streamHead; }
   if (ampI2sOpen) { i2sAmp.end(); ampI2sOpen = false; }
   if (ampCur.wav) { free(ampCur.wav); ampCur.wav = nullptr; }
   ampCur = AmpJob();
@@ -3332,6 +3448,39 @@ static void serviceAmpPlayback() {
   // 若旧回放状态还在，两路写同一 I2S 就会叠音。
   if (recBusy || recPhase != REC_IDLE) return;
   if (ampCur.kind == AMP_NONE) {
+    // 流式就绪：streamTask 已解析头且预缓冲足够 → 启动流式播放
+    if (streamActive && !streamAbort && !streamFail && streamUsed() >= STREAM_PREFILL) {
+      AmpJob j;
+      j.kind = streamKind;
+      j.type = AMPREQ_DOWNLOAD;
+      strncpy(j.id, streamId, sizeof(j.id) - 1);
+      j.listSel = streamListSel;
+      if (!ampStartStream(j)) {
+        streamFail = true;
+        streamActive = false;
+        if (j.kind == AMP_SPEECH) {
+          AmpJob r;
+          r.type = AMPREQ_REPORT;
+          r.jobOk = false;
+          strncpy(r.id, j.id, sizeof(r.id) - 1);
+          ampReqPush(r);
+        }
+        ampSetUi(0);
+      }
+      return;
+    }
+    // 流式失败/结束但没有可播任务：回报一次，避免队列卡住（speech 会每 5 秒重发）
+    if (streamFail && streamId[0]) {
+      AmpJob r;
+      r.type = AMPREQ_REPORT;
+      r.jobOk = false;
+      strncpy(r.id, streamId, sizeof(r.id) - 1);
+      ampReqPush(r);
+      streamId[0] = 0;
+      streamFail = false;
+      streamActive = false;
+    }
+    // 整段队列（beep / 短音频兼容路径）
     AmpJob d;
     if (ampDonePop(&d)) {
       bool started = ampStartPlay(d);
@@ -3347,12 +3496,35 @@ static void serviceAmpPlayback() {
         ampSetUi(0);
       }
     }
+    return;
   }
-  if (ampCur.kind == AMP_NONE || !ampI2sOpen) return;
+  if (!ampI2sOpen) return;
+
+  static int16_t out[256 * 2];
+  if (ampStreaming) {
+    // 流式：streamRead 把环形缓冲的交错 PCM 合成单声道写入 mono[0..255]
+    static int16_t mono[256];
+    streamRead(mono, 256, ampCh);
+    for (uint32_t k = 0; k < 256; k++) {
+      int32_t v = (int32_t)mono[k] * ampVolume / 100;
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      out[k * 2] = (int16_t)v;
+      out[k * 2 + 1] = (int16_t)v;
+    }
+    i2sAmp.write((uint8_t *)out, 256 * 4);
+    // 下载结束且缓冲耗尽 → 播完
+    if (streamEof && streamUsed() == 0) {
+      streamActive = false;
+      ampFinishPlay(true);
+    }
+    return;
+  }
+
+  // 整段：原有按 ampPcm 分块写
   uint32_t n = ampFrames - ampFramePos;
   if (!n) { ampFinishPlay(true); return; }
   if (n > 256) n = 256;
-  static int16_t out[256 * 2];
   for (uint32_t k = 0; k < n; k++) {
     int32_t v = ampPcm[(ampFramePos + k) * ampCh];
     if (ampCh == 2) v = (v + ampPcm[(ampFramePos + k) * ampCh + 1]) / 2;
@@ -3423,6 +3595,128 @@ static uint8_t *ampDownload(const String &path, int *outLen) {
   return buf;
 }
 
+// 流式下载任务（oled-7.44）：专职 HTTP，把 WAV 的 PCM 数据持续写入环形缓冲。
+// 不碰 I2S、不做心跳——这些在主循环/netTask。缓冲满时让出 CPU 等主循环消费。
+void ampStreamTask(void *) {
+  for (;;) {
+    if (streamGo) xSemaphoreTake(streamGo, portMAX_DELAY);
+    else vTaskDelay(pdMS_TO_TICKS(100));
+    if (!streamActive || streamAbort) continue;
+
+    // 本条任务的快照：url/id 由投递方在置 streamActive 前写好
+    char url[384];
+    strncpy(url, streamUrl, sizeof(url) - 1);
+    url[sizeof(url) - 1] = 0;
+    String full = (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)
+        ? String(url) : serverBase + String(url);
+
+    WiFiClient client;
+    HTTPClient http;
+    if (!http.begin(client, full)) {
+      Serial.println("[stream] http.begin failed");
+      streamFail = true;
+      continue;
+    }
+    http.setTimeout(15000);
+    int code = http.GET();
+    if (code != 200) {
+      Serial.printf("[stream] HTTP %d\n", code);
+      http.end();
+      streamFail = true;
+      continue;
+    }
+
+    WiFiClient *net = http.getStreamPtr();
+    // 读 WAV 头：先读 44 字节基础头，再按 RIFF chunk 结构找到 data 段的偏移。
+    // 后台渲染的 WAV 是标准 44 字节头，但保留 chunk 遍历以兼容带 LIST/fact 的文件。
+    uint8_t header[1024];
+    size_t hlen = 0;
+    uint32_t hStart = millis();
+    while (hlen < 44 && !streamAbort) {
+      size_t avail = net->available();
+      if (avail) {
+        size_t want = 44 - hlen;
+        if (want > avail) want = avail;
+        if (want > sizeof(header) - hlen) want = sizeof(header) - hlen;
+        int n = net->readBytes(header + hlen, want);
+        if (n > 0) { hlen += n; hStart = millis(); }
+      } else if (millis() - hStart > 8000) {
+        break;
+      } else {
+        vTaskDelay(1);
+      }
+    }
+    if (hlen < 44 || streamAbort) {
+      http.end();
+      streamFail = true;
+      continue;
+    }
+    if (memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0) {
+      http.end();
+      streamFail = true;
+      continue;
+    }
+    uint16_t channels = ampLe16(header + 22);
+    uint32_t rate = ampLe32(header + 24);
+    uint16_t bits = ampLe16(header + 34);
+    // 找 data chunk：标准头在 36 处是 "data"；若有额外 chunk 则遍历（最多读到 header 缓冲上限）
+    size_t dataOff = 0;
+    size_t pos = 12;
+    while (pos + 8 <= hlen) {
+      uint32_t csize = ampLe32(header + pos + 4);
+      if (memcmp(header + pos, "data", 4) == 0) {
+        dataOff = pos + 8;
+        break;
+      }
+      if (csize == 0 || pos + 8 + csize > sizeof(header)) break;
+      pos += 8 + csize + (csize & 1);
+    }
+    if (!dataOff || !rate || bits != 16 || (channels != 1 && channels != 2)
+        || rate < 8000 || rate > 48000) {
+      Serial.printf("[stream] bad header rate=%u bits=%u ch=%u off=%u\n", rate, bits, channels, (unsigned)dataOff);
+      http.end();
+      streamFail = true;
+      continue;
+    }
+    streamRate = rate;
+    streamCh = (uint8_t)channels;
+    // 已读进 header 的 PCM 部分（dataOff 之后）先写入环形缓冲
+    if (hlen > dataOff) streamWrite(header + dataOff, hlen - dataOff);
+
+    // 持续读 PCM 填缓冲：缓冲满则让出等消费，读到 EOF/abort 为止（无总长上限）
+    uint8_t chunk[2048];
+    uint32_t lastData = millis();
+    while (!streamAbort && streamActive) {
+      size_t avail = net->available();
+      if (avail) {
+        uint32_t used = streamUsed();
+        uint32_t space = STREAM_CAP - used;
+        if (space == 0) {
+          vTaskDelay(5);            // 缓冲满，等主循环消费（TCP 背压自然生效）
+          lastData = millis();
+          continue;
+        }
+        size_t want = avail;
+        if (want > sizeof(chunk)) want = sizeof(chunk);
+        if (want > space) want = space;
+        int n = net->readBytes(chunk, want);
+        if (n > 0) { streamWrite(chunk, n); lastData = millis(); }
+      } else {
+        int connected = net->connected();
+        if (!connected) break;      // 服务端关闭 → 下载完成
+        if (millis() - lastData > 10000) {
+          Serial.println("[stream] stalled 10s");
+          break;
+        }
+        vTaskDelay(2);
+      }
+    }
+    http.end();
+    streamEof = true;               // 主循环播完缓冲后收尾
+    Serial.printf("[stream] done id=%s eof\n", streamId);
+  }
+}
+
 // 回报播放阶段，后台据此把「下载中」切成「播放中」。
 static void postSpeechState(const String &jobId, const char *state) {
   String req = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + jobId
@@ -3470,6 +3764,24 @@ static void serviceAmpRequests() {
       continue;
     }
     ampSetUi(1);                                      // 屏幕：下载中
+    // 流式下载（oled-7.44）：交给独立 streamTask，本任务不阻塞（心跳照常）。
+    // 预取项暂不走流式（切换会冲掉当前流），保留旧整段路径。
+    if (!req.prefetch && streamRing) {
+      strncpy(streamUrl, req.url, sizeof(streamUrl) - 1);
+      streamUrl[sizeof(streamUrl) - 1] = 0;
+      strncpy(streamId, req.id, sizeof(streamId) - 1);
+      streamId[sizeof(streamId) - 1] = 0;
+      streamKind = req.kind;
+      streamListSel = req.listSel;
+      streamEof = false;
+      streamFail = false;
+      streamAbort = false;
+      streamHead = streamTail = 0;
+      streamActive = true;
+      if (streamGo) xSemaphoreGive(streamGo);
+      continue;                                       // streamTask 异步处理，不在此等待
+    }
+    // 预取 / 无 PSRAM 兜底：原整段下载
     int len = 0;
     uint8_t *wav = ampDownload(String(req.url), &len);
     // 下载途中被录音打断：结果直接丢弃，否则录完试听时又会冒出旧留言。
@@ -3783,7 +4095,7 @@ bool handleRecAction(const String &act) {
   // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
-  // 「录音」点按切换（oled-7.43）：空闲→开始非阻塞录音；录音中→停止进试听。
+  // 「录音」点按切换（oled-7.44）：空闲→开始非阻塞录音；录音中→停止进试听。
   // 采集中也响应停止（留言通道与采集通道互斥，同一时刻只有一个会话）。
   if (act == "record") {
     if (recBusy && recCapMicOpen) { recStopReq = true; return true; }
@@ -3829,7 +4141,7 @@ bool handleRecAction(const String &act) {
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
-  // ---- 训练采集（oled-7.43）----
+  // ---- 训练采集（oled-7.44）----
   if (act == "rec_kws_prev") { kwsSelectWord(-1); return true; }
   if (act == "rec_kws_next") { kwsSelectWord(1); return true; }
   if (act == "rec_kws_toggle") {
@@ -3895,7 +4207,7 @@ void pollButtons() {
 
       if (down) {
         if (!gestureMode) {
-          // oled-7.43：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
+          // oled-7.44：录音键改为点按 toggle，走统一动作分发（handleRecAction 的 record 分支）。
           // 非语音键照旧按下即触发。
           if (peekMode) continue;
           onButtonPress(slot);
@@ -3911,7 +4223,7 @@ void pollButtons() {
         }
         b.downAt = now;
         b.longFired = false;
-        // oled-7.43：录音键不再占用长按槽位，和其它键一样按手势配置分发。
+        // oled-7.44：录音键不再占用长按槽位，和其它键一样按手势配置分发。
         continue;
       }
 
@@ -3941,7 +4253,7 @@ void pollButtons() {
 
     if (!gestureMode) continue;
 
-    // 长按：到点触发配置的长按动作（oled-7.43 起录音键也按配置分发）。
+    // 长按：到点触发配置的长按动作（oled-7.44 起录音键也按配置分发）。
     if (b.down && b.phase == 1 && !b.longFired && now - b.downAt >= BTN_LONG_MS) {
       if (btnGLong[slot]) {
         b.longFired = true;
@@ -5191,6 +5503,24 @@ void setup() {
 #else
   xTaskCreatePinnedToCore(netTask, "net", 16384, nullptr, 1, nullptr, 0);
 #endif
+
+  // oled-7.44 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
+  // 只有带功放的主机需要；从机/C6 无播放能力则不创建，省内存。
+  if (PIN_I2S_AMP_BCLK >= 0 && PIN_I2S_AMP_DIN >= 0) {
+    streamRing = (uint8_t *)ps_malloc(STREAM_CAP);
+    if (streamRing) {
+      streamGo = xSemaphoreCreateBinary();
+      streamHead = streamTail = 0;
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+      xTaskCreate(ampStreamTask, "stream", 8192, nullptr, 1, nullptr);
+#else
+      xTaskCreatePinnedToCore(ampStreamTask, "stream", 8192, nullptr, 1, nullptr, 0);
+#endif
+      Serial.printf("[stream] ring %uKB ready\n", (unsigned)(STREAM_CAP / 1024));
+    } else {
+      Serial.println("[stream] ps_malloc failed, fallback to whole-download");
+    }
+  }
 
   // ① 定时唤醒：只查 OTA，不亮屏、不打扰。
   if (wakeReason == WAKE_TIMER) {
