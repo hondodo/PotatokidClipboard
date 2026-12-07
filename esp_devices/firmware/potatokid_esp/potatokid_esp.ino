@@ -236,7 +236,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.57";
+// oled-7.58：① 新增可绑定的「重听当前未发送录音」动作 rec_replay（以前只有
+//           已过期的旧录音才能用「重播当前录音」，待发送那条没法配键）；
+//           ② 采集阶段 recPhase 仍是 IDLE，drawMain 会盖掉「录音中」屏导致
+//           闪屏；采集屏改覆盖层且 250ms 才刷一次；
+//           ③ 每轮只读 16ms 采样、屏幕重绘又拖慢主循环，I2S DMA 溢出丢样本，
+//           墙钟录了几秒但实际 WAV 只有 1~2 秒且断续噪声；改为按墙钟补齐采样
+//           并打印 wall/captured 总账，便于继续定位。
+static const char *APP_VER             = "oled-7.58";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -299,7 +306,7 @@ bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
 // 录音会话：录完先放进 PSRAM 试听一遍，试听结束进入 5 秒倒计时，无操作自动发送。
-// 回放/倒计时期间短按录音键重播、长按重录；「立即发送」「丢弃」键随时中断。
+// 回放/倒计时期间按绑定了 rec_replay 的键重听、按「立即发送」「丢弃」键处理。
 enum RecPhase { REC_IDLE = 0, REC_PREVIEW = 1, REC_COUNTDOWN = 2 };
 static const uint32_t REC_COUNTDOWN_MS   = 5000;   // 试听后自动发送倒计时（oled-7.44：10→5 秒）
 RecPhase recPhase = REC_IDLE;
@@ -331,6 +338,7 @@ bool     recIsKws = false;        // 本次采集是否训练样本（true=上�
 uint8_t *recCapBuf = nullptr;     // 采集中的 WAV 缓冲（44 头 + PCM）
 size_t   recCapLen = 0;           // 已写入的 PCM 字节数
 uint32_t recCapStartAt = 0;
+uint32_t recCapUiAt = 0;       // oled-7.58：采集屏 250ms 节流，避免刷屏拖慢采样
 bool     recCapMicOpen = false;
 
 // 新留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
@@ -491,6 +499,7 @@ void ampI2sTask(void *);   // oled-7.51：专职流式 I2S 写入的高优先级
 void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
 // 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
 void kwsStartCapture(bool isKws);
+static void drawRecCapture();   // oled-7.58：采集覆盖屏（闪烁/丢采样修复）
 void kwsStepCapture();
 void kwsFinishCapture();
 void kwsSelectWord(int delta);
@@ -2451,8 +2460,8 @@ void onButtonPress(int slot, const char *gesture = "single") {
 /**
  * 按手势分发。
  *
- * 录音键的「单击」保持旧语义：动作仍是 record / record_quick 时，会话中短按
- * = 重播 / 立即发送；用户给单击配了其它动作（例如打开留言列表）才走通用分发。
+ * 手势动作按后台配置分发。rec_replay（oled-7.58）是唯一显式「重听当前未发送
+ * 录音」的动作；record 在会话中只回「请先处理当前录音」，不再隐式重播。
  */
 static void fireButtonGesture(int slot, const char *gesture) {
   const String act = gestureActionOf(slot, gesture);
@@ -2919,8 +2928,9 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 // 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
 // 录音后处理：必须先去直流，再按峰值归一化（与 recordAndUpload 完全一致）。
-static void recPostProcess(uint8_t *buf, size_t len) {
-  if (len < 4) return;
+// 返回高通后、归一化前的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
+static int32_t recPostProcess(uint8_t *buf, size_t len) {
+  if (len < 4) return 0;
   size_t count = len / 2;
   int16_t *pcm = (int16_t *)(buf + 44);
   const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
@@ -2951,6 +2961,7 @@ static void recPostProcess(uint8_t *buf, size_t len) {
       pcm[i] = (int16_t)v;
     }
   }
+  return peak;
 }
 
 // 选词：delta = -1 上一个 / +1 下一个，循环。
@@ -3022,36 +3033,52 @@ void kwsStartCapture(bool isKws) {
     drop -= got;
   }
   recCapStartAt = millis();   // 丢完毛刺再计时
-  oledShow(isKws ? "采集中" : "录音中",
-           isKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
-           "再按一下停止");
+  recCapUiAt = 0;
+  drawRecCapture();
 }
 
-// 主循环每轮调用：读一块 PCM；收到停止请求或超时则收尾。
+// 采集屏是覆盖层：采集阶段 recPhase 仍是 IDLE，drawMain 若照常绘制就会把
+// 「录音中」盖掉，屏幕来回闪。由这里统一画，且只在 250ms 边界真正刷屏，
+// 否则全屏 I2C 传输会拖慢主循环、让 I2S DMA 溢出丢采样。
+static void drawRecCapture() {
+  if (!recCapMicOpen) return;
+  uint32_t elapsed = millis() - recCapStartAt;
+  oledShow(recIsKws ? "采集中" : "录音中",
+           recIsKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
+           String(elapsed / 1000.0f, 1) + "s · 再按停止");
+}
+
+// 主循环每轮调用：按墙钟补齐 PCM；收到停止请求或超时则收尾。
 void kwsStepCapture() {
   // oled-7.57：去掉 !recIsKws 守卫。短按「录音」走 kwsStartCapture(false)，
   // 旧守卫把 recIsKws=false 的普通录音直接 return，导致 recBusy 卡住、一帧不采。
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
-  if (recCapLen >= dataCap) { recStopReq = true; }
+  // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
+  // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
+  // 好几秒，recCapLen 只攒到 1~2 秒，断点再被 64 倍归一化放大就是杂音。
+  // 现在按墙钟应得的字节数补齐，单轮最多 8 块（32ms）以免按键失去响应。
+  uint32_t elapsed = millis() - recCapStartAt;
+  size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
+  if (expected > dataCap) expected = dataCap;
   static int32_t raw[REC_READ_FRAMES * 2];
-  size_t framesWant = (dataCap - recCapLen) / 2;
-  if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
-  if (framesWant) {
+  for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
+    size_t framesWant = (dataCap - recCapLen) / 2;
+    if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
+    if (!framesWant) break;
     size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
     got -= got % 8;
     size_t frames = got / 8;
+    if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
     for (size_t f = 0; f < frames; f++) dst[f] = (int16_t)(raw[f * 2] >> 16);
     recCapLen += frames * 2;
   }
-  uint32_t elapsed = millis() - recCapStartAt;
-  oledShow(recIsKws ? "采集中" : "录音中",
-           recIsKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
-           String(elapsed / 1000.0f, 1) + "s · 再按停止");
+  if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
   // 到上限自动收尾；停止请求由按键/433 设置。
-  if (elapsed >= (uint32_t)recMaxSec * 1000) recStopReq = true;
+  elapsed = millis() - recCapStartAt;
+  if (recCapLen >= dataCap || elapsed >= (uint32_t)recMaxSec * 1000) recStopReq = true;
   if (recStopReq) kwsFinishCapture();
 }
 
@@ -3085,12 +3112,16 @@ void kwsFinishCapture() {
     drawMain();
     return;
   }
-  recPostProcess(recCapBuf, recCapLen);
+  int32_t peak = recPostProcess(recCapBuf, recCapLen);
+  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
+  // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
+  Serial.printf("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld\n",
+                (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   // 复用留言试听会话：recBuf/recLen/recMs 赋值后走同一套试听→倒计时。
   recBuf = recCapBuf;
   recLen = recCapLen + 44;
-  recMs = recordedMs;
+  recMs = audioMs;   // 文件实际时长，后台显示/转发与 WAV 内容一致
   recSlot = 0;
   recCapBuf = nullptr;
   recCapLen = 0;
@@ -3123,8 +3154,8 @@ bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) 
 // ------------------------------------------------------------ 录音试听与倒计时
 //
 // 录完不立刻上传：先把 WAV 留在 PSRAM，用功放试听一遍；试听结束后进入
-// 5 秒倒计时，期间短按录音键从头重播、丢弃键放弃、发送键立即发送，
-// 倒计时归零自动发送；长按不再占用，按后台配置的手势动作执行。
+// 5 秒倒计时，期间可按绑定了 rec_replay 的键从头重听、丢弃键放弃、发送键
+// 立即发送，倒计时归零自动发送；所有手势都按后台配置分发。
 
 void startRecPreview() {
   if (!recBuf || recLen <= 44) { recDiscard(true); return; }
@@ -4439,6 +4470,14 @@ bool handleRecAction(const String &act) {
     else oledToast("丢弃", "没有可丢弃的录音", "短按录音键先录一段");
     return true;
   }
+  // oled-7.58：「重听当前未发送录音」——回放还在内存里、尚未上传的那一条。
+  // 与「重播当前录音」不同：后者只播后台已保存的录音列表，等这条自动发送后
+  // 才能听到；这里在试听/倒计时阶段随时可绑定按键反复重听。
+  if (act == "rec_replay") {
+    if (recBuf) recReplay();
+    else oledToast("重听录音", "没有待发送的录音", "短按录音键先录一段");
+    return true;
+  }
   if (act == "rec_list") { openVoiceList(1); return true; }
   if (act == "rec_inbox") { openVoiceList(2); return true; }
   // oled-7.56 切条不丢位置：上一条/下一条/重播永远基于"记忆中那条"（voiceListSel）
@@ -4614,6 +4653,12 @@ void drawRecSession() {
 
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
+  // oled-7.58：采集阶段 recPhase 还是 IDLE，但麦克风已开；这里必须优先画
+  // 采集屏，否则定时刷新/跑马灯/按键 toast 恢复都会把「录音中」盖掉，闪屏。
+  if (recCapMicOpen) {
+    drawRecCapture();
+    return;
+  }
   // 录音试听/倒计时期间固定显示会话屏，不被常规页或跑马灯盖掉。
   if (recPhase != REC_IDLE) {
     drawRecSession();

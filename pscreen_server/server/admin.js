@@ -103,7 +103,7 @@ const ESP_ACTION_KINDS = new Set([
 ]);
 const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page']);
 // 录音键的细分模式：record=录完试听+按发送确认；quick=录完立即发送；
-// send/delete=对当前录音发送/丢弃；
+// send/delete=对当前录音发送/丢弃；replay=重听当前未发送录音（oled-7.58）；
 // inbox/inbox_prev/inbox_next/inbox_play=新留言列表（打开即播 / 上一条 / 下一条 / 重播）；
 // list/list_prev/list_next/list_play=本机录音列表（同上）。两组动作各自绑定自己的列表，
 // 不必先按「打开列表」键。prev/next/play 是旧版通用动作，保留解析兼容已有配置，后台不再展示。
@@ -112,6 +112,8 @@ const ESP_REC_MODES = new Map([
     ['quick', 'record_quick'],
     ['send', 'rec_send'],
     ['delete', 'rec_delete'],
+    // oled-7.58：重听还在内存里、尚未上传的那条录音（试听/倒计时中可反复按）。
+    ['replay', 'rec_replay'],
     ['inbox', 'rec_inbox'],
     ['inbox_prev', 'rec_inbox_prev'],
     ['inbox_next', 'rec_inbox_next'],
@@ -136,6 +138,7 @@ const ESP_REC_NAME = {
     quick: '立即发送',
     send: '发送',
     delete: '丢弃录音',
+    replay: '重听未发送',
     inbox: '新留言',
     inbox_prev: '留言上条',
     inbox_next: '留言下条',
