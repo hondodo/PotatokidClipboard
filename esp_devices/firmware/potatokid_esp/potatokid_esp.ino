@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.55";
+static const char *APP_VER             = "oled-7.56";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -3745,10 +3745,20 @@ static size_t mp3InLen = 0;
 static int16_t mp3Pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; // 1152 帧 × 2 声道
 
 /** 把暂存缓冲里的 MP3 字节尽量解成 PCM 写环形缓冲；采样率/声道由首帧回传。
- *  环形缓冲剩余空间不足一帧时不消费输入（留待外层让出 CPU 后重试），避免丢帧出杂音。 */
-static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch) {
+ *  环形缓冲剩余空间不足一帧时不消费输入（留待外层让出 CPU 后重试），避免丢帧出杂音。
+ *  oled-7.56「咕噜」修复：minimp3 的 bit reservoir 要求解码时能"看到"后续帧头。
+ *  7.55 的边下边解（尤其 samples<=0 保留输入重试）会在分块边界用不完整缓冲
+ *  重新定帧、memset 掉 reservoir；静音帧几乎不携带位流，音乐第一帧全靠前面
+ *  攒的 reservoir，结果静音→音乐过渡帧被解坏 → "损坏CD 咕噜一下"（仿真里
+ *  过渡帧差 21616、后续帧削顶到 32768），也解释了"开头就有声音的歌不会"。
+ *  修法：攒够 MP3_MIN_FEED 连续字节才解码，保证一次能看到足够帧头；
+ *  下载结束时 flush=true 解尾部。固件同款 minimp3 在 64~4096 字节各种分块下
+ *  验证：前 60 帧与全量解码逐样本一致。 */
+static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch, bool flush) {
   const uint32_t FRAME_PCM_MAX = MINIMP3_MAX_SAMPLES_PER_FRAME * 2; // 1152×2ch×2B
+  const size_t MP3_MIN_FEED = 4096;    // 约 0.34s@96kbps，足够看清后续帧头
   while (mp3InLen >= 4 && !streamAbort) {
+    if (!flush && mp3InLen < MP3_MIN_FEED) break;  // 攒批不足：保留输入等后续字节
     if (STREAM_CAP - streamUsed() < FRAME_PCM_MAX) break;  // 空间不足，保留本帧输入
     mp3dec_frame_info_t info;
     memset(&info, 0, sizeof(info));
@@ -3886,7 +3896,7 @@ void ampStreamTask(void *) {
       mp3InLen = 0;
       memcpy(mp3In, head, 4); mp3InLen = 4;
       bool gotHeader = false;
-      mp3Drain(&gotHeader, &rate, &channels);
+      mp3Drain(&gotHeader, &rate, &channels, false);
       if (gotHeader) { streamRate = rate; streamCh = channels; }
     }
 
@@ -3908,7 +3918,7 @@ void ampStreamTask(void *) {
           // 必须等主循环消费环形缓冲后再读 HTTP，绝不能 read 后丢弃：
           // 旧代码在 mp3InLen+n>sizeof(mp3In) 时静默丢掉整个网络块，但
           // downloaded 照加，导致只播开头、跳播、时长缩短。
-          mp3Drain(&gotHeader, &rate, &channels);
+          mp3Drain(&gotHeader, &rate, &channels, false);
           if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
           size_t inSpace = sizeof(mp3In) - mp3InLen;
           if (inSpace == 0) { vTaskDelay(5); lastData = millis(); continue; }
@@ -3922,7 +3932,7 @@ void ampStreamTask(void *) {
             lastData = millis();
             memcpy(mp3In + mp3InLen, chunk, n); // 空间已校验，必然塞得下
             mp3InLen += (size_t)n;
-            mp3Drain(&gotHeader, &rate, &channels);
+            mp3Drain(&gotHeader, &rate, &channels, false);
             if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
           }
         } else {
@@ -3959,7 +3969,7 @@ void ampStreamTask(void *) {
       uint32_t noProgress = 0;
       while (mp3InLen >= 4 && !streamAbort) {
         size_t before = mp3InLen;
-        mp3Drain(&gotHeader, &rate, &channels);
+        mp3Drain(&gotHeader, &rate, &channels, true);   // 收尾：flush 解出尾部不足攒批的残帧
         if (mp3InLen >= before) {
           if (++noProgress > 100) {   // 连续 100 轮无进展（~200ms）→ 丢弃残帧退出
             Serial.println("[stream] drain stuck, drop tail");
@@ -4451,17 +4461,23 @@ bool handleRecAction(const String &act) {
   }
   if (act == "rec_list") { openVoiceList(1); return true; }
   if (act == "rec_inbox") { openVoiceList(2); return true; }
-  // 留言/录音各自的独立切条键：不在目标列表时先打开并播最新（打开即出声，不追加切条，
-  // 避免跳过第一条）；已经在目标列表才执行上一条/下一条/重播。两组互不干扰。
+  // oled-7.56 切条不丢位置：上一条/下一条/重播永远基于"记忆中那条"（voiceListSel）
+  // 切，不管当前是否还在列表态、有没有 30 秒超时退出、按没按过其它键。
+  // 30 秒超时只把 voiceListMode 清零并退回主屏，voiceList[]/voiceListSel 都还在内存，
+  // 旧代码却因 voiceListMode!=2 走 openVoiceList(2) 重建队列→跳回第一条/最新，
+  // 这就是"长按漂移"的根因。现在只要列表数据还在就原地恢复列表态再切，
+  // 只有从未打开过列表（voiceListCount==0）才加载。到头由 moveVoiceList 提示不循环。
   if (act == "rec_inbox_prev" || act == "rec_inbox_next" || act == "rec_inbox_play") {
-    if (voiceListMode != 2) { openVoiceList(2); return true; }
+    if (!voiceListCount) { openVoiceList(2); return true; }
+    if (voiceListMode != 2) { voiceListMode = 2; voiceListAt = millis(); }
     if (act == "rec_inbox_prev") moveVoiceList(-1);
     else if (act == "rec_inbox_next") moveVoiceList(1);
     else playVoiceListCurrent();
     return true;
   }
   if (act == "rec_list_prev" || act == "rec_list_next" || act == "rec_list_play") {
-    if (voiceListMode != 1) { openVoiceList(1); return true; }
+    if (!voiceListCount) { openVoiceList(1); return true; }
+    if (voiceListMode != 1) { voiceListMode = 1; voiceListAt = millis(); }
     if (act == "rec_list_prev") moveVoiceList(-1);
     else if (act == "rec_list_next") moveVoiceList(1);
     else playVoiceListCurrent();
