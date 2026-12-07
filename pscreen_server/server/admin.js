@@ -5465,6 +5465,115 @@ function attachAdmin(app, options = {}) {
             }, '已加入播放队列');
         });
 
+    // ------------------------------------------------------------ ESP 上传转码任务（可视进度）
+    // 后台上传音频→转码→写留言改成异步任务：POST 立刻返回 taskId，前端 XHR 拿上传百分比，
+    // 上传完成后轮询下面的进度接口拿阶段。任务只在内存，进程重启即失效（前端会提示重试）。
+    const ESP_CONVERT_TTL_MS = 30 * 60 * 1000;
+    const espConvertTasks = new Map();
+
+    function getConvertTask(taskId) {
+        const t = espConvertTasks.get(taskId);
+        if (!t) return null;
+        if (nowMs() - t.createdAt > ESP_CONVERT_TTL_MS) {
+            espConvertTasks.delete(taskId);
+            return null;
+        }
+        return t;
+    }
+
+    function setConvertTask(taskId, patch) {
+        const t = espConvertTasks.get(taskId);
+        if (!t) return;
+        Object.assign(t, patch, { updatedAt: nowMs() });
+    }
+
+    /** 后台上传并写留言的异步流程；阶段写进任务表供前端轮询。 */
+    async function runEspUploadTask(taskId, id, buf, meta) {
+        try {
+            setConvertTask(taskId, { state: 'running', phase: '正在转码', progress: 20 });
+            const audioInfo = await prepareEspAudio(buf, {
+                name: meta.name, rate: meta.rate, channels: meta.channels,
+            });
+            if (!isEspPlayable(audioInfo.buf)) throw new Error('转码结果固件无法播放');
+            setConvertTask(taskId, { state: 'running', phase: '正在写入留言', progress: 80 });
+            const saved = await appendInboxMessage(id, audioInfo.buf, {
+                name: meta.name,
+                from: meta.from,
+                rate: audioInfo.rate,
+                channels: audioInfo.channels,
+                via: audioInfo.via,
+            });
+            setConvertTask(taskId, {
+                state: 'done', phase: '完成', progress: 100,
+                result: {
+                    id: saved.id,
+                    size: audioInfo.buf.length,
+                    rate: audioInfo.rate,
+                    channels: audioInfo.channels,
+                    via: audioInfo.via,
+                    unread: saved.unread,
+                },
+            });
+        } catch (error) {
+            console.warn('[esp] 上传转码任务失败:', error.message);
+            setConvertTask(taskId, { state: 'failed', phase: '失败', error: error.message });
+        }
+    }
+
+    // 后台：上传音频（任意格式）→ 立即返回 taskId → 后台转码写成新留言。
+    app.post('/api/admin/machines/:id/esp/upload', requireAdmin,
+        express.raw({ type: ['audio/wav', 'audio/*', 'application/octet-stream'], limit: '100mb' }),
+        (req, res) => {
+            const id = safeDeviceId(req.params.id);
+            if (!id) return jsonFail(res, '设备 id 无效');
+            const buf = Buffer.isBuffer(req.body) ? req.body : null;
+            if (!buf || buf.length < 20) return jsonFail(res, '音频数据为空或过短');
+            const midiUpload = buf.toString('ascii', 0, 4) === 'MThd'
+                || /\.(mid|midi)$/i.test(String(req.query.name || ''));
+            if (!midiUpload && buf.length < 200) return jsonFail(res, '音频数据为空或过短');
+            if (buf.length > 100 * 1024 * 1024) return jsonFail(res, '音频文件过大（上限 100MB）');
+
+            const taskId = crypto.randomBytes(6).toString('hex');
+            espConvertTasks.set(taskId, {
+                id: taskId,
+                deviceId: id,
+                state: 'queued',
+                phase: '已接收，等待转码',
+                progress: 0,
+                name: String(req.query.name || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40) || '语音',
+                error: '',
+                result: null,
+                createdAt: nowMs(),
+                updatedAt: nowMs(),
+            });
+            // 先回包，再后台跑；前端此时已拿到上传 100% 的进度。
+            jsonOk(res, { taskId, size: buf.length }, '文件已接收');
+            setImmediate(() => runEspUploadTask(taskId, id, buf, {
+                name: espConvertTasks.get(taskId).name,
+                from: (req.adminUser && req.adminUser.name) || '管理员',
+                rate: String(req.query.rate || '32000'),
+                channels: String(req.query.ch || '1'),
+            }));
+            return undefined;
+        });
+
+    // 后台：查询上传转码任务进度。
+    app.get('/api/admin/machines/:id/esp/upload/:taskId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        if (!id) return jsonFail(res, '设备 id 无效');
+        const taskId = String(req.params.taskId || '');
+        const task = getConvertTask(taskId);
+        if (!task || task.deviceId !== id) return jsonFail(res, '任务不存在或已过期');
+        return jsonOk(res, {
+            id: task.id,
+            state: task.state,
+            phase: task.phase,
+            progress: task.progress,
+            error: task.error || '',
+            result: task.result || null,
+        });
+    });
+
     // 设备：取当前待播放任务；文本格式 `id|url`，没有任务时返回空。
     app.get('/api/device/esp/speech', (req, res) => {
         const id = safeDeviceId(req.query.deviceId);

@@ -2051,26 +2051,112 @@
     }
   }
 
-  async function uploadEspSpeech(deviceId, file) {
+  /** 上传阶段≤60% 用 XHR 真实字节进度；转码阶段 60~100% 用后端任务阶段。 */
+  function showEspUploadProgress(pct, text) {
+    const box = $('espdev-upload-progress');
+    if (!box) return;
+    box.hidden = false;
+    const fill = $('espdev-upload-fill');
+    if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    const label = $('espdev-upload-text');
+    if (label) label.textContent = text;
+  }
+  function hideEspUploadProgress() {
+    const box = $('espdev-upload-progress');
+    if (box) box.hidden = true;
+  }
+
+  /** 轮询上传转码任务，完成后刷新留言列表。 */
+  async function pollEspUploadTask(deviceId, taskId) {
+    const deadline = Date.now() + 5 * 60 * 1000;
+    while (Date.now() < deadline) {
+      let task;
+      try {
+        task = await api(`/api/admin/machines/${encodeURIComponent(deviceId)}/esp/upload/${encodeURIComponent(taskId)}`);
+      } catch (error) {
+        // 任务表在内存，服务重启后会失效：明确提示，不让用户一直等。
+        hideEspUploadProgress();
+        toast('进度查询失败（服务可能已重启）：' + error.message, 'error');
+        return;
+      }
+      if (task.state === 'done') {
+        showEspUploadProgress(100, '完成');
+        const r = task.result || {};
+        const info = r.rate ? `${Number(r.rate) / 1000}kHz · ` : '';
+        toast(`已作为新留言发送（${info}设备心跳后播放）`, 'success');
+        loadEspInbox(deviceId);
+        refreshEspSpeechStatus(deviceId);
+        setTimeout(hideEspUploadProgress, 1200);
+        return;
+      }
+      if (task.state === 'failed') {
+        hideEspUploadProgress();
+        toast('转码失败：' + (task.error || '未知错误'), 'error');
+        return;
+      }
+      // 转码阶段映射到 60~95%：阶段文字比假的百分比更诚实。
+      const base = Number(task.progress) || 0;
+      showEspUploadProgress(60 + Math.round(base * 0.35), task.phase || '处理中…');
+      await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+    hideEspUploadProgress();
+    toast('转码超时，请到「最近留言」确认是否成功', 'error');
+  }
+
+  /** XHR 上传：真实上传百分比 + 后台转码阶段轮询。 */
+  function uploadEspSpeech(deviceId, file) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
     if (!id || !file) return;
     const rateEl = $('espdev-speech-rate');
     const rate = rateEl ? rateEl.value : '32000';
-    try {
-      const r = await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/speech`
-        + `?name=${encodeURIComponent(file.name)}&rate=${encodeURIComponent(rate)}&ch=1`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: file,
-      });
-      const info = r && r.rate ? `${Number(r.rate) / 1000}kHz · ` : '';
-      toast(`已作为新留言发送（${info}设备心跳后播放）`, 'success');
-      // 上传后刷新留言列表；播放状态只针对测试音/录音回放。
-      loadEspInbox(id);
-      refreshEspSpeechStatus(id);
-    } catch (error) {
-      toast('上传失败：' + error.message, 'error');
-    }
+    const uploadBtn = $('espdev-speech-upload');
+    if (uploadBtn) uploadBtn.disabled = true;
+    showEspUploadProgress(0, '正在上传 0%');
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/admin/machines/${encodeURIComponent(id)}/esp/upload`
+      + `?name=${encodeURIComponent(file.name)}&rate=${encodeURIComponent(rate)}&ch=1`, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = (event) => {
+      if (!event.lengthComputable) return;
+      const pct = Math.round(event.loaded / event.total * 60);
+      showEspUploadProgress(pct, `正在上传 ${Math.round(event.loaded / event.total * 100)}%`);
+    };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch (_) { /* 非 JSON */ }
+      if (xhr.status === 401) {
+        hideEspUploadProgress();
+        if (typeof showLogin === 'function') showLogin();
+        return;
+      }
+      if (xhr.status !== 200 || !data || data.code !== 0) {
+        hideEspUploadProgress();
+        toast('上传失败：' + ((data && data.msg) || `HTTP ${xhr.status}`), 'error');
+        return;
+      }
+      const taskId = data.data && data.data.taskId;
+      if (!taskId) {
+        hideEspUploadProgress();
+        toast('上传失败：服务端未返回任务 id', 'error');
+        return;
+      }
+      showEspUploadProgress(62, '已上传，等待转码…');
+      pollEspUploadTask(id, taskId);
+    };
+    xhr.onerror = () => {
+      hideEspUploadProgress();
+      toast('上传失败：网络错误', 'error');
+    };
+    xhr.send(file);
+    // 按钮在任务结束（成功/失败/超时）后恢复；上传阶段先保持禁用，避免重复提交。
+    const restore = setInterval(() => {
+      const box = $('espdev-upload-progress');
+      if (!box || box.hidden) {
+        if (uploadBtn) uploadBtn.disabled = false;
+        clearInterval(restore);
+      }
+    }, 500);
   }
 
   // 播放状态轮询：面板打开期间每 2 秒问一次，播完自动刷新录音列表。
