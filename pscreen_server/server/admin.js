@@ -677,6 +677,9 @@ const ESP_EMPTY_ACTION = Object.freeze({
  * single.on=true。「双击 / 长按」未勾选（on=false）即不执行——哪怕动作字段
  * 里还留着上次配置的内容。旧配置完全没有 gestures 字段时，三项一律关闭，
  * 固件回落到「按下即单击」的旧路径（零延迟）。
+ *
+ * oled-7.57：录音改为点按 toggle，长按不再被固件占用，录音键的 long 也按
+ * 普通手势归一，不再强制 on=false。老配置里被清掉的 long 可在后台重新勾选。
  */
 function normalizeEspGestures(raw, legacySpec) {
     const rawG = raw && raw.gestures && typeof raw.gestures === 'object' ? raw.gestures : null;
@@ -695,11 +698,6 @@ function normalizeEspGestures(raw, legacySpec) {
     };
     // 单击能力固定开启；旧配置（无 gestures）保持三项全关，走旧固件路径。
     if (rawG) gestures.single.on = true;
-    // 只有「录音」模式的长按被固件占用（按住即采集）；其它语音动作
-    // （留言/录音列表、切条、重播、发送、丢弃）长按是普通手势，可以配置。
-    if (legacySpec.kind === 'rec' && (legacySpec.recMode || 'record') === 'record') {
-        gestures.long = { on: false, ...ESP_EMPTY_ACTION };
-    }
     return gestures;
 }
 

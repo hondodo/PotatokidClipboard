@@ -127,12 +127,11 @@
   }
 
   /**
-   * 长按被固件占用的只有「录音」本身（按住即开始采集，松手上传）。
-   * 其它语音动作——留言/录音列表、切条、重播、发送、丢弃——长按是普通手势，
-   * 应该允许配置；「立即发送录音」不含录音，长按完全按配置执行。
+   * oled-7.57 起录音改为点按 toggle（短按开始、再按停止），长按不再被固件占用。
+   * 所有按键的双击 / 长按都可自由配置；保留此函数仅为兼容旧调用点。
    */
   function espRecLongLocked(button) {
-    return !!button && button.kind === 'rec' && (button.recMode || 'record') === 'record';
+    return false;
   }
 
 /** 单击动作以行内编辑器（顶层字段）为准，双击/长按用 gestures 里的副本。 */
@@ -1047,7 +1046,7 @@
       const isRemote = button.kind === 'remote';
       // 手动控制：按下即执行「智能」页里那条场景的动作组。
       const isScene = button.kind === 'scene';
-      // 录音键：长按在设备本地采集，松开后上传到服务端，后台可试听。
+      // 录音 / 语音键：短按开始录音、再按停止；长按按配置的手势动作执行。
       const isRec = button.kind === 'rec';
       const recLongLocked = espRecLongLocked(button);
       const sceneObj = isScene ? espSceneOf(button.sceneId) : null;
@@ -2468,7 +2467,7 @@
    * 双击 / 长按动作编辑弹窗。
    *
    * 单击动作仍在上面的行内编辑；这里只编辑另外两个手势，避免表格被三个
-   * 动作编辑器撑得无法阅读。录音键的长按固定是录音，不开放编辑。
+   * 动作编辑器撑得无法阅读。录音键的长按自 7.57 起同样开放配置。
    */
   function espOpenGestureDialog(buttonId, initialKey) {
     const page = espActivePage();

@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.56";
+static const char *APP_VER             = "oled-7.57";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -286,18 +286,15 @@ BtnState buttons[MAX_BTN];
 bool btnArmed[MAX_BTN] = {false, false, false, false, false, false, false, false};
 bool btnStatesInit = false;
 
-// 长按录音：按住录音键超过阈值后采集，松开（或到上限）停止。
+// 点按录音：短按一下开始采集，再按一下停止；到上限自动停止。
 // 录完先试听一遍，再进 5 秒倒计时；无操作自动发送，期间可随时按「立即发送」或「丢弃」中断。
-// 不再倒计时强发——孩子还在犹豫就发出去是旧交互的痛点。
+// 长按不再被录音占用，由后台配置任意手势动作。
 // 30 秒 × 16kHz × 16bit ≈ 960KB，放 PSRAM；不占用内部 RAM。
-static const uint32_t REC_LONG_PRESS_MS   = 700;
 static const uint32_t REC_RATE            = 16000;
 // 每次读 256 帧（32bit × 左右声道 = 8 字节/帧），转成 256 个 16bit 采样。
 static const size_t   REC_READ_FRAMES     = 256;
 static const uint32_t REC_SKIP_MS         = 100;   // 丢掉 I2S 起的满幅毛刺
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
-int recPendingSlot = 0;       // 已按下、等待长按阈值
-uint32_t recPendingAt = 0;
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
@@ -2696,12 +2693,10 @@ static void pollRf() {
   }
 }
 
-// ------------------------------------------------------------ 长按录音
+// ------------------------------------------------------------ 旧阻塞式录音（保留兼容，当前无调用点）
 //
-// 录音键（后台动作选「录音」）：按下只记录时间，不执行普通按键动作；
-// 按住超过 REC_LONG_PRESS_MS 后开始采集 INMP441，松开或到 REC_MAX_MS 停止，
-// 编码成 WAV 直接 POST 到服务端 /api/device/esp/audio，后台可试听。
-// 采集期间阻塞 loop，但网络任务独立运行，20 秒心跳不受影响。
+// 老版「按住录音、松开上传」的阻塞式实现，oled-7.44 起录音改为点按 toggle、
+// 走下面的非阻塞采集；长按已开放给后台配置任意手势。保留函数仅供历史对照。
 
 static void recWriteLe16(uint8_t *p, uint16_t v) {
   p[0] = (uint8_t)(v & 0xFF);
@@ -3034,7 +3029,10 @@ void kwsStartCapture(bool isKws) {
 
 // 主循环每轮调用：读一块 PCM；收到停止请求或超时则收尾。
 void kwsStepCapture() {
-  if (!recBusy || !recIsKws || !recCapBuf || !recCapMicOpen) return;
+  // oled-7.57：去掉 !recIsKws 守卫。短按「录音」走 kwsStartCapture(false)，
+  // 旧守卫把 recIsKws=false 的普通录音直接 return，导致 recBusy 卡住、一帧不采。
+  // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
+  if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
   if (recCapLen >= dataCap) { recStopReq = true; }
   static int32_t raw[REC_READ_FRAMES * 2];
@@ -3122,29 +3120,11 @@ bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) 
   return code == 200;
 }
 
-// 在 loop 里调用：按住录音键达到阈值后启动一次采集（阻塞到松开/超时）。
-void maybeStartRecording() {
-  if (!recPendingSlot) return;
-  if (millis() - recPendingAt < REC_LONG_PRESS_MS) return;
-  int slot = recPendingSlot;
-  if (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0) { recPendingSlot = 0; return; }
-  if (digitalRead(btnPins[slot - 1]) != LOW) return;
-  const String act = btnAction[slot];
-  // 只有「录音」键用长按开始采集；「立即发送录音」不含录音，不在此列。
-  if (act != "record") { recPendingSlot = 0; return; }
-  recPendingSlot = 0;
-  // 上传/采集进行中不重入；试听中长按则是「丢弃当前录音并重录」。
-  if (recBusy && recPhase == REC_IDLE) return;
-  if (recPhase != REC_IDLE) recDiscard(true);
-  voiceListMode = 0;
-  recordAndUpload(slot, false, 0);
-}
-
 // ------------------------------------------------------------ 录音试听与倒计时
 //
 // 录完不立刻上传：先把 WAV 留在 PSRAM，用功放试听一遍；试听结束后进入
-// 5 秒倒计时，期间短按录音键从头重播、长按丢弃重录、发送/删除键立即生效，
-// 倒计时归零自动发送。
+// 5 秒倒计时，期间短按录音键从头重播、丢弃键放弃、发送键立即发送，
+// 倒计时归零自动发送；长按不再占用，按后台配置的手势动作执行。
 
 void startRecPreview() {
   if (!recBuf || recLen <= 44) { recDiscard(true); return; }
@@ -4450,13 +4430,13 @@ bool handleRecAction(const String &act) {
   // rec_send 是旧配置里的「发送当前录音」，语义相同，保留兼容。
   if (act == "rec_send" || act == "record_quick") {
     if (recBuf) recSendNow();
-    else oledToast("立即发送", "没有可发送的录音", "长按录音键先录一段");
+    else oledToast("立即发送", "没有可发送的录音", "短按录音键先录一段");
     return true;
   }
   // 「丢弃当前录音」：回放或倒计时中也能中断并删除。
   if (act == "rec_delete") {
     if (recBuf) recDiscard(false);
-    else oledToast("丢弃", "没有可丢弃的录音", "长按录音键先录一段");
+    else oledToast("丢弃", "没有可丢弃的录音", "短按录音键先录一段");
     return true;
   }
   if (act == "rec_list") { openVoiceList(1); return true; }
