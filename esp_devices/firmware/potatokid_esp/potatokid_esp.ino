@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.49";
+static const char *APP_VER             = "oled-7.50";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -406,6 +406,13 @@ static volatile uint32_t diagPcmBytes = 0;            // 实际写入环形缓�
 static volatile uint32_t diagUnderrun = 0;            // streamRead 补静音的帧数（卡顿程度）
 static volatile uint8_t  diagEofReason = 0;           // 0=未结束 1=超时 2=abort 3=内容长度到 4=流关闭
 static volatile int32_t  diagI2sBegin = -99;          // i2sAmp.begin 返回值
+// oled-7.50 播放节拍诊断：用来区分「真变速」与「主循环调度导致 DMA 断供」。
+// pf/pms → 实际帧率(应≈44100)；gap/slow → 两次写 I2S 的间隔(>6ms 会 DMA underflow)。
+static volatile uint32_t diagPlayFrames = 0;          // 本次播放累计写 I2S 的帧数
+static volatile uint32_t diagPlayStartMs = 0;         // 开播时刻
+static volatile uint32_t diagMaxWriteGapMs = 0;       // 相邻两次写 I2S 的最大间隔
+static volatile uint32_t diagSlowWrites = 0;          // 间隔 >10ms 的写次数
+static volatile uint32_t diagLastWriteMs = 0;
 
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
@@ -1692,7 +1699,11 @@ void reportToServer(bool isRegister) {
           ",\"pcm\":" + String((unsigned long)diagPcmBytes) +
           ",\"underrun\":" + String((unsigned long)diagUnderrun) +
           ",\"eof\":" + String((unsigned)diagEofReason) +
-          ",\"i2s\":" + String((long)diagI2sBegin) + "}";
+          ",\"i2s\":" + String((long)diagI2sBegin) +
+          ",\"pf\":" + String((unsigned long)diagPlayFrames) +
+          ",\"pms\":" + String((unsigned long)(diagPlayStartMs ? (millis() - diagPlayStartMs) : 0)) +
+          ",\"gap\":" + String((unsigned long)diagMaxWriteGapMs) +
+          ",\"slow\":" + String((unsigned long)diagSlowWrites) + "}";
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -3357,6 +3368,12 @@ static bool ampStartStream(const AmpJob &j) {
   // 每次开播清零诊断累计（rate/ch 保留本条实际值）
   diagDecodedFrames = diagDownloadBytes = diagPcmBytes = diagUnderrun = 0;
   diagEofReason = 0;
+  // oled-7.50 节拍诊断：从第一帧写入开始计时（diagPlayStartMs=0 表示尚未写第一帧）
+  diagPlayFrames = 0;
+  diagPlayStartMs = 0;
+  diagMaxWriteGapMs = 0;
+  diagSlowWrites = 0;
+  diagLastWriteMs = 0;
   ampCur = j;
   ampCur.wav = nullptr;         // 流式不持有 wav 指针
   ampPcm = nullptr;
@@ -3511,6 +3528,20 @@ static void serviceAmpPlayback() {
       out[k * 2 + 1] = (int16_t)v;
     }
     i2sAmp.write((uint8_t *)out, 256 * 4);
+    // oled-7.50 节拍诊断：累计写入帧数 + 两次写的墙钟间隔。
+    // 写入是阻塞的，正常节奏下间隔≈256帧/采样率≈5.8ms@44.1k；若主循环被
+    // 别的任务拖住，间隔会明显变大，DMA 断供 → 听感卡顿/忽快忽慢。
+    {
+      uint32_t nowMs = millis();
+      if (diagPlayStartMs == 0) diagPlayStartMs = nowMs;
+      else {
+        uint32_t gap = nowMs - diagLastWriteMs;
+        if (gap > diagMaxWriteGapMs) diagMaxWriteGapMs = gap;
+        if (gap > 10) diagSlowWrites++;
+      }
+      diagLastWriteMs = nowMs;
+      diagPlayFrames += 256;
+    }
     // 下载结束且缓冲耗尽 → 播完
     if (streamEof && streamUsed() == 0) {
       streamActive = false;
