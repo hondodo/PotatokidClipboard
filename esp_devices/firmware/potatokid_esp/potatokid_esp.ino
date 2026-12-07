@@ -236,7 +236,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会先触发单击；物理键与遥控统一用 500ms 窗口。
 // oled-7.39：录音增益上调——峰值归一化目标 -2dBFS → -0.7dBFS，最大增益
 //           8 倍 → 16 倍，手机小喇叭外放不再明显偏小。
-static const char *APP_VER             = "oled-7.48";
+static const char *APP_VER             = "oled-7.49";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -3814,27 +3814,42 @@ void ampStreamTask(void *) {
     while (!streamAbort && streamActive) {
       size_t avail = net->available();
       if (avail) {
-        uint32_t used = streamUsed();
-        uint32_t space = STREAM_CAP - used;
-        if (space == 0) { vTaskDelay(5); lastData = millis(); continue; }
-        size_t want = avail;
-        if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
-        if (want > space) want = space;
-        int n = net->readBytes(chunk, want);
-        if (n > 0) {
-          downloaded += (uint32_t)n;
-          diagDownloadBytes = downloaded;
-          lastData = millis();
-          if (isMp3) {
-            // 暂存满了先解一批，再决定是否继续塞
-            if (mp3InLen + (size_t)n > sizeof(mp3In)) mp3Drain(&gotHeader, &rate, &channels);
-            if (mp3InLen + (size_t)n <= sizeof(mp3In)) {
-              memcpy(mp3In + mp3InLen, chunk, n);
-              mp3InLen += n;
-            }
+        if (isMp3) {
+          // 【oled-7.49 丢数据修复】先把暂存里能解的帧尽量解出，腾出空间。
+          // 环形缓冲满时 mp3Drain 会 break 不消费输入——此时暂存仍满，
+          // 必须等主循环消费环形缓冲后再读 HTTP，绝不能 read 后丢弃：
+          // 旧代码在 mp3InLen+n>sizeof(mp3In) 时静默丢掉整个网络块，但
+          // downloaded 照加，导致只播开头、跳播、时长缩短。
+          mp3Drain(&gotHeader, &rate, &channels);
+          if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
+          size_t inSpace = sizeof(mp3In) - mp3InLen;
+          if (inSpace == 0) { vTaskDelay(5); lastData = millis(); continue; }
+          size_t want = avail;
+          if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
+          if (want > inSpace) want = inSpace;   // 只读取暂存装得下的字节，杜绝溢出丢弃
+          int n = net->readBytes(chunk, want);
+          if (n > 0) {
+            downloaded += (uint32_t)n;
+            diagDownloadBytes = downloaded;
+            lastData = millis();
+            memcpy(mp3In + mp3InLen, chunk, n); // 空间已校验，必然塞得下
+            mp3InLen += (size_t)n;
             mp3Drain(&gotHeader, &rate, &channels);
             if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
-          } else {
+          }
+        } else {
+          // WAV：按环形缓冲空间限流读取（原始 PCM 直接写入，不涉及暂存）
+          uint32_t used = streamUsed();
+          uint32_t space = STREAM_CAP - used;
+          if (space == 0) { vTaskDelay(5); lastData = millis(); continue; }
+          size_t want = avail;
+          if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
+          if (want > space) want = space;
+          int n = net->readBytes(chunk, want);
+          if (n > 0) {
+            downloaded += (uint32_t)n;
+            diagDownloadBytes = downloaded;
+            lastData = millis();
             streamWrite(chunk, n);
           }
         }

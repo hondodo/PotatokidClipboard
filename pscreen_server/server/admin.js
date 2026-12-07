@@ -1634,6 +1634,9 @@ function attachAdmin(app, options = {}) {
             slpErr: machine.slpErr && typeof machine.slpErr === 'object' ? machine.slpErr : null,
             pirMode: Number(machine.pirMode) || 0,
             diag: machine.diag && typeof machine.diag === 'object' ? machine.diag : null,
+            // 播放诊断（ESP 心跳上报）：rate/ch/frames/dl/pcm/underrun/eof/i2s。
+            // 必须进白名单，否则 upsertMachine 赋的值在保存时被过滤掉。
+            playDiag: machine.playDiag && typeof machine.playDiag === 'object' ? machine.playDiag : null,
             // 槽位显示名（1..8）：设备级，屏幕底部提示用名字代替数字。
             espSlotNames: normalizeEspSlotNames(machine.espSlotNames),
             // 熄屏（人体感应）：设备级，SCREEN 行下发给固件。
