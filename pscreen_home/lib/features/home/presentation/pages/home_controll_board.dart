@@ -1142,6 +1142,13 @@ class _ControlGridState extends State<_ControlGrid> {
                 translated = 'climateTemp@${target.entityId}:$p';
               } else if (w.op == 'set_percentage' && p.isNotEmpty) {
                 translated = 'number@${target.entityId}:$p';
+              } else if (w.op == 'fan_percentage') {
+                // 风扇档位：绝对百分比（33/66/100），与卡片 fan@<id>:<percent> 一致。
+                // 参数必须是 0-100 的整数，非法值不下发、不猜。
+                final int? percent = int.tryParse(p.trim());
+                if (percent != null && percent >= 0 && percent <= 100) {
+                  translated = 'fan@${target.entityId}:$percent';
+                }
               } else if (w.op == 'fan_oscillate') {
                 // 摆风：参数留空=按当前 oscillating 取反；on/off 直接设定，其它值拒绝。
                 final String osc = p.toLowerCase();
