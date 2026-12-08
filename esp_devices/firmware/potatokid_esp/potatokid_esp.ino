@@ -253,7 +253,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           前不投预取，且先等首块数据到再放行；②I2S 空等>5s 主动失败收尾，
 //           不再假装播放中；③stalled 自动重试一次；④切条旧 streamTask 靠
 //           streamEpoch 自检退出，杜绝旧 URL 尾巴写进新 ring。
-static const char *APP_VER             = "oled-7.61";
+// oled-7.62：修「7.61 retry 从未触发」——7.61 的 I2S 空等 5s 抢在 streamTask 15s
+//           stalled 之前把 streamActive 清掉，retry 分支永远走不到。本版把 I2S
+//           空等兜底放宽到 25s（仅覆盖建连慢的极端情况），stalled 判定收紧到 12s，
+//           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
+//           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
+//           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
+static const char *APP_VER             = "oled-7.62";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -494,6 +500,12 @@ static bool       ampPrefPendingOn = false;
 static volatile uint32_t prefetchBlockedAt = 0;   // 挂起起点，用于事件日志
 // oled-7.61 断流重试：每个流任务最多自动重试 1 次（重新 GET 同一 URL）。
 static const uint8_t STREAM_MAX_RETRY = 1;
+// oled-7.62 断流判定：连续无数据 12s 即 retry（原 15s）。
+// 时序铁律：必须先给 streamTask 足够时间跑完「stalled→retry→重新 GET」，
+// I2S 空等兜底（I2S_STARVE_MS）必须 > STALL_MS + 重试建连时间，否则
+// I2S 先清 streamActive，retry 分支永远走不到（7.61 的实际 bug）。
+static const uint32_t STALL_MS = 12000;
+static const uint32_t I2S_STARVE_MS = 25000;  // 仅兜底：建连慢/极端卡死，正常由 stalled retry 接管
 // oled-7.61 预取门槛：当前条流式下载累计到该字节数才放行挂起的预取。
 // 96kbps 下 128KB≈10 秒音频，足够确认 aliyun 链路已起量、不会再抢带宽。
 static const uint32_t PREFETCH_GATE_BYTES = 128 * 1024;
@@ -732,6 +744,11 @@ static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t         espLogLastSend = 0;               // 上次上报时刻
 static const uint32_t   ESP_LOG_SEND_MS = 60000;          // 定时上报周期
 static const uint8_t    ESP_LOG_SEND_N  = 12;             // 定量上报阈值
+// oled-7.62 幂等：批次标识 = 启动随机 ID + 序号。POST 成功（tail 推进）才递增序号，
+// 失败重发同一批时标识不变 → 服务端按标识去重，根治同一批被重复写 15 次刷屏。
+static uint32_t         espLogBootId = 0;                 // setup 里 esp_random()
+static uint32_t         espLogBatchNo = 0;
+static char             espLogBatch[32] = "0-0";
 
 // 写一条事件：串口照常打印（保留本地调试），同时入环形缓冲。任务上下文调用。
 static void espEvent(const char *fmt, ...) {
@@ -776,7 +793,11 @@ static void flushEspLog() {
   }
   taskEXIT_CRITICAL(&espLogMux);
 
-  String body = "{\"deviceId\":\"" + deviceId + "\",\"events\":[";
+  // oled-7.62：本批标识（只在 tail 推进后换号，失败重发保持同一号）
+  snprintf(espLogBatch, sizeof(espLogBatch), "%08x-%u",
+           (unsigned)espLogBootId, (unsigned)espLogBatchNo);
+
+  String body = "{\"deviceId\":\"" + deviceId + "\",\"batch\":\"" + espLogBatch + "\",\"events\":[";
   for (uint8_t i = 0; i < n; i++) {
     if (i) body += ',';
     body += "{\"t\":" + String((unsigned long)espLogSnap[i].t) + ",\"s\":\"";
@@ -804,6 +825,7 @@ static void flushEspLog() {
     taskENTER_CRITICAL(&espLogMux);
     espLogTail = (espLogTail + n) % ESP_LOG_CAP;
     taskEXIT_CRITICAL(&espLogMux);
+    espLogBatchNo++;                            // oled-7.62：仅成功才换批次号
     espLogLastSend = millis();
   }
 }
@@ -4170,12 +4192,17 @@ void ampStreamTask(void *) {
           } else {
             // 没有可读字节：优先用内容长度判断完成（最可靠）。
             if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
-            if (millis() - lastData > 15000) {
+            if (millis() - lastData > STALL_MS) {
               if (attempt < STREAM_MAX_RETRY) {
                 retryWanted = true;              // oled-7.61：自动重试一次
               } else {
+                // oled-7.62：重试耗尽必须显式置失败标志。否则 ampI2sTask 因
+                // streamEof 正常收尾时 ok=!ampI2sStarved 会判成功、误标已读。
                 diagEofReason = 1;
-                espEvent("[stream] stalled 15s dl=%u/%lld", downloaded, (long long)contentLen);
+                if (myEpoch == streamEpoch) streamFail = true;
+                espEvent("[stream] stalled %us dl=%u/%lld final=%d",
+                         (unsigned)(STALL_MS / 1000), downloaded,
+                         (long long)contentLen, (int)(attempt >= STREAM_MAX_RETRY));
               }
               break;
             }
@@ -4244,14 +4271,22 @@ void ampI2sTask(void *) {
            && !recBusy && recPhase == REC_IDLE) {
       uint32_t used = streamUsed();
       if (!used) {
-        if (streamEof) break;                 // 下载完且缓冲空 → 播完
-        // oled-7.61：缓冲空且下载未结束，超过 5s 判定断流失败并主动收尾，
-        // 不再无限静默空等（旧行为：屏幕停「播放中」但没声，等 15s stalled 才动）。
-        // streamTask 已在 15s stalled 时自动重试一次，这里 5s 是更早的安全网。
-        if (millis() - emptySince > 5000) {
+        if (streamEof && !streamFail) break;  // 下载收齐且缓冲空 → 正常播完
+        // oled-7.62：streamTask 重试耗尽后的真失败，立即收尾，不等兜底。
+        if (streamFail) {
+          ampI2sStarved = true;
+          espEvent("[play] starved fail dl=%u", (unsigned)diagDownloadBytes);
+          break;
+        }
+        // oled-7.62：缓冲空等兜底从 5s 放宽到 25s。7.61 的 5s 抢在 streamTask
+        // 15s stalled retry 之前清掉 streamActive，导致 retry 永远走不到。
+        // 现在顺序是：12s stalled → retry 重新 GET（含建连）→ 再 12s，
+        // 25s 只覆盖「建连极慢/任务卡死」的兜底，不干预正常重试窗口。
+        if (millis() - emptySince > I2S_STARVE_MS) {
           diagEofReason = 1;
           ampI2sStarved = true;
-          espEvent("[play] starved 5s empty dl=%u", (unsigned)diagDownloadBytes);
+          espEvent("[play] starved %us empty dl=%u",
+                   (unsigned)(I2S_STARVE_MS / 1000), (unsigned)diagDownloadBytes);
           break;
         }
         vTaskDelay(1);                        // 缓冲暂时空，等 streamTask 填
@@ -6154,6 +6189,8 @@ void setup() {
     memset(espLogRing, 0, sizeof(EspLogItem) * ESP_LOG_CAP);
     espLogHead = espLogTail = 0;
     espLogLastSend = millis();
+    espLogBootId = esp_random() ? esp_random() : 1;  // oled-7.62：批次幂等前缀
+    espLogBatchNo = 0;
     espEvent("[log] event ring ready %d slots", ESP_LOG_CAP);
   } else {
     Serial.println("[log] ps_malloc failed, serial only");

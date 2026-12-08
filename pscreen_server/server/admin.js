@@ -5837,12 +5837,27 @@ function attachAdmin(app, options = {}) {
     }
 
     // 设备：上报事件日志（无需登录，与其他 /api/device/esp/* 一致，靠 deviceId 白名单）
+    // oled-7.62 幂等：固件只在 POST 成功推进队列后换批次号，超时重发会带同一 batch。
+    // 服务端记住最近 512 个 deviceId|batch，重复批次直接回 saved:0 不落盘——
+    // 根治设备误判 POST 超时导致同一批事件被重复写 15 次刷屏的问题。
+    const espLogSeenBatches = new Map();
+    const ESP_LOG_SEEN_MAX = 512;
     app.post('/api/device/esp/log', (req, res) => {
         const body = req.body || {};
         const id = safeDeviceId(body.deviceId);
         if (!id) return jsonFail(res, '参数不完整');
         const list = Array.isArray(body.events) ? body.events.slice(0, 64) : [];
         if (!list.length) return jsonOk(res, { saved: 0 });
+        const batch = String(body.batch || '').slice(0, 48);
+        if (batch) {
+            const key = id + '|' + batch;
+            if (espLogSeenBatches.has(key)) return jsonOk(res, { saved: 0, dup: 1 });
+            espLogSeenBatches.set(key, Date.now());
+            if (espLogSeenBatches.size > ESP_LOG_SEEN_MAX) {
+                const oldest = espLogSeenBatches.keys().next().value;
+                if (oldest !== undefined) espLogSeenBatches.delete(oldest);
+            }
+        }
         appendEspLog(list.map((e) => ({ deviceId: id, t: e.t, s: e.s })));
         return jsonOk(res, { saved: list.length });
     });
