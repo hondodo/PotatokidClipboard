@@ -444,7 +444,24 @@
     return '—';
   }
 
-  function reWrapDeviceHtml(dev, wrappers, open) {
+  /** 属性值格式化：对象/数组转 JSON，便于照着看当前值。 */
+  function reWrapAttrVal(v) {
+    if (v == null) return '—';
+    if (typeof v === 'object') {
+      try { return JSON.stringify(v); } catch (_) { return String(v); }
+    }
+    return String(v);
+  }
+
+  /** 实体全部属性（点开实体后展示），属性名可直接填进「属性」封装的属性名框。 */
+  function reWrapAttrRows(e) {
+    const attrs = e.attributes || {};
+    const keys = Object.keys(attrs).sort();
+    if (!keys.length) return '<span class="hint">该实体没有额外属性，只有一个 state 值</span>';
+    return keys.map((k) => `<div style="margin:2px 0"><code style="color:var(--accent)">${esc(k)}</code> <span class="hint">=</span> ${esc(reWrapAttrVal(attrs[k]))}</div>`).join('');
+  }
+
+  function reWrapDeviceHtml(dev, wrappers, open, keepEnt) {
     const ents = reWrapEntities(dev);
     const marks = new Map();
     const checks = [];
@@ -471,11 +488,20 @@
       const prefix = e.domain ? `${e.domain.toLowerCase()}.` : '';
       const shortId = prefix && e.id.toLowerCase().startsWith(prefix)
         ? e.id.slice(e.domain.length + 1) : e.id;
-      return `<div class="en" style="margin:2px 0">${e.domain ? `<span class="d">${esc(e.domain)} · </span>` : ''}<span class="eid">${esc(shortId)} <span class="hint">= ${esc(e.state)}</span>${hitNames ? ` <span style="color:#4dd4ac">← ${esc(hitNames.join('、'))}</span>` : ''}</span></div>`;
+      const entKey = dev.id + '|' + e.id;
+      const entOpen = keepEnt && keepEnt(entKey);
+      return `<details class="re-ent" data-ent-id="${esc(entKey)}" ${entOpen ? 'open' : ''} style="margin:2px 0">
+        <summary style="cursor:pointer">${e.domain ? `<span class="d">${esc(e.domain)} · </span>` : ''}<span class="eid">${esc(shortId)} <span class="hint">= ${esc(e.state)}</span>${hitNames ? ` <span style="color:#4dd4ac">← ${esc(hitNames.join('、'))}</span>` : ''}</span></summary>
+        <div style="margin:4px 0 4px 14px;padding:4px 8px;border-left:2px solid var(--line)">
+          <div class="hint" style="margin-bottom:2px">state = <code>${esc(e.state)}</code></div>
+          <div class="hint" style="margin-bottom:2px">属性（属性名填进「属性」封装的第 2 格）</div>
+          ${reWrapAttrRows(e)}
+        </div>
+      </details>`;
     }).join('') || '<span class="hint">该设备没有实体</span>';
     return `<details ${open ? 'open' : ''} data-dev-id="${esc(dev.id)}" style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:6px 8px">
       <summary style="cursor:pointer"><b>${esc(dev.name || dev.id)}</b> <span class="hint">${esc(dev.id)}${dev.areaName ? ' · ' + esc(dev.areaName) : ''} · ${ents.length} 个实体</span></summary>
-      <div style="margin-top:6px"><span class="hint">该设备全部实体（← 标注命中了哪条封装）</span>${entRows}</div>
+      <div style="margin-top:6px"><span class="hint">该设备全部实体（点实体可展开看属性和当前值；← 标注命中了哪条封装）</span>${entRows}</div>
       ${checks.length ? `<div style="margin-top:8px;border-top:1px dashed var(--line);padding-top:4px"><span class="hint">逐条封装命中详情</span>${checks.join('')}</div>` : ''}
     </details>`;
   }
@@ -487,8 +513,11 @@
     // 重新验证会重建结果区 DOM：先记下用户手动展开的设备，渲染后恢复，
     // 否则每点一次「验证封装」所有设备又收回去了。
     const opened = new Set();
+    const openedEnt = new Set();
     host.querySelectorAll('details[data-dev-id][open]').forEach((el) => opened.add(el.dataset.devId));
+    host.querySelectorAll('details[data-ent-id][open]').forEach((el) => openedEnt.add(el.dataset.entId));
     const keepOpen = (d) => opened.has(String(d.id));
+    const keepEnt = (key) => openedEnt.has(key);
     const wrappers = readReWrappers(); // 不过滤空特征：首次配置时要靠这里的实体列表照着填
     const devices = state.wrapperTestDevices || [];
     if (!devices.length) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
@@ -499,12 +528,12 @@
     const val = sel && sel.value;
     if (val === '__all__') {
       host.innerHTML = `<div class="hint" style="margin-bottom:6px">${tip}</div>`
-        + devices.map((d) => reWrapDeviceHtml(d, wrappers, keepOpen(d))).join('');
+        + devices.map((d) => reWrapDeviceHtml(d, wrappers, keepOpen(d), keepEnt)).join('');
       return;
     }
     const d = devices[Number(val)];
     if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
-    host.innerHTML = `<div class="hint" style="margin-bottom:6px">${tip}</div>` + reWrapDeviceHtml(d, wrappers, keepOpen(d));
+    host.innerHTML = `<div class="hint" style="margin-bottom:6px">${tip}</div>` + reWrapDeviceHtml(d, wrappers, keepOpen(d), keepEnt);
   }
 
   /** 从 state.haDevices 构建 deviceId -> visible(true/false/null) 映射。 */
