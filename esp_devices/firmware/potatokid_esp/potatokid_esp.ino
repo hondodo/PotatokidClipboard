@@ -896,6 +896,13 @@ volatile bool screenOff = false;
 // 所有升级提示都会被 drawScreen 首行的 screenOff 拦截。升级全程置 true，
 // 堵住 sleepScreen / loop 的超时熄屏，结束后复位恢复正常省电逻辑。
 volatile bool otaInProgress = false;
+// oled-7.66 OTA 停滞看门狗：httpUpdate 内部 writeStream 只要每 8s 有 1 字节就不超时，
+// 网络断续时会永久卡在 "Updating 69%"（两台同时 OTA 抢带宽时实测）。
+// 独立任务监控进度时间戳，超过 OTA_STALL_MS 无进展就 stop() socket 触发 abort 失败收尾。
+static volatile uint32_t otaLastProgressAt = 0;
+static WiFiClient *otaWatchClient = nullptr;
+static TaskHandle_t otaWatchTaskH = nullptr;
+static const uint32_t OTA_STALL_MS = 45000;
 uint32_t lastPresenceAt = 0;
 // 人体感应状态上报：只在 0/1 跳变时发一次心跳，后台不必等 60 秒轮询。
 bool pirPresent = false;
@@ -2172,6 +2179,23 @@ bool checkFirmwareInto(NetSnapshot &snap) {
   return true;
 }
 
+// oled-7.66 OTA 停滞看门狗任务（低优先级，常驻但只在升级期间动作）。
+// httpUpdate::writeStream 的 8s 读超时只认「完全无字节」，服务端断续滴传会一直重置，
+// 导致进度卡在 69% 永久假死。这里独立计时：45s 无进展就 stop() socket，
+// 让 readBytes 返回 0 → writeStream abort → runOta 走失败分支并冷却重试。
+void otaWatchTask(void *) {
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    if (!otaInProgress) continue;
+    uint32_t last = otaLastProgressAt;
+    if (last && millis() - last > OTA_STALL_MS) {
+      Serial.printf("[ota] stalled %lus, forcing client.stop()\n", OTA_STALL_MS / 1000);
+      if (otaWatchClient) otaWatchClient->stop();
+      otaLastProgressAt = 0;   // 只触发一次，等 runOta 收尾
+    }
+  }
+}
+
 // 下载并写入另一个 OTA 槽；成功自动重启，失败保留旧固件
 void runOta() {
   if (!fwAvailable) return;
@@ -2182,9 +2206,12 @@ void runOta() {
   Serial.printf("[ota] start download %s\n", fwVersion.c_str());
   oledShow("Updating", "connecting...");
   WiFiClient client;
+  otaWatchClient = &client;
+  otaLastProgressAt = millis();   // 7.66：启动即计时，连接阶段卡住也能兜底
   String url = serverBase + "/api/device/firmware/download?target=" + String(CHIP_TAG);
   httpUpdate.rebootOnUpdate(false);
   httpUpdate.onProgress([](int cur, int total) {
+    otaLastProgressAt = millis(); // 7.66：每次写盘都重置停滞计时
     static uint32_t last = 0;
     if (millis() - last < 300) return;
     last = millis();
@@ -2193,6 +2220,8 @@ void runOta() {
              String(cur / 1024) + " / " + String(total / 1024) + "KB");
   });
   t_httpUpdate_return ret = httpUpdate.update(client, url);
+  otaWatchClient = nullptr;       // 7.66：无论成败都解绑看门狗
+  otaLastProgressAt = 0;
   if (ret == HTTP_UPDATE_OK) {
     Serial.println("[ota] ok, rebooting");
     oledShow("Update done", "rebooting...");
@@ -6221,6 +6250,9 @@ void setup() {
 #else
   xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, nullptr, 0);
 #endif
+
+  // oled-7.66 OTA 停滞看门狗：4KB 栈、最低优先级，仅升级期间动作。
+  xTaskCreate(otaWatchTask, "otawatch", 4096, nullptr, 0, &otaWatchTaskH);
 
   // oled-7.60 事件日志环形缓冲（PSRAM，所有设备都分配；分配失败则静默降级仅串口）。
   // oled-7.66：快照缓冲 espLogSnap 也移到 PSRAM，避免占用 5.5KB 内部 SRAM 挤爆 I2S DMA。
