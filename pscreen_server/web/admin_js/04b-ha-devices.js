@@ -30,7 +30,8 @@
     const keyword = (($('ha-devices-search') || {}).value || '').trim().toLowerCase();
     const onlyVisible = !!($('ha-devices-only-visible') && $('ha-devices-only-visible').checked);
     return list.filter((d) => {
-      if (onlyVisible && d.visible !== true) return false;
+      // 未配置(null)等同显示，别把它过滤掉；只排除显式隐藏的。
+      if (onlyVisible && d.visible === false) return false;
       if (!keyword) return true;
       const hay = [d.name, d.model, d.manufacturer, d.integration, d.areaName]
         .map((v) => String(v || '').toLowerCase()).join(' ');
@@ -108,6 +109,9 @@
           const configured2 = all2.filter((x) => x.visible !== null).length;
           if (meta) meta.textContent = `${all2.length} 台设备 · ${shown2} 台上屏 · ${configured2} 台已配置`;
           toast(cb.checked ? '已设为显示到中控屏' : '已从中控屏隐藏');
+          // 在「仅看显示到中控屏」下取消勾选后，该项已不符合筛选，重绘让它消失。
+          const onlyVisible = $('ha-devices-only-visible') && $('ha-devices-only-visible').checked;
+          if (onlyVisible && !cb.checked) renderHaDevices();
         } catch (error) {
           cb.checked = !cb.checked;
           toast('保存失败：' + error.message, 'error');
