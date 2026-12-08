@@ -446,99 +446,6 @@ static volatile uint32_t diagEndFrames = 0;
 static volatile uint32_t diagEndMs = 0;
 static volatile uint32_t diagEndUnderrun = 0;
 
-// ---- oled-7.60：ESP 事件日志后台化（PSRAM 环形缓冲）----
-// 关键串口行 + 播放开播/结束事件写这里，netTask 定量/定时 POST 到后台。
-// 32 槽 × 168B ≈ 5.4KB，全部在 PSRAM，不占内部 RAM；满了覆盖最旧，永不无限堆积。
-static const int        ESP_LOG_CAP = 32;
-struct EspLogItem {
-  uint32_t t = 0;                 // millis() 事件时刻
-  char     s[168] = {0};          // 事件文本（含 [tag] 前缀）
-};
-// 上报快照用的静态缓冲（放全局，避免 Arduino 自动原型生成器被函数体内 struct 定义干扰）
-static EspLogItem      espLogSnap[ESP_LOG_CAP];
-static EspLogItem      *espLogRing = nullptr;             // PSRAM，setup 里分配
-static volatile uint8_t espLogHead = 0, espLogTail = 0;
-static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
-static uint32_t         espLogLastSend = 0;               // 上次上报时刻
-static const uint32_t   ESP_LOG_SEND_MS = 60000;          // 定时上报周期
-static const uint8_t    ESP_LOG_SEND_N  = 12;             // 定量上报阈值
-
-// 写一条事件：串口照常打印（保留本地调试），同时入环形缓冲。任务上下文调用。
-static void espEvent(const char *fmt, ...) {
-  char buf[200];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
-  Serial.println(buf);
-  if (!espLogRing) return;
-  taskENTER_CRITICAL(&espLogMux);
-  uint8_t next = (espLogHead + 1) % ESP_LOG_CAP;
-  espLogRing[espLogHead].t = millis();
-  strncpy(espLogRing[espLogHead].s, buf, sizeof(espLogRing[0].s) - 1);
-  espLogRing[espLogHead].s[sizeof(espLogRing[0].s) - 1] = 0;
-  espLogHead = next;
-  if (espLogHead == espLogTail) espLogTail = (espLogTail + 1) % ESP_LOG_CAP; // 满则丢最旧
-  taskEXIT_CRITICAL(&espLogMux);
-}
-
-// 待上报条数（netTask 判断定量阈值）
-static uint8_t espLogPending() {
-  if (!espLogRing) return 0;
-  taskENTER_CRITICAL(&espLogMux);
-  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
-  taskEXIT_CRITICAL(&espLogMux);
-  return n;
-}
-
-// 上报一次：把环形缓冲里从 tail 开始的事件打包 JSON POST。
-// 由 netTask 调用。成功后推进 tail（期间新写入的保留）。
-static void flushEspLog() {
-  if (!espLogRing || deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
-  taskENTER_CRITICAL(&espLogMux);
-  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
-  if (!n) { taskEXIT_CRITICAL(&espLogMux); return; }
-  // 拷快照：POST 期间可能有新事件写入，不能让 tail 错乱
-  uint8_t tail = espLogTail;
-  for (uint8_t i = 0; i < n; i++) {
-    espLogSnap[i].t = espLogRing[(tail + i) % ESP_LOG_CAP].t;
-    strncpy(espLogSnap[i].s, espLogRing[(tail + i) % ESP_LOG_CAP].s, sizeof(espLogSnap[i].s) - 1);
-    espLogSnap[i].s[sizeof(espLogSnap[i].s) - 1] = 0;
-  }
-  taskEXIT_CRITICAL(&espLogMux);
-
-  String body = "{\"deviceId\":\"" + deviceId + "\",\"events\":[";
-  for (uint8_t i = 0; i < n; i++) {
-    if (i) body += ',';
-    body += "{\"t\":" + String((unsigned long)espLogSnap[i].t) + ",\"s\":\"";
-    for (const char *p = espLogSnap[i].s; *p; p++) {   // 最小 JSON 转义
-      char c = *p;
-      if (c == '\\' || c == '"') { body += '\\'; body += c; }
-      else if (c == '\n' || c == '\r') body += ' ';
-      else if ((unsigned char)c >= 0x20) body += c;
-    }
-    body += "\"}";
-  }
-  body += "]}";
-
-  WiFiClient client;
-  HTTPClient http;
-  bool ok = false;
-  if (http.begin(client, serverBase + "/api/device/esp/log")) {
-    http.setTimeout(5000);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.POST((uint8_t *)body.c_str(), body.length());
-    ok = (code == 200);
-    http.end();
-  }
-  if (ok) {
-    taskENTER_CRITICAL(&espLogMux);
-    espLogTail = (espLogTail + n) % ESP_LOG_CAP;
-    taskEXIT_CRITICAL(&espLogMux);
-    espLogLastSend = millis();
-  }
-}
-
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
 // 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
@@ -784,6 +691,100 @@ static RfGestureCfg *rfGestureFind(uint32_t code) {
 
 // ---- 功放队列辅助函数 ----
 bool ampBusy() { return recBusy || recPhase != REC_IDLE || ampCur.kind != AMP_NONE; }
+
+// ---- oled-7.60：ESP 事件日志后台化（PSRAM 环形缓冲）----
+// 关键串口行 + 播放开播/结束事件写这里，netTask 定量/定时 POST 到后台。
+// 32 槽 × 168B ≈ 5.4KB，全部在 PSRAM，不占内部 RAM；满了覆盖最旧，永不无限堆积。
+// 【位置铁律】必须放在 ampBusy() 之后（所有 struct 定义之后）：Arduino 自动原型
+// 生成器会把所有函数原型插到「第一个函数定义」之前；这里若是第一个函数，
+// AmpJob/NetSnapshot/RfGestureCfg 等类型还没定义，会连锁报 "does not name a type"。
+static const int        ESP_LOG_CAP = 32;
+struct EspLogItem {
+  uint32_t t = 0;                 // millis() 事件时刻
+  char     s[168] = {0};          // 事件文本（含 [tag] 前缀）
+};
+static EspLogItem      espLogSnap[ESP_LOG_CAP];           // 上报快照（全局，避开函数体内 struct）
+static EspLogItem      *espLogRing = nullptr;             // PSRAM，setup 里分配
+static volatile uint8_t espLogHead = 0, espLogTail = 0;
+static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t         espLogLastSend = 0;               // 上次上报时刻
+static const uint32_t   ESP_LOG_SEND_MS = 60000;          // 定时上报周期
+static const uint8_t    ESP_LOG_SEND_N  = 12;             // 定量上报阈值
+
+// 写一条事件：串口照常打印（保留本地调试），同时入环形缓冲。任务上下文调用。
+static void espEvent(const char *fmt, ...) {
+  char buf[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Serial.println(buf);
+  if (!espLogRing) return;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t next = (espLogHead + 1) % ESP_LOG_CAP;
+  espLogRing[espLogHead].t = millis();
+  strncpy(espLogRing[espLogHead].s, buf, sizeof(espLogRing[0].s) - 1);
+  espLogRing[espLogHead].s[sizeof(espLogRing[0].s) - 1] = 0;
+  espLogHead = next;
+  if (espLogHead == espLogTail) espLogTail = (espLogTail + 1) % ESP_LOG_CAP; // 满则丢最旧
+  taskEXIT_CRITICAL(&espLogMux);
+}
+
+// 待上报条数（netTask 判断定量阈值）
+static uint8_t espLogPending() {
+  if (!espLogRing) return 0;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
+  taskEXIT_CRITICAL(&espLogMux);
+  return n;
+}
+
+// 上报一次：把环形缓冲里从 tail 开始的事件打包 JSON POST。
+// 由 netTask 调用。成功后推进 tail（期间新写入的保留）。
+static void flushEspLog() {
+  if (!espLogRing || deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
+  if (!n) { taskEXIT_CRITICAL(&espLogMux); return; }
+  uint8_t tail = espLogTail;
+  for (uint8_t i = 0; i < n; i++) {              // 拷快照：POST 期间可能有新事件写入
+    espLogSnap[i].t = espLogRing[(tail + i) % ESP_LOG_CAP].t;
+    strncpy(espLogSnap[i].s, espLogRing[(tail + i) % ESP_LOG_CAP].s, sizeof(espLogSnap[i].s) - 1);
+    espLogSnap[i].s[sizeof(espLogSnap[i].s) - 1] = 0;
+  }
+  taskEXIT_CRITICAL(&espLogMux);
+
+  String body = "{\"deviceId\":\"" + deviceId + "\",\"events\":[";
+  for (uint8_t i = 0; i < n; i++) {
+    if (i) body += ',';
+    body += "{\"t\":" + String((unsigned long)espLogSnap[i].t) + ",\"s\":\"";
+    for (const char *p = espLogSnap[i].s; *p; p++) {   // 最小 JSON 转义
+      char c = *p;
+      if (c == '\\' || c == '"') { body += '\\'; body += c; }
+      else if (c == '\n' || c == '\r') body += ' ';
+      else if ((unsigned char)c >= 0x20) body += c;
+    }
+    body += "\"}";
+  }
+  body += "]}";
+
+  WiFiClient client;
+  HTTPClient http;
+  bool ok = false;
+  if (http.begin(client, serverBase + "/api/device/esp/log")) {
+    http.setTimeout(5000);
+    http.addHeader("Content-Type", "application/json");
+    int code = http.POST((uint8_t *)body.c_str(), body.length());
+    ok = (code == 200);
+    http.end();
+  }
+  if (ok) {
+    taskENTER_CRITICAL(&espLogMux);
+    espLogTail = (espLogTail + n) % ESP_LOG_CAP;
+    taskEXIT_CRITICAL(&espLogMux);
+    espLogLastSend = millis();
+  }
+}
 
 static bool ampReqPush(const AmpJob &j) {
   bool ok = false;
