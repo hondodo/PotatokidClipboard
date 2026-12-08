@@ -259,7 +259,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.62";
+static const char *APP_VER             = "oled-7.63";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -3110,7 +3110,11 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
 
 // 选词：delta = -1 上一个 / +1 下一个，循环。
 void kwsSelectWord(int delta) {
+  // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地词表状态。
+  espEvent("[kws] select delta=%d n=%u ver=%lu sel=%u",
+           delta, (unsigned)kwsWordCount, (unsigned long)kwsWordsVer, (unsigned)kwsSel);
   if (kwsWordCount == 0) {
+    espEvent("[kws] select guard wordlist-empty");
     oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
     return;
   }
@@ -3124,22 +3128,32 @@ void kwsSelectWord(int delta) {
 
 // 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
 void kwsStartCapture(bool isKws) {
+  // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地状态，哪个守卫拒绝一目了然。
+  espEvent("[kws] start isKws=%d role=%s n=%u ver=%lu recBusy=%d phase=%d mic=%d",
+           isKws ? 1 : 0, deviceRole.c_str(), (unsigned)kwsWordCount,
+           (unsigned long)kwsWordsVer, recBusy ? 1 : 0, (int)recPhase,
+           (PIN_I2S_MIC_BCLK >= 0 && PIN_I2S_MIC_SD >= 0) ? 1 : 0);
   if (deviceRole == "slave") {
+    espEvent("[kws] guard slave");
     oledToast(isKws ? "采集" : "录音", "从机不支持", "请在主机上操作");
     return;
   }
   if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
+    espEvent("[kws] guard no-mic");
     oledToast(isKws ? "采集" : "录音", "本机没有麦克风", "请用 S3 板");
     return;
   }
   if (isKws && kwsWordCount == 0) {
+    espEvent("[kws] guard wordlist-empty");
     oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
     return;
   }
   if (recBusy || recPhase != REC_IDLE) {
+    espEvent("[kws] guard rec-busy recBusy=%d phase=%d", recBusy ? 1 : 0, (int)recPhase);
     oledToast(isKws ? "采集" : "录音", "请先处理当前录音", "发送或丢弃后再操作");
     return;
   }
+  espEvent("[kws] pass start-mic");
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
