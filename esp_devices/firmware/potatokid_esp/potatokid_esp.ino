@@ -2747,6 +2747,12 @@ static uint32_t rfLastByteAt = 0;
 static uint32_t rfLastCode = 0;
 static uint32_t rfLastAt = 0;
 static const uint32_t RF_REPEAT_MS = 700;   // 长按时重复帧的去重窗口
+// oled-7.67：缓存每个 433 code 的 single 手势动作名。只用来判断
+// 「采集中这一下是不是停止键」，避免把双击=切词的键误当成停止键立即放行。
+#define RF_ACT_CACHE 12
+static uint32_t rfActCode[RF_ACT_CACHE] = {0};
+static char     rfActSingle[RF_ACT_CACHE][24] = {0};
+static uint8_t  rfActCount = 0;
 
 static void rfBegin() {
   if (PIN_RF433_DATA < 0) return;
@@ -2807,6 +2813,24 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
+    // oled-7.67：记住该 code 的单击动作，采集中据此判断要不要立即放行停止。
+    if (gesture && gesture[0] && !strcmp(gesture, "single")) {
+      bool found = false;
+      for (uint8_t i = 0; i < rfActCount; i++) {
+        if (rfActCode[i] == code) {
+          strncpy(rfActSingle[i], act.c_str(), sizeof(rfActSingle[i]) - 1);
+          rfActSingle[i][sizeof(rfActSingle[i]) - 1] = 0;
+          found = true;
+          break;
+        }
+      }
+      if (!found && rfActCount < RF_ACT_CACHE) {
+        rfActCode[rfActCount] = code;
+        strncpy(rfActSingle[rfActCount], act.c_str(), sizeof(rfActSingle[0]) - 1);
+        rfActSingle[rfActCount][sizeof(rfActSingle[0]) - 1] = 0;
+        rfActCount++;
+      }
+    }
     // oled-7.44：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
@@ -2859,10 +2883,19 @@ static void rfFireTap(uint32_t code) {
     rfTapCode = 0;
     return;
   }
-  // oled-7.67：采集/录音进行中，单击就是「停止」。配了双击的键原本要把
-  // 第一下挂起 500ms 等第二下；这期间一帧重复码/抖动就被判成双击（=发送），
-  // 停止请求永远到不了 recStopReq，只能跑到 30s 上限。采集中直接放行单击。
-  if (recBusy && recCapMicOpen && g->dbl) {
+  // oled-7.67：只有单击动作确实是「停止」的键，采集中才跳过双击挂起立即放行。
+  // 配了双击的键原本要把第一下挂起 500ms 等第二下，期间一帧抖动就被判成
+  // 双击（=发送），停止请求永远到不了 recStopReq，只能跑到 30s 上限。
+  // 但不能对双击=切词的键也这么干，否则双击停止会被拆成两次单击。
+  bool stopOnTap = false;
+  for (uint8_t i = 0; i < rfActCount; i++) {
+    if (rfActCode[i] == code &&
+        (!strcmp(rfActSingle[i], "rec_kws_toggle") || !strcmp(rfActSingle[i], "record"))) {
+      stopOnTap = true;
+      break;
+    }
+  }
+  if (recBusy && recCapMicOpen && g->dbl && stopOnTap) {
     char hex[9];
     snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
     espEvent("[key] rf=%s gesture=single(immediate-stop) cap=%d", hex, 1);
