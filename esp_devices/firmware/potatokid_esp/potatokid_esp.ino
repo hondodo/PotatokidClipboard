@@ -259,7 +259,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.64";
+static const char *APP_VER             = "oled-7.65";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -2937,6 +2937,9 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   // 只取左声道（L/R 接 GND = 左），再把 24bit 数据截成 16bit。
   if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
                     I2S_SLOT_MODE_STEREO)) {
+    // oled-7.65：普通录音也失败——打印 ESP-IDF 底层错误码定位回归根因。
+    espEvent("[rec] fail mic-begin err=%d(%s) port=%d",
+             (int)i2sMic.last_error, esp_err_to_name(i2sMic.last_error), (int)i2sMic.getPort());
     free(buf);
     recBusy = false;
     oledToast("录音", "麦克风初始化失败", "检查 14/15/16 接线");
@@ -3180,8 +3183,11 @@ void kwsStartCapture(bool isKws) {
   lastActivityAt = millis();
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
   if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
-    // oled-7.64：麦克风 begin 失败也会弹 toast 退回主屏，这是最可疑的一处。
-    espEvent("[kws] fail mic-begin bclk=%d ws=%d sd=%d", PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD);
+    // oled-7.65：打印 ESP-IDF 底层错误码，定位 7.59+ 录音回归的根因。
+    // last_error 由 i2s_new_channel / channel_init / channel_enable 失败时写入。
+    espEvent("[kws] fail mic-begin bclk=%d ws=%d sd=%d err=%d(%s) port=%d",
+             PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD,
+             (int)i2sMic.last_error, esp_err_to_name(i2sMic.last_error), (int)i2sMic.getPort());
     free(recCapBuf);
     recCapBuf = nullptr;
     recBusy = false;
@@ -3550,6 +3556,10 @@ static bool ampStartPlay(AmpJob &j) {
   if (!j.wav || !ampParseWav(j.wav, j.len, &info)) return false;
   i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
   if (!i2sAmp.begin(I2S_MODE_STD, info.rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    // oled-7.65：WAV 播放也失败——打印底层错误码，和 mic 的对比确认是否 I2S 全局问题。
+    espEvent("[play] fail amp-begin wav err=%d(%s) port=%d rate=%u",
+             (int)i2sAmp.last_error, esp_err_to_name(i2sAmp.last_error), (int)i2sAmp.getPort(),
+             (unsigned)info.rate);
     return false;
   }
   ampCur = j;
