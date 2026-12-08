@@ -1138,4 +1138,68 @@
     @keyframes pvMarqueePing {
       0%, 12% { transform: translateX(0); }
       88%, 100% { transform: translateX(-50%); }
+
+    }
+
+    /* ============================================================
+       手机端适配（全站）：多栏工作台统一折叠为单栏；宽表格保留列宽、
+       靠容器横向滚动；输入控件不溢出视口。只影响窄屏，桌面端不变。
+       ============================================================ */
+    .mobile-tip { display: none; }
+
+    @media (max-width: 900px) {
+      .app { padding: 12px 10px 44px; }
+      .topbar { flex-wrap: wrap; gap: 10px; }
+      .brand .logo { width: 36px; height: 36px; border-radius: 10px; font-size: 16px; }
+      .brand h1 { font-size: 16px; }
+      .top-actions { flex: 1 1 100%; justify-content: flex-start; }
+      .tab { padding: 9px 11px; font-size: 12px; }
+      .stats { gap: 8px; }
+      .stat { padding: 10px 12px; }
+      .stat .v { font-size: 20px; }
+      .panel-head { flex-direction: column; align-items: stretch; }
+      .panel-actions { flex-wrap: wrap; }
+
+      /* 所有多栏工作台统一折叠为单栏（逐页覆盖，避免每页单独改结构） */
+      .dt-layout, .ha-layout, .program-grid, .layout-grid,
+      .esp-editor-layout, .re-layout { grid-template-columns: minmax(0, 1fr) !important; }
+      .re-preview { grid-column: auto !important; }
+      .dt-list, .layout-list, .program-list, .ha-tree-list, .espdev-list { max-height: 300px; }
+      .esp-preview-card2 { position: static; }
+      .card-preview-canvas, .card-preview-canvas.wide { width: 100%; max-width: 100%; }
+
+      /* 表格不压扁：保持列宽，容器横向滚动（触屏可滑动） */
+      .table-wrap, .esp-btn-table-wrap, .ha-table-wrap,
+      .program-preview-wrap, .wc-table-wrap {
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior-x: contain;
+      }
+      .mobile-tip { display: block; margin: 0 0 10px; font-size: 11px; color: var(--muted-2); }
+
+      /* 表单：窄屏标签不再固定宽度，避免输入框被挤成一条 */
+      .esp-field-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .bind-row { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+      .re-cond { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+      .re-cond .lbl { text-align: left; }
+      .re-priority-row { flex-wrap: wrap; }
+      .ha-toolbar input[type="search"] { max-width: none; }
+      .esp-sb-elements { margin-left: 0; }
+      .esp-slotname input { width: auto; flex: 1 1 120px; }
+      .esp-audio-item { flex-wrap: wrap; }
+      .esp-audio-item audio { min-width: 100%; }
+    }
+
+    @media (max-width: 640px) {
+      .app { padding: 10px 8px 40px; }
+      .brand p { display: none; }
+      .top-actions .pill { display: none; }
+      .btn { padding: 8px 10px; }
+      .btn.small { padding: 6px 8px; font-size: 11px; }
+      th, td { padding: 9px 10px; }
+      .esp-page-chip { padding: 7px 9px; }
+      .wc-add label, .wc-add input { flex: 1 1 100%; min-width: 0; }
+      .smart-manual-grid { grid-template-columns: 1fr; }
+      .oled-bezel canvas { width: 100%; max-width: 256px; height: auto; }
+      /* 防止 iOS 聚焦缩放；同时兜住 HTML/JS 里的内联固定宽度 */
+      input, select, textarea { font-size: 16px !important; max-width: 100% !important; }
     }
