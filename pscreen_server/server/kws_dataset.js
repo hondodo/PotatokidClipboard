@@ -490,7 +490,12 @@ function attachKwsDataset(app, opts) {
                 manifest[name] = meta;
                 saveManifest(manifest);
                 log(`[kws] 设备采集 ${safeId}/${label} ${buf.length}B`);
-                return jsonOk(res, { name, label, size: buf.length }, '采集样本已上传');
+                // oled-7.70：回传按词表顺序的实时条数串，固件采集屏收到即刷新，
+                // 不用等下一次心跳（60s）。顺序与 kws=|kwsname= 严格对齐。
+                const fresh = statsFrom(manifest);
+                const kwsCt = WORDS_STATE.words
+                    .map((w) => Number((fresh.counts || {})[w.id]) || 0).join('|');
+                return jsonOk(res, { name, label, size: buf.length, kwsCt }, '采集样本已上传');
             });
     }
 

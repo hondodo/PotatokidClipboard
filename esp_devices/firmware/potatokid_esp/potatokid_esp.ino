@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.69";
+static const char *APP_VER             = "oled-7.70";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -364,6 +364,12 @@ uint8_t  kwsSel = 0;              // 当前选中的采集词索引
 // 在 loadCreds / 同步解析后更新此标志，同步守卫据此强制拉一次配置。
 // 不放函数定义——Arduino 自动原型生成会把后续类型定义全搞乱（实测编译失败）。
 bool     kwsNamesMissing = false;
+// oled-7.70：采集屏「哑巴显示」——要点文案 + 各词实时条数全部服务端下发，固件零内置。
+// 文案可能长（跑马灯），放 PSRAM；条数 32 个 uint16 仅 64B 静态内部 RAM 可接受。
+#define KWS_TIPS_MAX 256
+static char *kwsTips = nullptr;          // UTF-8 要点文案，PSRAM
+static uint16_t kwsCt[KWS_WORD_MAX] = {0};  // 与 kwsWords/kwsname 索引严格对齐
+static bool kwsCtValid = false;
 // 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
 bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
 bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
@@ -2429,6 +2435,44 @@ void handleServerVars() {
     }
   }
 
+  // oled-7.70：采集屏哑巴显示——要点文案 + 各词实时条数跟心跳下发。
+  // 服务端不下发就不动本地值（老服务端兼容）；下发空串表示清空。
+  {
+    int tp = lastPostResp.indexOf("\"kwsTips\"");
+    if (tp >= 0) {
+      int tc = lastPostResp.indexOf(':', tp);
+      int ts = tc >= 0 ? lastPostResp.indexOf('"', tc + 1) : -1;
+      int te = ts >= 0 ? lastPostResp.indexOf('"', ts + 1) : -1;
+      if (ts >= 0 && te > ts) {
+        String v = lastPostResp.substring(ts + 1, te);
+        if (v.length() >= KWS_TIPS_MAX) v = v.substring(0, KWS_TIPS_MAX - 1);
+        if (!kwsTips) kwsTips = (char *)ps_malloc(KWS_TIPS_MAX);
+        if (kwsTips) {
+          strncpy(kwsTips, v.c_str(), KWS_TIPS_MAX - 1);
+          kwsTips[KWS_TIPS_MAX - 1] = '\0';
+        }
+      }
+    }
+    int cp = lastPostResp.indexOf("\"kwsCt\"");
+    if (cp >= 0) {
+      int cc = lastPostResp.indexOf(':', cp);
+      int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
+      int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
+      if (cs >= 0 && ce >= cs) {
+        String v = lastPostResp.substring(cs + 1, ce);
+        uint8_t n = 0;
+        int pos = 0;
+        while (pos < (int)v.length() && n < KWS_WORD_MAX) {
+          int bar = v.indexOf('|', pos);
+          if (bar < 0) bar = v.length();
+          kwsCt[n++] = (uint16_t)constrain(v.substring(pos, bar).toInt(), 0, 65535);
+          pos = bar + 1;
+        }
+        kwsCtValid = (n > 0);
+      }
+    }
+  }
+
   int q = lastPostResp.indexOf("\"latestFw\"");
   if (q < 0) return;
   int c2 = lastPostResp.indexOf(':', q);
@@ -3429,9 +3473,21 @@ void kwsStartCapture(bool isKws) {
 static void drawRecCapture() {
   if (!recCapMicOpen) return;
   uint32_t elapsed = millis() - recCapStartAt;
+  String kwsMain;
+  if (recIsKws) {
+    kwsMain = String(KWS_NAME(kwsSel));
+    // oled-7.70：当前词已采条数，服务端下发（kwsCt 与词表索引对齐）。
+    if (kwsCtValid && kwsSel < KWS_WORD_MAX) kwsMain += " 已采" + String(kwsCt[kwsSel]) + "条";
+  } else {
+    kwsMain = String("最长 ") + String(recMaxSec) + "s";
+  }
+  // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
+  // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
+  if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
   oledShow(recIsKws ? "采集中" : "录音中",
-           recIsKws ? String(KWS_NAME(kwsSel)) : String("最长 ") + String(recMaxSec) + "s",
-           String(elapsed / 1000.0f, 1) + "s · 再按停止");
+           kwsMain,
+           String(elapsed / 1000.0f, 1) + "s · 再按停止",
+           recIsKws && kwsTips ? String(kwsTips) : String(""));
 }
 
 // 主循环每轮调用：按墙钟补齐 PCM；收到停止请求或超时则收尾。
@@ -3541,6 +3597,28 @@ bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) 
   http.end();
   espEvent("[kws] upload label=%s bytes=%u HTTP=%d %s", label, (unsigned)len, code,
            body.length() ? body.substring(0, 60).c_str() : "-");
+  // oled-7.70：服务端回传按词表顺序的实时条数串，上传成功即刷新采集屏，
+  // 不用等下一次 60s 心跳。与 kwsWords 索引严格对齐。
+  if (code == 200) {
+    int cp = body.indexOf("\"kwsCt\"");
+    if (cp >= 0) {
+      int cc = body.indexOf(':', cp);
+      int cs = cc >= 0 ? body.indexOf('"', cc + 1) : -1;
+      int ce = cs >= 0 ? body.indexOf('"', cs + 1) : -1;
+      if (cs >= 0 && ce >= cs) {
+        String v = body.substring(cs + 1, ce);
+        uint8_t n = 0;
+        int pos = 0;
+        while (pos < (int)v.length() && n < KWS_WORD_MAX) {
+          int bar = v.indexOf('|', pos);
+          if (bar < 0) bar = v.length();
+          kwsCt[n++] = (uint16_t)constrain(v.substring(pos, bar).toInt(), 0, 65535);
+          pos = bar + 1;
+        }
+        kwsCtValid = (n > 0);
+      }
+    }
+  }
   return code == 200;
 }
 

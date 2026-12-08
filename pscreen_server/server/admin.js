@@ -4269,6 +4269,10 @@ function attachAdmin(app, options = {}) {
                 // KWS 采集词表：全局一份，admin 页可编辑；固件按 id 翻页选词。
                 kwsVer: kwsDataset.readWords().ver,
                 kwsWords: kwsDataset.readWords().words,
+                // oled-7.70 采集屏「哑巴显示」：要点文案 + 按词表顺序的实时条数串。
+                // 固件不内置任何文案，拿到什么显示什么；改文案只需改服务端。
+                kwsTips: ESP_KWS_TIPS,
+                kwsCt: espKwsCountSeries(),
             },
         };
     }
@@ -4555,6 +4559,18 @@ function attachAdmin(app, options = {}) {
             return `已采 ${parts.join(' ')}`;
         } catch (error) {
             return '采集条数读取失败';
+        }
+    }
+    // oled-7.70 采集屏用：按词表顺序拼纯数字条数「4|0|2|...」，固件按 kwsSel 索引取。
+    // 与 kws=|kwsname= 同一套顺序，索引严格对齐；固件不解析中文，条数实时更新。
+    function espKwsCountSeries() {
+        try {
+            const stats = kwsDataset.readStats();
+            const counts = stats.counts || {};
+            const words = kwsDataset.readWords().words || [];
+            return words.map((w) => Number(counts[w.id]) || 0).join('|');
+        } catch (error) {
+            return '';
         }
     }
 
