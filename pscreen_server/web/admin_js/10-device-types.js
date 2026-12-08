@@ -455,10 +455,13 @@
         marks.get(e.id).push(name);
       }
       const legal = w.class !== 'action' || RW_ACTIONS.indexOf(w.op) >= 0;
-      const detail = !hits.length
-        ? '<span style="color:#ff8080">未命中实体（检查特征 / 适用域）</span>'
-        : `<span style="color:${hits.length > 1 ? '#FFAB40' : '#4dd4ac'}">命中 ${hits.length} 个${hits.length > 1 ? '（运行时取第 1 个）' : ''} · ${exact ? '后缀精确' : '子串兜底'}</span>
-           <div class="hint" style="margin-top:2px">${hits.map((e) => `<code>${esc(e.id)}</code>${w.class === 'action' ? '' : ' = ' + esc(reWrapValue(e, w))}`).join('<br>')}</div>`;
+      // 特征还没填时不要报「未命中」，直接引导去看上面列出的实体，避免第一次无从下手。
+      const detail = !w.feature
+        ? '<span class="hint">还没填实体特征：照上面列出的实体，填 ID 的后缀或子串即可</span>'
+        : (!hits.length
+          ? '<span style="color:#ff8080">未命中实体（检查特征 / 适用域）</span>'
+          : `<span style="color:${hits.length > 1 ? '#FFAB40' : '#4dd4ac'}">命中 ${hits.length} 个${hits.length > 1 ? '（运行时取第 1 个）' : ''} · ${exact ? '后缀精确' : '子串兜底'}</span>
+           <div class="hint" style="margin-top:2px">${hits.map((e) => `<code>${esc(e.id)}</code>${w.class === 'action' ? '' : ' = ' + esc(reWrapValue(e, w))}`).join('<br>')}</div>`);
       checks.push(`<div style="margin:6px 0"><b>${esc(name)}</b> <span class="hint">(${esc(w.class)} · ${esc(w.op)}${w.param ? '(' + esc(w.param) + ')' : ''} · 特征 ${esc(w.feature)}${w.domain ? ' · 域 ' + esc(w.domain) : ''})</span>${legal ? '' : ' · <b style="color:#ff8080">动作非法</b>'}<br>${detail}</div>`);
     }
     const entRows = ents.map((e) => {
@@ -468,7 +471,7 @@
     return `<details ${open ? 'open' : ''} style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:6px 8px">
       <summary style="cursor:pointer"><b>${esc(dev.name || dev.id)}</b> <span class="hint">${esc(dev.id)}${dev.areaName ? ' · ' + esc(dev.areaName) : ''} · ${ents.length} 个实体</span></summary>
       <div style="margin-top:6px"><span class="hint">该设备全部实体（← 标注命中了哪条封装）</span>${entRows}</div>
-      <div style="margin-top:8px;border-top:1px dashed var(--line);padding-top:4px"><span class="hint">逐条封装命中详情</span>${checks.join('')}</div>
+      ${checks.length ? `<div style="margin-top:8px;border-top:1px dashed var(--line);padding-top:4px"><span class="hint">逐条封装命中详情</span>${checks.join('')}</div>` : ''}
     </details>`;
   }
 
@@ -476,19 +479,22 @@
     const host = $('re-wrapper-result');
     const sel = $('re-wrapper-device');
     if (!host) return;
-    const wrappers = readReWrappers().filter((w) => w.feature);
-    if (!wrappers.length) { host.innerHTML = '<span class="hint">还没有填了实体特征的封装。</span>'; return; }
+    const wrappers = readReWrappers(); // 不过滤空特征：首次配置时要靠这里的实体列表照着填
     const devices = state.wrapperTestDevices || [];
     if (!devices.length) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
+    const withFeature = wrappers.filter((w) => w.feature).length;
+    const tip = withFeature
+      ? `正在验证 ${devices.length} 台命中设备的 ${withFeature} 条封装（点设备名可展开/收起）`
+      : '还没填实体特征 —— 展开下面的设备，照着列出的实体 ID 填「实体特征」（后缀或子串即可）';
     const val = sel && sel.value;
     if (val === '__all__') {
-      host.innerHTML = `<div class="hint" style="margin-bottom:6px">正在验证 ${devices.length} 台命中设备的 ${wrappers.length} 条封装（点设备名可展开/收起）</div>`
+      host.innerHTML = `<div class="hint" style="margin-bottom:6px">${tip}</div>`
         + devices.map((d) => reWrapDeviceHtml(d, wrappers, false)).join('');
       return;
     }
     const d = devices[Number(val)];
     if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
-    host.innerHTML = reWrapDeviceHtml(d, wrappers, false);
+    host.innerHTML = `<div class="hint" style="margin-bottom:6px">${tip}</div>` + reWrapDeviceHtml(d, wrappers, false);
   }
 
   /** 从 state.haDevices 构建 deviceId -> visible(true/false/null) 映射。 */
