@@ -2939,7 +2939,7 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
                     I2S_SLOT_MODE_STEREO)) {
     // oled-7.65：普通录音也失败——打印 ESP-IDF 底层错误码定位回归根因。
     espEvent("[rec] fail mic-begin err=%d(%s) port=%d",
-             (int)i2sMic.last_error, esp_err_to_name(i2sMic.last_error), (int)i2sMic.getPort());
+             i2sMic.lastError(), esp_err_to_name((esp_err_t)i2sMic.lastError()), (int)i2sMic.getPort());
     free(buf);
     recBusy = false;
     oledToast("录音", "麦克风初始化失败", "检查 14/15/16 接线");
@@ -3187,7 +3187,7 @@ void kwsStartCapture(bool isKws) {
     // last_error 由 i2s_new_channel / channel_init / channel_enable 失败时写入。
     espEvent("[kws] fail mic-begin bclk=%d ws=%d sd=%d err=%d(%s) port=%d",
              PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD,
-             (int)i2sMic.last_error, esp_err_to_name(i2sMic.last_error), (int)i2sMic.getPort());
+             i2sMic.lastError(), esp_err_to_name((esp_err_t)i2sMic.lastError()), (int)i2sMic.getPort());
     free(recCapBuf);
     recCapBuf = nullptr;
     recBusy = false;
@@ -3558,7 +3558,7 @@ static bool ampStartPlay(AmpJob &j) {
   if (!i2sAmp.begin(I2S_MODE_STD, info.rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
     // oled-7.65：WAV 播放也失败——打印底层错误码，和 mic 的对比确认是否 I2S 全局问题。
     espEvent("[play] fail amp-begin wav err=%d(%s) port=%d rate=%u",
-             (int)i2sAmp.last_error, esp_err_to_name(i2sAmp.last_error), (int)i2sAmp.getPort(),
+             i2sAmp.lastError(), esp_err_to_name((esp_err_t)i2sAmp.lastError()), (int)i2sAmp.getPort(),
              (unsigned)info.rate);
     return false;
   }
