@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.71";
+static const char *APP_VER             = "oled-7.72";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -371,7 +371,6 @@ static char *kwsTips = nullptr;          // UTF-8 要点文案，PSRAM
 static uint16_t *kwsCt = nullptr;        // 与 kwsWords/kwsname 索引严格对齐，PSRAM（7.71）
 static bool kwsCtValid = false;
 // oled-7.71：I2S 通道泄漏只能靠重启清理；一次启动只自动重启一次，避免死循环。
-static bool micRescueRebooted = false;
 // 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
 bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
 bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
@@ -3186,7 +3185,10 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
       delay(recMicDelay[attempt]);
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+    // oled-7.72：mic DMA 由 32bit stereo 降到 16bit stereo。I2S MSB 优先，
+    // 16bit slot 取的就是原来 32bit 高16位有效数据，WAV 仍是 16bit stereo；
+    // DMA 连续块需求 ~11.5KB → ~5.7KB，19KB 空闲堆下能稳定拿到。
+    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT,
                             I2S_SLOT_MODE_STEREO);
     recMicErr = i2sMic.lastError();
     espEvent("[rec] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
@@ -3205,8 +3207,8 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 
   // 丢掉启动瞬态：DMA 刚启动的前 100ms 常有满幅毛刺，留着会顶住归一化的峰值。
   {
-    static uint8_t dump[REC_READ_FRAMES * 8];
-    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
+    static uint8_t dump[REC_READ_FRAMES * 4];
+    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
     while (drop) {
       size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
       size_t got = i2sMic.readBytes((char *)dump, want);
@@ -3221,16 +3223,17 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   uint32_t startedAt = millis();
   uint32_t releasedAt = 0;
   uint32_t lastUiAt = startedAt;
-  static int32_t recRaw[REC_READ_FRAMES * 2];   // 左/右声道各 32bit
+  // oled-7.72：16bit stereo 后 I2S 直接给出高16位有效样本，不用再 >>16。
+  static int16_t recRaw[REC_READ_FRAMES * 2];   // 左/右声道各 16bit
   while (len < dataCap) {
     size_t framesWant = (dataCap - len) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
-    size_t got = i2sMic.readBytes((char *)recRaw, framesWant * 8);
-    got -= got % 8;               // 只处理完整帧
-    size_t frames = got / 8;
+    size_t got = i2sMic.readBytes((char *)recRaw, framesWant * 4);
+    got -= got % 4;               // 只处理完整帧
+    size_t frames = got / 4;
     int16_t *dst = (int16_t *)(buf + 44 + len);
     for (size_t f = 0; f < frames; f++) {
-      dst[f] = (int16_t)(recRaw[f * 2] >> 16);   // 24bit 左对齐 → 取高 16bit
+      dst[f] = recRaw[f * 2];     // 左声道（16bit slot 已是原 32bit 高16位）
     }
     len += frames * 2;
     uint32_t now = millis();
@@ -3460,7 +3463,8 @@ void kwsStartCapture(bool isKws) {
       delay(micRetryDelay[attempt]);
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
+    // oled-7.72：同 recordAndUpload，降到 16bit stereo 减半 DMA 需求。
+    micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
     micErr = i2sMic.lastError();
     micAttempt = attempt;
     espEvent("[kws] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
@@ -3475,23 +3479,17 @@ void kwsStartCapture(bool isKws) {
     recCapBuf = nullptr;
     recBusy = false;
     recCapMicOpen = false;
-    // 一次启动只自动重启一次，避免硬件真坏时陷入无限重启。
-    // 重启后是全新 IDF 状态：现场日志证明开机头两次采集/录音都能成功。
-    if (!micRescueRebooted) {
-      micRescueRebooted = true;
-      espEvent("[kws] mic rescue reboot err=%d", micErr);
-      oledToast("采集", "音频恢复中", "正在重启…", 2500);
-      delay(1200);
-      ESP.restart();
-    }
+    // oled-7.72：删掉自动重启兜底。现场日志证明 NO_MEM 是内部 SRAM 被常驻
+    // 任务栈挤占所致，重启后 heap 依然 ~19KB，重启只会造成「一按就重启」死循环。
+    espEvent("[kws] mic NO reboot err=%d heap=%u", micErr, (unsigned)ESP.getFreeHeap());
     oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
     return;
   }
   espEvent("[kws] mic begin ok attempt=%d", micAttempt + 1);
   recCapMicOpen = true;
   // 丢启动瞬态毛刺。
-  static uint8_t dump[REC_READ_FRAMES * 8];
-  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
+  static uint8_t dump[REC_READ_FRAMES * 4];
+  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
   while (drop) {
     size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
     size_t got = i2sMic.readBytes((char *)dump, want);
@@ -3549,17 +3547,18 @@ void kwsStepCapture() {
   uint32_t elapsed = millis() - recCapStartAt;
   size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
-  static int32_t raw[REC_READ_FRAMES * 2];
+  // oled-7.72：16bit stereo，同上。
+  static int16_t raw[REC_READ_FRAMES * 2];
   for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
     size_t framesWant = (dataCap - recCapLen) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
     if (!framesWant) break;
-    size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
-    got -= got % 8;
-    size_t frames = got / 8;
+    size_t got = i2sMic.readBytes((char *)raw, framesWant * 4);
+    got -= got % 4;
+    size_t frames = got / 4;
     if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
-    for (size_t f = 0; f < frames; f++) dst[f] = (int16_t)(raw[f * 2] >> 16);
+    for (size_t f = 0; f < frames; f++) dst[f] = raw[f * 2];
     recCapLen += frames * 2;
   }
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
