@@ -560,10 +560,11 @@ function normalizeEspTypeKey(value) {
     return /^[a-z][a-z0-9_]{0,39}$/i.test(raw) ? raw : '';
 }
 
-/** 自定义模板：单行文案，`|` 是文本协议分隔符，必须挡掉。 */
+/** 自定义模板：单行文案，`|` 是文本协议分隔符，必须挡掉；换行直接去掉、不插空格（要空格用户自己打）。 */
 function normalizeEspTemplate(value) {
     return String(value || '')
-        .replace(/[|\r\n]/g, ' ')
+        .replace(/\|/g, ' ')
+        .replace(/[\r\n]/g, '')
         .replace(/\s+/g, ' ')
         .trim()
         // 模板里是完整 entity_id（含封装 token），单条可达数十字符；屏幕拿到的是

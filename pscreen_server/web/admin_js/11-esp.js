@@ -779,9 +779,9 @@
     const entityMaps = espParseEntityValueMap(page.entityValueMap);
     // 与服务端同构：行3/行4 只在对应开关让位后参与渲染。
     const vis = espRowVisibility(page);
-    // 与服务端 normalizeEspTemplate 同构：协议分隔符与换行归一成空格。
-    // 多行输入框里换行只是排版，预览和真机都按空格显示，避免所见不一致。
-    const normTpl = (s) => String(s || '').replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').trim();
+    // 与服务端 normalizeEspTemplate 同构：协议分隔符转空格，换行直接去掉（不插空格）。
+    // 多行输入框里换行只用于排版，前后的空格由用户自己输入，预览与真机保持一致。
+    const normTpl = (s) => String(s || '').replace(/\|/g, ' ').replace(/[\r\n]/g, '').replace(/\s+/g, ' ').trim();
     const tplMain = normTpl(page.tplMain);
     const tplSub = normTpl(page.tplSub);
     const tplLine3 = vis.line3 ? normTpl(page.tplLine3) : '';
@@ -1259,13 +1259,13 @@
         <h4>② 屏幕显示内容 <span class="tag">按页内模板生成</span></h4>
         <div class="esp-field-row tall"><label>主状态模板</label>
           <div class="esp-ent-cell">
-            <textarea id="esp-tpl-main" rows="2" maxlength="800" placeholder="例：卧室{switch.bedroom} 走廊{switch.corridor}（可换行排版，保存后按空格显示）">${esc(page.tplMain || '')}</textarea>
+            <textarea id="esp-tpl-main" rows="2" maxlength="800" placeholder="例：卧室{switch.bedroom} 走廊{switch.corridor}（可换行排版，换行直接拼接）">${esc(page.tplMain || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="main">插入实体</button>
           </div>
         </div>
         <div class="esp-field-row tall"><label>副状态模板</label>
           <div class="esp-ent-cell">
-            <textarea id="esp-tpl-sub" rows="2" maxlength="800" placeholder="例：厨房开关：{switch.kitchen}（可换行排版，保存后按空格显示）">${esc(page.tplSub || '')}</textarea>
+            <textarea id="esp-tpl-sub" rows="2" maxlength="800" placeholder="例：厨房开关：{switch.kitchen}（可换行排版，换行直接拼接）">${esc(page.tplSub || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="sub">插入实体</button>
           </div>
         </div>
@@ -1291,7 +1291,7 @@
             <button class="btn small" type="button" data-entmap-pick>插入实体</button>
           </div>
         </div>
-        <p class="hint">模板就是屏幕上要显示的内容：<b>直接写实体 id</b>（如 <b>{switch.bedroom}</b>，可写多个），<b>{title}</b> 是页面名；文本框支持<b>多行排版</b>（每行上限 800 字符，换行保存后按空格显示），实体 id 虽长但<b>下发到屏幕的是替换后的当前值</b>，不是原始 id；也可点「插入实体」插入 <b>系统状态</b>变量（时间/农历/天气/有人 等），与实体同框混编。主状态模板显示在加粗大字行，副状态模板显示在下方小字行；留空的那行不显示。点「插入实体」可搜家庭/房间/设备；若上方绑了遥控设备，模板框下会直接显示一排<b>遥控状态标签按钮</b>（当前页/频道/音量/定时开关/定时剩余），点一下即插入到光标处。<br>「值替换」是页面级兜底（<b>on=开启, off=关闭</b>）；「按实体替换」一行一个实体（<b>entity_id: on=有人, off=无人</b>），遥控状态字段同样适用（<b>remote.android_xxx.sleep: 关闭=未启用, 开启=关闭剩余</b>），同一状态优先用实体自己的翻译。缺值的段会自动省略，不会留下 <b>--</b> 或 <b>·</b>。</p>
+        <p class="hint">模板就是屏幕上要显示的内容：<b>直接写实体 id</b>（如 <b>{switch.bedroom}</b>，可写多个），<b>{title}</b> 是页面名；文本框支持<b>多行排版</b>（每行上限 800 字符，换行直接拼接、不插空格，需要空格请在换行前或后自己输入），实体 id 虽长但<b>下发到屏幕的是替换后的当前值</b>，不是原始 id；也可点「插入实体」插入 <b>系统状态</b>变量（时间/农历/天气/有人 等），与实体同框混编。主状态模板显示在加粗大字行，副状态模板显示在下方小字行；留空的那行不显示。点「插入实体」可搜家庭/房间/设备；若上方绑了遥控设备，模板框下会直接显示一排<b>遥控状态标签按钮</b>（当前页/频道/音量/定时开关/定时剩余），点一下即插入到光标处。<br>「值替换」是页面级兜底（<b>on=开启, off=关闭</b>）；「按实体替换」一行一个实体（<b>entity_id: on=有人, off=无人</b>），遥控状态字段同样适用（<b>remote.android_xxx.sleep: 关闭=未启用, 开启=关闭剩余</b>），同一状态优先用实体自己的翻译。缺值的段会自动省略，不会留下 <b>--</b> 或 <b>·</b>。</p>
         <div class="esp-image-box">
           <div class="esp-field-row"><label>图片显示</label>
             <div class="esp-ent-cell">
