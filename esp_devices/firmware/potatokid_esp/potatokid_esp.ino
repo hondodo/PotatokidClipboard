@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.70";
+static const char *APP_VER             = "oled-7.71";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -365,11 +365,13 @@ uint8_t  kwsSel = 0;              // 当前选中的采集词索引
 // 不放函数定义——Arduino 自动原型生成会把后续类型定义全搞乱（实测编译失败）。
 bool     kwsNamesMissing = false;
 // oled-7.70：采集屏「哑巴显示」——要点文案 + 各词实时条数全部服务端下发，固件零内置。
-// 文案可能长（跑马灯），放 PSRAM；条数 32 个 uint16 仅 64B 静态内部 RAM 可接受。
+// oled-7.71：内部 SRAM 碎片是 mic-begin NO_MEM 的根因，凡是非常驻必需的缓冲一律移 PSRAM。
 #define KWS_TIPS_MAX 256
 static char *kwsTips = nullptr;          // UTF-8 要点文案，PSRAM
-static uint16_t kwsCt[KWS_WORD_MAX] = {0};  // 与 kwsWords/kwsname 索引严格对齐
+static uint16_t *kwsCt = nullptr;        // 与 kwsWords/kwsname 索引严格对齐，PSRAM（7.71）
 static bool kwsCtValid = false;
+// oled-7.71：I2S 通道泄漏只能靠重启清理；一次启动只自动重启一次，避免死循环。
+static bool micRescueRebooted = false;
 // 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
 bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
 bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
@@ -1387,6 +1389,8 @@ void loadCreds() {
     kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
         (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
   }
+  // oled-7.71：条数缓冲从静态内部 SRAM 移到 PSRAM，给 mic 的 32bit DMA 让路。
+  if (!kwsCt) kwsCt = (uint16_t *)ps_calloc(KWS_WORD_MAX, sizeof(uint16_t));
   prefs.begin("wifi", true);
   ssid = prefs.getString("ssid", DEFAULT_SSID);
   pass = prefs.getString("pass", DEFAULT_PASS);
@@ -2454,7 +2458,7 @@ void handleServerVars() {
       }
     }
     int cp = lastPostResp.indexOf("\"kwsCt\"");
-    if (cp >= 0) {
+    if (cp >= 0 && kwsCt) {
       int cc = lastPostResp.indexOf(':', cp);
       int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
       int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
@@ -3171,11 +3175,28 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   // INMP441 是 24bit 器件，必须给满 32bit 时隙（每帧 64 个 SCK）。用 16bit 时隙时
   // 它实际按半速采样、每个样本重复两次，听感发闷发硬。这里按 32bit 立体声读，
   // 只取左声道（L/R 接 GND = 左），再把 24bit 数据截成 16bit。
-  if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
-                    I2S_SLOT_MODE_STEREO)) {
-    // oled-7.65：普通录音也失败——打印 ESP-IDF 底层错误码定位回归根因。
-    espEvent("[rec] fail mic-begin err=%d(%s) port=%d",
-             i2sMic.lastError(), esp_err_to_name((esp_err_t)i2sMic.lastError()), (int)i2sMic.getPort());
+  // oled-7.71：与采集路径同样的问题——I2S 通道泄漏后 begin 永久失败。
+  // 递增退避 + 每轮彻底 end/重设端口，避免单点 NO_MEM 直接判失败。
+  bool recMicOk = false;
+  int recMicErr = 0;
+  static const uint16_t recMicDelay[3] = { 40, 400, 1200 };
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      i2sMic.end();
+      delay(recMicDelay[attempt]);
+      i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+    }
+    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+                            I2S_SLOT_MODE_STEREO);
+    recMicErr = i2sMic.lastError();
+    espEvent("[rec] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
+             attempt + 1, recMicOk ? "ok" : "FAIL", recMicErr,
+             esp_err_to_name((esp_err_t)recMicErr), (int)i2sMic.getPort(),
+             (unsigned)ESP.getFreeHeap());
+    if (recMicOk) break;
+  }
+  if (!recMicOk) {
+    i2sMic.end();
     free(buf);
     recBusy = false;
     oledToast("录音", "麦克风初始化失败", "检查 14/15/16 接线");
@@ -3420,35 +3441,53 @@ void kwsStartCapture(bool isKws) {
   lastPresenceAt = millis();
   lastActivityAt = millis();
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
-  // oled-7.67：功放 TX DMA 刚 end，IDF 回收内部 SRAM 有延迟；等一会儿再
-  // 申请 mic 的 32bit stereo RX DMA，否则必现 257 NO_MEM。
+  // oled-7.71：反复 begin/end 后 ESP_I2S 库会泄漏内部 SRAM 的 DMA 描述符，
+  // 第三次起 32bit stereo 的 ~11.5KB 连续块分配失败 -> 257 NO_MEM；库 end()
+  // 在 i2s_channel_disable 报错时提前 return 不删 channel，端口 0->1 越试越脏，
+  // 之后全是 261 NOT_FOUND 且永久不自愈（现场日志已证）。
+  // 修复：递增退避 + 每轮彻底 end 重设端口；仍失败则软重启一次——
+  // 这是唯一能清掉 IDF 层 channel 泄漏的手段，靠 begin/end 永远清不干净。
   delay(80);
-  espEvent("[kws] before mic-begin ampNeedEnd=%d hbFail=%u",
-           ampI2sNeedEnd ? 1 : 0, (unsigned)hbFailStreak);
-  if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
-    int err1 = i2sMic.lastError();
-    espEvent("[kws] fail mic-begin try1 bclk=%d ws=%d sd=%d err=%d(%s) port=%d",
-             PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD,
-             err1, esp_err_to_name((esp_err_t)err1), (int)i2sMic.getPort());
-    // 端口刚释放时第一次常失败：清理后延时重试一次，别直接判定硬件坏了。
-    i2sMic.end();
-    delay(200);
-    i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
-    if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
-      int err2 = i2sMic.lastError();
-      espEvent("[kws] fail mic-begin try2 err=%d(%s) port=%d",
-               err2, esp_err_to_name((esp_err_t)err2), (int)i2sMic.getPort());
-      i2sMic.end();
-      free(recCapBuf);
-      recCapBuf = nullptr;
-      recBusy = false;
-      oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
-      return;
+  espEvent("[kws] before mic-begin ampNeedEnd=%d hbFail=%u heap=%u",
+           ampI2sNeedEnd ? 1 : 0, (unsigned)hbFailStreak, (unsigned)ESP.getFreeHeap());
+  bool micOk = false;
+  int micErr = 0;
+  int micAttempt = 0;
+  static const uint16_t micRetryDelay[3] = { 80, 500, 1500 };
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      i2sMic.end();              // 清掉上一轮失败残留的半初始化状态
+      delay(micRetryDelay[attempt]);
+      i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    espEvent("[kws] mic begin ok after retry err1=%d", err1);
-  } else {
-    espEvent("[kws] mic begin ok");
+    micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
+    micErr = i2sMic.lastError();
+    micAttempt = attempt;
+    espEvent("[kws] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
+             attempt + 1, micOk ? "ok" : "FAIL", micErr,
+             esp_err_to_name((esp_err_t)micErr), (int)i2sMic.getPort(),
+             (unsigned)ESP.getFreeHeap());
+    if (micOk) break;
   }
+  if (!micOk) {
+    i2sMic.end();
+    free(recCapBuf);
+    recCapBuf = nullptr;
+    recBusy = false;
+    recCapMicOpen = false;
+    // 一次启动只自动重启一次，避免硬件真坏时陷入无限重启。
+    // 重启后是全新 IDF 状态：现场日志证明开机头两次采集/录音都能成功。
+    if (!micRescueRebooted) {
+      micRescueRebooted = true;
+      espEvent("[kws] mic rescue reboot err=%d", micErr);
+      oledToast("采集", "音频恢复中", "正在重启…", 2500);
+      delay(1200);
+      ESP.restart();
+    }
+    oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
+    return;
+  }
+  espEvent("[kws] mic begin ok attempt=%d", micAttempt + 1);
   recCapMicOpen = true;
   // 丢启动瞬态毛刺。
   static uint8_t dump[REC_READ_FRAMES * 8];
@@ -3473,20 +3512,26 @@ void kwsStartCapture(bool isKws) {
 static void drawRecCapture() {
   if (!recCapMicOpen) return;
   uint32_t elapsed = millis() - recCapStartAt;
-  String kwsMain;
+  // oled-7.71：原实现每次调用要 new 出 4~5 个临时 String（含 256B 文案拷贝），
+  // 而 drawMain 每轮主循环都会进这里——内部堆被反复分配/释放直接碎成 NO_MEM。
+  // 改用静态 buffer + snprintf，彻底去掉采集屏路径的临时堆分配。
+  static char mainBuf[96];
+  static char subBuf[32];
   if (recIsKws) {
-    kwsMain = String(KWS_NAME(kwsSel));
     // oled-7.70：当前词已采条数，服务端下发（kwsCt 与词表索引对齐）。
-    if (kwsCtValid && kwsSel < KWS_WORD_MAX) kwsMain += " 已采" + String(kwsCt[kwsSel]) + "条";
+    if (kwsCtValid && kwsCt && kwsSel < KWS_WORD_MAX)
+      snprintf(mainBuf, sizeof(mainBuf), "%s 已采%u条", KWS_NAME(kwsSel), (unsigned)kwsCt[kwsSel]);
+    else
+      snprintf(mainBuf, sizeof(mainBuf), "%s", KWS_NAME(kwsSel));
   } else {
-    kwsMain = String("最长 ") + String(recMaxSec) + "s";
+    snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
+  snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
   // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
   // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
   if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
   oledShow(recIsKws ? "采集中" : "录音中",
-           kwsMain,
-           String(elapsed / 1000.0f, 1) + "s · 再按停止",
+           String(mainBuf), String(subBuf),
            recIsKws && kwsTips ? String(kwsTips) : String(""));
 }
 
@@ -3601,7 +3646,7 @@ bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) 
   // 不用等下一次 60s 心跳。与 kwsWords 索引严格对齐。
   if (code == 200) {
     int cp = body.indexOf("\"kwsCt\"");
-    if (cp >= 0) {
+    if (cp >= 0 && kwsCt) {
       int cc = body.indexOf(':', cp);
       int cs = cc >= 0 ? body.indexOf('"', cc + 1) : -1;
       int ce = cs >= 0 ? body.indexOf('"', cs + 1) : -1;
@@ -5313,8 +5358,10 @@ void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
   // oled-7.58：采集阶段 recPhase 还是 IDLE，但麦克风已开；这里必须优先画
   // 采集屏，否则定时刷新/跑马灯/按键 toast 恢复都会把「录音中」盖掉，闪屏。
+  // oled-7.71：原来是每轮主循环都画（内部堆反复 new String + 全屏 I2C），
+  // 是 mic-begin NO_MEM 的堆碎片来源之一；统一按 250ms 节流，与 kwsStepCapture 同频。
   if (recCapMicOpen) {
-    drawRecCapture();
+    if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
     return;
   }
   // 录音试听/倒计时期间固定显示会话屏，不被常规页或跑马灯盖掉。
