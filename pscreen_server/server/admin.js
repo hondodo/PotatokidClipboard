@@ -6613,6 +6613,9 @@ function attachAdmin(app, options = {}) {
             // KWS 采集词表（全局）：固件按 | 分隔翻页选词；ver 变化时才知道要刷新。
             `kwsv=${kwsDataset.readWords().ver}`,
             `kws=${kwsDataset.readWords().words.map((w) => w.id).join('|')}`,
+            // oled-7.67：中文显示名单独一行下发（id 仍用于上传/标签）。
+            // 分隔符 | 与中文内容冲突时替换为空格，避免固件按 | 切错词数。
+            `kwsname=${kwsDataset.readWords().words.map((w) => String(w.name || w.id).replace(/[|\r\n]/g, ' ')).join('|')}`,
         ];
         cfg.pins.forEach((pin, index) => lines.push(`p${index + 1}=${pin}`));
         res.setHeader('Cache-Control', 'no-store');

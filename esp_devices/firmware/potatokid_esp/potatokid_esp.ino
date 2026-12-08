@@ -79,7 +79,9 @@ static const char *DEFAULT_PASS = SECRET_WIFI_PASS;
 
 static const uint32_t STA_TIMEOUT_MS = 15000;  // 开机连网超时
 static const uint32_t AP_RETRY_MS     = 60000;  // 热点模式下重试间隔
-static const uint32_t LOST_RESET_MS   = 60000;  // 联网后掉线多久转配网
+static const uint32_t LOST_RESET_MS   = 60000;  // 从机掉线多久转配网（主机永不自动进配网）
+static const uint32_t WIFI_RETRY_MS   = 15000;  // oled-7.67：掉线后持续重连间隔（取消 60s 空窗）
+static const uint8_t  HB_FAIL_OFFLINE = 3;      // oled-7.67：心跳连续失败几次算「假连接」掉线
 
 // 局域网配置页口令（热点配网模式不校验，避免首次配置被挡住）
 static const char *WEB_USER = SECRET_WEB_USER;
@@ -259,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.66";
+static const char *APP_VER             = "oled-7.67";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -279,6 +281,10 @@ String serverBase;  // 控制端地址（NVS 可改）
 String deviceId;
 uint32_t lastRetry = 0;
 uint32_t lostSince = 0;
+// oled-7.67：断网可观测性 + 假连接检测。netTask 写 hbFailStreak，主循环读。
+volatile uint8_t hbFailStreak = 0;   // 心跳连续失败次数；成功即清零
+uint32_t wifiRetryAt = 0;            // 上次主动 reconnect 时刻
+bool     wifiLostLogged = false;     // 本次掉线是否已记过起始日志
 
 // 屏幕临时提示（按键结果）与按钮名称缓存（来自服务端当前页按键表）
 uint32_t toastUntil = 0;
@@ -340,10 +346,16 @@ uint32_t recCountdownMs = 5000;    // 试听后等待时长：留言与采集统
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
 // ---- 训练采集（oled-7.44）----
-// 采集词表从后台配置下发（kwsv/kws），存 NVS；固件只按 id 翻页，显示名下发时已在屏幕外。
+// 采集词表从后台配置下发（kwsv/kws/kwsname），存 NVS；id 用于上传标签，name 仅用于屏幕显示。
 #define KWS_WORD_MAX 32
 #define KWS_WORD_ID_MAX 24
+#define KWS_WORD_NAME_MAX 32        // 中文显示名的 UTF-8 字节上限
 char     kwsWords[KWS_WORD_MAX][KWS_WORD_ID_MAX + 1] = {0};
+// oled-7.67：中文显示名。1KB 放 PSRAM，绝不占内部 SRAM——7.60 就是
+// espLogSnap 静态数组占了 5.5KB 内部 RAM，挤爆麦克风 I2S DMA 的。
+static char (*kwsNames)[KWS_WORD_NAME_MAX + 1] = nullptr;
+// 显示名缺失时回落到 id（老版本 NVS 没有 kn* 键）。
+#define KWS_NAME(i) ((kwsNames && kwsNames[i][0]) ? kwsNames[i] : kwsWords[i])
 uint8_t  kwsWordCount = 0;
 uint32_t kwsWordsVer = 0;
 uint8_t  kwsSel = 0;              // 当前选中的采集词索引
@@ -517,6 +529,10 @@ static uint32_t  ampFrames = 0, ampFramePos = 0;
 static uint32_t  ampRate = 16000;
 static uint8_t   ampCh = 1;
 static bool      ampI2sOpen = false;
+// oled-7.67：begin 成功过就必须 end 一次。原来 ampI2sClose 只看 ampI2sOpen，
+// 而 begin 失败/试听路径会把标志提前清掉，导致 TX DMA 一直占着内部 SRAM；
+// 之后 i2sMic.begin(32bit stereo) 报 257 NO_MEM / 261 NOT_FOUND。
+static bool      ampI2sNeedEnd = false;
 
 // 只解析 WAV 头用：定义必须放在所有函数之前，arduino-cli 才会正确生成函数原型。
 struct AmpWavInfo {
@@ -1355,6 +1371,11 @@ void initOled() {
 /* ---------------- WiFi ---------------- */
 
 void loadCreds() {
+  // oled-7.67：显示名数组在 PSRAM 分配；失败就全程回落显示 id，不影响采集。
+  if (!kwsNames) {
+    kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
+        (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
+  }
   prefs.begin("wifi", true);
   ssid = prefs.getString("ssid", DEFAULT_SSID);
   pass = prefs.getString("pass", DEFAULT_PASS);
@@ -1374,6 +1395,12 @@ void loadCreds() {
     String val = prefs.getString(key.c_str(), "");
     strncpy(kwsWords[i], val.c_str(), KWS_WORD_ID_MAX);
     kwsWords[i][KWS_WORD_ID_MAX] = '\0';
+    if (kwsNames) {
+      String nk = "kn" + String(i);
+      String nv = prefs.getString(nk.c_str(), "");
+      strncpy(kwsNames[i], nv.c_str(), KWS_WORD_NAME_MAX);
+      kwsNames[i][KWS_WORD_NAME_MAX] = '\0';
+    }
   }
   kwsSel = 0;
   autoUpdate = prefs.getBool("auto", true);
@@ -2302,6 +2329,29 @@ void handleServerVars() {
               String line = wtext.substring(pos, e);
               pos = e + 1;
               line.trim();
+              // oled-7.67：中文显示名（kwsname=），与 kws= 同批拉取、索引对齐。
+              if (line.startsWith("kwsname=")) {
+                if (!kwsNames) {
+                  kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
+                      (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
+                }
+                if (kwsNames) {
+                  String vv = line.substring(8);
+                  uint8_t m = 0;
+                  int vp = 0;
+                  while (vp < (int)vv.length() && m < KWS_WORD_MAX) {
+                    int bar = vv.indexOf('|', vp);
+                    if (bar < 0) bar = vv.length();
+                    String name = vv.substring(vp, bar);
+                    name.trim();
+                    strncpy(kwsNames[m], name.c_str(), KWS_WORD_NAME_MAX);
+                    kwsNames[m][KWS_WORD_NAME_MAX] = '\0';
+                    m++;
+                    vp = bar + 1;
+                  }
+                }
+                continue;
+              }
               if (!line.startsWith("kws=")) continue;
               String v = line.substring(4);
               int vp2 = 0;
@@ -2327,6 +2377,10 @@ void handleServerVars() {
             for (uint8_t i = 0; i < kwsWordCount; i++) {
               String key = "kw" + String(i);
               prefs.putString(key.c_str(), kwsWords[i]);
+              if (kwsNames) {
+                String nk = "kn" + String(i);
+                prefs.putString(nk.c_str(), kwsNames[i]);
+              }
             }
             prefs.end();
             Serial.printf("[kws] words synced ver=%lu n=%d\n", (unsigned long)kwsWordsVer, kwsWordCount);
@@ -2445,8 +2499,28 @@ bool applyDeviceConfig(const String &text) {
       count = v.toInt();
     } else if (k == "kwsv") {
       kwsWordsVer = (uint32_t)strtoull(v.c_str(), nullptr, 10);  // oled-7.64：13 位毫秒版本号，32 位 strtoul 会溢出
+    } else if (k == "kwsname") {
+      // oled-7.67：中文显示名，按 | 切，索引与 kws= 严格对齐。
+      if (!kwsNames) {
+        kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
+            (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
+      }
+      if (kwsNames) {
+        uint8_t n = 0;
+        int pos = 0;
+        while (pos < (int)v.length() && n < KWS_WORD_MAX) {
+          int bar = v.indexOf('|', pos);
+          if (bar < 0) bar = v.length();
+          String name = v.substring(pos, bar);
+          name.trim();
+          strncpy(kwsNames[n], name.c_str(), KWS_WORD_NAME_MAX);
+          kwsNames[n][KWS_WORD_NAME_MAX] = '\0';
+          n++;
+          pos = bar + 1;
+        }
+      }
     } else if (k == "kws") {
-      // 采集词表：id1|id2|...，只存 id（显示名不进固件，屏幕直接显示 id）。
+      // 采集词表：id1|id2|...；显示名走 kwsname=，上传仍用这里的 id。
       uint8_t n = 0;
       int pos = 0;
       while (pos < (int)v.length() && n < KWS_WORD_MAX) {
@@ -2494,6 +2568,10 @@ bool applyDeviceConfig(const String &text) {
   for (uint8_t i = 0; i < kwsWordCount; i++) {
     String key = "kw" + String(i);
     prefs.putString(key.c_str(), kwsWords[i]);
+    if (kwsNames) {
+      String nk = "kn" + String(i);
+      prefs.putString(nk.c_str(), kwsNames[i]);
+    }
   }
   prefs.end();
   prefs.begin("btns", false);
@@ -2569,6 +2647,10 @@ static const char *gestureLabelOf(const char *gesture) {
 
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
+  // oled-7.67：物理键也进事件日志，和 433 键一样能查到「按了哪个键、映射成什么」。
+  espEvent("[key] btn=%d g=%s act=%s busy=%d phase=%d cap=%d", slot,
+           gesture ? gesture : "single", act.c_str(),
+           recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);
   // 语音类按键（发送/删除/列表/上一条/下一条/播放）全部在本地处理，不发给服务端。
   // 放到最前面，避免列表页上的「上/下」被当成普通动作。
   if (handleRecAction(act)) return;
@@ -2702,6 +2784,11 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   char hex[9];
   snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
   Serial.printf("[rf] code 0x%s %s\n", hex, gesture && gesture[0] ? gesture : "press");
+  // oled-7.67：按键全过程可观测。此前只有 Serial.printf，后台看不到
+  // 「按了哪个键、识别成什么手势、当时录音状态是什么」，问题重复查不清。
+  espEvent("[key] rf=0x%s g=%s busy=%d phase=%d cap=%d", hex,
+           gesture && gesture[0] ? gesture : "press",
+           recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);
   lastActivityAt = millis();
   wakeScreen();
   String resp;
@@ -2770,6 +2857,18 @@ static void rfFireTap(uint32_t code) {
     // 未配置手势：沿用旧行为，一段帧 = 一次按下。
     handleRfCode(code, "");
     rfTapCode = 0;
+    return;
+  }
+  // oled-7.67：采集/录音进行中，单击就是「停止」。配了双击的键原本要把
+  // 第一下挂起 500ms 等第二下；这期间一帧重复码/抖动就被判成双击（=发送），
+  // 停止请求永远到不了 recStopReq，只能跑到 30s 上限。采集中直接放行单击。
+  if (recBusy && recCapMicOpen && g->dbl) {
+    char hex[9];
+    snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
+    espEvent("[key] rf=%s gesture=single(immediate-stop) cap=%d", hex, 1);
+    handleRfCode(code, "single");
+    rfTapCode = 0;
+    rfTapSecond = false;
     return;
   }
   if (g->dbl) {
@@ -2925,7 +3024,8 @@ static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
   int code = http.POST((uint8_t *)data, len);
   String body = code > 0 ? http.getString() : String();
   http.end();
-  Serial.printf("[rec] upload %u bytes -> HTTP %d %s\n", (unsigned)len, code, body.c_str());
+  espEvent("[rec] upload slot=%d bytes=%u HTTP=%d %s", slot, (unsigned)len, code,
+           body.length() ? body.substring(0, 60).c_str() : "-");
   return code == 200;
 }
 
@@ -3160,8 +3260,10 @@ void kwsSelectWord(int delta) {
   if (next < 0) next = kwsWordCount - 1;
   if (next >= kwsWordCount) next = 0;
   kwsSel = (uint8_t)next;
-  oledShow("采集词", String(kwsSel + 1) + "/" + String(kwsWordCount),
-           String(kwsWords[kwsSel]));
+  // oled-7.67：选词反馈必须占屏。原用 oledShow 只画一次，主循环下一轮
+  // drawMain 立刻把常规页盖回来，用户看到的只是「闪一下」。
+  oledToast("采集词", String(kwsSel + 1) + "/" + String(kwsWordCount),
+            String(KWS_NAME(kwsSel)), 2500);
 }
 
 // 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
@@ -3214,19 +3316,35 @@ void kwsStartCapture(bool isKws) {
   lastPresenceAt = millis();
   lastActivityAt = millis();
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+  // oled-7.67：功放 TX DMA 刚 end，IDF 回收内部 SRAM 有延迟；等一会儿再
+  // 申请 mic 的 32bit stereo RX DMA，否则必现 257 NO_MEM。
+  delay(80);
+  espEvent("[kws] before mic-begin ampNeedEnd=%d hbFail=%u",
+           ampI2sNeedEnd ? 1 : 0, (unsigned)hbFailStreak);
   if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
-    // oled-7.65：打印 ESP-IDF 底层错误码，定位 7.59+ 录音回归的根因。
-    // last_error 由 i2s_new_channel / channel_init / channel_enable 失败时写入。
-    espEvent("[kws] fail mic-begin bclk=%d ws=%d sd=%d err=%d(%s) port=%d",
+    int err1 = i2sMic.lastError();
+    espEvent("[kws] fail mic-begin try1 bclk=%d ws=%d sd=%d err=%d(%s) port=%d",
              PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD,
-             i2sMic.lastError(), esp_err_to_name((esp_err_t)i2sMic.lastError()), (int)i2sMic.getPort());
-    free(recCapBuf);
-    recCapBuf = nullptr;
-    recBusy = false;
-    oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
-    return;
+             err1, esp_err_to_name((esp_err_t)err1), (int)i2sMic.getPort());
+    // 端口刚释放时第一次常失败：清理后延时重试一次，别直接判定硬件坏了。
+    i2sMic.end();
+    delay(200);
+    i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+    if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
+      int err2 = i2sMic.lastError();
+      espEvent("[kws] fail mic-begin try2 err=%d(%s) port=%d",
+               err2, esp_err_to_name((esp_err_t)err2), (int)i2sMic.getPort());
+      i2sMic.end();
+      free(recCapBuf);
+      recCapBuf = nullptr;
+      recBusy = false;
+      oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
+      return;
+    }
+    espEvent("[kws] mic begin ok after retry err1=%d", err1);
+  } else {
+    espEvent("[kws] mic begin ok");
   }
-  espEvent("[kws] mic begin ok");
   recCapMicOpen = true;
   // 丢启动瞬态毛刺。
   static uint8_t dump[REC_READ_FRAMES * 8];
@@ -3252,7 +3370,7 @@ static void drawRecCapture() {
   if (!recCapMicOpen) return;
   uint32_t elapsed = millis() - recCapStartAt;
   oledShow(recIsKws ? "采集中" : "录音中",
-           recIsKws ? String(kwsWords[kwsSel]) : String("最长 ") + String(recMaxSec) + "s",
+           recIsKws ? String(KWS_NAME(kwsSel)) : String("最长 ") + String(recMaxSec) + "s",
            String(elapsed / 1000.0f, 1) + "s · 再按停止");
 }
 
@@ -3300,6 +3418,11 @@ void kwsFinishCapture() {
   bool discard = kwsDiscardPending;
   kwsDiscardPending = false;
   uint32_t recordedMs = millis() - recCapStartAt;
+  // oled-7.67：收尾原因（按键停止 / 30s 超时）也进日志，直接回答
+  // 「按停止为什么没生效」——不再靠猜手势。
+  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s", isKws ? 1 : 0,
+           (unsigned)recordedMs, (unsigned)recCapLen,
+           (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key");
   if (discard) {
     free(recCapBuf);
     recCapBuf = nullptr;
@@ -3311,6 +3434,7 @@ void kwsFinishCapture() {
     return;
   }
   if (recCapLen < REC_RATE / 4) {   // < 250ms 视为误触
+    espEvent("[rec] too-short bytes=%u", (unsigned)recCapLen);
     free(recCapBuf);
     recCapBuf = nullptr;
     recCapLen = 0;
@@ -3355,7 +3479,8 @@ bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) 
   int code = http.POST((uint8_t *)data, len);
   String body = code > 0 ? http.getString() : String();
   http.end();
-  Serial.printf("[kws] upload %u bytes -> HTTP %d %s\n", (unsigned)len, code, body.c_str());
+  espEvent("[kws] upload label=%s bytes=%u HTTP=%d %s", label, (unsigned)len, code,
+           body.length() ? body.substring(0, 60).c_str() : "-");
   return code == 200;
 }
 
@@ -3375,18 +3500,26 @@ void startRecPreview() {
     if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) { finishRecPreview(); return; }
     i2sAmp.setPins(PIN_I2S_AMP_BCLK, PIN_I2S_AMP_LRC, PIN_I2S_AMP_DIN);
     if (!i2sAmp.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
-      Serial.println("[rec] preview amp begin failed");
+      espEvent("[rec] preview amp-begin fail err=%d(%s) port=%d",
+               i2sAmp.lastError(), esp_err_to_name((esp_err_t)i2sAmp.lastError()),
+               (int)i2sAmp.getPort());
+      i2sAmp.end();
+      ampI2sNeedEnd = false;
       finishRecPreview();
       return;
     }
     recAmpOpen = true;
+    ampI2sNeedEnd = true;
   }
+  espEvent("[rec] preview begin isKws=%d bytes=%u ms=%u",
+           recIsKws ? 1 : 0, (unsigned)recLen, (unsigned)recMs);
   oledShow(recIsKws ? "试听采集" : "试听录音", "重播 · 丢弃键可放弃",
            String(recCountdownMs / 1000) + " 秒后自动上传");
 }
 
 void finishRecPreview() {
-  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; ampI2sNeedEnd = false; }
+  espEvent("[rec] preview done -> countdown %ums", (unsigned)recCountdownMs);
   recPhase = REC_COUNTDOWN;
   recCountdownEnd = millis() + recCountdownMs;
   recPhaseUiAt = millis();
@@ -3396,7 +3529,7 @@ void finishRecPreview() {
 }
 
 void recDiscard(bool quiet) {
-  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; ampI2sNeedEnd = false; }
   if (recBuf) { free(recBuf); recBuf = nullptr; }
   recLen = 0;
   recMs = 0;
@@ -3404,25 +3537,28 @@ void recDiscard(bool quiet) {
   recBusy = false;
   bool wasKws = recIsKws;
   recIsKws = false;
+  espEvent("[rec] discard quiet=%d wasKws=%d", quiet ? 1 : 0, wasKws ? 1 : 0);
   if (!quiet) oledToast(wasKws ? "采集" : "录音", "已丢弃", "可以重新录制");
   else drawMain();
 }
 
 void recReplay() {
   if (!recBuf) return;
-  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; ampI2sNeedEnd = false; }
   startRecPreview();
 }
 
 void recSendNow() {
   if (!recBuf) return;
-  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; }
+  if (recAmpOpen) { i2sAmp.end(); recAmpOpen = false; ampI2sNeedEnd = false; }
   recPhase = REC_IDLE;
   size_t len = recLen;
   int slot = recSlot;
   uint32_t ms = recMs;
   bool isKws = recIsKws;
   recIsKws = false;   // 一次性标记，取值后立即清除
+  espEvent("[rec] send isKws=%d bytes=%u ms=%u slot=%d", isKws ? 1 : 0,
+           (unsigned)len, (unsigned)ms, slot);
   bool ok;
   if (isKws) {
     ok = kwsUpload(recBuf, len, ms, kwsWords[kwsSel]);
@@ -3436,6 +3572,7 @@ void recSendNow() {
   recMs = 0;
   recBusy = false;
   lastActivityAt = millis();
+  espEvent("[rec] send result isKws=%d ok=%d", isKws ? 1 : 0, ok ? 1 : 0);
   oledToast(isKws ? "采集" : "录音", ok ? "已上传" : "上传失败",
             ok ? (isKws ? "后台训练集可查" : "后台可试听") : "检查 WiFi / 主机地址");
   if (ok) netRefreshAt = millis() + 300;
@@ -3592,6 +3729,9 @@ static bool ampStartPlay(AmpJob &j) {
     espEvent("[play] fail amp-begin wav err=%d(%s) port=%d rate=%u",
              i2sAmp.lastError(), esp_err_to_name((esp_err_t)i2sAmp.lastError()), (int)i2sAmp.getPort(),
              (unsigned)info.rate);
+    // oled-7.67：begin 失败也可能已经占了 DMA，不清就留给下一次 mic 申请 NO_MEM。
+    i2sAmp.end();
+    ampI2sNeedEnd = false;
     return false;
   }
   ampCur = j;
@@ -3602,6 +3742,7 @@ static bool ampStartPlay(AmpJob &j) {
   ampRate = info.rate;
   ampCh = info.channels;
   ampI2sOpen = true;
+  ampI2sNeedEnd = true;
   ampSetUi(2);                  // 屏幕：播放中
   postSpeechState(String(j.id), "playing");
   return true;
@@ -3615,6 +3756,11 @@ static bool ampStartStream(const AmpJob &j) {
   bool begun = i2sAmp.begin(I2S_MODE_STD, streamRate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
   diagI2sBegin = begun ? 1 : 0;
   if (!begun) {
+    espEvent("[play] fail amp-begin stream err=%d(%s) port=%d",
+             i2sAmp.lastError(), esp_err_to_name((esp_err_t)i2sAmp.lastError()),
+             (int)i2sAmp.getPort());
+    i2sAmp.end();
+    ampI2sNeedEnd = false;
     return false;
   }
   // 每次开播清零诊断累计（rate/ch 保留本条实际值）
@@ -3637,6 +3783,7 @@ static bool ampStartStream(const AmpJob &j) {
   ampRate = streamRate;
   ampCh = streamCh;
   ampI2sOpen = true;
+  ampI2sNeedEnd = true;
   ampStreaming = true;
   // oled-7.51：把 I2S 写入交给独立任务；主循环只做状态机，不再每轮写 256 帧。
   ampI2sStarved = false;             // oled-7.61：开播清零空等失败标志
@@ -3661,11 +3808,16 @@ static bool ampStartStream(const AmpJob &j) {
 // 任务在 ampI2sRun=false 后最多再写 256 帧（几 ms），取锁会等它退出临界区。
 static void ampI2sClose() {
   ampI2sRun = false;
-  if (!ampI2sOpen) return;
+  // oled-7.67：以「begin 成功过」为准，不再只看 ampI2sOpen。
+  if (!ampI2sNeedEnd) return;
   if (ampI2sMux) xSemaphoreTake(ampI2sMux, portMAX_DELAY);
   i2sAmp.end();
+  ampI2sNeedEnd = false;
   ampI2sOpen = false;
   if (ampI2sMux) xSemaphoreGive(ampI2sMux);
+  // IDF 回收 TX DMA 内部 SRAM 不是同步的；留一点时间再让麦克风去申请。
+  delay(50);
+  espEvent("[i2s] amp end done needEnd=0");
 }
 
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
@@ -3737,6 +3889,8 @@ static void ampFinishPlay(bool ok) {
 
 // 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
 static void ampStopPlay() {
+  espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
+           ampBusy() ? 1 : 0);
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
   // oled-7.61：流代次自增——旧 streamTask 每轮自检到此值变化即静默退出，
   // 不再用旧 URL 把尾巴写进新 ring（第二次接着播零点几秒的根因）。
@@ -4806,6 +4960,9 @@ static void markInboxRead(const String &msgId) {
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
 bool handleRecAction(const String &act) {
+  // oled-7.67：动作级日志——守卫拒绝、状态冲突都能在后台看到。
+  espEvent("[key] act=%s busy=%d phase=%d cap=%d", act.c_str(),
+           recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);
   // 任何其它语音键都中断未读连播；rec_inbox 例外，由 openVoiceList 重建队列。
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
@@ -5400,6 +5557,10 @@ void netTask(void *) {
       // 省掉穿透链路上每个请求几百毫秒的往返，状态显示更快。
       if (heartbeatDue || pirDue) {
         reportToServer(false);
+        // oled-7.67：心跳成败计入连续失败数。路由器断电后 WiFi.status() 可能
+        // 一直停在 WL_CONNECTED（假连接），只有后台回包才能证伪。
+        if (srvOk) hbFailStreak = 0;
+        else if (hbFailStreak < 255) hbFailStreak++;
         // 心跳响应同时带回最新版本和远程更新标记：一次往返完成状态上报与版本检查。
         if (heartbeatDue) {
           handleServerVars();
@@ -5994,16 +6155,20 @@ void startPortal() {
 // 热点模式下用已保存账号偷偷重试，成功就重启回到正常 STA 流程
 void portalRetry() {
   Serial.println("portal retry...");
+  espEvent("[wifi] portal retry begin");
   WiFi.mode(WIFI_AP_STA);
   WiFi.begin(ssid.c_str(), pass.c_str());
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  // oled-7.67：窗口 10s→20s；原实现失败还 disconnect() 重置 STA 状态机，
+  // 网络恢复后要撞上那 10s 窗口才回得来。去掉 disconnect，由 mode(AP) 自然停 STA。
+  for (int i = 0; i < 80 && WiFi.status() != WL_CONNECTED; i++) delay(250);
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("portal retry ok, restarting into STA mode");
+    espEvent("[wifi] portal retry ok -> restart");
     delay(300);
     ESP.restart();
   }
-  WiFi.disconnect();
   WiFi.mode(WIFI_AP);
+  espEvent("[wifi] portal retry fail sta=%d", (int)WiFi.status());
   oledShow("WiFi setup AP", AP_SSID, "192.168.4.1", "still not joined");
 }
 
@@ -6443,20 +6608,49 @@ void loop() {
   }
 
   // 只开射频模式：本来就没打算关联 AP，不能走「WiFi 掉线 → 重连 / 开热点」。
-  if (!radioOnly && WiFi.status() != WL_CONNECTED) {
-    if (lostSince == 0) {
-      lostSince = millis();
-      Serial.println("WiFi lost, reconnecting");
+  // oled-7.67：双判据——真断线 或 心跳连续失败（路由器断电后 status 可能假连接）。
+  // 主机（常供电）持续重连、永不自动进配网；从机（电池）保留 60s 转配网。
+  static int lastWifiSta = -1;
+  int staNow = (int)WiFi.status();
+  if (staNow == WL_CONNECTED && lastWifiSta != WL_CONNECTED) {
+    hbFailStreak = 0;   // 刚关联上：给心跳一次回包机会，别立刻又判假连接
+  }
+  lastWifiSta = staNow;
+  bool wifiDown = (staNow != WL_CONNECTED) || (hbFailStreak >= HB_FAIL_OFFLINE);
+  if (!radioOnly && wifiDown) {
+    uint32_t now = millis();
+    if (!wifiLostLogged) {
+      wifiLostLogged = true;
+      lostSince = now;
+      wifiRetryAt = 0;
+      espEvent("[wifi] lost sta=%d hbFail=%u role=%s", staNow,
+               (unsigned)hbFailStreak, deviceRole.c_str());
       oledShow("WiFi lost", ssid, "reconnecting...");
-      WiFi.reconnect();
-    } else if (millis() - lostSince > LOST_RESET_MS) {
+    }
+    if (now - wifiRetryAt >= WIFI_RETRY_MS) {
+      wifiRetryAt = now;
+      // 假连接：status 说连着但后台收不到包，必须先 disconnect 再 begin；
+      // 直接 reconnect() 在 WL_CONNECTED 下什么都不做，这就是断网一小时回不来的根因。
+      if (staNow == WL_CONNECTED) { WiFi.disconnect(); WiFi.begin(ssid.c_str(), pass.c_str()); }
+      else WiFi.reconnect();
+      espEvent("[wifi] retry sta=%d hbFail=%u down=%us", staNow,
+               (unsigned)hbFailStreak, (unsigned)((now - lostSince) / 1000));
+    }
+    if (deviceRole == "slave" && now - lostSince > LOST_RESET_MS) {
       lostSince = 0;
+      wifiLostLogged = false;
       startPortal();
     }
     return;
   }
 
-  lostSince = 0;
+  if (wifiLostLogged) {
+    espEvent("[wifi] back sta=%d hbFail=%u down=%us", staNow,
+             (unsigned)hbFailStreak, (unsigned)((millis() - lostSince) / 1000));
+    wifiLostLogged = false;
+    lostSince = 0;
+    wifiRetryAt = 0;
+  }
   pollButtons();
   pollRf();
   kwsStepCapture();     // 训练采集 / 点按录音：非阻塞分块读 I2S
