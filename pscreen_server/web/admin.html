@@ -543,13 +543,14 @@
                 <div style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
                     <span style="font-weight:600;color:var(--accent)">▸ 试运行</span>
-                    <span class="hint">用下方已加载的真实设备验证特征命中与动作合法性（用当前未保存内容，改完不保存也能试）</span>
+                    <span class="hint">自动列出命中当前类型的设备及其全部实体，并标出每条封装的特征命中了哪些实体（用当前未保存内容，改完不保存也能试）</span>
                   </div>
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <select id="re-wrapper-device" style="max-width:280px"><option value="">无设备</option></select>
                     <button class="btn small" type="button" id="re-wrapper-verify">验证封装</button>
+                    <span class="hint" id="re-wrapper-device-meta"></span>
                   </div>
-                  <div id="re-wrapper-result" style="margin-top:8px"><span class="hint">选一台设备后点「验证封装」。</span></div>
+                  <div id="re-wrapper-result" style="margin-top:8px"><span class="hint">选一台设备（或「全部命中设备」）后点「验证封装」。</span></div>
                 </div>
               </div>
             </details>

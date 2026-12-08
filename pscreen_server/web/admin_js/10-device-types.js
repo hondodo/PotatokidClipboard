@@ -373,46 +373,121 @@
     if (t) t.wrappers = readReWrappers();
   }
 
-  /** 试运行设备下拉复用判定规则页已加载的设备候选，不另拉数据。 */
+  /**
+   * 封装试运行的设备源：与「卡片预览」同源，取 classify-all 里命中当前类型的设备。
+   * 旧实现遍历全部 HA 实体，导致下拉里出现无关设备要手动翻找；现在默认只列命中项，
+   * 0 命中才退回全部（仍加「未命中当前类型」标记，方便照着真实设备调规则）。
+   */
+  function reWrapperTestDevices() {
+    const all = state.pvDeviceResults || [];
+    const cur = reCurType();
+    const curKey = cur ? cur.key : '';
+    const matched = all.filter((r) => r.key === curKey);
+    // classify-all 还没回来时才退回判定测试的设备源，避免下拉空着没法试。
+    if (!all.length && (state.reTestEntities || []).length) {
+      return { matched: [], list: state.reTestEntities, curKey, fallback: true };
+    }
+    return { matched, list: matched.length ? matched : all, curKey, fallback: false };
+  }
+
   function renderWrapperDeviceSel() {
     const sel = $('re-wrapper-device');
     if (!sel) return;
-    const list = state.reTestEntities || [];
-    sel.innerHTML = list.map((d, i) => `<option value="${i}"${i === state.reTestIdx ? ' selected' : ''}>${esc(d.name)}</option>`).join('')
-      || '<option value="">无设备</option>';
+    const { matched, list, fallback } = reWrapperTestDevices();
+    state.wrapperTestDevices = list;
+    const previous = sel.value;
+    sel.innerHTML = list.length
+      ? `<option value="__all__">${matched.length ? `全部命中设备（${matched.length} 台）` : `全部设备（当前类型 0 台命中，共 ${list.length} 台）`}</option>`
+        + list.map((r, i) => `<option value="${i}">${esc([r.name, r.areaName].filter(Boolean).join(' · '))}${matched.length ? '' : '（未命中当前类型）'}</option>`).join('')
+      : '<option value="">无设备</option>';
+    const keep = previous === '__all__' || (previous !== '' && Number(previous) < list.length);
+    sel.value = list.length ? (keep ? previous : '__all__') : '';
+    const meta = $('re-wrapper-device-meta');
+    if (meta) meta.textContent = fallback
+      ? `判定结果加载中，暂列 ${list.length} 台候选设备`
+      : (matched.length
+        ? `只列命中当前类型的 ${matched.length} 台设备`
+        : (list.length ? `当前类型 0 台命中，退回全部 ${list.length} 台` : '设备列表加载中…'));
+  }
+
+  /** classify-all 的实体用 attrs，旧判定测试用 attributes，这里统一。 */
+  function reWrapEntities(dev) {
+    return ((dev && dev.entities) || []).map((e) => ({
+      id: String(e.id || ''),
+      domain: String(e.domain || ''),
+      name: String(e.name || ''),
+      state: e.state == null ? '' : String(e.state),
+      attributes: e.attributes || e.attrs || {},
+    }));
+  }
+
+  /** 与服务端 matchWrapperEntity 同构：后缀精确优先，其次子串，全量返回（不再截前 5 个）。 */
+  function reWrapHits(entities, w) {
+    const scoped = entities.filter((e) => e.id && (!w.domain || e.domain === w.domain));
+    const f = String(w.feature || '').toLowerCase();
+    if (!f) return { hits: [], exact: false };
+    const exact = scoped.filter((e) => String(e.id).toLowerCase().endsWith(f));
+    return exact.length
+      ? { hits: exact, exact: true }
+      : { hits: scoped.filter((e) => String(e.id).toLowerCase().includes(f)), exact: false };
+  }
+
+  function reWrapValue(entity, w) {
+    if (w.class === 'state') return entity.state;
+    if (w.class === 'attr') {
+      const attr = String(w.op || '').slice(5);
+      const v = entity.attributes[attr];
+      return v != null && v !== '' ? v : entity.state;
+    }
+    return '—';
+  }
+
+  function reWrapDeviceHtml(dev, wrappers, open) {
+    const ents = reWrapEntities(dev);
+    const marks = new Map();
+    const checks = [];
+    for (const w of wrappers) {
+      const { hits, exact } = reWrapHits(ents, w);
+      const name = w.name || w.id;
+      for (const e of hits) {
+        if (!marks.has(e.id)) marks.set(e.id, []);
+        marks.get(e.id).push(name);
+      }
+      const legal = w.class !== 'action' || RW_ACTIONS.indexOf(w.op) >= 0;
+      const detail = !hits.length
+        ? '<span style="color:#ff8080">未命中实体（检查特征 / 适用域）</span>'
+        : `<span style="color:${hits.length > 1 ? '#FFAB40' : '#4dd4ac'}">命中 ${hits.length} 个${hits.length > 1 ? '（运行时取第 1 个）' : ''} · ${exact ? '后缀精确' : '子串兜底'}</span>
+           <div class="hint" style="margin-top:2px">${hits.map((e) => `<code>${esc(e.id)}</code>${w.class === 'action' ? '' : ' = ' + esc(reWrapValue(e, w))}`).join('<br>')}</div>`;
+      checks.push(`<div style="margin:6px 0"><b>${esc(name)}</b> <span class="hint">(${esc(w.class)} · ${esc(w.op)}${w.param ? '(' + esc(w.param) + ')' : ''} · 特征 ${esc(w.feature)}${w.domain ? ' · 域 ' + esc(w.domain) : ''})</span>${legal ? '' : ' · <b style="color:#ff8080">动作非法</b>'}<br>${detail}</div>`);
+    }
+    const entRows = ents.map((e) => {
+      const hitNames = marks.get(e.id);
+      return `<div class="en" style="margin:2px 0"><span class="d">${esc(e.domain)}</span><span class="eid">${esc(e.id)} <span class="hint">= ${esc(e.state)}</span>${hitNames ? ` <span style="color:#4dd4ac">← ${esc(hitNames.join('、'))}</span>` : ''}</span></div>`;
+    }).join('') || '<span class="hint">该设备没有实体</span>';
+    return `<details ${open ? 'open' : ''} style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:6px 8px">
+      <summary style="cursor:pointer"><b>${esc(dev.name || dev.id)}</b> <span class="hint">${esc(dev.id)}${dev.areaName ? ' · ' + esc(dev.areaName) : ''} · ${ents.length} 个实体</span></summary>
+      <div style="margin-top:6px"><span class="hint">该设备全部实体（← 标注命中了哪条封装）</span>${entRows}</div>
+      <div style="margin-top:8px;border-top:1px dashed var(--line);padding-top:4px"><span class="hint">逐条封装命中详情</span>${checks.join('')}</div>
+    </details>`;
   }
 
   function verifyReWrappers() {
     const host = $('re-wrapper-result');
     const sel = $('re-wrapper-device');
     if (!host) return;
-    const d = (state.reTestEntities || [])[Number(sel && sel.value)];
-    if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
     const wrappers = readReWrappers().filter((w) => w.feature);
     if (!wrappers.length) { host.innerHTML = '<span class="hint">还没有填了实体特征的封装。</span>'; return; }
-    const rows = wrappers.map((w) => {
-      const scoped = (d.entities || []).filter((e) => !w.domain || e.domain === w.domain);
-      const f = w.feature.toLowerCase();
-      const exact = scoped.filter((e) => String(e.id).toLowerCase().endsWith(f));
-      const hits = exact.length ? exact : scoped.filter((e) => String(e.id).toLowerCase().includes(f));
-      const name = esc(w.name || w.id);
-      if (!hits.length) {
-        return `<div style="color:#ff8080">${name}：特征 <code>${esc(w.feature)}</code> 未命中实体</div>`;
-      }
-      const legal = w.class !== 'action' || RW_ACTIONS.indexOf(w.op) >= 0;
-      const first = hits[0];
-      let val = '—';
-      if (w.class === 'state') val = first.state;
-      else if (w.class === 'attr') {
-        const attr = String(w.op).slice(5);
-        const attrs = first.attributes || {};
-        val = attrs[attr] != null && attrs[attr] !== '' ? attrs[attr] : first.state;
-      }
-      return `<div style="margin:4px 0"><b>${name}</b> <span class="hint">(${esc(w.class)} · ${esc(w.op)}${w.param ? '(' + esc(w.param) + ')' : ''})</span><br>
-        <span style="color:${hits.length > 1 ? '#FFAB40' : '#4dd4ac'}">命中 ${hits.length} 个${hits.length > 1 ? '（取第 1 个）' : ''}：${esc(hits.slice(0, 5).map((e) => e.id).join('、'))}${hits.length > 5 ? '…' : ''}</span><br>
-        <span class="hint">当前值：${esc(val == null ? '—' : String(val))}${legal ? '' : ' · <b style="color:#ff8080">动作非法</b>'}</span></div>`;
-    });
-    host.innerHTML = `<div class="hint" style="margin-bottom:6px">验证设备：${esc(d.name)} · ${esc(d.id)}</div>` + rows.join('');
+    const devices = state.wrapperTestDevices || [];
+    if (!devices.length) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
+    const val = sel && sel.value;
+    if (val === '__all__') {
+      host.innerHTML = `<div class="hint" style="margin-bottom:6px">正在验证 ${devices.length} 台命中设备的 ${wrappers.length} 条封装（点设备名可展开/收起）</div>`
+        + devices.map((d, i) => reWrapDeviceHtml(d, wrappers, i === 0)).join('');
+      return;
+    }
+    const d = devices[Number(val)];
+    if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
+    host.innerHTML = reWrapDeviceHtml(d, wrappers, true);
   }
 
   /** 从 state.haDevices 构建 deviceId -> visible(true/false/null) 映射。 */
@@ -589,6 +664,8 @@
     setWrapperStatus('新增一条，填好语义名与实体特征后点「保存并生效」');
   });
   $('re-wrapper-verify').addEventListener('click', verifyReWrappers);
+  const wrapperDevSel = $('re-wrapper-device');
+  if (wrapperDevSel) wrapperDevSel.addEventListener('change', verifyReWrappers);
   $('re-reload').addEventListener('click', async () => {
     state.deviceTypes = null;
     await loadDeviceTypes();
@@ -782,6 +859,10 @@
           : `当前类型 0 台命中，列出全部 ${all.length} 台`);
     }
     refreshCardPreview();
+    // 封装试运行与卡片预览共用命中设备列表：规则/类型一变就同步刷新下拉并立刻出验证结果，
+    // 不用再手动逐台点开找（用户实测反馈）。
+    renderWrapperDeviceSel();
+    verifyReWrappers();
   }
 
   function pvRealContext(dev) {
