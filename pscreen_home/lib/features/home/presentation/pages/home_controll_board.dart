@@ -1133,9 +1133,12 @@ class _ControlGridState extends State<_ControlGrid> {
               }
               final String p = w.param.trim();
               String translated = '';
-              if (w.op == 'toggle' || w.op == 'turn_on' || w.op == 'turn_off') {
-                // 首版假设 T2：卡片侧 turn_on/turn_off 按 toggle 处理，实测再调。
+              if (w.op == 'toggle') {
                 translated = 'toggle@${target.entityId}';
+              } else if (w.op == 'turn_on' || w.op == 'turn_off') {
+                // 定向开关：走 power@ 通道，App 按当前 state 判断是否已到位，
+                // 已到位则不重复下发（turn_on 不会把已开的灯关掉）。
+                translated = 'power@${target.entityId}:${w.op == 'turn_on' ? 'on' : 'off'}';
               } else if (w.op == 'press' || w.op == 'run') {
                 translated = 'press@${target.entityId}';
               } else if (w.op == 'set_temperature' && p.isNotEmpty) {
@@ -1152,6 +1155,15 @@ class _ControlGridState extends State<_ControlGrid> {
                 final int? percent = int.tryParse(p.trim());
                 if (percent != null && percent >= 0 && percent <= 100) {
                   translated = 'fan@${target.entityId}:$percent';
+                }
+              } else if (w.op == 'light_brightness') {
+                // 灯亮度档位：绝对百分比（如一档 15 / 二档 30），与卡片
+                // brightness@<id>:<percent> 一致。只对支持调光的 light 实体下发，
+                // 非法值/不支持调光的灯不下发、不猜。
+                final int? percent = int.tryParse(p.trim());
+                if (percent != null && percent >= 0 && percent <= 100
+                    && target.supportsBrightness) {
+                  translated = 'brightness@${target.entityId}:$percent';
                 }
               } else if (w.op == 'fan_oscillate') {
                 // 摆风：参数留空=按当前 oscillating 取反；on/off 直接设定，其它值拒绝。
@@ -1173,6 +1185,23 @@ class _ControlGridState extends State<_ControlGrid> {
             if (trimmed.startsWith('toggle@')) {
               final String target = trimmed.substring('toggle@'.length).trim();
               if (target.isNotEmpty) bloc.add(ToggleEntity(entityId: target));
+              return;
+            }
+            // power@<entityId>:on|off：定向开关（封装 turn_on/turn_off 翻译用）。
+            // 复用 ToggleEntity 的乐观更新/校验/上报：读当前 state，已到位则不重复
+            // 下发（turn_on 不会把已开的灯关掉；turn_off 不会把已关的灯打开）。
+            if (trimmed.startsWith('power@')) {
+              final String rest = trimmed.substring('power@'.length).trim();
+              final int sep = rest.lastIndexOf(':');
+              final String target = sep > 0 ? rest.substring(0, sep).trim() : '';
+              final bool wantOn = rest.substring(sep + 1).trim().toLowerCase() == 'on';
+              final HaEntityStateModel? cur = state.entities[target];
+              if (target.isEmpty || sep <= 0) {
+                reject();
+                return;
+              }
+              if (cur != null && cur.isOn == wantOn) return; // 已到位，幂等
+              bloc.add(ToggleEntity(entityId: target));
               return;
             }
             // press@<entityId>：按指定实体按钮。
