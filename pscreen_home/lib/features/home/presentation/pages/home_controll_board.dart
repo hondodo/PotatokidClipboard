@@ -1142,6 +1142,14 @@ class _ControlGridState extends State<_ControlGrid> {
                 translated = 'climateTemp@${target.entityId}:$p';
               } else if (w.op == 'set_percentage' && p.isNotEmpty) {
                 translated = 'number@${target.entityId}:$p';
+              } else if (w.op == 'fan_oscillate') {
+                // 摆风：参数留空=按当前 oscillating 取反；on/off 直接设定，其它值拒绝。
+                final String osc = p.toLowerCase();
+                if (osc.isEmpty || osc == 'on' || osc == 'off') {
+                  translated = osc.isEmpty
+                      ? 'fanOscillate@${target.entityId}'
+                      : 'fanOscillate@${target.entityId}:$osc';
+                }
               }
               if (translated.isEmpty) {
                 reject();

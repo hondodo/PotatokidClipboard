@@ -113,8 +113,8 @@
       param = '';
     } else if (w.op === 'press') {
       action = 'run';
-    } else if (['select_option', 'fan_mode', 'media_play'].indexOf(w.op) >= 0) {
-      // 智能手动控制没有对应动作通道，宁可提示不支持也不猜。
+    } else if (['select_option', 'fan_mode', 'media_play', 'fan_oscillate'].indexOf(w.op) >= 0) {
+      // 智能手动控制没有对应动作通道（摆风只有卡片 JSON 通道），宁可提示不支持也不猜。
       return null;
     }
     return {

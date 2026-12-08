@@ -266,6 +266,7 @@
   const RW_ACTIONS = [
     'turn_on', 'turn_off', 'toggle', 'press', 'run',
     'set_temperature', 'set_percentage', 'select_option', 'fan_mode', 'media_play',
+    'fan_oscillate',
   ];
 
   function reWrappersOf(t) { return Array.isArray(t && t.wrappers) ? t.wrappers : []; }
