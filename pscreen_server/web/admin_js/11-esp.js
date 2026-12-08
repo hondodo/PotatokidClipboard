@@ -779,10 +779,15 @@
     const entityMaps = espParseEntityValueMap(page.entityValueMap);
     // 与服务端同构：行3/行4 只在对应开关让位后参与渲染。
     const vis = espRowVisibility(page);
-    const tplLine3 = vis.line3 ? (page.tplLine3 || '') : '';
-    const tplLine4 = vis.line4 ? (page.tplLine4 || '') : '';
+    // 与服务端 normalizeEspTemplate 同构：协议分隔符与换行归一成空格。
+    // 多行输入框里换行只是排版，预览和真机都按空格显示，避免所见不一致。
+    const normTpl = (s) => String(s || '').replace(/[|\r\n]/g, ' ').replace(/\s+/g, ' ').trim();
+    const tplMain = normTpl(page.tplMain);
+    const tplSub = normTpl(page.tplSub);
+    const tplLine3 = vis.line3 ? normTpl(page.tplLine3) : '';
+    const tplLine4 = vis.line4 ? normTpl(page.tplLine4) : '';
     // 模板里直写的实体 id 也从目录里取值。
-    const tplAll = `${page.tplMain || ''} ${page.tplSub || ''} ${tplLine3} ${tplLine4}`;
+    const tplAll = `${tplMain} ${tplSub} ${tplLine3} ${tplLine4}`;
     // 与服务端同构：「显示图片」勾选优先；旧配置按「模板只有 {image}」兼容。
     const showImageOnly = !!(page.image && page.image.enabled && page.image.data)
       || (/\{image\}/.test(tplAll) && !tplAll.replace(/\{image\}/g, ' ').trim());
@@ -839,8 +844,8 @@
       Object.assign(ctx.entities, wrapperPreviewValues(tplAll, map, entityMaps));
     }
 
-    const mainTxt = page.tplMain ? espRenderTemplate(page.tplMain, ctx) : '';
-    const subTxt = page.tplSub ? espRenderTemplate(page.tplSub, ctx) : '';
+    const mainTxt = tplMain ? espRenderTemplate(tplMain, ctx) : '';
+    const subTxt = tplSub ? espRenderTemplate(tplSub, ctx) : '';
     const line3Txt = tplLine3 ? espRenderTemplate(tplLine3, ctx) : '';
     const line4Txt = tplLine4 ? espRenderTemplate(tplLine4, ctx) : '';
     // 槽位可以是物理数字，也可以是设备级 433 遥控键 id（rfN）：后者用遥控键
@@ -1252,27 +1257,27 @@
       </div>
       <div class="esp-section">
         <h4>② 屏幕显示内容 <span class="tag">按页内模板生成</span></h4>
-        <div class="esp-field-row"><label>主状态模板</label>
+        <div class="esp-field-row tall"><label>主状态模板</label>
           <div class="esp-ent-cell">
-            <input id="esp-tpl-main" maxlength="120" value="${esc(page.tplMain || '')}" placeholder="例：卧室{switch.bedroom} 走廊{switch.corridor}">
+            <textarea id="esp-tpl-main" rows="2" maxlength="800" placeholder="例：卧室{switch.bedroom} 走廊{switch.corridor}（可换行排版，保存后按空格显示）">${esc(page.tplMain || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="main">插入实体</button>
           </div>
         </div>
-        <div class="esp-field-row"><label>副状态模板</label>
+        <div class="esp-field-row tall"><label>副状态模板</label>
           <div class="esp-ent-cell">
-            <input id="esp-tpl-sub" maxlength="120" value="${esc(page.tplSub || '')}" placeholder="例：厨房开关：{switch.kitchen}">
+            <textarea id="esp-tpl-sub" rows="2" maxlength="800" placeholder="例：厨房开关：{switch.kitchen}（可换行排版，保存后按空格显示）">${esc(page.tplSub || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="sub">插入实体</button>
           </div>
         </div>
-        <div class="esp-field-row" data-line3-row><label>内容行3</label>
+        <div class="esp-field-row tall" data-line3-row><label>内容行3</label>
           <div class="esp-ent-cell">
-            <input id="esp-tpl-line3" maxlength="120" value="${esc(page.tplLine3 || '')}" placeholder="隐藏页面名称或按键提示后可编辑" ${rowVis.line3 ? '' : 'disabled'}>
+            <textarea id="esp-tpl-line3" rows="2" maxlength="800" placeholder="隐藏页面名称或按键提示后可编辑" ${rowVis.line3 ? '' : 'disabled'}>${esc(page.tplLine3 || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="line3" ${rowVis.line3 ? '' : 'disabled'}>插入实体</button>
           </div>
         </div>
-        <div class="esp-field-row" data-line4-row><label>内容行4</label>
+        <div class="esp-field-row tall" data-line4-row><label>内容行4</label>
           <div class="esp-ent-cell">
-            <input id="esp-tpl-line4" maxlength="120" value="${esc(page.tplLine4 || '')}" placeholder="页面名称与按键提示都隐藏后可编辑" ${rowVis.line4 ? '' : 'disabled'}>
+            <textarea id="esp-tpl-line4" rows="2" maxlength="800" placeholder="页面名称与按键提示都隐藏后可编辑" ${rowVis.line4 ? '' : 'disabled'}>${esc(page.tplLine4 || '')}</textarea>
             <button class="btn small" type="button" data-tpl-pick="line4" ${rowVis.line4 ? '' : 'disabled'}>插入实体</button>
           </div>
         </div>
@@ -1286,7 +1291,7 @@
             <button class="btn small" type="button" data-entmap-pick>插入实体</button>
           </div>
         </div>
-        <p class="hint">模板就是屏幕上要显示的内容：<b>直接写实体 id</b>（如 <b>{switch.bedroom}</b>，可写多个），<b>{title}</b> 是页面名；也可点「插入实体」插入 <b>系统状态</b>变量（时间/农历/天气/有人 等），与实体同框混编。主状态模板显示在加粗大字行，副状态模板显示在下方小字行；留空的那行不显示。点「插入实体」可搜家庭/房间/设备；若上方绑了遥控设备，模板框下会直接显示一排<b>遥控状态标签按钮</b>（当前页/频道/音量/定时开关/定时剩余），点一下即插入到光标处。<br>「值替换」是页面级兜底（<b>on=开启, off=关闭</b>）；「按实体替换」一行一个实体（<b>entity_id: on=有人, off=无人</b>），遥控状态字段同样适用（<b>remote.android_xxx.sleep: 关闭=未启用, 开启=关闭剩余</b>），同一状态优先用实体自己的翻译。缺值的段会自动省略，不会留下 <b>--</b> 或 <b>·</b>。</p>
+        <p class="hint">模板就是屏幕上要显示的内容：<b>直接写实体 id</b>（如 <b>{switch.bedroom}</b>，可写多个），<b>{title}</b> 是页面名；文本框支持<b>多行排版</b>（每行上限 800 字符，换行保存后按空格显示），实体 id 虽长但<b>下发到屏幕的是替换后的当前值</b>，不是原始 id；也可点「插入实体」插入 <b>系统状态</b>变量（时间/农历/天气/有人 等），与实体同框混编。主状态模板显示在加粗大字行，副状态模板显示在下方小字行；留空的那行不显示。点「插入实体」可搜家庭/房间/设备；若上方绑了遥控设备，模板框下会直接显示一排<b>遥控状态标签按钮</b>（当前页/频道/音量/定时开关/定时剩余），点一下即插入到光标处。<br>「值替换」是页面级兜底（<b>on=开启, off=关闭</b>）；「按实体替换」一行一个实体（<b>entity_id: on=有人, off=无人</b>），遥控状态字段同样适用（<b>remote.android_xxx.sleep: 关闭=未启用, 开启=关闭剩余</b>），同一状态优先用实体自己的翻译。缺值的段会自动省略，不会留下 <b>--</b> 或 <b>·</b>。</p>
         <div class="esp-image-box">
           <div class="esp-field-row"><label>图片显示</label>
             <div class="esp-ent-cell">

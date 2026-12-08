@@ -739,7 +739,7 @@
     .ent-pick-tip code { color: var(--accent); font-size: 11px; }
     /* 绑定输入 + 「选择」按钮并排 */
     .esp-ent-cell { display: flex; gap: 6px; align-items: center; }
-    .esp-ent-cell input { flex: 1 1 auto; min-width: 0; }
+    .esp-ent-cell input, .esp-ent-cell textarea { flex: 1 1 auto; min-width: 0; }
     .esp-ent-cell .btn { flex: 0 0 auto; }
     /* 手动控制按键：场景下拉 + 动作摘要 */
     .esp-scene-cell { display: grid; gap: 5px; min-width: 0; width: 100%; }

@@ -566,7 +566,9 @@ function normalizeEspTemplate(value) {
         .replace(/[|\r\n]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim()
-        .slice(0, 160);
+        // 模板里是完整 entity_id（含封装 token），单条可达数十字符；屏幕拿到的是
+        // 渲染后的短文本，所以这里留出多实体同屏配置的余量，不再卡在 160。
+        .slice(0, 1000);
 }
 
 /** 值替换表：允许多行，`on=开启` / `off=关闭`；只挡掉协议分隔符 `|`。 */
