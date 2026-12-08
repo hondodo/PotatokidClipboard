@@ -5789,6 +5789,92 @@ function attachAdmin(app, options = {}) {
         });
     });
 
+    // ------------------------------------------------------------ ESP 事件日志后台化（oled-7.60）
+    // 设备把关键串口行 + 播放开播/结束事件打包 POST 过来；按天写 jsonl，
+    // 每天单文件上限 5MB，超了滚动到 .1；保留最近 7 天，避免占满磁盘。
+    const espLogDir = path.join(datasDir, 'esp_log');
+    fs.mkdirSync(espLogDir, { recursive: true });
+    const ESP_LOG_MAX_BYTES = 5 * 1024 * 1024;
+    const ESP_LOG_KEEP_DAYS = 7;
+
+    function espLogDayFile(day) {
+        return path.join(espLogDir, `events-${day}.jsonl`);
+    }
+    function appendEspLog(events) {
+        const d = new Date();
+        const day = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+        let file = espLogDayFile(day);
+        try {
+            // 主文件超限就滚动到 .1（旧 .1 覆盖），够排查用且不会无限占盘
+            if (fs.existsSync(file) && fs.statSync(file).size >= ESP_LOG_MAX_BYTES) {
+                const alt = `${file}.1`;
+                try { fs.rmSync(alt, { force: true }); fs.renameSync(file, alt); } catch (_) { /* 忽略 */ }
+            }
+            const fd = fs.openSync(file, 'a');
+            try {
+                for (const ev of events) {
+                    fs.writeSync(fd, JSON.stringify({
+                        serverAt: Date.now(),
+                        deviceId: ev.deviceId,
+                        t: Number(ev.t) || 0,
+                        s: String(ev.s || '').slice(0, 220),
+                    }) + '\n');
+                }
+            } finally { fs.closeSync(fd); }
+        } catch (err) {
+            console.warn('[esp-log] 写入失败', err && err.message);
+        }
+        // 清理 7 天前的分片
+        try {
+            const cutoff = Date.now() - ESP_LOG_KEEP_DAYS * 86400000;
+            for (const f of fs.readdirSync(espLogDir)) {
+                const m = /^events-(\d{4}-\d{2}-\d{2})\.jsonl(?:\.\d+)?$/.exec(f);
+                if (m && Date.parse(m[1] + 'T00:00:00Z') < cutoff) {
+                    fs.rmSync(path.join(espLogDir, f), { force: true });
+                }
+            }
+        } catch (_) { /* 忽略清理失败 */ }
+    }
+
+    // 设备：上报事件日志（无需登录，与其他 /api/device/esp/* 一致，靠 deviceId 白名单）
+    app.post('/api/device/esp/log', (req, res) => {
+        const body = req.body || {};
+        const id = safeDeviceId(body.deviceId);
+        if (!id) return jsonFail(res, '参数不完整');
+        const list = Array.isArray(body.events) ? body.events.slice(0, 64) : [];
+        if (!list.length) return jsonOk(res, { saved: 0 });
+        appendEspLog(list.map((e) => ({ deviceId: id, t: e.t, s: e.s })));
+        return jsonOk(res, { saved: list.length });
+    });
+
+    // 后台：查看事件日志（可按设备/关键词过滤，只看最近 limit 条，从尾部读）
+    app.get('/api/admin/esp/log', requireAdmin, (req, res) => {
+        const dev = req.query.deviceId ? safeDeviceId(req.query.deviceId) : '';
+        const kw = String(req.query.q || '').slice(0, 80);
+        const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 150));
+        const out = [];
+        try {
+            let files = fs.readdirSync(espLogDir)
+                .filter((f) => /^events-\d{4}-\d{2}-\d{2}\.jsonl(?:\.\d+)?$/.test(f)).sort().reverse();
+            if (dev) files = files.filter(() => true); // 文件按天不按设备，过滤放在条目层
+            outer:
+            for (const f of files) {
+                const lines = fs.readFileSync(path.join(espLogDir, f), 'utf8').split('\n').filter(Boolean);
+                for (let i = lines.length - 1; i >= 0; i--) {
+                    let item;
+                    try { item = JSON.parse(lines[i]); } catch (_) { continue; }
+                    if (dev && item.deviceId !== dev) continue;
+                    if (kw && String(item.s).indexOf(kw) < 0) continue;
+                    out.push(item);
+                    if (out.length >= limit) break outer;
+                }
+            }
+        } catch (err) {
+            return jsonFail(res, '读取日志失败');
+        }
+        return jsonOk(res, { items: out, total: out.length });
+    });
+
     // ------------------------------------------------------------ 家长语音留言（ESP 收件箱）
     //
     // 家长端录一段 WAV 发到某个 ESP 设备；设备随心跳拿到未读条数，播短提示音，

@@ -246,7 +246,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-7.59：本机录音/新留言列表的时间固定显示 01-26 04:31——后台下发 13 位
 //           毫秒时间戳，String::toInt() 是 32 位有符号，溢出夹到 INT32_MAX，
 //           换算后正好是 1970-01-26 04:31；ts 改 uint64_t + strtoull 解析。
-static const char *APP_VER             = "oled-7.59";
+// oled-7.60：新增 ESP 事件日志后台化（41/42）——关键串口行与播放开播/结束
+//           写入 PSRAM 环形缓冲，定量(>=12条)/定时(60s) POST 到后台，
+//           从机休眠期间攒着、唤醒后随心跳上报，不再只依赖串口。
+static const char *APP_VER             = "oled-7.60";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -442,6 +445,98 @@ static volatile bool     diagWinDone = false;
 static volatile uint32_t diagEndFrames = 0;
 static volatile uint32_t diagEndMs = 0;
 static volatile uint32_t diagEndUnderrun = 0;
+
+// ---- oled-7.60：ESP 事件日志后台化（PSRAM 环形缓冲）----
+// 关键串口行 + 播放开播/结束事件写这里，netTask 定量/定时 POST 到后台。
+// 32 槽 × 168B ≈ 5.4KB，全部在 PSRAM，不占内部 RAM；满了覆盖最旧，永不无限堆积。
+struct EspLogItem {
+  uint32_t t = 0;                 // millis() 事件时刻
+  char     s[168] = {0};          // 事件文本（含 [tag] 前缀）
+};
+static const int        ESP_LOG_CAP = 32;
+static EspLogItem      *espLogRing = nullptr;             // PSRAM，setup 里分配
+static volatile uint8_t espLogHead = 0, espLogTail = 0;
+static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t         espLogLastSend = 0;               // 上次上报时刻
+static const uint32_t   ESP_LOG_SEND_MS = 60000;          // 定时上报周期
+static const uint8_t    ESP_LOG_SEND_N  = 12;             // 定量上报阈值
+
+// 写一条事件：串口照常打印（保留本地调试），同时入环形缓冲。任务上下文调用。
+static void espEvent(const char *fmt, ...) {
+  char buf[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  Serial.println(buf);
+  if (!espLogRing) return;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t next = (espLogHead + 1) % ESP_LOG_CAP;
+  espLogRing[espLogHead].t = millis();
+  strncpy(espLogRing[espLogHead].s, buf, sizeof(espLogRing[0].s) - 1);
+  espLogRing[espLogHead].s[sizeof(espLogRing[0].s) - 1] = 0;
+  espLogHead = next;
+  if (espLogHead == espLogTail) espLogTail = (espLogTail + 1) % ESP_LOG_CAP; // 满则丢最旧
+  taskEXIT_CRITICAL(&espLogMux);
+}
+
+// 待上报条数（netTask 判断定量阈值）
+static uint8_t espLogPending() {
+  if (!espLogRing) return 0;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
+  taskEXIT_CRITICAL(&espLogMux);
+  return n;
+}
+
+// 上报一次：把环形缓冲里从 tail 开始的事件打包 JSON POST。
+// 由 netTask 调用。成功后推进 tail（期间新写入的保留）。
+static void flushEspLog() {
+  if (!espLogRing || deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  taskENTER_CRITICAL(&espLogMux);
+  uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
+  if (!n) { taskEXIT_CRITICAL(&espLogMux); return; }
+  // 拷快照：POST 期间可能有新事件写入，不能让 tail 错乱
+  struct Snap { uint32_t t; char s[168]; } snap[ESP_LOG_CAP];
+  uint8_t tail = espLogTail;
+  for (uint8_t i = 0; i < n; i++) {
+    snap[i].t = espLogRing[(tail + i) % ESP_LOG_CAP].t;
+    strncpy(snap[i].s, espLogRing[(tail + i) % ESP_LOG_CAP].s, sizeof(snap[i].s) - 1);
+    snap[i].s[sizeof(snap[i].s) - 1] = 0;
+  }
+  taskEXIT_CRITICAL(&espLogMux);
+
+  String body = "{\"deviceId\":\"" + deviceId + "\",\"events\":[";
+  for (uint8_t i = 0; i < n; i++) {
+    if (i) body += ',';
+    body += "{\"t\":" + String((unsigned long)snap[i].t) + ",\"s\":\"";
+    for (const char *p = snap[i].s; *p; p++) {   // 最小 JSON 转义
+      char c = *p;
+      if (c == '\\' || c == '"') { body += '\\'; body += c; }
+      else if (c == '\n' || c == '\r') body += ' ';
+      else if ((unsigned char)c >= 0x20) body += c;
+    }
+    body += "\"}";
+  }
+  body += "]}";
+
+  WiFiClient client;
+  HTTPClient http;
+  bool ok = false;
+  if (http.begin(client, serverBase + "/api/device/esp/log")) {
+    http.setTimeout(5000);
+    http.addHeader("Content-Type", "application/json");
+    int code = http.POST((uint8_t *)body.c_str(), body.length());
+    ok = (code == 200);
+    http.end();
+  }
+  if (ok) {
+    taskENTER_CRITICAL(&espLogMux);
+    espLogTail = (espLogTail + n) % ESP_LOG_CAP;
+    taskEXIT_CRITICAL(&espLogMux);
+    espLogLastSend = millis();
+  }
+}
 
 // ---- 非阻塞播放：netTask 只负责下载，主循环分块写 I2S ----
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
@@ -3118,8 +3213,8 @@ void kwsFinishCapture() {
   int32_t peak = recPostProcess(recCapBuf, recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
-  Serial.printf("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld\n",
-                (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
+  espEvent("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld",
+           (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   // 复用留言试听会话：recBuf/recLen/recMs 赋值后走同一套试听→倒计时。
   recBuf = recCapBuf;
@@ -3440,6 +3535,10 @@ static bool ampStartStream(const AmpJob &j) {
   }
   ampSetUi(2);
   postSpeechState(String(j.id), "playing");
+  // oled-7.60 播放事件：开播一条，URL 截断到 120 字符够定位是哪条留言
+  espEvent("[play] begin id=%s kind=%u sel=%u rate=%u ch=%u url=%.120s",
+           j.id[0] ? j.id : "-", j.kind, (unsigned)j.listSel,
+           (unsigned)streamRate, (unsigned)streamCh, j.url);
   return true;
 }
 
@@ -3457,6 +3556,15 @@ static void ampI2sClose() {
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
+  // oled-7.60 播放事件：结束一条，冻结本条全部诊断——这是定位「播十几秒静音」的铁证。
+  // eof: 0=未结束 1=stalled超时 2=abort打断 3=content-length收齐 4=流关闭。
+  // drop=环形缓冲被丢弃的残留帧数(用于判断是否还有未播完数据)。
+  espEvent("[play] end id=%s ok=%d eof=%u dl=%u frames=%u pcm=%u i2s=%u ms=%u und=%u gap=%u",
+           j.id[0] ? j.id : "-", ok ? 1 : 0, (unsigned)diagEofReason,
+           (unsigned)diagDownloadBytes, (unsigned)diagDecodedFrames,
+           (unsigned)diagPcmBytes, (unsigned)diagPlayFrames,
+           (unsigned)(diagPlayStartMs ? (millis() - diagPlayStartMs) : 0),
+           (unsigned)diagUnderrun, (unsigned)diagMaxWriteGapMs);
   ampI2sClose();
   ampStreaming = false;
   streamTail = streamHead;      // 丢弃缓冲里可能残留的尾帧
@@ -3830,14 +3938,14 @@ void ampStreamTask(void *) {
     WiFiClient client;
     HTTPClient http;
     if (!http.begin(client, full)) {
-      Serial.println("[stream] http.begin failed");
+      espEvent("[stream] http.begin failed id=%s url=%.100s", streamId, url);
       streamFail = true;
       continue;
     }
     http.setTimeout(15000);
     int code = http.GET();
     if (code != 200) {
-      Serial.printf("[stream] HTTP %d\n", code);
+      espEvent("[stream] HTTP %d id=%s", code, streamId);
       http.end();
       streamFail = true;
       continue;
@@ -3970,7 +4078,7 @@ void ampStreamTask(void *) {
         if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
         if (millis() - lastData > 15000) {
           diagEofReason = 1;
-          Serial.printf("[stream] stalled 15s dl=%u/%lld\n", downloaded, (long long)contentLen);
+          espEvent("[stream] stalled 15s dl=%u/%lld", downloaded, (long long)contentLen);
           break;
         }
         vTaskDelay(2);
@@ -3997,9 +4105,9 @@ void ampStreamTask(void *) {
     }
     http.end();
     streamEof = true;               // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
-    Serial.printf("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u\n",
-                  isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
-                  (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
+    espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u",
+             isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
+             (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
   }
 }
 
@@ -5016,6 +5124,15 @@ void netTask(void *) {
     // 功放请求：处理主循环投递的下载/回报（列表播放、预取、speech done）。
     // netTask 只做 HTTP，不碰 I2S；播放由主循环分块写。
     serviceAmpRequests();
+    // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
+    // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
+    if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
+      uint8_t pending = espLogPending();
+      if (pending >= ESP_LOG_SEND_N ||
+          (pending && millis() - espLogLastSend >= ESP_LOG_SEND_MS)) {
+        flushEspLog();
+      }
+    }
     // 语音播放：独立于 60 秒心跳，每 5 秒问一次，点播延迟更短。
     if (millis() - lastSpeechPoll >= AMP_POLL_MS) {
       lastSpeechPoll = millis();
@@ -5886,6 +6003,17 @@ void setup() {
 #else
   xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, nullptr, 0);
 #endif
+
+  // oled-7.60 事件日志环形缓冲（PSRAM，所有设备都分配；分配失败则静默降级仅串口）。
+  espLogRing = (EspLogItem *)ps_malloc(sizeof(EspLogItem) * ESP_LOG_CAP);
+  if (espLogRing) {
+    memset(espLogRing, 0, sizeof(EspLogItem) * ESP_LOG_CAP);
+    espLogHead = espLogTail = 0;
+    espLogLastSend = millis();
+    espEvent("[log] event ring ready %d slots", ESP_LOG_CAP);
+  } else {
+    Serial.println("[log] ps_malloc failed, serial only");
+  }
 
   // oled-7.47 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
   // 【7.46 没声音根因】7.46 把 stream 栈提到 96KB，与 netTask 48KB 合计 144KB，

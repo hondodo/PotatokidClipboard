@@ -1986,6 +1986,43 @@
     }
   }
 
+  /** 加载设备事件日志（7.60+ 固件上报的开播/结束/断流/录音总账）。 */
+  async function loadEspLog(deviceId) {
+    const box = $('espdev-log');
+    if (!box) return;
+    const id = deviceId || (espDevDraft && espDevDraft.id);
+    if (!id) {
+      box.innerHTML = '<span class="hint">请选择左侧设备</span>';
+      return;
+    }
+    box.innerHTML = '<span class="hint">加载中…</span>';
+    const count = $('espdev-log-count');
+    if (count) count.textContent = '';
+    try {
+      const q = ($('espdev-log-q') && $('espdev-log-q').value || '').trim();
+      const qs = new URLSearchParams({ deviceId: id, limit: '150' });
+      if (q) qs.set('q', q);
+      const cfg = await api(`/api/admin/esp/log?${qs.toString()}`);
+      const items = (cfg && cfg.items) || [];
+      if (count) count.textContent = items.length ? `${items.length} 条` : '';
+      if (!items.length) {
+        box.innerHTML = '<span class="hint">还没有事件日志。固件 7.60+ 会在播放/录音时上报；老固件无此功能。</span>';
+        return;
+      }
+      const pad = (n) => String(n).padStart(2, '0');
+      box.innerHTML = items.map((item) => {
+        const at = new Date(Number(item.serverAt) || 0);
+        const when = `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+        const t = Number(item.t) || 0;
+        const s = String(item.s || '');
+        const cls = s.indexOf('[play] end') >= 0 ? 'log-end' : (s.indexOf('stalled') >= 0 || s.indexOf('failed') >= 0 ? 'log-warn' : '');
+        return `<div class="esp-log-line ${cls}"><span class="esp-log-time">${esc(when)} +${(t / 1000).toFixed(1)}s</span> ${esc(s)}</div>`;
+      }).join('');
+    } catch (error) {
+      box.innerHTML = `<span class="hint">加载失败：${esc(error.message)}</span>`;
+    }
+  }
+
   /** 把一条留言重新排进即时播放队列（设备几秒内播放，不改动留言本身）。 */
   async function replayEspInbox(deviceId, msgId, btn) {
     const id = deviceId || (espDevDraft && espDevDraft.id);
@@ -2497,6 +2534,10 @@
     if (audioRefresh) audioRefresh.onclick = () => loadEspAudio(id);
     const inboxRefresh = $('espdev-inbox-refresh');
     if (inboxRefresh) inboxRefresh.onclick = () => loadEspInbox(id);
+    const logRefresh = $('espdev-log-refresh');
+    if (logRefresh) logRefresh.onclick = () => loadEspLog(id);
+    const logQ = $('espdev-log-q');
+    if (logQ) logQ.onkeydown = (e) => { if (e.key === 'Enter') loadEspLog(id); };
     const speechUpload = $('espdev-speech-upload');
     const speechFile = $('espdev-speech-file');
     const speechTone = $('espdev-speech-tone');
@@ -2511,6 +2552,7 @@
     }
     loadEspAudio(id);
     loadEspInbox(id);
+    loadEspLog(id);
     startEspSpeechWatch(id);
     espRfEditId = id;
     const rfLearn = $('espdev-rf-learn');

@@ -661,6 +661,17 @@
                 </div>
                 <div class="esp-audio-list" id="espdev-inbox"><span class="hint">选择设备后显示</span></div>
               </div>
+              <div class="esp-audio-panel">
+                <div class="esp-audio-head">
+                  <h4>事件日志 <span class="muted" id="espdev-log-count"></span></h4>
+                  <div class="esp-audio-tools">
+                    <input type="text" id="espdev-log-q" class="btn small" style="width:150px" placeholder="过滤：play/stream/rec">
+                    <button class="btn small" type="button" id="espdev-log-refresh">刷新</button>
+                  </div>
+                </div>
+                <div class="hint">固件 7.60+ 上报：播放开播/结束、stream 断流、录音总账。设备定量(12条)/定时(60s)上报，休眠期间攒着唤醒后补报。只看最近 150 条。</div>
+                <div class="esp-audio-list" id="espdev-log" style="font-family:monospace;font-size:12px"><span class="hint">选择设备后显示</span></div>
+              </div>
               <div class="esp-audio-panel esp-rf-panel">
                 <div class="esp-audio-head">
                   <h4>433 遥控 <span class="muted" id="espdev-rf-count"></span></h4>

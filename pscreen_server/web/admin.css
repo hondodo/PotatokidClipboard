@@ -765,6 +765,11 @@
     .esp-audio-item { display: flex; align-items: center; gap: 10px; }
     .esp-audio-meta { display: flex; flex-direction: column; gap: 2px; min-width: 118px; font-size: 12px; color: var(--muted); }
     .esp-audio-item audio { flex: 1 1 auto; height: 32px; min-width: 180px; }
+    /* oled-7.60 事件日志：等宽字体 + 时间列，播完/断流行高亮。 */
+    .esp-log-line { padding: 2px 4px; border-bottom: 1px solid var(--border); line-height: 1.5; word-break: break-all; }
+    .esp-log-time { color: var(--muted); margin-right: 6px; white-space: nowrap; }
+    .esp-log-line.log-end { color: #2dd4bf; }
+    .esp-log-line.log-warn { color: #fb7185; }
     /* 433 遥控：设备级遥控键 = 编码 + 名称；接线与串口模式说明折叠在「学习」上方。 */
     .esp-rf-hint { margin-top: 6px; }
     .esp-rf-guide { margin-top: 8px; font-size: 12px; color: var(--muted); }
