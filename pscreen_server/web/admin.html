@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>薯仔 Admin · 设备与家庭</title>
+  <title>薯仔管理页</title>
   <link rel="stylesheet" href="shared.css">
   <link rel="stylesheet" href="admin.css">
 </head>
@@ -13,8 +13,7 @@
     <div class="brand">
       <div class="logo">薯</div>
       <div>
-        <h1>薯仔 Admin</h1>
-        <p id="subtitle">设备状态 · 家庭权限 · 首页布局</p>
+        <h1>薯仔管理页</h1>
       </div>
     </div>
     <div class="top-actions" id="top-actions" hidden>
@@ -30,14 +29,12 @@
     <div class="card login-card">
       <form id="login-form">
         <label>用户名
-          <input id="login-username" autocomplete="username" placeholder="honghao" required>
+          <input id="login-username" autocomplete="username" required>
         </label>
         <label>密码
           <input id="login-password" type="password" autocomplete="current-password" required>
         </label>
         <button class="btn primary" type="submit">登录</button>
-        <p class="hint">管理员账号固定为 <strong>honghao</strong>；普通账号需在「用户与家庭」里提升为<strong>管理员或家长</strong>后才能进入本页（家长仅可查看概览与配置设备/儿童模式）。</p>
-        <p class="hint">公开注册已关闭。家长如需自定义登录名，请在家长 App 的「设置登录名」中完成；其他账号由管理员在「用户与家庭」里创建。</p>
       </form>
 
       <p id="auth-msg" class="msg"></p>
