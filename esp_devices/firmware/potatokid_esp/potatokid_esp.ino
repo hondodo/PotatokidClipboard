@@ -259,7 +259,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.65";
+static const char *APP_VER             = "oled-7.66";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -737,7 +737,10 @@ struct EspLogItem {
   uint32_t t = 0;                 // millis() 事件时刻
   char     s[168] = {0};          // 事件文本（含 [tag] 前缀）
 };
-static EspLogItem      espLogSnap[ESP_LOG_CAP];           // 上报快照（全局，避开函数体内 struct）
+// oled-7.66：快照缓冲移到 PSRAM。原静态全局占 5.5KB 内部 SRAM，
+// 挤爆 i2sMic.begin(32bit stereo) 需要的 ~11.5KB 内部 DMA 内存 → ESP_ERR_NO_MEM，
+// 导致 7.60 起所有录音/采集失效（7.58 用同样的 mic 代码能录）。
+static EspLogItem      *espLogSnap = nullptr;             // PSRAM，setup 里分配
 static EspLogItem      *espLogRing = nullptr;             // PSRAM，setup 里分配
 static volatile uint8_t espLogHead = 0, espLogTail = 0;
 static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
@@ -771,7 +774,7 @@ static void espEvent(const char *fmt, ...) {
 
 // 待上报条数（netTask 判断定量阈值）
 static uint8_t espLogPending() {
-  if (!espLogRing) return 0;
+  if (!espLogRing || !espLogSnap) return 0;
   taskENTER_CRITICAL(&espLogMux);
   uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
   taskEXIT_CRITICAL(&espLogMux);
@@ -781,7 +784,7 @@ static uint8_t espLogPending() {
 // 上报一次：把环形缓冲里从 tail 开始的事件打包 JSON POST。
 // 由 netTask 调用。成功后推进 tail（期间新写入的保留）。
 static void flushEspLog() {
-  if (!espLogRing || deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
+  if (!espLogRing || !espLogSnap || deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   taskENTER_CRITICAL(&espLogMux);
   uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
   if (!n) { taskEXIT_CRITICAL(&espLogMux); return; }
@@ -6220,9 +6223,12 @@ void setup() {
 #endif
 
   // oled-7.60 事件日志环形缓冲（PSRAM，所有设备都分配；分配失败则静默降级仅串口）。
-  espLogRing = (EspLogItem *)ps_malloc(sizeof(EspLogItem) * ESP_LOG_CAP);
-  if (espLogRing) {
+  // oled-7.66：快照缓冲 espLogSnap 也移到 PSRAM，避免占用 5.5KB 内部 SRAM 挤爆 I2S DMA。
+  espLogRing  = (EspLogItem *)ps_malloc(sizeof(EspLogItem) * ESP_LOG_CAP);
+  espLogSnap  = (EspLogItem *)ps_malloc(sizeof(EspLogItem) * ESP_LOG_CAP);
+  if (espLogRing && espLogSnap) {
     memset(espLogRing, 0, sizeof(EspLogItem) * ESP_LOG_CAP);
+    memset(espLogSnap, 0, sizeof(EspLogItem) * ESP_LOG_CAP);
     espLogHead = espLogTail = 0;
     espLogLastSend = millis();
     espLogBootId = esp_random() ? esp_random() : 1;  // oled-7.62：批次幂等前缀
