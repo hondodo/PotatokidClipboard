@@ -449,11 +449,13 @@ static volatile uint32_t diagEndUnderrun = 0;
 // ---- oled-7.60：ESP 事件日志后台化（PSRAM 环形缓冲）----
 // 关键串口行 + 播放开播/结束事件写这里，netTask 定量/定时 POST 到后台。
 // 32 槽 × 168B ≈ 5.4KB，全部在 PSRAM，不占内部 RAM；满了覆盖最旧，永不无限堆积。
+static const int        ESP_LOG_CAP = 32;
 struct EspLogItem {
   uint32_t t = 0;                 // millis() 事件时刻
   char     s[168] = {0};          // 事件文本（含 [tag] 前缀）
 };
-static const int        ESP_LOG_CAP = 32;
+// 上报快照用的静态缓冲（放全局，避免 Arduino 自动原型生成器被函数体内 struct 定义干扰）
+static EspLogItem      espLogSnap[ESP_LOG_CAP];
 static EspLogItem      *espLogRing = nullptr;             // PSRAM，setup 里分配
 static volatile uint8_t espLogHead = 0, espLogTail = 0;
 static portMUX_TYPE     espLogMux = portMUX_INITIALIZER_UNLOCKED;
@@ -497,20 +499,19 @@ static void flushEspLog() {
   uint8_t n = (espLogHead - espLogTail + ESP_LOG_CAP) % ESP_LOG_CAP;
   if (!n) { taskEXIT_CRITICAL(&espLogMux); return; }
   // 拷快照：POST 期间可能有新事件写入，不能让 tail 错乱
-  struct Snap { uint32_t t; char s[168]; } snap[ESP_LOG_CAP];
   uint8_t tail = espLogTail;
   for (uint8_t i = 0; i < n; i++) {
-    snap[i].t = espLogRing[(tail + i) % ESP_LOG_CAP].t;
-    strncpy(snap[i].s, espLogRing[(tail + i) % ESP_LOG_CAP].s, sizeof(snap[i].s) - 1);
-    snap[i].s[sizeof(snap[i].s) - 1] = 0;
+    espLogSnap[i].t = espLogRing[(tail + i) % ESP_LOG_CAP].t;
+    strncpy(espLogSnap[i].s, espLogRing[(tail + i) % ESP_LOG_CAP].s, sizeof(espLogSnap[i].s) - 1);
+    espLogSnap[i].s[sizeof(espLogSnap[i].s) - 1] = 0;
   }
   taskEXIT_CRITICAL(&espLogMux);
 
   String body = "{\"deviceId\":\"" + deviceId + "\",\"events\":[";
   for (uint8_t i = 0; i < n; i++) {
     if (i) body += ',';
-    body += "{\"t\":" + String((unsigned long)snap[i].t) + ",\"s\":\"";
-    for (const char *p = snap[i].s; *p; p++) {   // 最小 JSON 转义
+    body += "{\"t\":" + String((unsigned long)espLogSnap[i].t) + ",\"s\":\"";
+    for (const char *p = espLogSnap[i].s; *p; p++) {   // 最小 JSON 转义
       char c = *p;
       if (c == '\\' || c == '"') { body += '\\'; body += c; }
       else if (c == '\n' || c == '\r') body += ' ';
