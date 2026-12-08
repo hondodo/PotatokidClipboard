@@ -494,7 +494,9 @@ function attachKwsDataset(app, opts) {
             });
     }
 
-    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords };
+    // oled-哑巴显示：供 ESP 普通页模板取各词实时条数（只读，不改数据）。
+    const readStats = () => statsFrom(readManifest());
+    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords, readStats };
 }
 
 module.exports = { attachKwsDataset, KWS_LABELS, buildZip };

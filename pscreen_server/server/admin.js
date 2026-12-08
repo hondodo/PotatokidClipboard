@@ -4537,6 +4537,27 @@ function attachAdmin(app, options = {}) {
         'sys.ip', 'sys.page', 'sys.total', 'sys.pageof', 'sys.batt', 'sys.volt',
     ]);
 
+    // oled-哑巴显示：KWS 采集要点（固定文案，改这里即可，固件不用动）。
+    // 独立普通页用跑马灯滚动显示；文案里的 | 和 -- 会被 renderEspTemplate 处理，避免使用。
+    const ESP_KWS_TIPS = '采集要点 每词录60条最少30条 覆盖0.5米1米2米3米四种距离 安静电视空调厨房四种环境 每条约1秒 正常说一遍';
+    function espKwsCountText() {
+        try {
+            const stats = kwsDataset.readStats();
+            const counts = stats.counts || {};
+            const order = stats.labelOrder || [];
+            // 用服务端词表的中文名，按词表顺序拼「名称 条数」，空格分隔由固件跑马灯滚动。
+            const words = kwsDataset.readWords().words || [];
+            const parts = order.map((id) => {
+                const w = words.find((x) => x.id === id);
+                const name = (w && w.name) || (stats.labels && stats.labels[id]) || id;
+                return `${name}(${Number(counts[id]) || 0})`;
+            });
+            return `已采 ${parts.join(' ')}`;
+        } catch (error) {
+            return '采集条数读取失败';
+        }
+    }
+
     /**
      * 抽出模板里的实体令牌（含可选第三段属性），供取状态与渲染共用。
      * key 与 `{token}` 原文一致，renderEspTemplate 直接查 ctx.entities[key]。
@@ -4838,6 +4859,9 @@ function attachAdmin(app, options = {}) {
                         console.warn(`[esp] ${id} 天气取数降级:`, error.message);
                     }
                 }
+                // oled-哑巴显示：KWS 采集要点 + 各词实时条数（普通页模板按需引用）。
+                if (sysTokens.has('sys.kwstips')) ctx.sys['sys.kwstips'] = ESP_KWS_TIPS;
+                if (sysTokens.has('sys.kwscount')) ctx.sys['sys.kwscount'] = espKwsCountText();
                 // 图片不进文本 ctx：点阵走独立 IMG 行下发，{image} 在正文里恒为空串。
             }
 
