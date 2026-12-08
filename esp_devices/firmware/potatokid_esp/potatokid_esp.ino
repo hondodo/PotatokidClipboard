@@ -249,7 +249,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-7.60：新增 ESP 事件日志后台化（41/42）——关键串口行与播放开播/结束
 //           写入 PSRAM 环形缓冲，定量(>=12条)/定时(60s) POST 到后台，
 //           从机休眠期间攒着、唤醒后随心跳上报，不再只依赖串口。
-static const char *APP_VER             = "oled-7.60";
+// oled-7.61：修「播十几秒静音」——①预取与当前条并发抢带宽：当前条下载未起量
+//           前不投预取，且先等首块数据到再放行；②I2S 空等>5s 主动失败收尾，
+//           不再假装播放中；③stalled 自动重试一次；④切条旧 streamTask 靠
+//           streamEpoch 自检退出，杜绝旧 URL 尾巴写进新 ring。
+static const char *APP_VER             = "oled-7.61";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -409,6 +413,9 @@ static SemaphoreHandle_t ampI2sGo = nullptr;         // ampStartStream → ampI2
 static SemaphoreHandle_t ampI2sMux = nullptr;        // 保护 i2sAmp.write 与 end() 不并发
 static volatile bool ampI2sRun = false;              // 独立任务写 I2S 的开关
 static volatile bool ampPlayDone = false;            // 独立任务播完置位，主循环收尾
+// oled-7.61：I2S 空等超时失败标志。缓冲空且下载未结束超过 5s 时置位，
+// 让主循环走失败收尾（不标已读、不续播），不再假装「播放中」静音空等。
+static volatile bool ampI2sStarved = false;
 static TaskHandle_t ampI2sTaskH = nullptr;           // 任务创建失败时降级回主循环写
 static uint32_t streamRate = 16000;
 static uint8_t  streamCh = 1;
@@ -417,6 +424,10 @@ static char streamId[40] = {0};
 static uint8_t streamKind = 0;  // AmpKind：不为 0 表示待播（AMP_NONE=0，枚举在下方定义）
 static uint32_t streamListSel = 0;
 static SemaphoreHandle_t streamGo = nullptr;         // 主循环/netTask → streamTask 的启动信号
+// oled-7.61：流下载代次。切条/重播/录音打断时 ampStopPlay 自增，streamTask 每轮自检：
+// 若自己的快照代次已失效就立即放弃旧 URL 退出，杜绝「新请求把 streamAbort 改回 false
+// 后旧任务继续用旧 URL 把尾巴写进新 ring」的竞态（第二次接着播零点几秒）。
+static volatile uint32_t streamEpoch = 0;
 
 // oled-7.48 播放诊断：随心跳上报，用来定位「只播一小节/很快/卡顿」真因，不猜。
 // 全部为累计快照，ampStartStream 时清零；跨任务读取无需精确，够定位即可。
@@ -475,6 +486,17 @@ static portMUX_TYPE ampDoneMux = portMUX_INITIALIZER_UNLOCKED;
 // 预取缓冲：最多一条，PSRAM 上限 1.5MB；只预取「下一条」，不按整个列表缓存。
 static AmpJob ampPref;
 static portMUX_TYPE ampPrefMux = portMUX_INITIALIZER_UNLOCKED;
+// oled-7.61 预取节流：当前条下载还没起量（弱网/开机窗口）时挂起预取请求，
+// 避免预取整段下载与当前条流式下载并发抢 aliyun 带宽导致当前条 stalled。
+// pending 保存被挂起的预取请求，首块数据到达后才放行。
+static AmpJob     ampPrefPending;
+static bool       ampPrefPendingOn = false;
+static volatile uint32_t prefetchBlockedAt = 0;   // 挂起起点，用于事件日志
+// oled-7.61 断流重试：每个流任务最多自动重试 1 次（重新 GET 同一 URL）。
+static const uint8_t STREAM_MAX_RETRY = 1;
+// oled-7.61 预取门槛：当前条流式下载累计到该字节数才放行挂起的预取。
+// 96kbps 下 128KB≈10 秒音频，足够确认 aliyun 链路已起量、不会再抢带宽。
+static const uint32_t PREFETCH_GATE_BYTES = 128 * 1024;
 
 // 当前播放（只由主循环读写）
 static AmpJob    ampCur;
@@ -3527,6 +3549,7 @@ static bool ampStartStream(const AmpJob &j) {
   ampI2sOpen = true;
   ampStreaming = true;
   // oled-7.51：把 I2S 写入交给独立任务；主循环只做状态机，不再每轮写 256 帧。
+  ampI2sStarved = false;             // oled-7.61：开播清零空等失败标志
   if (ampI2sTaskH && ampI2sGo) {
     ampPlayDone = false;
     ampI2sRun = true;
@@ -3558,6 +3581,18 @@ static void ampI2sClose() {
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
+  // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
+  // 避免它永远卡在 pending（后续 releasePrefetchIfReady 不会再被调用）。
+  if (ampPrefPendingOn) {
+    AmpJob pr;
+    taskENTER_CRITICAL(&ampPrefMux);
+    pr = ampPrefPending;
+    ampPrefPendingOn = false;
+    ampPrefPending = AmpJob();
+    taskEXIT_CRITICAL(&ampPrefMux);
+    ampReqPush(pr);
+    espEvent("[prefetch] released on finish id=%s", pr.id);
+  }
   // oled-7.60 播放事件：结束一条，冻结本条全部诊断——这是定位「播十几秒静音」的铁证。
   // eof: 0=未结束 1=stalled超时 2=abort打断 3=content-length收齐 4=流关闭。
   // drop=环形缓冲被丢弃的残留帧数(用于判断是否还有未播完数据)。
@@ -3613,6 +3648,9 @@ static void ampFinishPlay(bool ok) {
 // 停止当前播放（切条用）：清 TX 缓冲、释放 WAV、丢弃过期下载/预取。
 static void ampStopPlay() {
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
+  // oled-7.61：流代次自增——旧 streamTask 每轮自检到此值变化即静默退出，
+  // 不再用旧 URL 把尾巴写进新 ring（第二次接着播零点几秒的根因）。
+  streamEpoch++;
   // 流式：通知 streamTask 停下载，作废进行中的流
   streamAbort = true;
   streamActive = false;
@@ -3630,6 +3668,8 @@ static void ampStopPlay() {
   taskENTER_CRITICAL(&ampPrefMux);
   if (ampPref.wav) { free(ampPref.wav); ampPref.wav = nullptr; }
   ampPref = AmpJob();
+  ampPrefPendingOn = false;            // oled-7.61：丢弃挂起的预取，切条后不再放行
+  ampPrefPending = AmpJob();
   taskEXIT_CRITICAL(&ampPrefMux);
   ampSetUi(0);
 }
@@ -3646,6 +3686,7 @@ static void serviceAmpPlayback() {
       j.kind = streamKind;
       j.type = AMPREQ_DOWNLOAD;
       strncpy(j.id, streamId, sizeof(j.id) - 1);
+      strncpy(j.url, streamUrl, sizeof(j.url) - 1);   // oled-7.61：补 URL，便于 begin 事件定位
       j.listSel = streamListSel;
       if (!ampStartStream(j)) {
         streamFail = true;
@@ -3700,7 +3741,9 @@ static void serviceAmpPlayback() {
       if (ampPlayDone) {
         ampPlayDone = false;
         streamActive = false;
-        ampFinishPlay(true);
+        // oled-7.61：空等超时失败 → 收尾走失败分支（不标已读、不续播、语音回报失败）
+        bool ok = !ampI2sStarved;
+        ampFinishPlay(ok);
       }
       return;
     }
@@ -3924,11 +3967,33 @@ static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch, bool flush) {
 static char streamUrlSnap[384];
 static uint8_t streamWavHeader[1024];
 static uint8_t streamChunk[2048];
+
+// oled-7.61：当前条流式下载跨过门槛（链路已起量）后，放行被挂起的预取请求。
+// 在 streamTask 下载循环内调用；ampReqPush 会打上当前 epoch，切条后自然作废。
+static void releasePrefetchIfReady(uint32_t dl) {
+  if (dl < PREFETCH_GATE_BYTES || !ampPrefPendingOn) return;
+  AmpJob pr;
+  taskENTER_CRITICAL(&ampPrefMux);
+  if (!ampPrefPendingOn) { taskEXIT_CRITICAL(&ampPrefMux); return; }
+  pr = ampPrefPending;
+  ampPrefPendingOn = false;
+  ampPrefPending = AmpJob();
+  taskEXIT_CRITICAL(&ampPrefMux);
+  ampReqPush(pr);
+  espEvent("[prefetch] released id=%s dl=%u wait=%ums", pr.id, (unsigned)dl,
+           (unsigned)(millis() - prefetchBlockedAt));
+}
+
 void ampStreamTask(void *) {
   for (;;) {
     if (streamGo) xSemaphoreTake(streamGo, portMAX_DELAY);
     else vTaskDelay(pdMS_TO_TICKS(100));
     if (!streamActive || streamAbort) continue;
+
+    // oled-7.61 代次快照：切条/重播/录音打断时 ampStopPlay 与投递方都会自增
+    // streamEpoch。本任务每轮自检，一旦代次变了就静默退出——旧任务的
+    // streamEof/streamFail/done 事件绝不能写进新请求的状态（根治「接着播尾巴」）。
+    const uint32_t myEpoch = streamEpoch;
 
     // 本条任务的快照：url/id 由投递方在置 streamActive 前写好
     char *url = streamUrlSnap;
@@ -3937,179 +4002,226 @@ void ampStreamTask(void *) {
     String full = (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)
         ? String(url) : serverBase + String(url);
 
-    WiFiClient client;
-    HTTPClient http;
-    if (!http.begin(client, full)) {
-      espEvent("[stream] http.begin failed id=%s url=%.100s", streamId, url);
-      streamFail = true;
-      continue;
-    }
-    http.setTimeout(15000);
-    int code = http.GET();
-    if (code != 200) {
-      espEvent("[stream] HTTP %d id=%s", code, streamId);
-      http.end();
-      streamFail = true;
-      continue;
-    }
+    // oled-7.61 断流自动重试：整个下载流程最多跑 STREAM_MAX_RETRY+1 遍。
+    // 注意所有失败/收尾分支在写全局标志前都要确认 myEpoch 仍有效。
+    for (uint8_t attempt = 0; attempt <= STREAM_MAX_RETRY; attempt++) {
+      if (myEpoch != streamEpoch || !streamActive || streamAbort) break;
 
-    WiFiClient *net = http.getStreamPtr();
-    // 嗅探前 4 字节：RIFF=WAV；ID3 或 MPEG 同步字(0xFF + 0xE0 掩码)=MP3。
-    uint8_t head[4];
-    size_t hlen = 0;
-    uint32_t hStart = millis();
-    while (hlen < 4 && !streamAbort) {
-      size_t avail = net->available();
-      if (avail) {
-        int n = net->readBytes(head + hlen, avail > (4 - hlen) ? (4 - hlen) : avail);
-        if (n > 0) { hlen += n; hStart = millis(); }
-      } else if (millis() - hStart > 8000) break;
-      else vTaskDelay(1);
-    }
-    if (hlen < 4 || streamAbort) { http.end(); streamFail = true; continue; }
-    bool isMp3 = memcmp(head, "RIFF", 4) != 0;
-    if (isMp3 && !(head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)
-        && memcmp(head, "ID3", 3) != 0) {
-      Serial.printf("[stream] unknown magic %02x %02x %02x %02x\n", head[0], head[1], head[2], head[3]);
-      http.end(); streamFail = true; continue;
-    }
+      WiFiClient client;
+      HTTPClient http;
+      bool stale = false;        // 代次失效：静默退出，不碰任何全局播放状态
+      bool retryWanted = false;  // 本次 stalled 且还有重试机会
+      bool isMp3 = true;
+      bool gotHeader = false;    // 提到 attempt 块顶：收尾 flush 段也要用
+      uint32_t downloaded = 0;
+      int64_t contentLen = 0;
+      uint32_t rate = 0;
+      uint8_t channels = 0;
 
-    uint32_t rate = 0;
-    uint8_t channels = 0;
-    if (!isMp3) {
-      // === WAV 路径：按 RIFF chunk 结构找 data 段 ===
-      uint8_t *header = streamWavHeader;
-      memcpy(header, head, 4);
-      size_t wlen = 4;
-      hStart = millis();
-      while (wlen < 44 && !streamAbort) {
+      if (!http.begin(client, full)) {
+        espEvent("[stream] http.begin failed id=%s url=%.100s", streamId, url);
+        if (myEpoch == streamEpoch && attempt >= STREAM_MAX_RETRY) streamFail = true;
+        break;
+      }
+      http.setTimeout(15000);
+      int code = http.GET();
+      if (code != 200 && code != 206) {   // 206=Range 续传（sendFile 支持）
+        espEvent("[stream] HTTP %d id=%s", code, streamId);
+        http.end();
+        if (myEpoch == streamEpoch && attempt >= STREAM_MAX_RETRY) streamFail = true;
+        break;
+      }
+
+      WiFiClient *net = http.getStreamPtr();
+      // 嗅探前 4 字节：RIFF=WAV；ID3 或 MPEG 同步字(0xFF + 0xE0 掩码)=MP3。
+      uint8_t head[4];
+      size_t hlen = 0;
+      uint32_t hStart = millis();
+      while (hlen < 4 && !streamAbort && myEpoch == streamEpoch) {
         size_t avail = net->available();
         if (avail) {
-          size_t want = 44 - wlen;
-          if (want > avail) want = avail;
-          if (want > sizeof(streamWavHeader) - wlen) want = sizeof(streamWavHeader) - wlen;
-          int n = net->readBytes(header + wlen, want);
-          if (n > 0) { wlen += n; hStart = millis(); }
+          int n = net->readBytes(head + hlen, avail > (4 - hlen) ? (4 - hlen) : avail);
+          if (n > 0) { hlen += n; hStart = millis(); }
         } else if (millis() - hStart > 8000) break;
         else vTaskDelay(1);
       }
-      if (wlen < 44 || streamAbort || memcmp(header + 8, "WAVE", 4) != 0) {
-        http.end(); streamFail = true; continue;
+      if (myEpoch != streamEpoch) stale = true;
+      else if (hlen < 4 || streamAbort) {
+        http.end();
+        if (attempt >= STREAM_MAX_RETRY) streamFail = true;
+        break;
       }
-      uint16_t bits = ampLe16(header + 34);
-      size_t dataOff = 0;
-      size_t pos = 12;
-      while (pos + 8 <= wlen) {
-        uint32_t csize = ampLe32(header + pos + 4);
-        if (memcmp(header + pos, "data", 4) == 0) { dataOff = pos + 8; break; }
-        if (csize == 0 || pos + 8 + csize > sizeof(streamWavHeader)) break;
-        pos += 8 + csize + (csize & 1);
-      }
-      rate = ampLe32(header + 24);
-      channels = ampLe16(header + 22);
-      if (!dataOff || !rate || bits != 16 || (channels != 1 && channels != 2)
-          || rate < 8000 || rate > 48000) {
-        Serial.printf("[stream] bad wav rate=%u bits=%u ch=%u off=%u\n", rate, bits, channels, (unsigned)dataOff);
-        http.end(); streamFail = true; continue;
-      }
-      streamRate = rate; streamCh = channels;
-      if (wlen > dataOff) streamWrite(header + dataOff, wlen - dataOff);
-    } else {
-      // === MP3 路径：初始化解码器，喂首 4 字节后增量解码 ===
-      mp3dec_init(&mp3Dec);
-      mp3InLen = 0;
-      memcpy(mp3In, head, 4); mp3InLen = 4;
-      bool gotHeader = false;
-      mp3Drain(&gotHeader, &rate, &channels, false);
-      if (gotHeader) { streamRate = rate; streamCh = channels; }
-    }
-
-    // 持续读字节填缓冲：WAV 直接写 PCM；MP3 先暂存再解码。满则让出等消费。
-    uint8_t *chunk = streamChunk;
-    uint32_t lastData = millis();
-    bool gotHeader = (rate != 0);
-    // oled-7.48：用 Content-Length 判断下载完成，不再依赖 net->connected()——
-    // HTTP 数据间隙里 connected() 会短暂返回 false，旧代码据此 break 提前置 eof，
-    // 导致只播开头一小节。收到内容长度全部字节才算下载完。
-    int64_t contentLen = http.getSize();
-    uint32_t downloaded = (uint32_t)hlen;   // 已嗅探的 4 字节也算
-    while (!streamAbort && streamActive) {
-      size_t avail = net->available();
-      if (avail) {
-        if (isMp3) {
-          // 【oled-7.49 丢数据修复】先把暂存里能解的帧尽量解出，腾出空间。
-          // 环形缓冲满时 mp3Drain 会 break 不消费输入——此时暂存仍满，
-          // 必须等主循环消费环形缓冲后再读 HTTP，绝不能 read 后丢弃：
-          // 旧代码在 mp3InLen+n>sizeof(mp3In) 时静默丢掉整个网络块，但
-          // downloaded 照加，导致只播开头、跳播、时长缩短。
-          mp3Drain(&gotHeader, &rate, &channels, false);
-          if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
-          size_t inSpace = sizeof(mp3In) - mp3InLen;
-          if (inSpace == 0) { vTaskDelay(5); lastData = millis(); continue; }
-          size_t want = avail;
-          if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
-          if (want > inSpace) want = inSpace;   // 只读取暂存装得下的字节，杜绝溢出丢弃
-          int n = net->readBytes(chunk, want);
-          if (n > 0) {
-            downloaded += (uint32_t)n;
-            diagDownloadBytes = downloaded;
-            lastData = millis();
-            memcpy(mp3In + mp3InLen, chunk, n); // 空间已校验，必然塞得下
-            mp3InLen += (size_t)n;
-            mp3Drain(&gotHeader, &rate, &channels, false);
-            if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
-          }
-        } else {
-          // WAV：按环形缓冲空间限流读取（原始 PCM 直接写入，不涉及暂存）
-          uint32_t used = streamUsed();
-          uint32_t space = STREAM_CAP - used;
-          if (space == 0) { vTaskDelay(5); lastData = millis(); continue; }
-          size_t want = avail;
-          if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
-          if (want > space) want = space;
-          int n = net->readBytes(chunk, want);
-          if (n > 0) {
-            downloaded += (uint32_t)n;
-            diagDownloadBytes = downloaded;
-            lastData = millis();
-            streamWrite(chunk, n);
-          }
-        }
-      } else {
-        // 没有可读字节：优先用内容长度判断完成（最可靠）。
-        if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
-        if (millis() - lastData > 15000) {
-          diagEofReason = 1;
-          espEvent("[stream] stalled 15s dl=%u/%lld", downloaded, (long long)contentLen);
+      if (!stale) {
+        isMp3 = memcmp(head, "RIFF", 4) != 0;
+        if (isMp3 && !(head[0] == 0xFF && (head[1] & 0xE0) == 0xE0)
+            && memcmp(head, "ID3", 3) != 0) {
+          Serial.printf("[stream] unknown magic %02x %02x %02x %02x\n", head[0], head[1], head[2], head[3]);
+          http.end();
+          if (attempt >= STREAM_MAX_RETRY) streamFail = true;
           break;
         }
-        vTaskDelay(2);
-      }
-    }
-    if (streamAbort || !streamActive) diagEofReason = 2;
-    if (isMp3) {
-      // 收尾：把暂存里剩余帧解出。主循环持续消费缓冲，等空间腾出即可解完。
-      // 加无进展保护：若暂存不足以成一帧且下载已结束，避免死循环卡住任务。
-      uint32_t noProgress = 0;
-      while (mp3InLen >= 4 && !streamAbort) {
-        size_t before = mp3InLen;
-        mp3Drain(&gotHeader, &rate, &channels, true);   // 收尾：flush 解出尾部不足攒批的残帧
-        if (mp3InLen >= before) {
-          if (++noProgress > 100) {   // 连续 100 轮无进展（~200ms）→ 丢弃残帧退出
-            Serial.println("[stream] drain stuck, drop tail");
+
+        if (!isMp3) {
+          // === WAV 路径：按 RIFF chunk 结构找 data 段 ===
+          uint8_t *header = streamWavHeader;
+          memcpy(header, head, 4);
+          size_t wlen = 4;
+          hStart = millis();
+          while (wlen < 44 && !streamAbort && myEpoch == streamEpoch) {
+            size_t avail = net->available();
+            if (avail) {
+              size_t want = 44 - wlen;
+              if (want > avail) want = avail;
+              if (want > sizeof(streamWavHeader) - wlen) want = sizeof(streamWavHeader) - wlen;
+              int n = net->readBytes(header + wlen, want);
+              if (n > 0) { wlen += n; hStart = millis(); }
+            } else if (millis() - hStart > 8000) break;
+            else vTaskDelay(1);
+          }
+          if (myEpoch != streamEpoch) stale = true;
+          else if (wlen < 44 || streamAbort || memcmp(header + 8, "WAVE", 4) != 0) {
+            http.end();
+            if (attempt >= STREAM_MAX_RETRY) streamFail = true;
             break;
           }
-          vTaskDelay(2);
-          continue;
+          if (!stale) {
+            uint16_t bits = ampLe16(header + 34);
+            size_t dataOff = 0;
+            size_t pos = 12;
+            while (pos + 8 <= wlen) {
+              uint32_t csize = ampLe32(header + pos + 4);
+              if (memcmp(header + pos, "data", 4) == 0) { dataOff = pos + 8; break; }
+              if (csize == 0 || pos + 8 + csize > sizeof(streamWavHeader)) break;
+              pos += 8 + csize + (csize & 1);
+            }
+            rate = ampLe32(header + 24);
+            channels = ampLe16(header + 22);
+            if (!dataOff || !rate || bits != 16 || (channels != 1 && channels != 2)
+                || rate < 8000 || rate > 48000) {
+              Serial.printf("[stream] bad wav rate=%u bits=%u ch=%u off=%u\n", rate, bits, channels, (unsigned)dataOff);
+              http.end();
+              if (attempt >= STREAM_MAX_RETRY) streamFail = true;
+              break;
+            }
+            streamRate = rate; streamCh = channels;
+            if (wlen > dataOff) streamWrite(header + dataOff, wlen - dataOff);
+          }
+        } else {
+          // === MP3 路径：初始化解码器，喂首 4 字节后增量解码 ===
+          mp3dec_init(&mp3Dec);
+          mp3InLen = 0;
+          memcpy(mp3In, head, 4); mp3InLen = 4;
+          gotHeader = false;
+          mp3Drain(&gotHeader, &rate, &channels, false);
+          if (gotHeader) { streamRate = rate; streamCh = channels; }
         }
-        noProgress = 0;
       }
+
+      if (!stale) {
+        // 持续读字节填缓冲：WAV 直接写 PCM；MP3 先暂存再解码。满则让出等消费。
+        uint8_t *chunk = streamChunk;
+        uint32_t lastData = millis();
+        gotHeader = (rate != 0);
+        // oled-7.48：用 Content-Length 判断下载完成，不再依赖 net->connected()。
+        contentLen = http.getSize();
+        downloaded = (uint32_t)hlen;   // 已嗅探的 4 字节也算
+        while (!streamAbort && streamActive && myEpoch == streamEpoch) {
+          size_t avail = net->available();
+          if (avail) {
+            if (isMp3) {
+              // 【oled-7.49 丢数据修复】先把暂存里能解的帧尽量解出，腾出空间。
+              // 环形缓冲满时 mp3Drain 会 break 不消费输入——必须等消费后再读 HTTP，
+              // 绝不能 read 后丢弃。
+              mp3Drain(&gotHeader, &rate, &channels, false);
+              if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
+              size_t inSpace = sizeof(mp3In) - mp3InLen;
+              if (inSpace == 0) { vTaskDelay(5); lastData = millis(); continue; }
+              size_t want = avail;
+              if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
+              if (want > inSpace) want = inSpace;   // 只读取暂存装得下的字节
+              int n = net->readBytes(chunk, want);
+              if (n > 0) {
+                downloaded += (uint32_t)n;
+                diagDownloadBytes = downloaded;
+                releasePrefetchIfReady(downloaded);   // oled-7.61：起量后放行预取
+                lastData = millis();
+                memcpy(mp3In + mp3InLen, chunk, n);
+                mp3InLen += (size_t)n;
+                mp3Drain(&gotHeader, &rate, &channels, false);
+                if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
+              }
+            } else {
+              // WAV：按环形缓冲空间限流读取（原始 PCM 直接写入）
+              uint32_t used = streamUsed();
+              uint32_t space = STREAM_CAP - used;
+              if (space == 0) { vTaskDelay(5); lastData = millis(); continue; }
+              size_t want = avail;
+              if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
+              if (want > space) want = space;
+              int n = net->readBytes(chunk, want);
+              if (n > 0) {
+                downloaded += (uint32_t)n;
+                diagDownloadBytes = downloaded;
+                releasePrefetchIfReady(downloaded);   // oled-7.61：起量后放行预取
+                lastData = millis();
+                streamWrite(chunk, n);
+              }
+            }
+          } else {
+            // 没有可读字节：优先用内容长度判断完成（最可靠）。
+            if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
+            if (millis() - lastData > 15000) {
+              if (attempt < STREAM_MAX_RETRY) {
+                retryWanted = true;              // oled-7.61：自动重试一次
+              } else {
+                diagEofReason = 1;
+                espEvent("[stream] stalled 15s dl=%u/%lld", downloaded, (long long)contentLen);
+              }
+              break;
+            }
+            vTaskDelay(2);
+          }
+        }
+        if (myEpoch != streamEpoch) stale = true;
+        if (streamAbort || !streamActive) diagEofReason = 2;
+      }
+
+      http.end();
+      if (stale) break;             // 代次失效：静默退出，不污染新请求
+
+      if (retryWanted) {
+        if (streamRing) streamTail = streamHead;   // 丢弃本次写进 ring 的残缺数据
+        mp3InLen = 0;
+        diagEofReason = 0;
+        espEvent("[stream] retry %u/%u id=%s dl=%u", (unsigned)(attempt + 1),
+                 (unsigned)(STREAM_MAX_RETRY + 1), streamId, downloaded);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        continue;                   // 下一次 attempt：重新 GET 同一 URL
+      }
+
+      if (isMp3) {
+        // 收尾：把暂存里剩余帧解出，加无进展保护避免死循环卡住任务。
+        uint32_t noProgress = 0;
+        while (mp3InLen >= 4 && !streamAbort && myEpoch == streamEpoch) {
+          size_t before = mp3InLen;
+          mp3Drain(&gotHeader, &rate, &channels, true);
+          if (mp3InLen >= before) {
+            if (++noProgress > 100) {
+              Serial.println("[stream] drain stuck, drop tail");
+              break;
+            }
+            vTaskDelay(2);
+            continue;
+          }
+          noProgress = 0;
+        }
+      }
+      streamEof = true;             // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
+      espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u",
+               isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
+               (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
+      break;                        // 本条完成，退出重试循环
     }
-    http.end();
-    streamEof = true;               // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
-    espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u",
-             isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
-             (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
   }
 }
 
@@ -4127,14 +4239,25 @@ void ampI2sTask(void *) {
     else { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
     // 本轮播放：持续写，直到流结束或外部中止（录音/切条会置 ampI2sRun=false）
+    uint32_t emptySince = millis();           // oled-7.61：缓冲连续空起点
     while (ampI2sRun && ampI2sOpen && ampStreaming && !streamAbort
            && !recBusy && recPhase == REC_IDLE) {
       uint32_t used = streamUsed();
       if (!used) {
         if (streamEof) break;                 // 下载完且缓冲空 → 播完
+        // oled-7.61：缓冲空且下载未结束，超过 5s 判定断流失败并主动收尾，
+        // 不再无限静默空等（旧行为：屏幕停「播放中」但没声，等 15s stalled 才动）。
+        // streamTask 已在 15s stalled 时自动重试一次，这里 5s 是更早的安全网。
+        if (millis() - emptySince > 5000) {
+          diagEofReason = 1;
+          ampI2sStarved = true;
+          espEvent("[play] starved 5s empty dl=%u", (unsigned)diagDownloadBytes);
+          break;
+        }
         vTaskDelay(1);                        // 缓冲暂时空，等 streamTask 填
         continue;
       }
+      emptySince = millis();                  // 有数据，重置空等计时
       streamRead(mono, 256, ampCh);
       for (uint32_t k = 0; k < 256; k++) {
         int32_t v = (int32_t)mono[k] * ampVolume / 100;
@@ -4231,6 +4354,11 @@ static void serviceAmpRequests() {
     // 流式下载（oled-7.44）：交给独立 streamTask，本任务不阻塞（心跳照常）。
     // 预取项暂不走流式（切换会冲掉当前流），保留旧整段路径。
     if (!req.prefetch && streamRing) {
+      // oled-7.61：递增流代次，让可能仍在下载的旧 streamTask 自检退出。
+      // 旧任务检测到 epoch 变化后静默退出（不写 streamEof/Fail/done、不再写 ring），
+      // 随后回到 streamGo 等待；本次 give 的信号会被它在新一轮取到，用新 URL 下载。
+      // 单 streamTask 实例串行处理，无需阻塞等待旧任务退出。
+      streamEpoch++;
       strncpy(streamUrl, req.url, sizeof(streamUrl) - 1);
       streamUrl[sizeof(streamUrl) - 1] = 0;
       strncpy(streamId, req.id, sizeof(streamId) - 1);
@@ -4244,6 +4372,20 @@ static void serviceAmpRequests() {
       streamActive = true;
       if (streamGo) xSemaphoreGive(streamGo);
       continue;                                       // streamTask 异步处理，不在此等待
+    }
+    // oled-7.61 预取节流：当前条流式下载还没起量时，把预取挂起到 pending，
+    // 避免与当前条并发抢 aliyun 带宽（开机弱网窗口实测当前条 15s 只下 84KB）。
+    // 放行由 streamTask 在下载量跨过 PREFETCH_GATE_BYTES 时重新投递。
+    if (req.prefetch && streamActive && !streamEof
+        && diagDownloadBytes < PREFETCH_GATE_BYTES) {
+      taskENTER_CRITICAL(&ampPrefMux);
+      ampPrefPending = req;
+      ampPrefPendingOn = true;
+      taskEXIT_CRITICAL(&ampPrefMux);
+      prefetchBlockedAt = millis();
+      espEvent("[prefetch] held id=%s dl=%u", req.id, (unsigned)diagDownloadBytes);
+      ampSetUi(0);
+      continue;
     }
     // 预取 / 无 PSRAM 兜底：原整段下载
     int len = 0;
