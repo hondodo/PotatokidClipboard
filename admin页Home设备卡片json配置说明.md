@@ -389,7 +389,7 @@
 | onClick 写法 | 行为 |
 | --- | --- |
 | `kettle@action` | 热水瓶专用：按实时状态选择开始 / 停止，不猜实体 |
-| `wrapper@` | 动作封装（后台「设备判定规则 → 动作封装」按设备类型配置）：wrapper@<封装id>。home 用该封装定义的 feature 在**当前设备实体组**内定位实体，再翻译成上面已有的 toggle@ / press@ / climateTemp@ / number@ / fan@ / fanOscillate@ 通道；只取动作类封装，翻译不了不下发、绝不猜实体。turn_on/turn_off 首版按 toggle 处理（实测可调）；fan_oscillate 的参数留空=按当前状态取反，填 on/off 则直接设定；fan_percentage 的参数是 0-100 的整数绝对百分比（一档 33 / 二档 66 / 三档 100），翻译成 fan@<实体>:<百分比>，set_percentage 走的是 number@ 增量、别用于风扇档位 |
+| `wrapper@` | 动作封装（后台「设备判定规则 → 动作封装」按设备类型配置）：wrapper@<封装id>。home 用该封装定义的 feature 在**当前设备实体组**内定位实体，再翻译成上面已有的 toggle@ / press@ / climateTemp@ / waterHeaterTemp@ / number@ / fan@ / fanOscillate@ 通道；只取动作类封装，翻译不了不下发、绝不猜实体。turn_on/turn_off 首版按 toggle 处理（实测可调）；set_temperature 按命中实体自动选通道（climate→climateTemp@、water_heater→waterHeaterTemp@，参数都是增量如 +1）；fan_oscillate 的参数留空=按当前状态取反，填 on/off 则直接设定；fan_percentage 的参数是 0-100 的整数绝对百分比（一档 33 / 二档 66 / 三档 100），翻译成 fan@<实体>:<百分比>，set_percentage 走的是 number@ 增量、别用于风扇档位 |
 | `toggle@` | toggle@<entityId>：控制指定实体（多路开关的每路大按钮）。 |
 | `press@` | press@<entityId>：按指定实体按钮。 |
 | `selectOption@` | selectOption@<entityId>[:<option>]：把 select 实体切到指定选项； 不带 option 时在 options 里循环到下一项（单个大按钮切换用）。 实体 id 里不会有冒号，按第一个冒号拆分，选项本身可含冒号 （如假日模式的 23:00-06:00）。只对 domain=select 下发， 指定选项时必须在 options 列表里，避免误动作；bloc 做校验与乐观更新。 |

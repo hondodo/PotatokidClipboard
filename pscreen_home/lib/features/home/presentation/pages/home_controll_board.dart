@@ -1139,7 +1139,11 @@ class _ControlGridState extends State<_ControlGrid> {
               } else if (w.op == 'press' || w.op == 'run') {
                 translated = 'press@${target.entityId}';
               } else if (w.op == 'set_temperature' && p.isNotEmpty) {
-                translated = 'climateTemp@${target.entityId}:$p';
+                // 空调/热水器都是「目标温度 ±」，但底层通道不同：按命中实体自动选，
+                // 避免热水器被送到 climateTemp@（只对 climate 生效）而无效。
+                translated = target.isWaterHeater
+                    ? 'waterHeaterTemp@${target.entityId}:$p'
+                    : 'climateTemp@${target.entityId}:$p';
               } else if (w.op == 'set_percentage' && p.isNotEmpty) {
                 translated = 'number@${target.entityId}:$p';
               } else if (w.op == 'fan_percentage') {
