@@ -356,19 +356,14 @@ char     kwsWords[KWS_WORD_MAX][KWS_WORD_ID_MAX + 1] = {0};
 static char (*kwsNames)[KWS_WORD_NAME_MAX + 1] = nullptr;
 // 显示名缺失时回落到 id（老版本 NVS 没有 kn* 键）。
 #define KWS_NAME(i) ((kwsNames && kwsNames[i][0]) ? kwsNames[i] : kwsWords[i])
-// oled-7.68：有词表但一个中文名都没有 → 说明服务端已下发 kwsname 而本机还没同步到
-// （7.67 踩过：服务端 kwsv 截低32位与本地恰好相等，版本号守卫永远不成立）。
-// 用它做同步兜底，不依赖版本号是否变化。
-static bool kwsNamesMissing() {
-  if (!kwsNames || kwsWordCount == 0) return false;
-  for (uint8_t i = 0; i < kwsWordCount; i++) {
-    if (kwsNames[i][0]) return false;
-  }
-  return true;
-}
 uint8_t  kwsWordCount = 0;
 uint32_t kwsWordsVer = 0;
 uint8_t  kwsSel = 0;              // 当前选中的采集词索引
+// oled-7.68：词表已解析出 id 但一个中文名都没有（服务端已下发 kwsname、本机还没同步）。
+// 7.67 踩过：服务端 kwsv 截低32位与本地恰好相等，版本号守卫永远不成立。
+// 在 loadCreds / 同步解析后更新此标志，同步守卫据此强制拉一次配置。
+// 不放函数定义——Arduino 自动原型生成会把后续类型定义全搞乱（实测编译失败）。
+bool     kwsNamesMissing = false;
 // 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
 bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
 bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
@@ -1412,6 +1407,16 @@ void loadCreds() {
       kwsNames[i][KWS_WORD_NAME_MAX] = '\0';
     }
   }
+  // oled-7.68：有词表但没有中文名 → 标记待同步，心跳守卫据此强制拉配置。
+  kwsNamesMissing = false;
+  if (kwsWordCount > 0) {
+    kwsNamesMissing = true;
+    if (kwsNames) {
+      for (uint8_t i = 0; i < kwsWordCount; i++) {
+        if (kwsNames[i][0]) { kwsNamesMissing = false; break; }
+      }
+    }
+  }
   kwsSel = 0;
   autoUpdate = prefs.getBool("auto", true);
   deviceRole = prefs.getString("role", "master");
@@ -2328,7 +2333,7 @@ void handleServerVars() {
         // 0xFFFFFFFF（实测 ver=4294967295），导致版本永远判不一致、反复拉配置，
         // 且后台改词表后设备也认不出变化。改用 64 位解析后截低 32 位作为版本号。
         uint32_t wver = (uint32_t)strtoull(lastPostResp.c_str() + wc + 1, nullptr, 10);
-        if (wver > 0 && (wver != kwsWordsVer || kwsNamesMissing())) {
+        if (wver > 0 && (wver != kwsWordsVer || kwsNamesMissing)) {
           String wtext;
           if (getText("/api/device/esp/config?format=text&deviceId=" + deviceId, wtext)) {
             uint8_t n = 0;
@@ -2381,6 +2386,13 @@ void handleServerVars() {
             kwsWordCount = n;
             if (kwsSel >= kwsWordCount) kwsSel = 0;
             kwsWordsVer = wver;
+            // oled-7.68：同步完成，重算「缺中文名」标志（同步到了就清掉）。
+            kwsNamesMissing = (kwsWordCount > 0);
+            if (kwsNames) {
+              for (uint8_t i = 0; i < kwsWordCount; i++) {
+                if (kwsNames[i][0]) { kwsNamesMissing = false; break; }
+              }
+            }
             prefs.begin("cfg", false);
             prefs.putUInt("kwsv", kwsWordsVer);
             prefs.putUChar("kwsn", kwsWordCount);
