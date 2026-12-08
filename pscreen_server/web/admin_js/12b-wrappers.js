@@ -141,6 +141,14 @@
    * 未解析的 token 不填字典，由 espRenderTemplate 保留原文并标黄提示。
    */
   function wrapperPreviewValues(text, valueMap, entityValueMap) {
+    // 类映射原本只在点「插入实体」时异步拉取：强刷后首次预览早于它返回，
+    // {@w:} 会被当成未知令牌保留原文（点一次插入后就好了）。这里主动触发一次，
+    // 加载完成后重绘。loadWrapperClasses 内部一定会写入缓存（失败也写 {}），
+    // 所以最多触发一次，不会循环重绘。
+    if (wrapperClassesCache === null && typeof loadWrapperClasses === 'function'
+      && typeof drawEspPreview === 'function') {
+      loadWrapperClasses().then(() => drawEspPreview()).catch(() => {});
+    }
     const out = {};
     const re = /\{@w:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)\}/g;
     const classMap = wrapperClassesNow();
