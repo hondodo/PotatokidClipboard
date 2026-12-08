@@ -466,7 +466,11 @@
     }
     const entRows = ents.map((e) => {
       const hitNames = marks.get(e.id);
-      return `<div class="en" style="margin:2px 0"><span class="d">${esc(e.domain)}</span><span class="eid">${esc(e.id)} <span class="hint">= ${esc(e.state)}</span>${hitNames ? ` <span style="color:#4dd4ac">← ${esc(hitNames.join('、'))}</span>` : ''}</span></div>`;
+      // entity_id 自身已带域前缀（button.xxx），前面别再拼一次域，否则显示成 buttonbutton.xxx。
+      const prefix = e.domain ? `${e.domain.toLowerCase()}.` : '';
+      const shortId = prefix && e.id.toLowerCase().startsWith(prefix)
+        ? e.id.slice(e.domain.length + 1) : e.id;
+      return `<div class="en" style="margin:2px 0">${e.domain ? `<span class="d">${esc(e.domain)} · </span>` : ''}<span class="eid">${esc(shortId)} <span class="hint">= ${esc(e.state)}</span>${hitNames ? ` <span style="color:#4dd4ac">← ${esc(hitNames.join('、'))}</span>` : ''}</span></div>`;
     }).join('') || '<span class="hint">该设备没有实体</span>';
     return `<details ${open ? 'open' : ''} style="margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:6px 8px">
       <summary style="cursor:pointer"><b>${esc(dev.name || dev.id)}</b> <span class="hint">${esc(dev.id)}${dev.areaName ? ' · ' + esc(dev.areaName) : ''} · ${ents.length} 个实体</span></summary>
