@@ -1141,6 +1141,15 @@ class _ControlGridState extends State<_ControlGrid> {
                 translated = 'power@${target.entityId}:${w.op == 'turn_on' ? 'on' : 'off'}';
               } else if (w.op == 'press' || w.op == 'run') {
                 translated = 'press@${target.entityId}';
+              } else if (w.op == 'select_option' && p.isNotEmpty) {
+                // select 实体切选项（如投影仪 HDMI 1 / 媒体中心）：翻译成卡片已有的
+                // selectOption@<实体>:<选项> 通道，bloc 会校验选项必须在 options 里。
+                translated = 'selectOption@${target.entityId}:$p';
+              } else if (w.op == 'notify' && p.isNotEmpty) {
+                // notify 实体（如坚果投影「打开应用」）：参数按 HA 集成约定是 YAML
+                // 列表串，填裸值也自动包一层 []，与卡片 notify@ 通道一致。
+                final String msg = p.startsWith('[') ? p : '[$p]';
+                translated = 'notify@${target.entityId}:$msg';
               } else if (w.op == 'set_temperature' && p.isNotEmpty) {
                 // 空调/热水器都是「目标温度 ±」，但底层通道不同：按命中实体自动选，
                 // 避免热水器被送到 climateTemp@（只对 climate 生效）而无效。

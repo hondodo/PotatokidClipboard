@@ -113,7 +113,7 @@
       param = '';
     } else if (w.op === 'press') {
       action = 'run';
-    } else if (['select_option', 'fan_mode', 'media_play', 'fan_oscillate', 'fan_percentage', 'light_brightness'].indexOf(w.op) >= 0) {
+    } else if (['select_option', 'notify', 'fan_mode', 'media_play', 'fan_oscillate', 'fan_percentage', 'light_brightness'].indexOf(w.op) >= 0) {
       // 智能手动控制没有对应动作通道（摆风/风扇档位/灯亮度只有卡片 JSON 通道），宁可提示不支持也不猜。
       return null;
     }
