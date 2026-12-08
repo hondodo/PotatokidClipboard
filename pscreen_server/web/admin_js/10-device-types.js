@@ -253,6 +253,166 @@
     }));
     // 字段 / 操作符：点击展开全部候选（不过滤），仍可手填
     host.querySelectorAll('.re-cond input[data-combo]').forEach(attachReCombo);
+    renderReWrappers(t);
+  }
+
+  // ------------------------------------------------------------ 动作封装（类型级，同类设备复用）
+  const RW_CLASSES = [
+    { v: 'action', d: '动作' },
+    { v: 'state', d: '状态' },
+    { v: 'attr', d: '属性' },
+  ];
+  // 与 server/deviceTypes.js 的 WRAPPER_ACTIONS 保持一致。
+  const RW_ACTIONS = [
+    'turn_on', 'turn_off', 'toggle', 'press', 'run',
+    'set_temperature', 'set_percentage', 'select_option', 'fan_mode', 'media_play',
+  ];
+
+  function reWrappersOf(t) { return Array.isArray(t && t.wrappers) ? t.wrappers : []; }
+  function newWrapperId() {
+    return 'w_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+  function setWrapperStatus(msg, ok = true) {
+    const el = $('re-wrapper-status');
+    if (el) { el.textContent = msg; el.style.color = ok ? 'var(--accent)' : '#ff8080'; }
+  }
+
+  /** 类别切换时只替换 op 控件，不影响同一行其它输入。 */
+  function wrapperOpControl(row, w) {
+    const clsEl = row.querySelector('[data-w="class"]');
+    const host = row.querySelector('[data-role="op-slot"]');
+    if (!clsEl || !host) return;
+    const cls = clsEl.value;
+    if (cls === 'state') {
+      host.innerHTML = '<span class="hint" style="display:inline-flex;align-items:center;padding:0 6px">读取 state</span>';
+      return;
+    }
+    if (cls === 'action') {
+      const cur = RW_ACTIONS.indexOf(w.op) >= 0 ? w.op : 'toggle';
+      host.innerHTML = '<select data-w="op" title="语义动作，保存后各场景翻译自己的语法">'
+        + RW_ACTIONS.map((a) => `<option value="${esc(a)}"${a === cur ? ' selected' : ''}>${esc(a)}</option>`).join('')
+        + '</select>';
+      return;
+    }
+    const attr = String(w.op || '').startsWith('attr:') ? String(w.op).slice(5) : (w.op || '');
+    host.innerHTML = `<input type="text" data-w="op" value="${esc(attr)}" placeholder="属性名，如 current_temperature" style="width:180px" title="填属性名，保存为 attr:属性名">`;
+  }
+
+  function renderReWrappers(t) {
+    const host = $('re-wrappers');
+    if (!host) return;
+    const list = reWrappersOf(t);
+    if (!list.length) {
+      host.innerHTML = '<div class="empty">该类型暂无封装。点「＋ 添加封装」，例如：开机 / 动作 / 特征 _on_p_2_1 / toggle。</div>';
+      return;
+    }
+    host.innerHTML = list.map((w, i) => {
+      const cls = RW_CLASSES.some((c) => c.v === w.class) ? w.class : 'state';
+      return `<div class="re-wrapper-row" data-id="${esc(w.id || newWrapperId())}" data-i="${i}" style="border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <input type="text" data-w="name" value="${esc(w.name || '')}" placeholder="语义名，如 开机" style="flex:1 1 120px" title="插入实体弹窗里显示的名字">
+          <select data-w="class" title="动作 / 状态 / 属性">${RW_CLASSES.map((c) => `<option value="${c.v}"${cls === c.v ? ' selected' : ''}>${c.d}</option>`).join('')}</select>
+          <label class="inline-check" title="关掉后不出现在弹窗，但不删除"><input type="checkbox" data-w="enabled"${w.enabled !== false ? ' checked' : ''}><span>启用</span></label>
+          <span class="hint" style="font-size:11px">${esc(w.id || '')}</span>
+          <button class="re-btn-icon" type="button" data-del-wrapper="${i}" title="删除封装">×</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;align-items:center">
+          <input type="text" data-w="feature" value="${esc(w.feature || '')}" placeholder="实体特征（后缀/子串）" style="flex:2 1 180px" title="在该设备的实体组内匹配；不要写完整 entity_id">
+          <span data-role="op-slot"></span>
+          <input type="text" data-w="param" value="${esc(w.param || '')}" placeholder="参数（可选）" style="flex:1 1 90px" title="步长或预设值，如 +25 / 制冷">
+          <input type="text" data-w="domain" value="${esc(w.domain || '')}" placeholder="域（可选）" style="flex:1 1 80px" title="限定只在某个 HA 域匹配，如 fan / button">
+        </div>
+      </div>`;
+    }).join('');
+    host.querySelectorAll('.re-wrapper-row').forEach((row, i) => {
+      wrapperOpControl(row, list[i] || { op: '' });
+      const clsEl = row.querySelector('[data-w="class"]');
+      if (clsEl) clsEl.addEventListener('change', () => {
+        const old = row.querySelector('[data-w="op"]');
+        wrapperOpControl(row, { op: old ? old.value : '' });
+      });
+      const del = row.querySelector('[data-del-wrapper]');
+      if (del) del.addEventListener('click', () => {
+        syncReWrappers();
+        const arr = reWrappersOf(reCurType());
+        arr.splice(i, 1);
+        reCurType().wrappers = arr;
+        renderReWrappers(reCurType());
+        setWrapperStatus('已删除，点「保存并生效」后写入');
+      });
+    });
+  }
+
+  /** 从编辑区读取封装（不写 state），保存 / 试运行共用。 */
+  function readReWrappers() {
+    const rows = document.querySelectorAll('#re-wrappers .re-wrapper-row');
+    return Array.from(rows).map((row) => {
+      const get = (k) => {
+        const el = row.querySelector(`[data-w="${k}"]`);
+        return el ? String(el.value || '').trim() : '';
+      };
+      const cls = get('class') || 'state';
+      let op = 'state';
+      if (cls === 'action') op = get('op') || 'toggle';
+      else if (cls === 'attr') op = 'attr:' + get('op').replace(/[^a-zA-Z0-9_.]/g, '');
+      const en = row.querySelector('[data-w="enabled"]');
+      return {
+        id: row.dataset.id || newWrapperId(),
+        name: get('name'),
+        class: cls,
+        feature: get('feature'),
+        op,
+        param: get('param'),
+        domain: get('domain').toLowerCase().replace(/[^a-z0-9_]/g, ''),
+        enabled: en ? en.checked : true,
+      };
+    });
+  }
+  function syncReWrappers() {
+    const t = reCurType();
+    if (t) t.wrappers = readReWrappers();
+  }
+
+  /** 试运行设备下拉复用判定规则页已加载的设备候选，不另拉数据。 */
+  function renderWrapperDeviceSel() {
+    const sel = $('re-wrapper-device');
+    if (!sel) return;
+    const list = state.reTestEntities || [];
+    sel.innerHTML = list.map((d, i) => `<option value="${i}"${i === state.reTestIdx ? ' selected' : ''}>${esc(d.name)}</option>`).join('')
+      || '<option value="">无设备</option>';
+  }
+
+  function verifyReWrappers() {
+    const host = $('re-wrapper-result');
+    const sel = $('re-wrapper-device');
+    if (!host) return;
+    const d = (state.reTestEntities || [])[Number(sel && sel.value)];
+    if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
+    const wrappers = readReWrappers().filter((w) => w.feature);
+    if (!wrappers.length) { host.innerHTML = '<span class="hint">还没有填了实体特征的封装。</span>'; return; }
+    const rows = wrappers.map((w) => {
+      const scoped = (d.entities || []).filter((e) => !w.domain || e.domain === w.domain);
+      const f = w.feature.toLowerCase();
+      const exact = scoped.filter((e) => String(e.id).toLowerCase().endsWith(f));
+      const hits = exact.length ? exact : scoped.filter((e) => String(e.id).toLowerCase().includes(f));
+      const name = esc(w.name || w.id);
+      if (!hits.length) {
+        return `<div style="color:#ff8080">${name}：特征 <code>${esc(w.feature)}</code> 未命中实体</div>`;
+      }
+      const legal = w.class !== 'action' || RW_ACTIONS.indexOf(w.op) >= 0;
+      const first = hits[0];
+      let val = '—';
+      if (w.class === 'state') val = first.state;
+      else if (w.class === 'attr') {
+        const attr = String(w.op).slice(5);
+        const attrs = first.attributes || {};
+        val = attrs[attr] != null && attrs[attr] !== '' ? attrs[attr] : first.state;
+      }
+      return `<div style="margin:4px 0"><b>${name}</b> <span class="hint">(${esc(w.class)} · ${esc(w.op)}${w.param ? '(' + esc(w.param) + ')' : ''})</span><br>
+        <span style="color:${hits.length > 1 ? '#FFAB40' : '#4dd4ac'}">命中 ${hits.length} 个${hits.length > 1 ? '（取第 1 个）' : ''}：${esc(hits.slice(0, 5).map((e) => e.id).join('、'))}${hits.length > 5 ? '…' : ''}</span><br>
+        <span class="hint">当前值：${esc(val == null ? '—' : String(val))}${legal ? '' : ' · <b style="color:#ff8080">动作非法</b>'}</span></div>`;
+    });
+    host.innerHTML = `<div class="hint" style="margin-bottom:6px">验证设备：${esc(d.name)} · ${esc(d.id)}</div>` + rows.join('');
   }
 
   /** 从 state.haDevices 构建 deviceId -> visible(true/false/null) 映射。 */
@@ -280,6 +440,7 @@
     sel.innerHTML = state.reTestEntities.map((d, i) => `<option value="${i}" ${i === state.reTestIdx ? 'selected' : ''}>${esc(d.name)}</option>`).join('')
       || '<option>无 HA 实体</option>';
     renderReTestEnts();
+    renderWrapperDeviceSel();
   }
 
   function renderReTestEnts() {
@@ -354,6 +515,9 @@
       const editedColor = colorEl ? String(colorEl.value || '').trim() : '';
       if (editedColor) t.color = editedColor;
       const card = readReCard(); // layout JSON 非法时抛错，避免保存脏数据
+      const wrappers = readReWrappers();
+      const noFeature = wrappers.filter((w) => !w.feature).length;
+      if (noFeature) toast(`有 ${noFeature} 条封装没填实体特征，已跳过`);
       // meta 对内置类型也可写：服务端 update() 会把 color 并进已有 meta，
       // 故只在用户确实输入了颜色时才带 meta，label/icon 用当前值避免被清空。
       const meta = (t.dynamic || editedColor)
@@ -362,13 +526,13 @@
       await api('/api/admin/device-types', {
         method: 'POST',
         body: JSON.stringify({
-          key: t.key, rules: reRulesOf(t), priority, card, meta,
+          key: t.key, rules: reRulesOf(t), priority, card, wrappers, meta,
         }),
       });
       state.deviceTypes = null;
       await loadDeviceTypes();
       renderReTypeList(); renderReRules();
-      toast('判定规则与卡片布局已保存，即时生效');
+      toast('判定规则、卡片布局与动作封装已保存，即时生效');
     } catch (error) { toast('保存失败：' + error.message, 'error'); }
   }
 
@@ -415,6 +579,16 @@
   });
   $('re-save').addEventListener('click', saveReType);
   $('re-reset').addEventListener('click', resetReType);
+  $('re-wrapper-add').addEventListener('click', () => {
+    const t = reCurType(); if (!t) return;
+    syncReWrappers();
+    const arr = reWrappersOf(t);
+    arr.push({ id: newWrapperId(), name: `封装 ${arr.length + 1}`, class: 'action', feature: '', op: 'toggle', param: '', domain: '', enabled: true });
+    t.wrappers = arr;
+    renderReWrappers(t);
+    setWrapperStatus('新增一条，填好语义名与实体特征后点「保存并生效」');
+  });
+  $('re-wrapper-verify').addEventListener('click', verifyReWrappers);
   $('re-reload').addEventListener('click', async () => {
     state.deviceTypes = null;
     await loadDeviceTypes();

@@ -497,7 +497,7 @@
    *        `{entity.attr}` 令牌（温度、亮度这类属性不是独立实体，列表里选不到）
    * @param {Function} options.onPick 选中回调 (entity)；启用了属性时可能带 entity.attr
    */
-  function openEntityPicker({ title = '选择实体', value = '', actionableOnly = false, quickTokens = null, extraEntities = null, onPick, withAttributes = false, groups = null } = {}) {
+  function openEntityPicker({ title = '选择实体', value = '', actionableOnly = false, quickTokens = null, extraEntities = null, wrappers = null, onPick, withAttributes = false, groups = null } = {}) {
     // 追加独立层，不整体替换 dialog-root：本选择器可能叠在另一个弹窗之上
     // （例如「智能」Tab 的场景编辑弹层里选实体），整体替换会把下面正在编辑的表单清掉。
     const root = $('dialog-root');
@@ -577,8 +577,9 @@
     const meta = layer.querySelector('.ent-pick-meta');
     const list = layer.querySelector('.ent-pick-list');
 
-    // 主目录（HA 实体）+ 附加实体（遥控状态等虚拟实体），统一参与筛选/搜索/列表。
-    const all = () => [...((catalog && catalog.entities) || []), ...(extraEntities || [])];
+    // 主目录（HA 实体）+ 附加实体（虚拟实体）+ 动作封装，统一参与筛选/搜索/列表。
+    // 封装带真实设备的 home/room/device 归属，选中设备时随其实体一起出现并置顶。
+    const all = () => [...((catalog && catalog.entities) || []), ...(extraEntities || []), ...(wrappers || [])];
 
     // 属性检索缓存：`temperature=27 27` 这样的可搜串，只在需要挑属性时构建。
     // 目标温度、亮度这类值挂在实体属性上，搜实体列表本身永远搜不到，必须一起搜。
@@ -640,7 +641,8 @@
         if (filters.device && (entity.device || '未归属设备') !== filters.device) return false;
         return true;
       }).sort((a, b) => {
-        // 遥控状态虚拟实体置顶，避免淹没在上千个 HA 实体里。
+        // 封装 > 遥控虚拟实体 > 真实实体：封装是设备内相对置顶，不占弹窗顶部固定区。
+        if (!!a.__wrapperBadge !== !!b.__wrapperBadge) return a.__wrapperBadge ? -1 : 1;
         if (!!a.__remoteBadge !== !!b.__remoteBadge) return a.__remoteBadge ? -1 : 1;
         const key = (e) => `${e.home || ''}|${haEntityRoom(e)}|${e.device || ''}|${e.name || e.id}`;
         return key(a).localeCompare(key(b), 'zh-CN');
@@ -737,7 +739,9 @@
         main.className = 'ent-pick-main';
         const name = document.createElement('span');
         name.className = 'nm';
-        name.textContent = entity.__remoteBadge ? `[${entity.__remoteBadge}] ${entity.name || entity.id}` : (entity.name || entity.id);
+        name.textContent = entity.__wrapperBadge
+          ? `[${entity.__wrapperBadge}] ${entity.name || entity.id}`
+          : (entity.__remoteBadge ? `[${entity.__remoteBadge}] ${entity.name || entity.id}` : (entity.name || entity.id));
         name.title = name.textContent;
         const state = document.createElement('span');
         state.className = 'st';
@@ -752,7 +756,7 @@
 
         const idText = document.createElement('div');
         idText.className = 'ent-pick-id';
-        idText.textContent = entity.id;
+        idText.textContent = entity.__wrapper ? '语义封装 · 点击即插入' : entity.id;
 
         // 属性常驻展示：温度、亮度这类值不是独立实体，只看实体名根本发现不了。
         // 有关键词时优先摆命中的属性；没命中（例如直接搜实体 id）也要给出默认几个，

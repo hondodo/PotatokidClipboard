@@ -552,10 +552,40 @@
   }
 
   /**
-   * 「插入实体」弹窗的系统状态分组（v0.5）：
-   * - 系统状态：内置变量，点击插入 {sys.xxx} / {image}；
-   * - 天气城市：从 state.weatherCities 动态生成带参变量 {sys.weather.<id>}。
-   * 与 HA 实体/遥控状态在同一弹窗混选，复用 onPick 回调。
+   * 系统状态 / 天气城市 → 虚拟设备（替代已废弃的顶部固定块 espSysVarGroups）。
+   * 带 home/room/device 归属，喂进 openEntityPicker 的 extraEntities，
+   * 在「设备」下拉里像 HA 设备一样被筛到；id 直接用 sys 变量名，
+   * 所以点选生成的仍是原样 {sys.xxx}，插入内容不变。
+   * 手机端不再被两块固定内容吃掉可见区。
+   */
+  function espSysVarVirtualEntities() {
+    const SYS_VARS = [
+      ['sys.time', '时间 HH:MM'], ['sys.timeSec', '时间 HH:MM:SS'], ['sys.date', '日期'],
+      ['sys.lunar', '农历'], ['sys.weather.auto', '天气·自动定位'],
+      ['sys.online', '是否联网'], ['sys.wifi', 'WiFi 信号'], ['sys.rssi', '信号强度 dBm'],
+      ['sys.present', '人体感应'], ['sys.occupied', '占用状态'], ['sys.ip', '本机 IP'],
+      ['sys.batt', '电量 %'], ['sys.volt', '电池电压 V'],
+      ['sys.page', '当前页'], ['sys.total', '总页数'], ['sys.pageOf', '页码 4/5'],
+    ];
+    const out = SYS_VARS.map(([id, name]) => ({
+      id, name, state: '',
+      home: '系统', room: '本机状态', device: '本机状态', deviceId: 'vdev_sys', actions: [],
+    }));
+    for (const c of (state.weatherCities || [])) {
+      if (c.id === 'auto') continue;
+      out.push({
+        id: `sys.weather.${c.id}`,
+        name: `天气·${c.name || c.id}`,
+        state: '',
+        home: '系统', room: '天气城市', device: '天气城市', deviceId: 'vdev_weather', actions: [],
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 旧版「插入实体」弹窗顶部的系统状态 / 天气城市固定块。
+   * 已废弃（占用手机端可见区），保留定义仅为兼容外部引用，不再传给弹窗。
    */
   function espSysVarGroups() {
     const SYS_VARS = [
@@ -717,6 +747,10 @@
           if (ctx.sys && Object.prototype.hasOwnProperty.call(ctx.sys, key)) return ctx.sys[key];
           return ESP_FIRMWARE_SYS_KEYS.has(lowerKey) ? `{${key}}` : '';
         }
+        // 封装未解析时保留原文（预览可见、真机也可见），不静默显示空。
+        if (key.startsWith('@w:')) {
+          return Object.prototype.hasOwnProperty.call(ctx.entities, key) ? ctx.entities[key] : `{${key}}`;
+        }
         return ctx.entities[key] || '';
       })
       .replace(/[ \t]+/g, ' ')
@@ -799,6 +833,10 @@
     for (const token of espTemplateTokens(tplAll)) {
       if (token.baseId.startsWith('remote.')) continue;
       ctx.entities[token.key] = espEntityValue(index, map, entityMaps, token.baseId, token.attr);
+    }
+    // 动作封装：前端同构解析，预览所见即真机上报（未解析保留 token 原文）。
+    if (typeof wrapperPreviewValues === 'function') {
+      Object.assign(ctx.entities, wrapperPreviewValues(tplAll, map, entityMaps));
     }
 
     const mainTxt = page.tplMain ? espRenderTemplate(page.tplMain, ctx) : '';
@@ -1518,7 +1556,7 @@
     });
     // 「插入实体」：在光标处插入 {entity_id}，绑定数量不够时可直接引用任意实体。
     host.querySelectorAll('[data-tpl-pick]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const which = btn.dataset.tplPick;
         const inputIds = {
           main: 'esp-tpl-main', sub: 'esp-tpl-sub',
@@ -1533,16 +1571,19 @@
         };
         const input = $(inputIds[which]);
         if (!input) return;
+        // 封装按设备类型取、跟着设备筛选走；失败时空数组，原始实体列表照常可用。
+        const wrappers = await buildWrapperPickerEntities(['state', 'attr']);
         openEntityPicker({
           title: titles[which] || '插入实体',
           quickTokens: espRemoteQuickTokens(page),
-          groups: espSysVarGroups(),
-          extraEntities: espRemoteStatusEntities(),
+          // 系统状态/天气城市已从顶部固定块改为虚拟设备，进「设备」下拉筛选。
+          extraEntities: espRemoteStatusEntities().concat(espSysVarVirtualEntities()),
+          wrappers,
           // 温度、亮度这类值在 HA 里是实体的属性而不是独立实体，列表里选不到，
           // 所以这里允许选中实体后再挑一个属性，插入 `{domain.entity.attr}`。
           withAttributes: true,
           onPick: (entity) => {
-            const token = entity.attr ? `{${entity.id}.${entity.attr}}` : `{${entity.id}}`;
+            const token = wrapperTokenOf(entity) || (entity.attr ? `{${entity.id}.${entity.attr}}` : `{${entity.id}}`);
             const start = input.selectionStart == null ? input.value.length : input.selectionStart;
             const end = input.selectionEnd == null ? input.value.length : input.selectionEnd;
             input.value = input.value.slice(0, start) + token + input.value.slice(end);
@@ -1745,14 +1786,22 @@
       });
       const pick = tr.querySelector('[data-pickbtn]');
       if (pick) {
-        pick.addEventListener('click', () => {
+        pick.addEventListener('click', async () => {
+          const wrappers = typeof buildWrapperPickerEntities === 'function'
+            ? await buildWrapperPickerEntities(['action']) : [];
           openEntityPicker({
             title: `选择按键实体${button.name ? ` · ${button.name}` : ''}`,
             value: button.entityId || '',
             actionableOnly: true,
+            wrappers,
             onPick: (entity) => {
-              button.entityId = entity.id;
-              if (!button.name) button.name = String(entity.name || '').slice(0, 40);
+              // 封装在这里只用来定位真实实体；动作仍走本页「行为」下拉，
+              // 避免在 ESP 页塞入它不认识的动作串。
+              const wrapped = entity.__wrapper && typeof wrapperActionOf === 'function'
+                ? wrapperActionOf(entity) : null;
+              if (entity.__wrapper && !wrapped) return;
+              button.entityId = wrapped ? wrapped.entityId : entity.id;
+              if (!button.name) button.name = String((wrapped ? wrapped.entityName : entity.name) || '').slice(0, 40);
               renderEspPageEditor();
             },
           });

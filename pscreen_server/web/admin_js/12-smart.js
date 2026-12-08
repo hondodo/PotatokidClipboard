@@ -952,12 +952,35 @@
         : '点「选择」打开实体窗口，按家庭/房间/设备挑，也可直接输入 entity_id。';
       picker.append(entInput, entBtn);
       entInput.addEventListener('input', (event) => { action.entityId = event.target.value.trim(); });
-      entBtn.addEventListener('click', () => {
+      entBtn.addEventListener('click', async () => {
+        // 动作类封装按设备类型取；选到封装时翻译成现有 SMART_HA_ACTIONS，
+        // 手动控制执行链路不认 {@w:} 令牌。取不到封装时原实体选择照常可用。
+        const wrappers = typeof buildWrapperPickerEntities === 'function'
+          ? await buildWrapperPickerEntities(['action']) : [];
         openEntityPicker({
           title: '选择 HA 实体 · 动作',
           value: action.entityId || '',
           actionableOnly: true,   // 动作要真能执行，默认只看可控实体（弹窗里可取消）
+          wrappers,
           onPick: (entity) => {
+            if (entity.__wrapper && typeof wrapperActionOf === 'function') {
+              const wrapped = wrapperActionOf(entity);
+              if (!wrapped) {
+                entNote.textContent = '该封装的动作暂不支持智能手动控制，请改用原始实体配置';
+                return;
+              }
+              action.entityId = wrapped.entityId;
+              action.action = wrapped.action;
+              action.param = wrapped.param;
+              action.custom = false;
+              entInput.value = wrapped.entityId;
+              const aSel = actions.querySelector('[data-a="action"]');
+              const pInput = actions.querySelector('[data-a="param"]');
+              if (aSel) aSel.value = wrapped.action;
+              if (pInput) pInput.value = wrapped.param;
+              entNote.textContent = `已按封装「${wrapped.name}」填入：${wrapped.entityName} · ${wrapped.action}${wrapped.param ? '(' + wrapped.param + ')' : ''}`;
+              return;
+            }
             action.entityId = entity.id;
             entInput.value = entity.id;
             // 选中的实体可能只支持部分动作：把可用动作摆出来，避免配了 turn_on

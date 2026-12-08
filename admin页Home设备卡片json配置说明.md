@@ -182,24 +182,6 @@
 ```
 注意：App 端图标前景色取自节点的 `color`/`unavailableColor`（或卡片 `{color}`），**不读 `box.color`**（`box.color` 只在后台预览里作近似前景色）；`box.bg` 背景色不受在线状态影响，始终显示。
 
-**按钮禁用态的颜色（`disableColor`）**：设备**在线但 `enabledWhen` 不满足**（如洗衣机已关机时模式按钮仍显示但不可点）时，`button` / `chip` 的前景色取 `disableColor`；**不填则回退 `color` 本身**（沿用旧行为）。它与另两种颜色职责分离、互不顶替：
-
-| 状态 | 取色字段 |
-|---|---|
-| 可用（`enabledWhen` 满足且设备在线） | `color` |
-| 在线但 `enabledWhen` 不满足（如关机禁用） | `disableColor`（未配回退 `color`） |
-| 设备离线 / unknown（`unavailable`/`unknown`） | `unavailableColor`（未配回退主题禁用灰） |
-
-写法与 `color` 一致，支持 `#RRGGBB` / `#RRGGBBAA`（如 `#A78BFA66` 同色相变暗）/ 语义色名 / `{color}` 占位符 / `colorMap` 阈值。示例（关机时模式按钮变暗紫、仍可点时为亮紫）：
-```json
-{ "type": "chip", "label": "快速洗",
-  "color": "{s:_mode_p_2_3|快速洗=#34D399,default=#A78BFA}",
-  "disableColor": "#A78BFA66",
-  "enabledWhen": "{s:_status_p_2_2|已关机=hide,default=show}=show",
-  "onClick": "selectOption@{id:_mode_p_2_3}:快速洗" }
-```
-注意：`disableColor` 只作用于 `button` / `chip` 的前景色（禁用态），不改变 `visibleWhen` 显隐、不影响 `box.bg` 背景色；需要"隐藏"请用 `visibleWhen`，需要"变灰"请用 `unavailableColor`。
-
 **亮度/进度滑条的槽色与拖动白条色（`trackColor` / `thumbColor`）**：`progress` 节点（含 `interactive:true` 的亮度滑条）底色与拖动拇指可用这两个字段覆盖，`color`/`colorMap` 仍管已填充的彩色部分（三者互不影响）。`trackColor` = 未填充的底轨/槽色，`thumbColor` = 可拖动的白色拇指条颜色；两者写法与 `color` 一致（`#RRGGBB` / `#RRGGBBAA` / 语义色名 / `{color}` 占位符），**在线与离线都会生效**。不填时保持原有默认（在线白拇指+主题槽色、离线灰拇指+深槽色）。例如：
 ```json
 { "type": "progress", "interactive": true, "value": "{brightnessPercent}",
@@ -310,6 +292,7 @@
 | `colorMap` | 字符串 ≤240 | 通用 |
 | `columns` | 数值 1~4（默认 2） | repeat |
 | `confirm` | 字符串 ≤60 | button / chip |
+| `disableColor` | 字符串 ≤400 | 通用 |
 | `enabledWhen` | 字符串 ≤120 | 通用 |
 | `exclude` | 字符串 ≤400 | repeat |
 | `expand` | 布尔（true 才保留） | 通用 / sparkline |
@@ -406,6 +389,7 @@
 | onClick 写法 | 行为 |
 | --- | --- |
 | `kettle@action` | 热水瓶专用：按实时状态选择开始 / 停止，不猜实体 |
+| `wrapper@` | 动作封装（后台「设备判定规则 → 动作封装」按设备类型配置）：wrapper@<封装id>。home 用该封装定义的 feature 在**当前设备实体组**内定位实体，再翻译成上面已有的 toggle@ / press@ / climateTemp@ / number@ 通道；只取动作类封装，翻译不了不下发、绝不猜实体。turn_on/turn_off 首版按 toggle 处理（实测可调） |
 | `toggle@` | toggle@<entityId>：控制指定实体（多路开关的每路大按钮）。 |
 | `press@` | press@<entityId>：按指定实体按钮。 |
 | `selectOption@` | selectOption@<entityId>[:<option>]：把 select 实体切到指定选项； 不带 option 时在 options 里循环到下一项（单个大按钮切换用）。 实体 id 里不会有冒号，按第一个冒号拆分，选项本身可含冒号 （如假日模式的 23:00-06:00）。只对 domain=select 下发， 指定选项时必须在 options 列表里，避免误动作；bloc 做校验与乐观更新。 |
@@ -421,6 +405,7 @@
 | `waterHeaterTemp@` | 热水器目标温度 ±：waterHeaterTemp@<实体>:<增量>（如 +1 / -1，支持小数）；只对 water_heater 实体下发，bloc 按 target_temp_step 对齐并 clamp 到 min/max |
 | `number@` | number 实体数值 ±：number@<实体>:<增量>（如 +5 / -5 / +1，支持小数）；只对 number 实体下发，按实体 min/max/step 对齐并钳制在范围内（空气炸锅温度/时间 ± 用） |
 | `media@` | media_player 专用通道：media@<实体>:<命令>[:<值>]。命令 on/off/toggle 电源、play/pause/stop 播放、next/previous 切曲、volume_up/volume_down、volume:±0.1 按当前 volume_level 步进（0~1）、mute/unmute/mute_toggle 播放静音。只对 media_player 实体下发；注意麦克风静音是独立 switch 实体，用 toggle@ |
+| `virtcmd@` | virtcmd@<machineId>:<cmd>[:<json-args>]：自有设备（TV端）虚拟卡片命令。 虚拟实体不是 HA 设备，不能走 HA WS；服务端按通信账号把 cmd 帧中继给 在线 TV 端。machineId 由占位符 {attr.machine_id} 在渲染期填入，卡片 JSON 不写死设备 id。命令名在服务端严格白名单校验。 |
 | `climateMode@` | 空调模式循环：climateMode@<实体>，依次切下一个 hvac_mode |
 | `climateFan@` | 空调风速：climateFan@<实体> 循环下一档；climateFan@<实体>:+1 / :-1 按实体 fan_modes 索引步进并钳制在两端（± 按钮用，不会回绕） |
 | `toggle` | 切换主实体（未指定 entityId 时） |

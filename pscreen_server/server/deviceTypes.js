@@ -1012,6 +1012,61 @@ function normalizeDictEntry(key, value) {
     return base;
 }
 
+// 动作封装：按设备类型定义一套语义能力，同类设备全复用。
+// 三类：action 动作 / state 读 state / attr 读属性；动作枚举收敛自
+// 12-smart.js 的 SMART_HA_ACTIONS 与卡片 JSON 的 onClick 白名单。
+const WRAPPER_CLASSES = new Set(['action', 'state', 'attr']);
+const WRAPPER_ACTIONS = new Set([
+    'turn_on', 'turn_off', 'toggle', 'press', 'run',
+    'set_temperature', 'set_percentage', 'select_option', 'fan_mode', 'media_play',
+]);
+
+/**
+ * 清洗动作封装列表。
+ * - 空 feature 直接丢弃（没有匹配规则的封装没有意义）；
+ * - id 类型内唯一，非法字符剔除，重复只留第一条；
+ * - class/op 只允许白名单枚举，非法值按类别兜底，不写脏数据。
+ */
+function normalizeWrappers(value) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    const out = [];
+    value.slice(0, 100).forEach((raw, i) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+        let id = String(raw.id == null ? '' : raw.id).trim().replace(/[^a-zA-Z0-9_]/g, '').slice(0, 40);
+        if (!id) id = `w${i + 1}`;
+        if (seen.has(id)) return;
+        const feature = clampText(raw.feature == null ? '' : raw.feature, 120).trim();
+        if (!feature) return;
+        seen.add(id);
+        const cls = WRAPPER_CLASSES.has(raw.class) ? raw.class : 'state';
+        let op;
+        if (cls === 'action') {
+            op = WRAPPER_ACTIONS.has(raw.op) ? raw.op : 'toggle';
+        } else if (cls === 'state') {
+            op = 'state';
+        } else {
+            const candidate = String(raw.op == null ? '' : raw.op).trim();
+            // T1：op=attr:<属性名>；未填时回落到 feature 本身（feature 即属性名）。
+            op = /^attr:[a-zA-Z0-9_.]+$/.test(candidate)
+                ? candidate
+                : `attr:${feature.replace(/[^a-zA-Z0-9_.]/g, '') || 'state'}`;
+        }
+        const domain = String(raw.domain == null ? '' : raw.domain).trim().toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 40);
+        out.push({
+            id,
+            name: clampText(raw.name || id, 60),
+            class: cls,
+            feature,
+            op,
+            param: clampText(raw.param == null ? '' : raw.param, 80),
+            domain,
+            enabled: raw.enabled !== false,
+        });
+    });
+    return out;
+}
+
 function normalizeRules(value) {
     if (!Array.isArray(value)) return [];
     return value.slice(0, 50).filter((r) => r && typeof r === 'object').map((r, i) => ({
@@ -1120,6 +1175,7 @@ function createDeviceTypeService({ file } = {}) {
         const isNew = Object.prototype.hasOwnProperty.call(ov, 'dict')
             || Object.prototype.hasOwnProperty.call(ov, 'rules')
             || Object.prototype.hasOwnProperty.call(ov, 'card')
+            || Object.prototype.hasOwnProperty.call(ov, 'wrappers')
             || Object.prototype.hasOwnProperty.call(ov, 'meta');
         const dictPatch = isNew ? (ov.dict || {}) : ov;
         const defaultRule = DEFAULT_RULES[key] || {};
@@ -1133,6 +1189,7 @@ function createDeviceTypeService({ file } = {}) {
             dict: normalizeDictEntry(key, dictPatch),
             rules: normalizeRules(ov.rules != null ? ov.rules : defaultRule.rules),
             card: normalizeCard(ov.card, key),
+            wrappers: normalizeWrappers(ov.wrappers),
             priority: Number.isFinite(ov.priority) ? ov.priority : (defaultRule.priority || 5),
             customized: Object.prototype.hasOwnProperty.call(overrides, key),
             dynamic: !meta,
@@ -1168,6 +1225,7 @@ function createDeviceTypeService({ file } = {}) {
             dict: Object.assign({}, cur.dict),
             rules: patch.rules != null ? normalizeRules(patch.rules) : cur.rules,
             card: patch.card != null ? normalizeCard(patch.card, k) : cur.card,
+            wrappers: patch.wrappers != null ? normalizeWrappers(patch.wrappers) : cur.wrappers,
             priority: patch.priority != null ? Number(patch.priority) || 5 : cur.priority,
             meta: patch.meta != null ? {
                 label: clampText(patch.meta.label || cur.label, 40),
@@ -1195,6 +1253,7 @@ function createDeviceTypeService({ file } = {}) {
             dict: {},
             rules: normalizeRules((meta && meta.rules) || [{ id: 'r' + Date.now(), name: '新类型规则 1', enabled: true, conds: [{ field: 'domain', op: 'eq', value: '' }] }]),
             card: normalizeCard(meta && meta.card, k),
+            wrappers: normalizeWrappers(meta && meta.wrappers),
             priority: meta && meta.priority != null ? Number(meta.priority) || 5 : 5,
             meta: {
                 label: clampText((meta && meta.label) || k, 40),
@@ -1399,6 +1458,9 @@ module.exports = {
     normalizeDictEntry,
     normalizeRules,
     normalizeCard,
+    normalizeWrappers,
+    WRAPPER_CLASSES,
+    WRAPPER_ACTIONS,
     createDeviceTypeService,
     classify,
     fieldValue,

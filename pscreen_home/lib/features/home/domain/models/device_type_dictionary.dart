@@ -231,6 +231,44 @@ class DeviceCardConfig {
   }
 }
 
+/// 动作封装：后台在「设备判定规则」页按类型配置，随类型字典下发。
+/// 卡片 onClick 写 `wrapper@<id>` 时，home 用本条定义的 feature 在当前设备实体组
+/// 内定位实体，再翻译成现有 onClick 白名单通道，不新造动作通道。
+class DeviceWrapper {
+  const DeviceWrapper({
+    required this.id,
+    required this.name,
+    required this.classType,
+    required this.feature,
+    required this.op,
+    this.param = '',
+    this.domain = '',
+    this.enabled = true,
+  });
+
+  factory DeviceWrapper.fromJson(Map<String, dynamic> json) {
+    return DeviceWrapper(
+      id: '${json['id'] ?? ''}',
+      name: '${json['name'] ?? json['id'] ?? ''}',
+      classType: '${json['class'] ?? 'state'}',
+      feature: '${json['feature'] ?? ''}',
+      op: '${json['op'] ?? 'state'}',
+      param: '${json['param'] ?? ''}',
+      domain: '${json['domain'] ?? ''}',
+      enabled: json['enabled'] != false,
+    );
+  }
+
+  final String id;
+  final String name;
+  final String classType;
+  final String feature;
+  final String op;
+  final String param;
+  final String domain;
+  final bool enabled;
+}
+
 /// 单条类型规则。字段与服务端 DICT_DEFAULTS 一致，另含判定规则与卡片配置。
 class DeviceTypeRule {
   const DeviceTypeRule({
@@ -246,6 +284,7 @@ class DeviceTypeRule {
     this.priority = 5,
     this.rules = const <DeviceRule>[],
     this.card,
+    this.wrappers = const <DeviceWrapper>[],
   });
 
   final String key;
@@ -260,6 +299,7 @@ class DeviceTypeRule {
   final int priority;
   final List<DeviceRule> rules;
   final DeviceCardConfig? card;
+  final List<DeviceWrapper> wrappers;
 
   factory DeviceTypeRule.fromJson(Map<String, dynamic> json) {
     final String key = '${json['key'] ?? ''}';
@@ -274,6 +314,16 @@ class DeviceTypeRule {
         if (r is Map) {
           rules.add(DeviceRule.fromJson(
               r.map((dynamic k, dynamic v) => MapEntry<String, dynamic>('$k', v))));
+        }
+      }
+    }
+    final List<DeviceWrapper> wrappers = <DeviceWrapper>[];
+    final dynamic rawWrappers = json['wrappers'];
+    if (rawWrappers is List) {
+      for (final dynamic w in rawWrappers) {
+        if (w is Map) {
+          wrappers.add(DeviceWrapper.fromJson(
+              w.map((dynamic k, dynamic v) => MapEntry<String, dynamic>('$k', v))));
         }
       }
     }
@@ -294,6 +344,7 @@ class DeviceTypeRule {
           ? DeviceCardConfig.fromJson(
               rawCard.map((dynamic k, dynamic v) => MapEntry<String, dynamic>('$k', v)))
           : null,
+      wrappers: wrappers,
     );
   }
 
@@ -362,6 +413,18 @@ class DeviceTypeDictionary {
 
   /// admin 显式分类映射：HA device_id → deviceType。空表示未分类。
   String? explicitTypeOf(String deviceId) => _classification[deviceId];
+
+  /// 取某设备所属类型的动作封装定义（卡片 onClick 的 `wrapper@<id>` 用）。
+  DeviceWrapper? wrapperOf(String deviceId, String wrapperId) {
+    final String? key = classifiedTypeOf(deviceId) ?? explicitTypeOf(deviceId);
+    if (key == null || key.isEmpty) return null;
+    final DeviceTypeRule? rule = _rules[key];
+    if (rule == null) return null;
+    for (final DeviceWrapper w in rule.wrappers) {
+      if (w.id == wrapperId && w.enabled) return w;
+    }
+    return null;
+  }
 
   /// 显式消歧守卫：设备已被 admin 声明为别的类型时返回 true，
   /// 对应 Summary 的 tryBuild 应据此跳过该设备（根治后缀串类）。

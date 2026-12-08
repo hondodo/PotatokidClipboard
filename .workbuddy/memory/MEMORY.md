@@ -8,6 +8,12 @@
 - `ssh 100.83.142.107`=pscreen-sync 备份同步机：直接 honghao 登录，非交互需 `export PATH="$HOME/.npm-global/bin:$PATH"; export PM2_HOME=/home/honghao/.pm2`；**不开 3000/my-server**，只同步 aliyun 数据和源码。
 - `ssh aliyun-test`=8.148.177.121：HA 8123 在此，pscreen_server 已停，旧 my-server 建议 stop 不删。
 
+## 留言 / 录音文件链路（用户明确要求记住，2026-12-08 核实）
+- **留言、录音都走 aliyun，不走 yuntu**：设备从 `8.163.140.176:3000` 下载，文件在 aliyun `datas/esp_inbox/`（留言）、`datas/esp_audio/`（本机录音），下发 URL 是本机相对路径 `/api/device/esp/inbox/file?...`、`/api/device/esp/audio/file?...`。
+- 依据：`datas/forward_config.json` 的 **`espAudioEnabled: false`**（总开关 `enabled: true` 只管普通上传镜像，不代表留言走 yuntu）；线上 `esp_inbox/index.json` 22 条留言 `fileUrl` 全为空。`inboxAudioUrl()` 仅在 `item.fileUrl` 是绝对 URL 时才用 yuntu 签名直链，当前不触发。
+- yuntu（`143.203.52.132:47292`）目前仍承担：普通上传镜像、App 更新元数据代理、图标转发、TV/Home 日志 zip 镜像。**与留言/录音音频无关**。
+- 排查播放/下载故障不要再臆断「yuntu 链路慢」；先看上述开关与实际下发的 URL。若以后把 `espAudioEnabled` 改回 true 或改了 baseUrl/地址，**必须同步更新本条**。
+
 ## 部署铁律
 - 全部 pm2；先改源码再部署，绝不在部署机直接改文件；部署前 `git fetch`（共享机曾回退别人 admin.js）。
 - `server/*.js`→`/home/honghao/services/tools/server/`；`web/admin.html`→`build/web/admin.html`（machines.json 在 `datas/admin/`）；11-esp.js→`build/web/admin_js/`。

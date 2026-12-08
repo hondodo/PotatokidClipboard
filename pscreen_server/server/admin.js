@@ -4525,6 +4525,9 @@ function attachAdmin(app, options = {}) {
     // 自定义模板里可直接写实体 id 或属性：
     // `卧室灯{switch.bedroom_light}`、`当前{climate.bed.current_temperature}`。
     const ESP_TPL_TOKEN_RE = /\{([a-z][a-z0-9_]*\.[a-z0-9_]+)(?:\.([a-z0-9_]+))?\}/gi;
+    // 动作封装 token：`{@w:<deviceId>.<wrapperId>}`，由 admin 点选生成、用户不手写。
+    // `@` 开头与实体令牌、sys 令牌的正则都不冲突，单独解析，不动现有规则。
+    const ESP_WRAPPER_TOKEN_RE = /\{@w:([a-zA-Z0-9_-]+)\.([a-zA-Z0-9_]+)\}/g;
     // 这些 sys 变量由固件在绘制时取本机实时值，服务端不下发、原样保留 token。
     const ESP_FIRMWARE_SYS_KEYS = new Set([
         'sys.online', 'sys.wifi', 'sys.rssi', 'sys.present', 'sys.occupied',
@@ -4547,6 +4550,77 @@ function attachAdmin(app, options = {}) {
             out.push({ baseId: m[1], attr, key: attr === 'state' ? m[1] : `${m[1]}.${attr}` });
         }
         return out;
+    }
+
+    /** 抽出模板里的动作封装令牌，供服务端查封装定义并解析成显示值。 */
+    function parseEspWrapperTokens(text) {
+        const out = [];
+        ESP_WRAPPER_TOKEN_RE.lastIndex = 0;
+        let m;
+        while ((m = ESP_WRAPPER_TOKEN_RE.exec(String(text || '')))) {
+            out.push({ deviceId: m[1], wrapperId: m[2], key: `@w:${m[1]}.${m[2]}` });
+        }
+        return out;
+    }
+
+    /**
+     * 用封装里的 feature 在设备实体组内匹配实体。
+     * 精确后缀优先，其次子串；命中多个时取第一个（首版假设 T3）。
+     */
+    function matchWrapperEntity(entities, wrapper) {
+        const scoped = (entities || []).filter((e) => e && e.id
+            && (!wrapper.domain || String(e.domain || '').toLowerCase() === wrapper.domain));
+        const feature = String(wrapper.feature || '').toLowerCase();
+        if (!feature) return [];
+        const exact = scoped.filter((e) => String(e.id).toLowerCase().endsWith(feature));
+        return exact.length ? exact : scoped.filter((e) => String(e.id).toLowerCase().includes(feature));
+    }
+
+    /**
+     * 封装令牌 → 显示值（纯函数，便于单测）。
+     * 查不到设备/类型/封装/实体，或动作类误入模板，都记 problem 并保留原 token。
+     */
+    function resolveEspWrapperValues({ tokens, deviceEntities, typeOf, types, globalMap, entityMap }) {
+        const values = {};
+        const problems = [];
+        const typeMap = new Map((types || []).map((t) => [t.key, t]));
+        for (const token of tokens || []) {
+            const entities = deviceEntities && deviceEntities[token.deviceId];
+            if (!entities || !entities.length) {
+                problems.push({ key: token.key, reason: 'device' });
+                continue;
+            }
+            const typeKey = typeof typeOf === 'function' ? typeOf(token.deviceId) : '';
+            const type = typeMap.get(typeKey);
+            const wrapper = ((type && type.wrappers) || []).find((w) => w.id === token.wrapperId && w.enabled !== false);
+            if (!wrapper) {
+                problems.push({ key: token.key, reason: typeKey ? 'wrapper' : 'type' });
+                continue;
+            }
+            if (wrapper.class === 'action') {
+                problems.push({ key: token.key, reason: 'action-in-template' });
+                continue;
+            }
+            const entity = matchWrapperEntity(entities, wrapper)[0];
+            if (!entity) {
+                problems.push({ key: token.key, reason: 'entity' });
+                continue;
+            }
+            let value;
+            if (wrapper.class === 'state') {
+                value = entity.state;
+            } else {
+                const attr = String(wrapper.op || '').slice(5);
+                const attrs = entity.attributes || {};
+                value = attrs[attr] != null && attrs[attr] !== '' ? attrs[attr] : entity.state;
+            }
+            value = value == null ? '' : String(value);
+            const own = entityMap && entityMap.get(entity.id);
+            if (own && own.has(value)) value = own.get(value);
+            else if (globalMap && globalMap.has(value)) value = globalMap.get(value);
+            values[token.key] = value;
+        }
+        return { values, problems };
     }
 
     /** 抽出模板里用到的系统变量全名（sys.time / sys.weather.gz / image …），供按需取数。 */
@@ -4646,6 +4720,11 @@ function attachAdmin(app, options = {}) {
                     // 未定义变量整段省略（拍板项 2）；本机类留给固件。
                     return ESP_FIRMWARE_SYS_KEYS.has(lowerKey) ? `{${key}}` : '';
                 }
+                // 封装令牌查不到定义时保留原文（预览里标黄、真机上可见），
+                // 不静默显示空——和城市 id 失效同款处理。
+                if (key.startsWith('@w:')) {
+                    return Object.prototype.hasOwnProperty.call(ctx.entities, key) ? ctx.entities[key] : `{${key}}`;
+                }
                 return ctx.entities[key] || '';
             })
             .replace(/[ \t]+/g, ' ')
@@ -4675,6 +4754,8 @@ function attachAdmin(app, options = {}) {
         // 「显示图片」勾选后整页只出点阵图：标题/正文/按键提示全部清空。
         // 老配置没有 enabled 字段时，模板只写 {image} 仍按纯图片页兼容。
         let showImageOnly = false;
+        // 封装令牌解析诊断：只随 JSON 响应下发给后台预览，不进固件的 text 行。
+        let wrapperProblems = [];
         // 显示开关在 if(pageObj) 外也要用（ROWS 行组装），缺省按显示处理。
         const showTitle = !pageObj || pageObj.showTitle !== false;
         const showKeys = !pageObj || pageObj.showKeys !== false;
@@ -4805,6 +4886,49 @@ function attachAdmin(app, options = {}) {
                     }
                 }
             }
+            // ---- 动作封装令牌：查封装定义 → 设备实体组 → feature 命中 → 取 state/attr ----
+            // 只对模板里实际出现的设备做分类，避免每次取数都遍历整个 HA 目录。
+            const wrapperTokens = parseEspWrapperTokens(tplAll);
+            if (wrapperTokens.length) {
+                let wrapperCatalog = null;
+                try {
+                    wrapperCatalog = await haCatalogService.getCatalog();
+                } catch (error) {
+                    console.warn(`[esp] ${id} 封装取 HA 目录失败，令牌将保留原文:`, error.message);
+                }
+                const deviceEntities = {};
+                for (const e of ((wrapperCatalog && wrapperCatalog.entities) || [])) {
+                    const devKey = e.deviceId || `entity:${e.id}`;
+                    (deviceEntities[devKey] || (deviceEntities[devKey] = [])).push({
+                        id: e.id,
+                        domain: e.domain,
+                        name: e.name,
+                        state: e.state,
+                        attributes: e.attributes || {},
+                    });
+                }
+                const types = deviceTypeService.list();
+                const classified = {};
+                for (const deviceId of new Set(wrapperTokens.map((t) => t.deviceId))) {
+                    const entities = deviceEntities[deviceId];
+                    if (!entities || !entities.length) continue;
+                    const hit = deviceTypes.classify(entities, types);
+                    if (hit) classified[deviceId] = hit.key;
+                }
+                const resolved = resolveEspWrapperValues({
+                    tokens: wrapperTokens,
+                    deviceEntities,
+                    typeOf: (deviceId) => classified[deviceId],
+                    types,
+                    globalMap,
+                    entityMap,
+                });
+                Object.assign(ctx.entities, resolved.values);
+                wrapperProblems = resolved.problems;
+                if (wrapperProblems.length) {
+                    console.warn(`[esp] ${id} 封装未解析:`, wrapperProblems);
+                }
+            }
             // 屏幕内容完全来自页内模板：填了才显示，留空就是空行（无字典兜底）。
             if (tplMain) display.main = renderEspTemplate(tplMain, ctx);
             if (tplSub) display.sub = renderEspTemplate(tplSub, ctx);
@@ -4915,7 +5039,7 @@ function attachAdmin(app, options = {}) {
                 [pageLine, screenLine, barLine, timeLine, displayLine, rowsLine]
                     .concat(extra, gestureLines, rfGestureLines, lines).join('\n'));
         }
-        return jsonOk(res, { deviceId: id, page, pageTotal, actions, display });
+        return jsonOk(res, { deviceId: id, page, pageTotal, actions, display, wrapperProblems });
     });
 
     // ------------------------------------------------------------ ESP 长按录音
@@ -6666,11 +6790,11 @@ function attachAdmin(app, options = {}) {
         const body = req.body || {};
         const key = String(body.key == null ? '' : body.key);
         try {
-            // 新格式可同时保存 dict / rules / card / priority / meta；旧格式只给 dict。
-            const hasRulePatch = body.rules != null || body.card != null
+            // 新格式可同时保存 dict / rules / card / wrappers / priority / meta；旧格式只给 dict。
+            const hasRulePatch = body.rules != null || body.card != null || body.wrappers != null
                 || body.priority != null || body.meta != null;
             const patch = hasRulePatch
-                ? { dict: body.dict, rules: body.rules, card: body.card, priority: body.priority, meta: body.meta }
+                ? { dict: body.dict, rules: body.rules, card: body.card, wrappers: body.wrappers, priority: body.priority, meta: body.meta }
                 : (body.dict || {});
             const updated = deviceTypeService.update(key, patch);
             const sent = pushConfigForDeviceTypes();
@@ -6687,7 +6811,7 @@ function attachAdmin(app, options = {}) {
         try {
             const created = deviceTypeService.create(body.key, {
                 label: body.label, icon: body.icon, color: body.color,
-                rules: body.rules, card: body.card, priority: body.priority,
+                rules: body.rules, card: body.card, wrappers: body.wrappers, priority: body.priority,
             });
             const sent = pushConfigForDeviceTypes();
             console.log(`[deviceTypes] 新建类型 ${created.key}（${created.label}），config 推送 ${sent} 台`);

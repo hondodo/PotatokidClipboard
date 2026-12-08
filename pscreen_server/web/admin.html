@@ -526,6 +526,33 @@
                 </div>
               </div>
             </details>
+
+            <!-- 动作封装：按设备类型配一套语义能力，插入实体弹窗里优先展示 -->
+            <details class="re-wrapper-details" id="re-wrapper-details" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+              <summary style="cursor:pointer;font-weight:600;color:var(--accent)">▾ 动作封装（类型级复用 · 插入实体时优先展示）</summary>
+              <div style="margin-top:10px">
+                <p class="hint" style="margin:0 0 8px">
+                  一条封装 = <b>语义名 + 类别 + 实体特征 + 动作/读取</b>。给当前类型配一次，该类型所有设备共用；在 ESP 模板 / 手动控制点「插入实体」、选中某台设备后，封装排在真实实体前面，点一下即插入（插入内容由系统生成，不用手写）。
+                  <b>实体特征填后缀或子串</b>（如 <code>_on_p_2_1</code>、<code>current_temperature</code>），不要写完整 entity_id。
+                </p>
+                <div id="re-wrappers"><div class="empty">加载中…</div></div>
+                <div class="re-btn-row" style="margin-top:6px">
+                  <button class="btn small" type="button" id="re-wrapper-add">＋ 添加封装</button>
+                  <span class="hint" id="re-wrapper-status" style="margin-left:8px"></span>
+                </div>
+                <div style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                    <span style="font-weight:600;color:var(--accent)">▸ 试运行</span>
+                    <span class="hint">用下方已加载的真实设备验证特征命中与动作合法性（用当前未保存内容，改完不保存也能试）</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <select id="re-wrapper-device" style="max-width:280px"><option value="">无设备</option></select>
+                    <button class="btn small" type="button" id="re-wrapper-verify">验证封装</button>
+                  </div>
+                  <div id="re-wrapper-result" style="margin-top:8px"><span class="hint">选一台设备后点「验证封装」。</span></div>
+                </div>
+              </div>
+            </details>
             <div class="re-btn-row" style="margin-top:12px">
               <button class="btn primary small" type="button" id="re-save">保存并生效</button>
               <button class="btn small" type="button" id="re-reset">恢复默认</button>
@@ -831,6 +858,7 @@
   <script src="admin_js/10-device-types.js"></script>
   <script src="admin_js/11-esp.js"></script>
   <script src="admin_js/12-smart.js"></script>
+  <script src="admin_js/12b-wrappers.js"></script>
   <script src="admin_js/13-device-placements.js"></script>
   <script src="admin_js/14-kws.js"></script>
   <script src="admin_js/99-boot.js"></script>

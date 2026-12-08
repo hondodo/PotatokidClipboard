@@ -1094,6 +1094,62 @@ class _ControlGridState extends State<_ControlGrid> {
               }
               return;
             }
+            // wrapper@<封装id>：后台按设备类型配置的语义动作。用当前设备的封装定义
+            // 在**本设备实体组**内按 feature 定位实体，翻译成现有 onClick 白名单后
+            // 递归走同一套派发/校验，不新造动作通道；翻译不了就拒绝，绝不猜实体。
+            if (trimmed.startsWith('wrapper@')) {
+              final String wid = trimmed.substring('wrapper@'.length).trim();
+              final DeviceWrapper? w = group.deviceId == null
+                  ? null
+                  : ruleDict.wrapperOf(group.deviceId!, wid);
+              if (w == null || w.classType != 'action' || w.feature.isEmpty) {
+                reject();
+                return;
+              }
+              final String feature = w.feature.toLowerCase();
+              HaEntityStateModel? target;
+              for (final HaEntityStateModel e in group.entities) {
+                if ((w.domain.isEmpty || e.domain == w.domain)
+                    && e.entityId.toLowerCase().endsWith(feature)) {
+                  target = e;
+                  break;
+                }
+              }
+              target ??= w.domain.isEmpty
+                  ? null
+                  : group.entities.cast<HaEntityStateModel?>().firstWhere(
+                        (HaEntityStateModel? e) =>
+                            e != null && e.domain == w.domain && e.entityId.toLowerCase().contains(feature),
+                        orElse: () => null);
+              target ??= w.domain.isEmpty
+                  ? group.entities.cast<HaEntityStateModel?>().firstWhere(
+                        (HaEntityStateModel? e) =>
+                            e != null && e.entityId.toLowerCase().contains(feature),
+                        orElse: () => null)
+                  : null;
+              if (target == null) {
+                reject();
+                return;
+              }
+              final String p = w.param.trim();
+              String translated = '';
+              if (w.op == 'toggle' || w.op == 'turn_on' || w.op == 'turn_off') {
+                // 首版假设 T2：卡片侧 turn_on/turn_off 按 toggle 处理，实测再调。
+                translated = 'toggle@${target.entityId}';
+              } else if (w.op == 'press' || w.op == 'run') {
+                translated = 'press@${target.entityId}';
+              } else if (w.op == 'set_temperature' && p.isNotEmpty) {
+                translated = 'climateTemp@${target.entityId}:$p';
+              } else if (w.op == 'set_percentage' && p.isNotEmpty) {
+                translated = 'number@${target.entityId}:$p';
+              }
+              if (translated.isEmpty) {
+                reject();
+                return;
+              }
+              dispatchAction(translated, completer: completer);
+              return;
+            }
             // toggle@<entityId>：控制指定实体（多路开关的每路大按钮）。
             if (trimmed.startsWith('toggle@')) {
               final String target = trimmed.substring('toggle@'.length).trim();
