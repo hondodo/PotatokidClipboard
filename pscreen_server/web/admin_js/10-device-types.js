@@ -482,12 +482,12 @@
     const val = sel && sel.value;
     if (val === '__all__') {
       host.innerHTML = `<div class="hint" style="margin-bottom:6px">正在验证 ${devices.length} 台命中设备的 ${wrappers.length} 条封装（点设备名可展开/收起）</div>`
-        + devices.map((d, i) => reWrapDeviceHtml(d, wrappers, i === 0)).join('');
+        + devices.map((d) => reWrapDeviceHtml(d, wrappers, false)).join('');
       return;
     }
     const d = devices[Number(val)];
     if (!d) { host.innerHTML = '<span class="hint">没有可验证的设备，先加载 HA 实体。</span>'; return; }
-    host.innerHTML = reWrapDeviceHtml(d, wrappers, true);
+    host.innerHTML = reWrapDeviceHtml(d, wrappers, false);
   }
 
   /** 从 state.haDevices 构建 deviceId -> visible(true/false/null) 映射。 */
