@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.67";
+static const char *APP_VER             = "oled-7.68";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -356,6 +356,16 @@ char     kwsWords[KWS_WORD_MAX][KWS_WORD_ID_MAX + 1] = {0};
 static char (*kwsNames)[KWS_WORD_NAME_MAX + 1] = nullptr;
 // 显示名缺失时回落到 id（老版本 NVS 没有 kn* 键）。
 #define KWS_NAME(i) ((kwsNames && kwsNames[i][0]) ? kwsNames[i] : kwsWords[i])
+// oled-7.68：有词表但一个中文名都没有 → 说明服务端已下发 kwsname 而本机还没同步到
+// （7.67 踩过：服务端 kwsv 截低32位与本地恰好相等，版本号守卫永远不成立）。
+// 用它做同步兜底，不依赖版本号是否变化。
+static bool kwsNamesMissing() {
+  if (!kwsNames || kwsWordCount == 0) return false;
+  for (uint8_t i = 0; i < kwsWordCount; i++) {
+    if (kwsNames[i][0]) return false;
+  }
+  return true;
+}
 uint8_t  kwsWordCount = 0;
 uint32_t kwsWordsVer = 0;
 uint8_t  kwsSel = 0;              // 当前选中的采集词索引
@@ -2318,7 +2328,7 @@ void handleServerVars() {
         // 0xFFFFFFFF（实测 ver=4294967295），导致版本永远判不一致、反复拉配置，
         // 且后台改词表后设备也认不出变化。改用 64 位解析后截低 32 位作为版本号。
         uint32_t wver = (uint32_t)strtoull(lastPostResp.c_str() + wc + 1, nullptr, 10);
-        if (wver > 0 && wver != kwsWordsVer) {
+        if (wver > 0 && (wver != kwsWordsVer || kwsNamesMissing())) {
           String wtext;
           if (getText("/api/device/esp/config?format=text&deviceId=" + deviceId, wtext)) {
             uint8_t n = 0;
@@ -2887,19 +2897,24 @@ static void rfFireTap(uint32_t code) {
   // 配了双击的键原本要把第一下挂起 500ms 等第二下，期间一帧抖动就被判成
   // 双击（=发送），停止请求永远到不了 recStopReq，只能跑到 30s 上限。
   // 但不能对双击=切词的键也这么干，否则双击停止会被拆成两次单击。
-  bool stopOnTap = false;
+  int stopActIdx = -1;
   for (uint8_t i = 0; i < rfActCount; i++) {
     if (rfActCode[i] == code &&
         (!strcmp(rfActSingle[i], "rec_kws_toggle") || !strcmp(rfActSingle[i], "record"))) {
-      stopOnTap = true;
+      stopActIdx = (int)i;
       break;
     }
   }
-  if (recBusy && recCapMicOpen && g->dbl && stopOnTap) {
+  if (recBusy && recCapMicOpen && g->dbl && stopActIdx >= 0) {
     char hex[9];
     snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
-    espEvent("[key] rf=%s gesture=single(immediate-stop) cap=%d", hex, 1);
-    handleRfCode(code, "single");
+    // oled-7.68：停止是纯本地动作，绝不能走 postRfCode 的 HTTP 往返。
+    // 7.67 实测：采集期间 HTTP POST 失败（后台只收到采集开始那一次请求），
+    // recStopReq 一直没置位，明明按了停止却跑满 30s。这里直接用缓存的
+    // single 动作本地执行，零网络、立即生效，且不破坏「双击=切词」的键。
+    espEvent("[key] rf=%s gesture=single(immediate-stop) cap=%d act=%s",
+             hex, 1, rfActSingle[stopActIdx]);
+    handleRecAction(String(rfActSingle[stopActIdx]));
     rfTapCode = 0;
     rfTapSecond = false;
     return;
