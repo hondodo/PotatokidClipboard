@@ -259,7 +259,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.63";
+static const char *APP_VER             = "oled-7.64";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -2255,7 +2255,10 @@ void handleServerVars() {
     if (wp >= 0) {
       int wc = lastPostResp.indexOf(':', wp);
       if (wc >= 0) {
-        uint32_t wver = (uint32_t)strtoul(lastPostResp.c_str() + wc + 1, nullptr, 10);
+        // oled-7.64：服务端 kwsVer 是 13 位毫秒时间戳，32 位 strtoul 会溢出成
+        // 0xFFFFFFFF（实测 ver=4294967295），导致版本永远判不一致、反复拉配置，
+        // 且后台改词表后设备也认不出变化。改用 64 位解析后截低 32 位作为版本号。
+        uint32_t wver = (uint32_t)strtoull(lastPostResp.c_str() + wc + 1, nullptr, 10);
         if (wver > 0 && wver != kwsWordsVer) {
           String wtext;
           if (getText("/api/device/esp/config?format=text&deviceId=" + deviceId, wtext)) {
@@ -2409,7 +2412,7 @@ bool applyDeviceConfig(const String &text) {
     } else if (k == "npins") {
       count = v.toInt();
     } else if (k == "kwsv") {
-      kwsWordsVer = (uint32_t)strtoul(v.c_str(), nullptr, 10);
+      kwsWordsVer = (uint32_t)strtoull(v.c_str(), nullptr, 10);  // oled-7.64：13 位毫秒版本号，32 位 strtoul 会溢出
     } else if (k == "kws") {
       // 采集词表：id1|id2|...，只存 id（显示名不进固件，屏幕直接显示 id）。
       uint8_t n = 0;
@@ -3157,9 +3160,12 @@ void kwsStartCapture(bool isKws) {
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
+    // oled-7.64：定位 pass 后闪退——PSRAM 分配失败会直接弹 toast 退回主屏。
+    espEvent("[kws] fail nomem need=%u free=%u", (unsigned)(dataCap + 44), (unsigned)ESP.getFreePsram());
     oledToast("采集", "内存不足", "PSRAM 分配失败");
     return;
   }
+  espEvent("[kws] alloc ok need=%u free=%u", (unsigned)(dataCap + 44), (unsigned)ESP.getFreePsram());
   ampStopPlay();
   cancelInboxBatch();
   voiceListMode = 0;
@@ -3174,12 +3180,15 @@ void kwsStartCapture(bool isKws) {
   lastActivityAt = millis();
   i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
   if (!i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
+    // oled-7.64：麦克风 begin 失败也会弹 toast 退回主屏，这是最可疑的一处。
+    espEvent("[kws] fail mic-begin bclk=%d ws=%d sd=%d", PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, PIN_I2S_MIC_SD);
     free(recCapBuf);
     recCapBuf = nullptr;
     recBusy = false;
     oledToast("采集", "麦克风初始化失败", "检查 14/15/16 接线");
     return;
   }
+  espEvent("[kws] mic begin ok");
   recCapMicOpen = true;
   // 丢启动瞬态毛刺。
   static uint8_t dump[REC_READ_FRAMES * 8];
@@ -3192,6 +3201,9 @@ void kwsStartCapture(bool isKws) {
   }
   recCapStartAt = millis();   // 丢完毛刺再计时
   recCapUiAt = 0;
+  // oled-7.64：走到这里=采集真正开始且屏幕画了「采集中」；
+  // 若用户仍看到闪回主屏，说明是主循环 drawMain 覆盖了覆盖层，不是启动失败。
+  espEvent("[kws] ok drawing-ui busy=%d mic=%d", recBusy ? 1 : 0, recCapMicOpen ? 1 : 0);
   drawRecCapture();
 }
 
