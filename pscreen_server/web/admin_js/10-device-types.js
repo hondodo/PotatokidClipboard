@@ -308,20 +308,21 @@
     }
     host.innerHTML = list.map((w, i) => {
       const cls = RW_CLASSES.some((c) => c.v === w.class) ? w.class : 'state';
-      return `<div class="re-wrapper-row" data-id="${esc(w.id || newWrapperId())}" data-i="${i}" style="border:1px solid var(--border);border-radius:8px;padding:8px;margin-bottom:8px">
-        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
-          <input type="text" data-w="name" value="${esc(w.name || '')}" placeholder="语义名，如 开机" style="flex:1 1 120px" title="插入实体弹窗里显示的名字">
-          <select data-w="class" title="动作 / 状态 / 属性">${RW_CLASSES.map((c) => `<option value="${c.v}"${cls === c.v ? ' selected' : ''}>${c.d}</option>`).join('')}</select>
+      return `<div class="re-wrapper-row" data-id="${esc(w.id || newWrapperId())}" data-i="${i}" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--panel-2)">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <span class="hint" style="font-size:11px;color:var(--accent)">封装 ${i + 1}</span>
           <label class="inline-check" title="关掉后不出现在弹窗，但不删除"><input type="checkbox" data-w="enabled"${w.enabled !== false ? ' checked' : ''}><span>启用</span></label>
-          <span class="hint" style="font-size:11px">${esc(w.id || '')}</span>
+          <input type="text" data-w="name" value="${esc(w.name || '')}" placeholder="语义名，如 开启或关闭" style="flex:1 1 160px" title="插入实体弹窗里显示的名字">
           <button class="re-btn-icon" type="button" data-del-wrapper="${i}" title="删除封装">×</button>
         </div>
-        <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;align-items:center">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <select data-w="class" title="动作 / 状态 / 属性">${RW_CLASSES.map((c) => `<option value="${c.v}"${cls === c.v ? ' selected' : ''}>${c.d}</option>`).join('')}</select>
           <input type="text" data-w="feature" value="${esc(w.feature || '')}" placeholder="实体特征（后缀/子串）" style="flex:2 1 180px" title="在该设备的实体组内匹配；不要写完整 entity_id">
           <span data-role="op-slot"></span>
           <input type="text" data-w="param" value="${esc(w.param || '')}" placeholder="参数（可选）" style="flex:1 1 90px" title="步长或预设值，如 +25 / 制冷">
           <input type="text" data-w="domain" value="${esc(w.domain || '')}" placeholder="域（可选）" style="flex:1 1 80px" title="限定只在某个 HA 域匹配，如 fan / button">
         </div>
+        <div class="hint" style="font-size:11px;margin-top:6px">ID ${esc(w.id || '')}</div>
       </div>`;
     }).join('');
     host.querySelectorAll('.re-wrapper-row').forEach((row, i) => {
