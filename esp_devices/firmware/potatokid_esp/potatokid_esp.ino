@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.68";
+static const char *APP_VER             = "oled-7.69";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -5620,7 +5620,10 @@ void netTask(void *) {
         // oled-7.67：心跳成败计入连续失败数。路由器断电后 WiFi.status() 可能
         // 一直停在 WL_CONNECTED（假连接），只有后台回包才能证伪。
         if (srvOk) hbFailStreak = 0;
-        else if (hbFailStreak < 255) hbFailStreak++;
+        // oled-7.69：播放/流下载/录音中心跳超时不计入假连接——这些场景 WiFi 负载高，
+        // 心跳本就容易超时；累加到 3 会在播放中触发 disconnect 掐断下载（实测播一半断）。
+        // 成功后仍清零。用 streamActive || ampBusy() 覆盖「请求已入队但流未启动」的窗口。
+        else if (!streamActive && !ampBusy() && hbFailStreak < 255) hbFailStreak++;
         // 心跳响应同时带回最新版本和远程更新标记：一次往返完成状态上报与版本检查。
         if (heartbeatDue) {
           handleServerVars();
@@ -6676,7 +6679,15 @@ void loop() {
     hbFailStreak = 0;   // 刚关联上：给心跳一次回包机会，别立刻又判假连接
   }
   lastWifiSta = staNow;
-  bool wifiDown = (staNow != WL_CONNECTED) || (hbFailStreak >= HB_FAIL_OFFLINE);
+  // oled-7.69：播放/流下载/录音进行中，禁用「假连接」判据触发的 disconnect+begin。
+  // 7.67 实测：播放大留言时流下载占满 WiFi，心跳连续 3 次超时被判假连接，
+  // 于是 WiFi.disconnect() 直接掐断自己正在进行的 HTTP 流 → 播一半断/重播。
+  // 真断线（sta != CONNECTED）仍照常重连，那是必需的。
+  // 用 ampBusy() 而非只看 streamActive：覆盖「播放请求已入队、流尚未启动」的窗口，
+  // 否则 wifiDown 分支的 return 会挡住 serviceAmpPlayback → 流永远起不来（死锁）。
+  bool mediaBusy = streamActive || ampBusy();
+  bool fakeOffline = (hbFailStreak >= HB_FAIL_OFFLINE) && !mediaBusy;
+  bool wifiDown = (staNow != WL_CONNECTED) || fakeOffline;
   if (!radioOnly && wifiDown) {
     uint32_t now = millis();
     if (!wifiLostLogged) {
