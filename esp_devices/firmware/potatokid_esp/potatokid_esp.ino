@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.72";
+static const char *APP_VER             = "oled-7.73";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -530,9 +530,9 @@ static const uint8_t STREAM_MAX_RETRY = 1;
 // I2S 先清 streamActive，retry 分支永远走不到（7.61 的实际 bug）。
 static const uint32_t STALL_MS = 12000;
 static const uint32_t I2S_STARVE_MS = 25000;  // 仅兜底：建连慢/极端卡死，正常由 stalled retry 接管
-// oled-7.61 预取门槛：当前条流式下载累计到该字节数才放行挂起的预取。
-// 96kbps 下 128KB≈10 秒音频，足够确认 aliyun 链路已起量、不会再抢带宽。
-static const uint32_t PREFETCH_GATE_BYTES = 128 * 1024;
+// oled-7.73：预取门槛已取消。原 128KB 门槛（7.61）在 heap ~19KB 时会引发两个
+// 大文件连接并发、吃光 lwIP TCP 接收窗口 → 主播放 stalled（现场日志已证）。
+// 现在只在当前流下载完成(streamEof)或播放结束(ampFinishPlay)才放行预取。
 
 // 当前播放（只由主循环读写）
 static AmpJob    ampCur;
@@ -4394,10 +4394,16 @@ static char streamUrlSnap[384];
 static uint8_t streamWavHeader[1024];
 static uint8_t streamChunk[2048];
 
-// oled-7.61：当前条流式下载跨过门槛（链路已起量）后，放行被挂起的预取请求。
-// 在 streamTask 下载循环内调用；ampReqPush 会打上当前 epoch，切条后自然作废。
+// oled-7.73：放行被挂起的整段预取。
+// 【7.61 旧逻辑的致命缺陷】原来只要主播放下载跨过 128KB 就放行预取，导致两个
+// 大文件连接（现场 2.8MB + 2.28MB）并发；heap 仅 ~19KB 时 lwIP 的 TCP 接收窗口
+// 被两份 RX 缓冲吃光，服务器数据发不过来 —— 现场日志：主播放下到 131329B 放行
+// 预取后 12s 无数据 → stalled → retry 重连只下 5255B 再卡死 → 播一半静音。
+// 改为：只有当前流「下载完成」(streamEof) 或播放结束(ampFinishPlay) 才放行，
+// 保证任意时刻只有一个大文件连接在跑。
 static void releasePrefetchIfReady(uint32_t dl) {
-  if (dl < PREFETCH_GATE_BYTES || !ampPrefPendingOn) return;
+  (void)dl;
+  if (!streamEof || !ampPrefPendingOn) return;
   AmpJob pr;
   taskENTER_CRITICAL(&ampPrefMux);
   if (!ampPrefPendingOn) { taskEXIT_CRITICAL(&ampPrefMux); return; }
@@ -4569,7 +4575,7 @@ void ampStreamTask(void *) {
               if (n > 0) {
                 downloaded += (uint32_t)n;
                 diagDownloadBytes = downloaded;
-                releasePrefetchIfReady(downloaded);   // oled-7.61：起量后放行预取
+                releasePrefetchIfReady(downloaded);   // oled-7.73：仅下载完成后真正放行
                 lastData = millis();
                 memcpy(mp3In + mp3InLen, chunk, n);
                 mp3InLen += (size_t)n;
@@ -4588,7 +4594,7 @@ void ampStreamTask(void *) {
               if (n > 0) {
                 downloaded += (uint32_t)n;
                 diagDownloadBytes = downloaded;
-                releasePrefetchIfReady(downloaded);   // oled-7.61：起量后放行预取
+                releasePrefetchIfReady(downloaded);   // oled-7.73：仅下载完成后真正放行
                 lastData = millis();
                 streamWrite(chunk, n);
               }
@@ -4648,6 +4654,7 @@ void ampStreamTask(void *) {
         }
       }
       streamEof = true;             // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
+      releasePrefetchIfReady(downloaded);   // oled-7.73：下载完成才放行预取
       espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u",
                isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
                (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
@@ -4812,11 +4819,11 @@ static void serviceAmpRequests() {
       if (streamGo) xSemaphoreGive(streamGo);
       continue;                                       // streamTask 异步处理，不在此等待
     }
-    // oled-7.61 预取节流：当前条流式下载还没起量时，把预取挂起到 pending，
-    // 避免与当前条并发抢 aliyun 带宽（开机弱网窗口实测当前条 15s 只下 84KB）。
-    // 放行由 streamTask 在下载量跨过 PREFETCH_GATE_BYTES 时重新投递。
-    if (req.prefetch && streamActive && !streamEof
-        && diagDownloadBytes < PREFETCH_GATE_BYTES) {
+    // oled-7.73 预取节流（收紧）：只要当前流还在下载(streamActive && !streamEof)，
+    // 预取一律挂起到 pending，不看已下载多少。旧版 128KB 门槛会让两个大文件并发，
+    // 在 heap ~19KB 时吃光 TCP 窗口 → 主播放 stalled（现场日志已证）。
+    // 放行时机只有两个：streamTask 下载完成(streamEof=true)，或播放结束(ampFinishPlay)。
+    if (req.prefetch && streamActive && !streamEof) {
       taskENTER_CRITICAL(&ampPrefMux);
       ampPrefPending = req;
       ampPrefPendingOn = true;
