@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>薯仔 Admin · 设备与家庭</title>
+  <link rel="stylesheet" href="shared.css">
+  <link rel="stylesheet" href="admin.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">薯</div>
+      <div>
+        <h1>薯仔 Admin</h1>
+        <p id="subtitle">设备状态 · 家庭权限 · 首页布局</p>
+      </div>
+    </div>
+    <div class="top-actions" id="top-actions" hidden>
+      <span class="pill" id="admin-name"></span>
+      <a class="btn" href="/esp-device-type-prototype.html" target="_blank" rel="noopener"
+         style="text-decoration:none" title="ESP 设备分类 / 类型字典的设计原型，含演示数据，仅供对照">设计原型</a>
+      <button class="btn" id="refresh-btn" type="button">刷新</button>
+      <button class="btn" id="logout-btn" type="button">退出</button>
+    </div>
+  </header>
+
+  <section id="login-view" class="login-wrap">
+    <div class="card login-card">
+      <form id="login-form">
+        <label>用户名
+          <input id="login-username" autocomplete="username" placeholder="honghao" required>
+        </label>
+        <label>密码
+          <input id="login-password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn primary" type="submit">登录</button>
+        <p class="hint">管理员账号固定为 <strong>honghao</strong>；普通账号需在「用户与家庭」里提升为<strong>管理员或家长</strong>后才能进入本页（家长仅可查看概览与配置设备/儿童模式）。</p>
+        <p class="hint">公开注册已关闭。家长如需自定义登录名，请在家长 App 的「设置登录名」中完成；其他账号由管理员在「用户与家庭」里创建。</p>
+      </form>
+
+      <p id="auth-msg" class="msg"></p>
+    </div>
+  </section>
+
+  <main id="dashboard-view" hidden>
+    <div class="stats" id="stats"></div>
+    <p class="mobile-tip">提示：宽表格可左右滑动查看完整内容；侧栏已自动折叠为单栏。</p>
+
+    <nav class="tabs">
+      <button class="tab active" type="button" data-tab="machines">设备状态</button>
+      <button class="tab" type="button" data-tab="users">用户与家庭</button>
+      <button class="tab" type="button" data-tab="layouts">首页布局</button>
+      <button class="tab" type="button" data-tab="parental" hidden>家长控制</button>
+      <button class="tab" type="button" data-tab="traffic">流量统计</button>
+      <button class="tab" type="button" data-tab="programs">节目编辑</button>
+      <button class="tab" type="button" data-tab="ha-entities">HA 实体库</button>
+      <button class="tab" type="button" data-tab="ha-devices">HA 设备</button>
+      <button class="tab" type="button" data-tab="device-rules">设备判定规则</button>
+      <button class="tab" type="button" data-tab="esp-devices">ESP 设备分类</button>
+      <button class="tab" type="button" data-tab="device-placements">软硬件设备归属</button>
+      <button class="tab" type="button" data-tab="smart">智能</button>
+      <button class="tab" type="button" data-tab="kws">语音训练集</button>
+    </nav>
+
+    <section id="tab-machines" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>设备状态</h2>
+          <p>设备通过 Android ID 自动注册；在线判定为 90 秒内收到心跳。家庭权限优先级：机器设置 &gt; 所属用户设置 &gt; App 的 .env。</p>
+          <p class="hint">名称显示优先级：客户端本机备注别名 &gt; 账号展示名（displayName） &gt; 设备备注（设备名） &gt; 账号 id。本机备注只存在于设备本地，后台不可见；空值统一标为「未设置」。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="realtime-pill">实时通道在线：—</span>
+          <button class="btn small" id="firmware-btn" type="button">固件升级</button>
+          <button class="btn small" id="ha-config-btn" type="button">HA 连接</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:86px">状态</th>
+              <th>设备</th>
+              <th style="width:74px">类型</th>
+              <th style="width:170px">所属中控</th>
+              <th style="width:180px">通信账号 / 展示名</th>
+              <th style="width:280px">可见家庭</th>
+              <th style="width:120px">当前家庭</th>
+              <th style="width:170px">最后心跳 / 连接</th>
+              <th style="width:130px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="machines-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-users" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>用户与家庭</h2>
+          <p>用户设置对绑定到该用户的所有设备生效；机器可以单独覆盖。留空表示未配置，回落下一层或 .env。</p>
+          <p class="hint">名称显示优先级：客户端本机备注别名 &gt; 账号展示名（displayName） &gt; 设备备注（设备名） &gt; 账号 id。本机备注只存在于设备本地，后台不可见；空值统一标为「未设置」。</p>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>用户</th>
+              <th style="width:110px">角色</th>
+              <th style="width:320px">可见家庭</th>
+              <th style="width:200px">名下设备备注</th>
+              <th style="width:90px">设备数</th>
+              <th style="width:170px">最后登录</th>
+              <th style="width:120px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="users-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-layouts" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>首页布局</h2>
+          <p>App 拖拽排序后自动上传到服务端；卸载重装后会自动拉回。这里可以查看、微调或重置。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="layout-save" type="button" disabled>保存当前布局</button>
+          <button class="btn small danger" id="layout-reset" type="button" disabled>重置</button>
+        </div>
+      </div>
+      <div class="layout-grid">
+        <div class="card layout-side">
+          <h3>布局归属</h3>
+          <div class="layout-list" id="layout-list"></div>
+        </div>
+        <div class="card layout-main" id="layout-main">
+          <div class="empty">暂无布局数据。App 首次拖拽排序后会自动出现在这里。</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-parental" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>家长控制</h2>
+          <p>一台设备可绑定多个家长，一个家长也可绑定多台设备；家长账号登录后只显示本页。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" type="button" id="parental-refresh">刷新记录</button>
+        </div>
+      </div>
+
+      <div class="card section-card">
+        <h3>设备与家长绑定</h3>
+        <p class="hint" id="parental-bind-hint">管理员可给任意设备勾选多个家长；家长只能认领未绑定设备，或解绑自己。</p>
+        <div class="table-wrap">
+          <table style="min-width:720px">
+            <thead>
+              <tr>
+                <th>设备</th>
+                <th>家长</th>
+                <th style="width:150px">操作</th>
+              </tr>
+            </thead>
+            <tbody id="parental-bind-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card section-card">
+        <h3>小孩观看记录</h3>
+        <p class="hint">按会话展示：设备、孩子、开始/结束时间和本次观看时长。</p>
+        <div class="table-wrap">
+          <table style="min-width:780px">
+            <thead>
+              <tr>
+                <th style="width:180px">开始</th>
+                <th style="width:180px">结束</th>
+                <th>孩子</th>
+                <th>设备</th>
+                <th style="width:100px">本次时长</th>
+                <th style="width:100px">当日累计</th>
+              </tr>
+            </thead>
+            <tbody id="parental-sessions-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card section-card">
+        <h3>解锁请求</h3>
+        <p class="hint">电视端发起、已投递到绑定家长的远程解锁请求。</p>
+        <div class="table-wrap">
+          <table style="min-width:720px">
+            <thead>
+              <tr>
+                <th style="width:180px">时间</th>
+                <th>设备</th>
+                <th>孩子</th>
+                <th>原因</th>
+              </tr>
+            </thead>
+            <tbody id="parental-unlocks-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-traffic" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>流量统计</h2>
+          <p>按接口 / 通道、按来源（外网 wan / Tailscale tail / 内网 lan）统计应用层流量。字节为有效载荷，不含协议头。</p>
+        </div>
+        <div class="panel-actions">
+          <select id="traffic-date" class="btn small"></select>
+          <button class="btn small" id="traffic-refresh" type="button">刷新</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>接口 / 通道</th>
+              <th style="width:90px">来源</th>
+              <th style="width:110px" id="traffic-count-th">请求数</th>
+              <th style="width:130px">上行</th>
+              <th style="width:130px">下行</th>
+              <th style="width:130px">合计</th>
+            </tr>
+          </thead>
+          <tbody id="traffic-body"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+      <div id="traffic-ws-accounts" style="margin-top:12px"></div>
+      <div id="traffic-summary" style="margin-top:12px"></div>
+    </section>
+
+    <section id="tab-programs" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>节目编辑</h2>
+          <p>全局一份，仅管理员可改。保存直接写入服务端 screen/datas，并通知在线电视 / 中控重新拉取频道；离线设备在下次启动或手动刷新频道时生效。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="programs-version">版本：—</span>
+          <button class="btn small" id="programs-refresh" type="button">刷新列表</button>
+          <button class="btn small primary" id="programs-push" type="button">通知设备刷新</button>
+        </div>
+      </div>
+      <div class="program-grid">
+        <div class="card program-side">
+          <h3>文件</h3>
+          <div class="program-list" id="programs-list"><div class="empty">加载中…</div></div>
+          <p class="hint" style="margin:10px 0 0">relay_allow_hosts.txt：一行一个域名，命中（含子域）的源走 relay 中转，其余直连；# 注释与空行忽略；*.domain 自动归一为 domain；不支持 *；文件留空 = 全部直连。</p>
+        </div>
+        <div class="card program-main">
+          <div class="program-main-head">
+            <div>
+              <h3 id="programs-title">选择左侧文件</h3>
+              <p class="hint" id="programs-meta">m3u 与规则文本可直接编辑；relay_allow_hosts.txt 一行一个域名；source.txt / git_source.txt / weather_cities.txt 只读。</p>
+            </div>
+            <div class="row-actions">
+              <button class="btn small" id="programs-reload" type="button" disabled>放弃修改并重载</button>
+              <select id="programs-backups" class="btn small" disabled></select>
+              <button class="btn small" id="programs-restore" type="button" disabled>回退备份</button>
+              <button class="btn small primary" id="programs-save" type="button" disabled>保存</button>
+            </div>
+          </div>
+          <div id="programs-status" class="program-status"></div>
+          <textarea id="programs-editor" class="program-editor" spellcheck="false" disabled placeholder="选择左侧文件后在这里编辑"></textarea>
+          <div id="programs-warnings" class="hint"></div>
+        </div>
+      </div>
+      <div class="card program-preview">
+        <div class="program-main-head">
+          <div>
+            <h3>最终效果预览</h3>
+            <p class="hint">按客户端同一套规则合成 collect → 接口列表 → audio，再应用隐藏 / 置顶 / 移除源。不含设备本地的「失效源清理」与家长模式过滤。</p>
+          </div>
+          <div class="panel-actions">
+            <span class="pill" id="programs-preview-counts">—</span>
+            <button class="btn small" id="programs-preview-refresh" type="button">重新预览</button>
+          </div>
+        </div>
+        <div class="table-wrap program-preview-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:60px">#</th>
+                <th>频道</th>
+                <th style="width:180px">分组</th>
+                <th style="width:90px">源数</th>
+              </tr>
+            </thead>
+            <tbody id="programs-preview-body"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="programs-preview-notes" class="hint"></div>
+      </div>
+    </section>
+
+    <section id="tab-ha-entities" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>HA 实体库</h2>
+          <p>从 Home Assistant 拉取全部实体，按「家 → 房间」分组；点「复制 ID」拿到 entity_id，或直接绑定成 ESP 控制项。</p>
+          <p class="hint">HA 令牌不下发到浏览器，由服务端代取；列表有 60 秒缓存，点「刷新」强制重取。只有列出了可用动作的域才能绑定（否则按下必定 404）。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="ha-entities-meta">—</span>
+          <button class="btn small" id="ha-entities-refresh" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div class="ha-toolbar">
+        <input id="ha-entities-search" type="search" placeholder="搜索名称、entity_id 或设备名…" autocomplete="off">
+        <div class="ha-domain-chips" id="ha-entities-domains"></div>
+        <div class="ha-switches">
+          <label class="inline-check ha-only-free">
+            <input type="checkbox" id="ha-entities-only-actionable" checked>
+            <span>只看可控制</span>
+          </label>
+          <label class="inline-check ha-only-free">
+            <input type="checkbox" id="ha-entities-only-free">
+            <span>只看未绑定</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="ha-layout">
+        <div class="card ha-tree">
+          <h3>家 / 房间</h3>
+          <div class="ha-tree-list" id="ha-entities-tree"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="card ha-main">
+          <div class="ha-main-head">
+            <h3 id="ha-entities-title">全部实体</h3>
+            <span class="muted" id="ha-entities-count">—</span>
+          </div>
+          <div class="table-wrap ha-table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:210px">名称</th>
+                  <th style="width:240px">entity_id</th>
+                  <th style="width:108px">域</th>
+                  <th style="width:96px">家</th>
+                  <th style="width:96px">房间</th>
+                  <th style="width:266px">状态</th>
+                  <th style="width:164px">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ha-entities-body"><tr><td colspan="7" class="empty">加载中…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HA 设备：按设备聚合，配置是否显示到中控屏 -->
+    <section id="tab-ha-devices" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>HA 设备</h2>
+          <p>Home Assistant 里的每一台物理设备（由多个实体聚合）。<b>「显示到中控屏」</b>决定它是否真的出现在中控屏首页；关闭的设备会被首页网格隐藏。</p>
+          <p class="hint">默认未配置的设备<b>保持现状</b>（照常显示），逐个关掉不需要上屏的设备即可平滑接管。开关即时下发，中控屏下次拉取配置后生效。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="ha-devices-meta">—</span>
+          <button class="btn small" id="ha-devices-refresh" type="button">刷新</button>
+        </div>
+      </div>
+
+      <div class="ha-toolbar">
+        <input id="ha-devices-search" type="search" placeholder="搜索设备名、型号、制造商…" autocomplete="off">
+        <div class="ha-switches">
+          <label class="inline-check ha-only-free">
+            <input type="checkbox" id="ha-devices-only-visible">
+            <span>仅看显示到中控屏</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="table-wrap ha-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:230px">设备</th>
+              <th style="width:150px">区域</th>
+              <th style="width:130px">集成</th>
+              <th style="width:120px">制造商</th>
+              <th style="width:190px">型号</th>
+              <th style="width:80px">电量</th>
+              <th style="width:80px">实体数</th>
+              <th style="width:150px">显示到中控屏</th>
+            </tr>
+          </thead>
+          <tbody id="ha-devices-body"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 设备判定规则：多条件规则引擎（规则 OR / 条件 AND），服务端统一判定 -->
+    <section id="tab-device-rules" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>设备判定规则</h2>
+          <p>定义「哪台设备算空调 / 热水器 / 电视」。规则之间 <b>OR</b>、规则内条件之间 <b>AND</b>；多条命中时按<b>具体度优先、再按优先级</b>裁决。判定结果返回给 home，由 home 按类型选用各自不同的专用卡片。</p>
+          <p class="hint">字段/操作符为开放输入 + 推荐候选：<code>attr.属性名</code> 取任意 HA 属性，<code>device.model</code> 取设备型号（如 <code>xiaomi.tv.v1</code>，比实体 ID 前缀稳定）；「开头是」自动忽略 <code>button.</code> / <code>switch.</code> 域前缀。保存后服务端即时生效。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="re-meta">—</span>
+          <button class="btn small" id="re-reload" type="button">重新加载</button>
+        </div>
+      </div>
+      <div class="re-layout">
+        <div class="card">
+          <h3>设备类型</h3>
+          <div class="re-newtype" id="re-newtype-box" hidden>
+            <label class="re-nt-field"><span>名称</span><input type="text" id="re-nt-label" placeholder="如 加湿器" title="设备类型显示名称，例如：加湿器"></label>
+            <label class="re-nt-field"><span>Key</span><input type="text" id="re-nt-key" placeholder="如 humidifier" spellcheck="false" title="类型标识，只能用英文字母、数字、下划线，例如：humidifier"></label>
+            <label class="re-nt-field"><span>图标</span><input type="text" id="re-nt-icon" placeholder="可选，如 ☀" value="✦" title="卡片图标，支持符号 / Material 名 / 图片路径"></label>
+            <label class="re-nt-field"><span>颜色</span><input type="text" id="re-nt-color" placeholder="可选，如 #4dd4ac" value="#4dd4ac" spellcheck="false" title="主题色，例如 #4dd4ac"></label>
+            <button class="btn small" type="button" id="re-nt-save">创建类型</button>
+          </div>
+          <div class="re-btn-row" style="margin-bottom:8px">
+            <button class="btn small" type="button" id="re-add-type">＋ 新建类型</button>
+          </div>
+          <div class="dt-list" id="re-type-list"><div class="empty">加载中…</div></div>
+        </div>
+        <div class="re-center-col">
+          <div class="card">
+            <h3 id="re-title">判定规则</h3>
+            <div class="re-priority-row" style="margin-bottom:8px">
+              <label for="re-priority">优先级</label>
+              <input type="number" id="re-priority" min="0" max="999" step="1" value="5" title="多条规则命中时，具体度相同则优先级高者胜出。如热水器要压过插座，填 21 以上。">
+              <span class="hint">具体度相同时，数值大者胜出（如压过插座填 21+）</span>
+            </div>
+            <div id="re-rules"><div class="empty">请选择左侧类型</div></div>
+            <div class="re-btn-row"><button class="btn small" type="button" id="re-add-rule">＋ 添加规则</button></div>
+
+            <!-- 卡片布局配置：跨格 + JSON 布局树（服务端 card 配置） -->
+            <details class="re-card-details" id="re-card-details" open style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+              <summary style="cursor:pointer;font-weight:600;color:var(--accent)">▾ 卡片布局（跨格 + JSON 布局树）</summary>
+              <div style="margin-top:10px">
+                <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                  <label for="re-card-icon" class="hint">卡片图标：</label>
+                  <input type="text" id="re-card-icon" maxlength="80" placeholder="☀ / lightbulb / 图片路径" style="width:170px" title="写入 card.icon；布局里 icon 节点用 {icon} 占位符引用。支持符号（☀ ❄ ✦）、Material 名和上传后的图片路径">
+                  <button class="btn small" type="button" id="re-card-icon-upload">上传图片</button>
+                  <input type="file" id="re-card-icon-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+                  <span class="hint">png/jpg/webp/gif ≤2MB，上传到 yuntu 后自动填入相对路径</span>
+                </div>
+                <div class="re-card-span-row" style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                  <span class="hint">占用格数：</span>
+                  <select id="re-span" title="卡片占用的网格格数（列×行）">
+                    <option value="1x1">1×1（默认）</option>
+                    <option value="2x1">2×1（宽）</option>
+                    <option value="1x2">1×2（高）</option>
+                    <option value="2x2">2×2（大）</option>
+                    <option value="3x1">3×1（超宽）</option>
+                    <option value="3x2">3×2</option>
+                    <option value="4x1">4×1（整行）</option>
+                    <option value="4x2">4×2（整行大）</option>
+                  </select>
+                  <label class="inline-check" style="margin-left:auto">
+                    <input type="checkbox" id="re-generic-enabled">
+                    <span>启用通用卡片渲染</span>
+                  </label>
+                </div>
+                <div class="re-card-bg-row" style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                  <span class="hint">主题色：</span>
+                  <input type="text" id="re-type-color" maxlength="40" placeholder="如 #4dd4ac" style="width:150px" title="写入类型的 meta.color；布局里 {color} 占位符引用此值。留空使用默认色">
+                  <span class="hint">卡片背景：</span>
+                  <input type="text" id="re-card-bg" maxlength="40" placeholder="如 #232830" style="width:150px" title="写入 card.bg。支持 #RRGGBB / #RRGGBBAA / {color}26；留空 = 跟随主题">
+                  <span class="hint">禁用背景：</span>
+                  <input type="text" id="re-card-disabled-bg" maxlength="40" placeholder="如 #171a1f" style="width:150px" title="写入 card.disabledBg。设备离线 / 不可用时的卡片背景；留空 = 跟随主题">
+                </div>
+                <div class="re-card-bg-row" style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                  <span class="hint">休眠宽限(秒)：</span>
+                  <input type="number" id="re-sleep-grace" min="0" max="2592000" step="60" placeholder="0 = 关闭" style="width:150px" title="写入 card.sleepGraceSeconds。全组 unavailable 时距最后上报未超过该值按休眠显示（不灰），超过判离线并显示离线。门锁可填 86400（24小时）；0 = 休眠即离线">
+                  <span class="hint">门锁建议 86400（24h）；0=休眠即离线</span>
+                </div>
+                <p class="hint" style="margin:0 0 6px">
+                  布局树为 JSON：节点 <code>row/column/wrap/text/icon/button/chip/progress/sparkline/repeat/divider</code>；
+                  占位符 <code>{title} {sub} {main} {label} {icon} {color} {state} {gangCount} {gangOnCount}</code>；
+                  每路大按钮用 <code>repeat</code> + <code>{gang.*}</code>；动作 <code>toggle@实体ID</code> 控制指定实体。留空恢复默认布局。
+                </p>
+                <textarea id="re-layout" spellcheck="false" placeholder="留空 = 使用该类型默认布局" style="width:100%;min-height:200px;background:#14161c;color:#9fe1cb;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;line-height:1.5;resize:vertical"></textarea>
+                <div class="re-btn-row" style="margin-top:6px">
+                  <button class="btn small" type="button" id="re-layout-format">格式化</button>
+                  <button class="btn small" type="button" id="re-layout-validate">校验</button>
+                  <button class="btn small" type="button" id="re-layout-default">载入默认布局</button>
+                  <span id="re-layout-status" class="hint" style="margin-left:8px"></span>
+                </div>
+                <!-- 卡片实时预览：用 mock 数据渲染当前布局树，改 JSON 即时刷新，无需启动 app -->
+                <div class="card-preview-block" style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">
+                  <div class="card-preview-head">
+                    <span style="font-weight:600;color:var(--accent)">▸ 卡片预览</span>
+                    <span class="hint">选一台真实设备渲染当前布局（改动即刷新）；当前类型没命中的设备时列出全部 HA 设备，也可选「示例数据」手动模拟</span>
+                  </div>
+                  <div class="card-preview-state">
+                    <label style="display:inline-flex;align-items:center;gap:6px;min-width:0">
+                      <span class="hint">预览设备</span>
+                      <select id="re-pv-device" style="max-width:280px"><option value="">示例数据</option></select>
+                      <button class="btn small" type="button" id="re-pv-device-reload" title="按当前编辑器里的规则重新判定设备">刷新</button>
+                    </label>
+                    <span id="re-pv-device-meta" class="hint"></span>
+                    <span id="re-pv-mock" style="display:inline-flex;align-items:center;gap:14px;margin-left:auto">
+                      <label class="inline-check"><input type="checkbox" id="re-pv-online" checked><span>在线</span></label>
+                      <label class="inline-check"><input type="checkbox" id="re-pv-on" checked><span>开启(on)</span></label>
+                      <label style="display:inline-flex;align-items:center;gap:5px">
+                        <span class="hint">亮度</span>
+                        <input type="range" id="re-pv-bright" min="0" max="100" value="10" style="width:110px">
+                        <span id="re-pv-bright-v" class="hint">10%</span>
+                      </label>
+                    </span>
+                  </div>
+                  <div id="re-layout-preview" class="card-preview-stage"><div class="empty">在上方编辑布局树，这里实时预览。</div></div>
+                </div>
+              </div>
+            </details>
+
+            <!-- 动作封装：按设备类型配一套语义能力，插入实体弹窗里优先展示 -->
+            <details class="re-wrapper-details" id="re-wrapper-details" open style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px">
+              <summary style="cursor:pointer;font-weight:600;color:var(--accent)">▾ 动作封装（类型级复用 · 插入实体时优先展示）</summary>
+              <div style="margin-top:10px">
+                <p class="hint" style="margin:0 0 8px">
+                  一条封装 = <b>语义名 + 类别 + 实体特征 + 动作/读取</b>。给当前类型配一次，该类型所有设备共用；在 ESP 模板 / 手动控制点「插入实体」、选中某台设备后，封装排在真实实体前面，点一下即插入（插入内容由系统生成，不用手写）。
+                  <b>实体特征填后缀或子串</b>（如 <code>_on_p_2_1</code>、<code>current_temperature</code>），不要写完整 entity_id。
+                </p>
+                <div id="re-wrappers"><div class="empty">加载中…</div></div>
+                <div class="re-btn-row" style="margin-top:6px">
+                  <button class="btn small" type="button" id="re-wrapper-add">＋ 添加封装</button>
+                  <span class="hint" id="re-wrapper-status" style="margin-left:8px"></span>
+                </div>
+                <div style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+                    <span style="font-weight:600;color:var(--accent)">▸ 试运行</span>
+                    <span class="hint">自动列出命中当前类型的设备及其全部实体，并标出每条封装的特征命中了哪些实体（用当前未保存内容，改完不保存也能试）</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                    <select id="re-wrapper-device" style="max-width:280px"><option value="">无设备</option></select>
+                    <button class="btn small" type="button" id="re-wrapper-verify">验证封装</button>
+                    <span class="hint" id="re-wrapper-device-meta"></span>
+                  </div>
+                  <div id="re-wrapper-result" style="margin-top:8px"><span class="hint">选一台设备（或「全部命中设备」）后点「验证封装」。</span></div>
+                </div>
+              </div>
+            </details>
+            <div class="re-btn-row" style="margin-top:12px">
+              <button class="btn primary small" type="button" id="re-save">保存并生效</button>
+              <button class="btn small" type="button" id="re-reset">恢复默认</button>
+            </div>
+          </div>
+
+          <!-- 全局判定测试：一次列出所有 HA 设备最新被识别的类型 -->
+          <div class="card re-global">
+            <div class="re-global-head">
+              <div>
+                <h3>全局判定测试</h3>
+                <p class="hint">用<b>当前编辑器里的规则</b>（含未保存改动）对全部 HA 设备跑一遍判定，列出每台设备被识别的类型；当前编辑类型命中的设备会<b>高亮并自动置顶</b>，无需滚动查找。</p>
+              </div>
+              <div class="re-global-actions">
+                <label class="inline-check ha-only-free">
+                  <input type="checkbox" id="re-global-only-visible">
+                  <span>仅看显示到中控屏的设备</span>
+                </label>
+                <button class="btn small" type="button" id="re-global-run">开始</button>
+              </div>
+            </div>
+            <div class="re-global-meta" id="re-global-meta"></div>
+            <div id="re-global-alert"></div>
+            <div class="table-wrap ha-table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:60px">#</th>
+                    <th style="width:240px">设备</th>
+                    <th style="width:150px">区域</th>
+                    <th style="width:150px">识别类型</th>
+                    <th style="width:100px">显示到中控屏</th>
+                    <th>其他命中（落选）</th>
+                  </tr>
+                </thead>
+                <tbody id="re-global-body"><tr><td colspan="6" class="empty">点「开始」运行全局判定。</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card re-preview">
+          <h3>命中测试</h3>
+          <p class="hint" style="margin-bottom:8px">1、从 HA 实体库里选取设备（含型号 / 属性）<br>2、点击「运行判定」查看匹配结果</p>
+          <label class="inline-check ha-only-free" style="margin-bottom:6px">
+            <input type="checkbox" id="re-test-only-visible">
+            <span>仅看显示到中控屏的设备</span>
+          </label>
+          <select class="re-test-sel" id="re-test-device"><option>加载中…</option></select>
+          <div class="re-ents" id="re-test-ents">—</div>
+          <div class="re-btn-row"><button class="btn small" type="button" id="re-run-test">运行判定</button></div>
+          <div class="re-result" id="re-test-result"><span class="hint">点「运行判定」查看结果。</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ESP 设备分类：一页 = 一台被控设备（页面名 + 显示内容 + 一组按键） -->
+    <section id="tab-esp-devices" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>ESP 设备分类</h2>
+          <p>一页 = 一台被控设备。每页有自己的页面名、屏幕显示内容和一组按键；设备上按「下一页」整页切换，不用为每种设备重做固件。</p>
+          <p class="hint">屏幕显示内容在每页模板里直接写实体 id（如 <code>{switch.bedroom}</code>），填什么显示什么、无兜底；按键槽位 1~8 只是逻辑编号，物理 GPIO 在设备本地设置页分配，换接线不用改这里。</p>
+        </div>
+        <div class="panel-actions">
+          <span class="pill" id="espdev-meta">—</span>
+          <button class="btn small" id="esp-weather-cities" type="button">天气城市表</button>
+          <button class="btn small" id="espdev-reload" type="button">重新加载</button>
+        </div>
+      </div>
+      <div class="dt-layout">
+        <div class="card"><h3>ESP 设备</h3><div class="espdev-list" id="espdev-list"><div class="empty">加载中…</div></div></div>
+        <div class="esp-work">
+          <div class="card esp-pages-card">
+            <h3>屏幕页面 <span class="muted" id="espdev-pagecount"></span></h3>
+            <div class="esp-pages" id="espdev-pages"></div>
+          </div>
+          <div class="esp-editor-layout">
+            <div class="card">
+              <h3 id="espdev-title">页面配置</h3>
+              <div id="espdev-editor"><div class="empty">请选择左侧设备</div></div>
+              <div class="esp-audio-panel">
+                <div class="esp-audio-head">
+                  <h4>最近录音 <span class="muted" id="espdev-audio-count"></span></h4>
+                  <div class="esp-audio-tools">
+                    <input type="file" id="espdev-speech-file" accept=".wav,.mp3,.m4a,.aac,.ogg,.flac,.webm,.mid,.midi,audio/*" hidden>
+                    <button class="btn small" type="button" id="espdev-speech-tone">测试音</button>
+                    <select class="btn small" id="espdev-speech-rate" title="统一转码为 MP3（96kbps / 44.1kHz / 单声道），比 PCM WAV 省 4~8 倍流量；MIDI 也按此格式渲染。设备端软解播放。">
+                      <option value="44100">MP3 96k · 44.1kHz</option>
+                    </select>
+                    <button class="btn small" type="button" id="espdev-speech-upload" title="支持 mp3/m4a/flac/ogg/wav/MIDI 等，自动转码为 MP3（96k/44.1k/mono）并作为一条新留言发给设备，最大 100MB">上传音频播放</button>
+                    <button class="btn small" type="button" id="espdev-audio-refresh">刷新</button>
+                  </div>
+                </div>
+                <div class="esp-upload-progress" id="espdev-upload-progress" hidden>
+                  <div class="esp-upload-track"><span id="espdev-upload-fill"></span></div>
+                  <div class="esp-upload-text" id="espdev-upload-text">准备上传…</div>
+                </div>
+                <div class="esp-audio-status" id="espdev-speech-status" hidden></div>
+                <div class="esp-audio-list" id="espdev-audio"><span class="hint">选择设备后显示</span></div>
+              </div>
+              <div class="esp-audio-panel">
+                <div class="esp-audio-head">
+                  <h4>最近留言 20 条 <span class="muted" id="espdev-inbox-count"></span></h4>
+                  <div class="esp-audio-tools">
+                    <button class="btn small" type="button" id="espdev-inbox-refresh">刷新</button>
+                  </div>
+                </div>
+                <div class="esp-audio-list" id="espdev-inbox"><span class="hint">选择设备后显示</span></div>
+              </div>
+              <div class="esp-audio-panel esp-rf-panel">
+                <div class="esp-audio-head">
+                  <h4>433 遥控 <span class="muted" id="espdev-rf-count"></span></h4>
+                  <div class="esp-audio-tools">
+                    <button class="btn small" type="button" id="espdev-rf-learn">学习</button>
+                    <button class="btn small" type="button" id="espdev-rf-save">保存</button>
+                  </div>
+                </div>
+                <div class="esp-rf-hint hint" id="espdev-rf-hint">遥控键属于设备本身：这里只学习编码、命名（屏幕提示用这个名字）。动作到左侧每页「③ 按键定义」的槽位下拉里选它再配。</div>
+                <div class="hint">同一个物理按键如果上报两个编码（按下/松开各一帧，或两个编码交替出现），点那一行的「补学编码」再按一次，把第二个编码并进同一个键：之后任意一个编码命中都会触发同一动作，不会变成两个键。若两个重复键在页面里分别配过动作，合并后请到对应页面重新选择一次动作。</div>
+                <details class="esp-rf-guide">
+                  <summary>怎么把接收板切到「串口模式」？收不到编码怎么查？</summary>
+                  <p class="hint">接收板出厂多为点动/自锁模式，必须切到<strong>串口模式</strong>才会从 D0 输出电压信号：</p>
+                  <ol>
+                    <li>先断电，把接收模块的 <strong>KEY</strong> 焊盘用杜邦线<strong>保持接 GND</strong>。</li>
+                    <li>给模块<strong>上电</strong>（VCC 接 3V3，GND 与开发板共地）。</li>
+                    <li>KEY 保持接地 <strong>1~2 秒</strong>后松开。</li>
+                    <li>看模块指示灯是否<strong>恰好闪 4 次</strong>：4 次 = 已进入串口模式。</li>
+                  </ol>
+                  <p class="hint">接线：模块焊盘从上往下是 GND / VCC / D0(TX) / D1 / D2 / D3 / KEY / ANT。<strong>D0 是第 3 个焊盘</strong>，另一端接开发板丝印 <strong>GPIO21</strong>（别接到 20 或 22）；天线焊在 ANT。</p>
+                  <p class="hint">按遥控却收不到编码时，按可能性排查：</p>
+                  <ol>
+                    <li><strong>模式没切对</strong>：那一下到底闪了几次？必须恰好 4 次；闪 1~3 次或 5 次都算没进串口模式，重来一遍（KEY 接 GND → 上电 → 保持 1~2 秒 → 松开）。</li>
+                    <li><strong>D0 接错脚</strong>：确认线接在 D0（第 3 个焊盘），另一端是 GPIO21，不是 20 或 22。</li>
+                    <li><strong>模块没收到射频</strong>：按遥控时接收板 LED 闪不闪？完全不闪就是没收到信号——检查天线是否焊在 ANT、遥控器电池、先把距离放到 1 米内。</li>
+                    <li><strong>供电</strong>：VCC 用 3V3（不是 5V），GND 必须和开发板共地。</li>
+                  </ol>
+                </details>
+                <div class="esp-rf-list" id="espdev-rf-list"><span class="hint">选择设备后显示</span></div>
+              </div>
+            </div>
+            <div class="card esp-preview-card2">
+              <h3>128×64 实时预览</h3>
+              <div class="esp-preview-wrap">
+                <div class="oled-bezel"><canvas id="espdev-canvas" width="128" height="64"></canvas></div>
+                <div class="esp-preview-meta" id="espdev-preview-meta">—</div>
+                <label class="esp-theme">屏幕色
+                  <select id="espdev-theme">
+                    <option value="blue">蓝光</option>
+                    <option value="white">白光</option>
+                    <option value="yellow">黄光</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <section id="tab-device-placements" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>软硬件设备归属</h2>
+          <p>自有设备（TV端 / ESP32-S3 / ESP32-C6）的家庭与房间保存在设备级 placement，与「可见家庭」白名单无关。HA 设备请到「HA 设备」专页管理。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="dp-reload" type="button">刷新</button>
+          <span class="muted" id="dp-meta">—</span>
+        </div>
+      </div>
+      <div class="table-wrap ha-table-wrap">
+        <table style="min-width:1040px">
+          <thead>
+            <tr>
+              <th>设备</th>
+              <th>区域</th>
+              <th>device.kind</th>
+              <th>device.fwTarget</th>
+              <th>版本</th>
+              <th>电量</th>
+              <th>实体数</th>
+              <th>显示到中控屏</th>
+            </tr>
+          </thead>
+          <tbody id="dp-body"></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="tab-smart" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>智能</h2>
+          <p>手动控制点一下就执行一组动作；自动化在条件满足时自己执行。动作走的就是小屏按键那条执行链路（HA 服务 / 中控电视遥控），不会出现两边行为不一致。</p>
+          <p class="hint" id="smart-hint">—</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="smart-presence" type="button">感应与状态设置</button>
+          <button class="btn small" id="smart-reload" type="button">重新加载</button>
+          <button class="btn small primary" id="smart-new-manual" type="button">+ 手动控制</button>
+          <button class="btn small primary" id="smart-new-auto" type="button">+ 自动化</button>
+        </div>
+      </div>
+      <div id="smart-body"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section id="tab-kws" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>语音训练集</h2>
+          <p>粤语关键词识别（KWS）的训练样本库。流程：用 wav_capture + capture.py 采集 → 这里批量导入 → 试听/改标签 → 导出 zip → 上传 Edge Impulse 训练。</p>
+          <p class="hint">文件名第一段即标签（wake / c1~c6 / noise / unknown）；导出的 zip 按标签分文件夹，Edge Impulse 会自动按文件夹名归类，无需手动标注。样本只存这里，与留言录音通道互不影响。</p>
+          <p class="hint" id="kws-meta">—</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="kws-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+          <label>批量导入 WAV
+            <input id="kws-file-input" type="file" accept=".wav,audio/wav" multiple style="display:block;margin-top:4px">
+          </label>
+          <label>兜底标签（文件名无前缀时用）
+            <select id="kws-fallback-label" style="display:block;margin-top:4px">
+              <option value="">不指定</option>
+              <option value="wake">唤醒词</option>
+              <option value="c1">录留言</option>
+              <option value="c2">播留言</option>
+              <option value="c3">开灯</option>
+              <option value="c4">关灯</option>
+              <option value="c5">播音乐</option>
+              <option value="c6">停住</option>
+              <option value="noise">噪声</option>
+              <option value="unknown">其它粤语</option>
+            </select>
+          </label>
+          <button class="btn small primary" id="kws-upload-btn" type="button">批量导入 WAV</button>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:12px">
+          <label>筛选类别
+            <select id="kws-filter-label" style="display:block;margin-top:4px"></select>
+          </label>
+          <label>文件名搜索
+            <input id="kws-filter-keyword" type="text" placeholder="如 s01 或 quiet" style="display:block;margin-top:4px">
+          </label>
+          <label>导出范围
+            <select id="kws-export-label" style="display:block;margin-top:4px"></select>
+          </label>
+          <button class="btn small primary" id="kws-export-btn" type="button">导出 EI 格式 zip</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div class="panel-head" style="margin-bottom:8px">
+          <div>
+            <h3 style="margin:0">采集词表</h3>
+            <p class="hint" style="margin:4px 0 0">设备上「上个采集词 / 下个采集词」按这个顺序翻。标签 id 是 Edge Impulse 的分类名，屏幕显示名可随时改，保存后设备下次心跳自动同步、不用重编译固件。</p>
+            <p class="hint" id="kws-words-meta" style="margin:4px 0 0">—</p>
+          </div>
+          <div class="panel-actions">
+            <button class="btn small" id="kws-word-add" type="button">+ 添加词</button>
+            <button class="btn small" id="kws-word-reset" type="button">恢复默认</button>
+          </div>
+        </div>
+        <div id="kws-words-body"></div>
+      </div>
+
+      <div id="kws-stats" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px"></div>
+
+      <div class="table-wrap" id="kws-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>文件名</th>
+              <th style="width:110px">标签</th>
+              <th style="width:70px">说话人</th>
+              <th style="width:70px">距离</th>
+              <th style="width:80px">环境</th>
+              <th style="width:80px">时长</th>
+              <th style="width:200px">试听</th>
+              <th style="width:180px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="kws-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="dialog-root"></div>
+
+  <script src="admin_js/01-core.js"></script>
+  <script src="admin_js/02-machines.js"></script>
+  <script src="admin_js/03-dialogs.js"></script>
+  <script src="admin_js/04-ha.js"></script>
+  <script src="admin_js/04b-ha-devices.js"></script>
+  <script src="admin_js/05-config.js"></script>
+  <script src="admin_js/06-parental.js"></script>
+  <script src="admin_js/07-layouts.js"></script>
+  <script src="admin_js/08-traffic.js"></script>
+  <script src="admin_js/09-programs.js"></script>
+  <script src="admin_js/10-device-types.js"></script>
+  <script src="admin_js/11-esp.js"></script>
+  <script src="admin_js/12-smart.js"></script>
+  <script src="admin_js/12b-wrappers.js"></script>
+  <script src="admin_js/13-device-placements.js"></script>
+  <script src="admin_js/14-kws.js"></script>
+  <script src="admin_js/99-boot.js"></script>
+</body>
+</html>

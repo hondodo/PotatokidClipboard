@@ -180,6 +180,58 @@
     return { text: `休眠中 · 已超预期唤醒 ${formatLeft(now - expected)}` };
   }
 
+  // oled-7.75：把固件 BootScene 报上来的 phase 翻成人话（固件只发枚举名，文案在这里维护）。
+  const ESP_PHASE_LABEL = {
+    P_BOOT: '启动', P_WIFI: '连 WiFi', P_OTA_CHECK: '查固件', P_OTA_DL: '下载固件',
+    P_HB_SEND: '发心跳', P_HB_PARSE: '解析心跳回包', P_SPEECH_POLL: '查待播语音',
+    P_CONFIG_APPLY: '应用远程配置', P_AMP_DL: '下载语音', P_AMP_PLAY: '播放语音',
+    P_KWS_OPEN: '开麦克风', P_KWS_CAP: '采集录音', P_KWS_UPLOAD: '上传录音',
+    P_PRESS: '按键动作', P_DRAW: '刷屏', P_IDLE: '空闲', P_HANG: '卡死',
+  };
+  const ESP_MODE_LABEL = { 0: '', 1: '安全模式', 2: '救援模式' };
+
+  /** 上次死亡现场一行摘要：断电 / 崩溃 / 复位 + 停在哪个函数 + 跑了多久 + 自愈几次。 */
+  function prevDeathNote(machine) {
+    const d = machine.prevDeath;
+    if (!d || !d.phase) return '';
+    const kindText = d.kind === 'powerloss' ? '上次断电' : (d.kind === 'panic' ? '上次崩溃' : '上次复位');
+    const up = d.up >= 60 ? `${Math.floor(d.up / 60)} 分 ${d.up % 60} 秒` : `${d.up || 0} 秒`;
+    const label = ESP_PHASE_LABEL[d.phase] || d.phase;
+    const parts = [`${kindText}前停在「${label}」`, `运行 ${up}`];
+    if (d.hang) parts.push(`自愈 ${d.hang} 次`);
+    if (d.heapMin) parts.push(`最低堆 ${Math.round(d.heapMin / 1024)}KB`);
+    const when = d.at ? ` · ${timeAgo(d.at)}` : '';
+    return `<span class="muted esp-prevdeath">${esc(parts.join(' · '))}${esc(when)}</span>`;
+  }
+
+  /** 当前运行模式：安全 / 救援模式要显眼标出来，并提示可以从这里清除。 */
+  function runModeBadge(machine) {
+    const label = ESP_MODE_LABEL[Number(machine.runMode) || 0];
+    if (!label) return '';
+    const extra = machine.hangCount ? `（连续自愈 ${esc(machine.hangCount)} 次）` : '';
+    return `<span class="badge esp-mode-warn">${esc(label)}${extra}</span>`;
+  }
+
+  /**
+   * oled-7.76 内存水位一行：内部 SRAM 剩余 / 历史最低 / PSRAM 空闲 + 各任务剩余栈。
+   * 栈余量 < 4KB 标红（快溢出），< 8KB 标黄。这是判断「要不要缩栈」的唯一依据。
+   */
+  function memNote(machine) {
+    const m = machine.mem;
+    if (!m || !m.heap) return '';
+    const kb = (v) => `${Math.round((Number(v) || 0) / 1024)}KB`;
+    const stk = m.stk || {};
+    const parts = [`内部堆 ${kb(m.heap)}（最低 ${kb(m.min)}）`, `PSRAM ${kb(m.ps)}`];
+    const stacks = [
+      ['net', stk.net], ['stream', stk.stream], ['i2s', stk.i2s],
+      ['ota', stk.ota], ['loop', stk.loop],
+    ].filter(([, v]) => Number(v) > 0).map(([k, v]) => `${k} ${kb(v)}`);
+    if (stacks.length) parts.push(`栈余 ${stacks.join(' / ')}`);
+    const low = Math.min(...[stk.net, stk.stream, stk.i2s, stk.loop].map((v) => Number(v) || 1e9));
+    const warn = (m.heap < 12 * 1024 || low < 4 * 1024) ? ' esp-mem-warn' : '';
+    return `<span class="muted esp-mem${warn}">${esc(parts.join(' · '))}</span>`;
+  }
+
   function machineCells(machine) {
     const online = machine.online === true;
     const kind = machineKind(machine);
@@ -204,6 +256,9 @@
           ${aliasNotes(machine)}
           <span class="muted">型号：${esc(machine.model || '未知设备')}</span>
           <span class="muted">客户端上报：${reportedPlatform} · ${reportedVersion}</span>
+          ${machine.platform === 'esp32' ? prevDeathNote(machine) : ''}
+          ${machine.platform === 'esp32' ? memNote(machine) : ''}
+          ${machine.platform === 'esp32' ? runModeBadge(machine) : ''}
         </div>`,
       kindBadge(machine),
       ownerSelect(machine),
@@ -227,6 +282,7 @@
           ${kind === '' ? '<button class="btn small" data-action="esp" type="button">ESP 控制</button>' : ''}
           ${machine.platform === 'esp32' ? '<button class="btn small" data-action="devicecfg" type="button">设备配置</button>' : ''}
           ${machine.platform === 'esp32' ? '<button class="btn small" data-action="fwpush" type="button">远程更新</button>' : ''}
+          ${machine.platform === 'esp32' && Number(machine.runMode) > 0 ? '<button class="btn small primary" data-action="safeoff" type="button">清除安全模式</button>' : ''}
           <button class="btn small danger" data-action="delete" type="button">删除</button>
         </div>`,
     ];
@@ -485,6 +541,19 @@
             toast(error.message, 'error');
           }
         })();
+      } else if (btn.dataset.action === 'safeoff') {
+        // oled-7.75：设备崩进安全模式后会停自动 OTA / 停自动播放。这里点一下即下发
+        // safeOff=1，设备下次心跳退出安全模式并恢复自动更新——不用跑到设备跟前断电。
+        if (!confirm(`确定清除「${machine.name}」的安全模式？\n清除后恢复自动更新与自动播放；若固件本身还在崩，设备可能再次进入安全模式。`)) return;
+        (async () => {
+          try {
+            await api(`/api/admin/machines/${encodeURIComponent(machine.id)}/safe_off`, { method: 'POST' });
+            toast('已下发清除安全模式（设备下次心跳生效）', 'ok');
+            await loadOverview(false);
+          } catch (error) {
+            toast(error.message, 'error');
+          }
+        })();
       } else if (btn.dataset.action === 'delete') {
         if (!confirm(`确定删除设备「${machine.name}」？删除后它下次心跳会重新注册为未命名设备。`)) return;
         (async () => {
@@ -559,6 +628,53 @@
   }
 
   bindStableListEvents();
+
+  // ------------------------------------------------------------ oled-7.75 掉线告警条
+  //
+  // 12-09 那次故障：棠德 S3 断 11 小时，后台只有「离线」两个字，没人发现。
+  // 服务端每 60 秒扫一遍并落盘 datas/alerts/，这里显示成顶部红条，进页面就能看见。
+  function ensureAlertBar() {
+    let bar = document.getElementById('esp-alert-bar');
+    if (bar) return bar;
+    const body = document.getElementById('machines-body');
+    const table = body ? body.closest('table') : null;
+    if (!table) return null;
+    bar = document.createElement('div');
+    bar.id = 'esp-alert-bar';
+    bar.className = 'alert-bar';
+    bar.hidden = true;
+    table.parentNode.insertBefore(bar, table);
+    return bar;
+  }
+
+  async function refreshAlertBar() {
+    const bar = ensureAlertBar();
+    if (!bar) return;
+    try {
+      const data = await api('/api/admin/alerts?limit=30');
+      const active = Array.isArray(data && data.active) ? data.active : [];
+      if (!active.length) {
+        bar.hidden = true;
+        bar.innerHTML = '';
+        return;
+      }
+      const machines = (state.overview && Array.isArray(state.overview.machines))
+        ? state.overview.machines : [];
+      const nameOf = (id) => {
+        const found = machines.find((m) => m.id === id);
+        return found ? (found.name || found.id) : id;
+      };
+      bar.hidden = false;
+      bar.innerHTML = `<strong>${esc(active.length)} 台设备心跳中断</strong>`
+        + `<span>${active.map((id) => esc(nameOf(id))).join('、')}</span>`
+        + '<span class="muted">恢复后自动记一条「已恢复」；设备行可见上次死亡现场与安全模式。</span>';
+    } catch (_) {
+      // 告警接口异常不影响设备列表本身
+    }
+  }
+
+  refreshAlertBar();
+  setInterval(refreshAlertBar, 60000);
 
   // ------------------------------------------------------------ 家庭编辑弹窗
 

@@ -117,6 +117,14 @@
     notesInput.placeholder = '例如：修复按键无响应';
     notesLabel.appendChild(notesInput);
 
+    // oled-7.76：去掉发布灰度（家里/园里的屏没法逐台点「远程更新」）。
+    // 改成服务端「同一芯片同时只放一台下载」，设备查到别人在升级就等下次心跳。
+    const hint = document.createElement('div');
+    hint.className = 'muted';
+    hint.textContent = '发布后所有在线设备都会检测到；同一芯片同时只允许一台下载，其余等下次心跳自动补上。';
+    hint.style.fontSize = '12px';
+    hint.style.marginTop = '4px';
+
     const revoke = document.createElement('button');
     revoke.className = 'btn small danger';
     revoke.type = 'button';
@@ -133,7 +141,7 @@
       }
     });
 
-    wrap.append(targetLabel, status, fileLabel, versionLabel, notesLabel, revoke);
+    wrap.append(targetLabel, status, fileLabel, versionLabel, notesLabel, hint, revoke);
 
     function refreshStatus() {
       const target = targetSelect.value;

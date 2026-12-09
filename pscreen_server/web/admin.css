@@ -1208,3 +1208,32 @@
       /* 防止 iOS 聚焦缩放；同时兜住 HTML/JS 里的内联固定宽度 */
       input, select, textarea { font-size: 16px !important; max-width: 100% !important; }
     }
+
+    /* ============ oled-7.75 设备健康：掉线告警条 / 安全模式角标 / 上次死亡现场 ============ */
+    /* 12-09 故障的直接产物：设备断 11 小时，后台只有「离线」两个字。 */
+    .alert-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin: 0 0 12px;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      border: 1px solid rgba(248, 113, 113, .45);
+      background: rgba(248, 113, 113, .1);
+      color: var(--danger);
+      font-size: 13px;
+    }
+    .alert-bar[hidden] { display: none; }
+    .alert-bar strong { font-weight: 700; }
+    .alert-bar span { color: var(--text); }
+    .alert-bar .muted { color: var(--muted); }
+    .badge.esp-mode-warn {
+      color: var(--danger);
+      border-color: rgba(248, 113, 113, .40);
+      background: rgba(248, 113, 113, .12);
+    }
+    .esp-prevdeath { font-size: 12px; color: var(--muted-2); }
+    /* oled-7.76 内存水位：正常用弱化色，堆/栈吃紧时标红提醒。 */
+    .esp-mem { font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
+    .esp-mem.esp-mem-warn { color: var(--danger); }

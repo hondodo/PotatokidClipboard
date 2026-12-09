@@ -1573,6 +1573,58 @@ function attachAdmin(app, options = {}) {
         return { home: clean(value.home), room: clean(value.room) };
     }
 
+    /**
+     * 设备上次死亡现场（oled-7.75）。固件 BootScene 在开机后前 3 次心跳里带上，
+     * 说明「上一次停在哪个函数、跑了多久、是不是断电」。只作归因展示，
+     * 不参与在线判定——在线仍以 lastSeen 为准。
+     * kind: panic（rst=4 崩溃） / powerloss（NVS 快照恢复，断电） / reset（其它复位）
+     */
+    function normalizePrevDeath(value) {
+        if (!value || typeof value !== 'object') return null;
+        const num = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0);
+        const str = (v, n) => (typeof v === 'string' ? v.replace(/[\r\n]/g, ' ').slice(0, n) : '');
+        const rst = Math.round(Number(value.rst) || 0);
+        const kind = value.kind === 'powerloss' || value.kind === 'panic'
+            ? value.kind
+            : (rst === 4 ? 'panic' : 'reset');
+        return {
+            phase: str(value.phase, 24),
+            up: num(value.up),
+            hang: num(value.hang),
+            heapMin: num(value.heapMin),
+            rst,
+            mode: Math.round(Number(value.mode) || 0),
+            fw: str(value.fw, 16),
+            seq: num(value.seq),
+            kind,
+            at: num(value.at),
+        };
+    }
+
+    /**
+     * oled-7.76 内存水位：设备心跳里带的 mem 字段。
+     * heap/min 是内部 SRAM（单位字节），ps 是 PSRAM 空闲，stk 是各任务剩余栈。
+     * 这几个数字是判断「要不要缩栈 / 该把哪块搬 PSRAM」的唯一依据，必须落库。
+     */
+    function normalizeMem(value) {
+        if (!value || typeof value !== 'object') return null;
+        const num = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : 0);
+        const stk = (value.stk && typeof value.stk === 'object') ? value.stk : {};
+        return {
+            heap: num(value.heap),
+            min: num(value.min),
+            ps: num(value.ps),
+            stk: {
+                net: num(stk.net),
+                stream: num(stk.stream),
+                i2s: num(stk.i2s),
+                ota: num(stk.ota),
+                loop: num(stk.loop),
+            },
+            at: num(value.at) || Date.now(),
+        };
+    }
+
     function normalizeMachine(id, machine) {
         let homes = null;
         try {
@@ -1690,6 +1742,15 @@ function attachAdmin(app, options = {}) {
             fwTarget: typeof machine.fwTarget === 'string' ? machine.fwTarget.slice(0, 16) : '',
             // 深睡从机自报的定时唤醒间隔（秒）：后台据此显示「预计唤醒时间」。
             sleepSec: Number(machine.sleepSec) || 0,
+            // oled-7.75 上次死亡现场：固件 BootScene 上报，只作归因，不参与在线判定。
+            prevDeath: normalizePrevDeath(machine.prevDeath),
+            // 后台「清除安全模式」的请求时刻（5 分钟窗口内随心跳下发 safeOff=1）。
+            safeOffAt: Number(machine.safeOffAt) || 0,
+            // oled-7.75 当前运行模式：0 正常 / 1 安全 / 2 救援；hangCount 为连续自愈次数。
+            runMode: Math.round(Number(machine.runMode) || 0),
+            hangCount: Math.max(0, Math.round(Number(machine.hangCount) || 0)),
+            // oled-7.76 内存水位：内部 SRAM 只剩 ~19KB 是历次 NO_MEM 的根因，必须可观测。
+            mem: normalizeMem(machine.mem),
         };
     }
 
@@ -2721,6 +2782,106 @@ function attachAdmin(app, options = {}) {
         }
     }, 1000);
     if (typeof sceneTickTimer.unref === 'function') sceneTickTimer.unref();
+
+    // ------------------------------------------------------------ oled-7.75 掉线告警
+    //
+    // 12-09 那次：棠德 S3 在 00:01:54 之后 11 小时零心跳，后台列表里只有「离线」两个字，
+    // 没人发现，最后靠人肉看列表才知道。这里每 60 秒扫一遍：
+    //   主机（常供电，sleepSec=0）：lastSeen 超 3 分钟就告警
+    //   从机（深睡，sleepSec>0）    ：lastSeen 超 sleepSec + 10 分钟才告警（深睡本来就不上报）
+    // 恢复时补一条「已恢复（中断 X 分钟）」，形成闭环。
+    const alertsDir = path.join(datasDir, 'alerts');
+    fs.mkdirSync(alertsDir, { recursive: true });
+    const alertState = new Map();   // deviceId -> { since }，仅在内存，进程重启后重新判定
+
+    function alertDayKey(ts) {
+        const d = new Date(ts);
+        const p = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    }
+
+    function appendAlert(record) {
+        try {
+            fs.appendFileSync(path.join(alertsDir, `alerts-${alertDayKey(record.at)}.jsonl`),
+                `${JSON.stringify(record)}\n`, 'utf8');
+        } catch (error) {
+            console.error('[alert] 落盘失败:', error.message);
+        }
+    }
+
+    function readRecentAlerts(limit) {
+        try {
+            const file = path.join(alertsDir, `alerts-${alertDayKey(Date.now())}.jsonl`);
+            if (!fs.existsSync(file)) return [];
+            const lines = fs.readFileSync(file, 'utf8').trim().split('\n');
+            return lines.slice(-limit)
+                .map((line) => { try { return JSON.parse(line); } catch (_) { return null; } })
+                .filter(Boolean);
+        } catch (_) {
+            return [];
+        }
+    }
+
+    function scanOfflineAlerts() {
+        let machines;
+        try {
+            machines = readMachines();
+        } catch (_) {
+            return;
+        }
+        const now = Date.now();
+        for (const machine of Object.values(machines)) {
+            if (!isEspMachine(machine) || !machine.id) continue;
+            const lastSeen = Number(machine.lastSeen) || 0;
+            if (!lastSeen) continue;   // 从没上报过：还没联网，不告警
+            const sleepSec = Number(machine.sleepSec) || 0;
+            // 主从以 role 为准：主机常供电、20 秒一次心跳，3 分钟没消息就该报。
+            // 不能只看 sleepSec——棠德 S3 是 master 却带着 sleepSec=21600，
+            // 按 sleepSec 判会把「主机掉线」拖到 6 小时后才告警，等于没有告警。
+            const isSlave = machine.role === 'slave'
+                || (machine.role !== 'master' && sleepSec > 0);
+            // 深睡从机本来就不常上报，阈值要按它自己的唤醒节奏放宽。
+            const limitMs = isSlave ? sleepSec * 1000 + 10 * 60 * 1000 : 3 * 60 * 1000;
+            const downMs = now - lastSeen;
+            const state = alertState.get(machine.id);
+            if (downMs > limitMs) {
+                if (state) continue;
+                alertState.set(machine.id, { since: lastSeen });
+                appendAlert({
+                    type: 'offline',
+                    deviceId: machine.id,
+                    name: machine.name || '',
+                    downMin: Math.round(downMs / 60000),
+                    limitMin: Math.round(limitMs / 60000),
+                    at: now,
+                });
+                console.log(`[alert] ${machine.id} 心跳中断 ${Math.round(downMs / 60000)} 分钟`);
+            } else if (state) {
+                alertState.delete(machine.id);
+                const gapMin = Math.max(1, Math.round((now - state.since) / 60000));
+                appendAlert({
+                    type: 'online',
+                    deviceId: machine.id,
+                    name: machine.name || '',
+                    gapMin,
+                    at: now,
+                });
+                console.log(`[alert] ${machine.id} 已恢复（中断约 ${gapMin} 分钟）`);
+            }
+        }
+    }
+
+    const alertTimer = setInterval(scanOfflineAlerts, 60000);
+    if (typeof alertTimer.unref === 'function') alertTimer.unref();
+    setTimeout(scanOfflineAlerts, 15000);   // 启动 15 秒后先扫一次，不用等满一分钟
+
+    app.get('/api/admin/alerts', requireAdmin, (req, res) => {
+        const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+        return jsonOk(res, {
+            alerts: readRecentAlerts(limit),
+            active: [...alertState.keys()],
+        });
+    });
 
     /**
      * 轻量人体感应状态：admin 设备列表高频轮询专用。
@@ -4070,11 +4231,33 @@ function attachAdmin(app, options = {}) {
         if (!machines[id]) return jsonFail(res, '设备不存在');
         const machine = machines[id];
         if (machine.platform !== 'esp32') return jsonFail(res, '只有 ESP 屏幕设备支持远程更新');
+        // 手动点「远程更新」= 用户显式要求这台先升，直接清掉该轨道的租约，
+        // 让它下一次心跳就能拿到版本并下载（不会被别的设备正在升级挡住）。
+        if (machine.fwTarget) otaLease.delete(firmwareTarget(machine.fwTarget));
         machine.fwPushAt = Date.now();
         machines[id] = machine;
         saveMachines(machines);
         pushConfigToMachine(machines[id], { reason: 'fw-push' });
         return jsonOk(res, { fwPushAt: machine.fwPushAt }, '已下发远程更新标记');
+    });
+
+    /**
+     * oled-7.75 清除安全模式：设备连续卡死 3 次会进安全模式（停自动 OTA、停自动播放），
+     * 后台点一下即通过心跳下发 safeOff=1，设备立刻回到正常模式并恢复自动更新。
+     * 用途：设备崩进安全模式后，从这里推一版稳定固件把它救回来，不必跑到设备跟前。
+     */
+    app.post('/api/admin/machines/:id/safe_off', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        if (!id) return jsonFail(res, '设备 ID 无效');
+        const machines = readMachines();
+        if (!machines[id]) return jsonFail(res, '设备不存在');
+        const machine = machines[id];
+        if (machine.platform !== 'esp32') return jsonFail(res, '只有 ESP 屏幕设备支持');
+        machine.safeOffAt = Date.now();
+        machines[id] = machine;
+        saveMachines(machines);
+        pushConfigToMachine(machines[id], { reason: 'safe-off' });
+        return jsonOk(res, { safeOffAt: machine.safeOffAt }, '已下发清除安全模式（设备下次心跳生效）');
     });
 
     app.put('/api/admin/layouts/:key', requireAdmin, (req, res) => {
@@ -4159,6 +4342,25 @@ function attachAdmin(app, options = {}) {
         }
         // 远程配置：本机已应用到的配置版本 + 本机当前实际值（供后台对照编辑）。
         if (Number.isFinite(Number(body.cfgVer))) machine.cfgApplied = Math.round(Number(body.cfgVer));
+        // oled-7.75 当前运行模式（0 正常 / 1 安全 / 2 救援）与连续自愈次数。
+        if (Number.isFinite(Number(body.runMode))) machine.runMode = Math.round(Number(body.runMode));
+        if (Number.isFinite(Number(body.hangCount))) machine.hangCount = Math.round(Number(body.hangCount));
+        // oled-7.76 内存水位（每轮心跳刷新，后台据此看 heap/栈余量趋势）。
+        if (body.mem && typeof body.mem === 'object') {
+            const mem = normalizeMem(body.mem);
+            if (mem) machine.mem = mem;
+        }
+        // oled-7.77 升级租约：设备已经跑在发布版本上 → 立刻释放，下一台马上能开始，
+        // 不用每台都等满 90 秒烧写窗口（多台设备排队升级时差很多）。
+        try {
+            const tk = machine.fwTarget ? firmwareTarget(machine.fwTarget) : '';
+            const cur = tk ? otaLeaseHolder(tk) : null;
+            const meta = tk ? readFirmwareMeta(tk) : null;
+            if (cur && meta && cur.holder === machine.id && machine.appVersion === meta.version) {
+                otaLease.delete(tk);
+                console.log(`[ota] ${machine.id} 已在 v${meta.version}，租约释放`);
+            }
+        } catch (_) { /* 租约只是调度手段，出错不能影响心跳落库 */ }
         if (body.cfgNow && typeof body.cfgNow === 'object') machine.cfgNow = body.cfgNow;
         // 唤醒诊断：PIR 唤醒累计次数（RTC 内存），用来判断人体感应能否唤醒深睡。
         if (Number.isFinite(Number(body.pirWakes))) machine.pirWakes = Math.round(Number(body.pirWakes));
@@ -4173,6 +4375,27 @@ function attachAdmin(app, options = {}) {
         // 播放诊断（oled-7.48）：定位 ESP「只播一小节/播得快/卡顿」，
         // rate/ch=I2S 实际配置，frames/dl/pcm/underrun=最近一次播放累计，eof=下载结束原因。
         if (body.playDiag && typeof body.playDiag === 'object') machine.playDiag = body.playDiag;
+        // oled-7.75：上次死亡现场。固件只在开机后前 3 次心跳里带，同一 seq 会重复到 3 次，
+        // 这里保留首次落库的 at（真正的开机时刻），避免被后两次覆盖成「晚 40 秒」。
+        if (body.prev && typeof body.prev === 'object') {
+            const p = body.prev;
+            const seq = Math.max(0, Math.round(Number(p.seq) || 0));
+            const sameSeq = machine.prevDeath && Number(machine.prevDeath.seq) === seq && seq > 0;
+            const next = normalizePrevDeath({
+                phase: p.phase,
+                up: p.up,
+                hang: p.hang,
+                heapMin: p.heapMin,
+                rst: p.rst,
+                mode: p.mode,
+                fw: p.fw,
+                seq,
+                // torn=1：固件是从 NVS 快照恢复的，说明上一轮断电（RTC 内存已丢）。
+                kind: Number(p.torn) === 1 ? 'powerloss' : undefined,
+                at: sameSeq ? machine.prevDeath.at : now,
+            });
+            if (next) machine.prevDeath = next;
+        }
         // ESP 设备每次注册/心跳上报本机槽位→GPIO 映射；后台据此展示实际引脚，
         // 并提示「后台配了槽位但本机没启用」的情况。
         if (Array.isArray(body.espButtons)) {
@@ -4257,7 +4480,14 @@ function attachAdmin(app, options = {}) {
                 fwPush: Number(machine.fwPushAt) || 0,
                 // 当前发布版本：设备定时唤醒时一次往返即可完成「上报状态 + 查版本」，
                 // 不用再单独请求 /firmware/latest。轨道未知时不下发，避免装错固件。
-                latestFw: machine.fwTarget ? ((readFirmwareMeta(machine.fwTarget) || {}).version || '') : '',
+                // oled-7.76：别人正在升级就下发空串（本轮视为无更新），下次心跳再问，
+                // 避免多台同时下载抢带宽。手动 fwPush 的不受限制（已清租约）。
+                latestFw: (() => {
+                    const m = machine.fwTarget ? readFirmwareMeta(machine.fwTarget) : null;
+                    if (!m) return '';
+                    if (machine.fwPushAt) return m.version;
+                    return otaCanUpgrade(firmwareTarget(machine.fwTarget), machine.id) ? m.version : '';
+                })(),
                 // 远程配置版本号：与本机已应用版本不同就去 /api/device/esp/config 拉取。
                 cfgVer: normalizeEspCfg(machine.espCfg).ver,
                 // 语音播放音量（0~100）：跟心跳一起下发，改完最多 60 秒生效，不重启设备。
@@ -4266,6 +4496,12 @@ function attachAdmin(app, options = {}) {
                 recSec: normalizeEspRecSec(machine.espRecSec),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
+                // oled-7.75：后台点「清除安全模式」→ 时间窗内每轮心跳都带 safeOff=1，
+                // 设备收到即退出安全/救援模式并恢复自动更新。用时间窗而不是一次性标记，
+                // 是因为深睡从机可能几小时后才醒，一次性下发会被错过。
+                safeOff: machine.safeOffAt &&
+                    (Date.now() - Number(machine.safeOffAt)) < (10 * 60 * 1000 + (Number(machine.sleepSec) || 0) * 1000)
+                    ? 1 : 0,
                 // KWS 采集词表：全局一份，admin 页可编辑；固件按 id 翻页选词。
                 kwsVer: kwsDataset.readWords().ver,
                 kwsWords: kwsDataset.readWords().words,
@@ -7317,11 +7553,45 @@ function attachAdmin(app, options = {}) {
         };
     }
 
+    // ---- OTA 升级租约（oled-7.76，替代上一版的灰度名单）----
+    // 灰度在运维上不可行：家里/园里的屏没法逐台去后台点「远程更新」。
+    // 改成「同一个 target 同时只允许一台下载」：设备查到有新版本就来取租约，
+    // 别人正占着就当作「本轮没有更新」，等下次心跳再来，天然错峰、不会并发抢带宽。
+    // 租约在响应结束（下载完/连接断开）立即释放；另有 5 分钟硬超时兜底，
+    // 设备下载中掉电/卡死也不会把锁永久占住（否则全家的屏都升不了级）。
+    const OTA_LEASE_MS = 5 * 60 * 1000;
+    // 固件发完后继续保留的窗口：够设备「校验 + 烧写 + 重启 + 首次心跳」。
+    // 90 秒后自动释放，不让一台失败的设备把锁占满 5 分钟。
+    const OTA_SETTLE_MS = 90 * 1000;
+    const otaLease = new Map();          // target -> { holder, at, expiresAt }
+
+    /** 当前有效租约；已过期则顺手清掉。 */
+    function otaLeaseHolder(target) {
+        const cur = otaLease.get(target);
+        if (!cur) return null;
+        if (Date.now() > cur.expiresAt) {
+            otaLease.delete(target);
+            return null;
+        }
+        return cur;
+    }
+
+    /** 这台设备现在能不能升级：租约空闲、自己已持有、或已过期。 */
+    function otaCanUpgrade(target, deviceId) {
+        const cur = otaLeaseHolder(target);
+        if (!cur) return true;
+        const id = String(deviceId || '').trim();
+        return !!id && cur.holder === id;   // 自己持有的允许续（重试/分片）
+    }
+
     /** 设备侧：当前发布版本。没上传过固件时返回空文本。 */
     app.get('/api/device/firmware/latest', (req, res) => {
         const target = firmwareTarget(req.query.target);
         const meta = readFirmwareMeta(target);
-        if (!meta) return res.type('text/plain; charset=utf-8').send('');
+        // 别人正在升级 → 本轮当作「没有更新」，设备下次心跳再问，不排队不重试。
+        if (!meta || !otaCanUpgrade(target, req.query.deviceId)) {
+            return res.type('text/plain; charset=utf-8').send('');
+        }
         if (String(req.query.format || '') === 'text') {
             // 固件不接 JSON 库：version|size|sha256|notes（notes 取到行尾）
             return res.type('text/plain; charset=utf-8')
@@ -7333,10 +7603,33 @@ function attachAdmin(app, options = {}) {
         });
     });
 
-    /** 设备侧：下载已发布的 bin。 */
+    /** 设备侧：下载已发布的 bin。同一 target 同时只放一台进来。 */
     app.get('/api/device/firmware/download', (req, res) => {
         const target = firmwareTarget(req.query.target);
         if (!readFirmwareMeta(target)) return jsonFail(res, '暂无固件', definds.code.FAILED, 404);
+        const deviceId = String(req.query.deviceId || '').trim();
+        if (!otaCanUpgrade(target, deviceId)) {
+            const cur = otaLeaseHolder(target);
+            console.log(`[ota] 拒绝 ${deviceId || '未知设备'} 下载 ${target}：`
+                + `${cur ? cur.holder : '?'} 正在升级，等下次心跳`);
+            res.setHeader('Retry-After', '60');
+            return res.status(503).json({ code: definds.code.FAILED, msg: 'OTA busy' });
+        }
+        // 没带 deviceId 的老固件用来源 IP 兜底，保证同一台重试不会被自己挡住。
+        const holder = deviceId || `ip:${req.ip || req.connection.remoteAddress || ''}`;
+        otaLease.set(target, { holder, at: Date.now(), expiresAt: Date.now() + OTA_LEASE_MS });
+        const release = (settleMs) => {
+            const cur = otaLease.get(target);
+            if (!cur || cur.holder !== holder) return;
+            // 不能直接删：res 的 finish 只代表「数据交给了内核缓冲」，1.4MB 的固件
+            // 几乎瞬间就写进 socket 缓冲，此时客户端一个字节都还没收完。
+            // 所以发完后再保留一段窗口给「校验 + 烧写 + 重启」，到期自动失效；
+            // 中途断开的走 OTA_LEASE_MS 硬超时兜底，不会永久占锁。
+            cur.expiresAt = Math.min(cur.expiresAt, Date.now() + settleMs);
+        };
+        res.on('finish', () => release(OTA_SETTLE_MS));   // 正常发完：留烧写窗口
+        res.on('close', () => release(OTA_SETTLE_MS));    // 设备中途断开
+        console.log(`[ota] ${holder} 开始下载 ${target} ${readFirmwareMeta(target).version}`);
         res.setHeader('Cache-Control', 'no-store');
         res.type('application/octet-stream');
         return res.sendFile(FW_TARGETS[target].bin);
@@ -7370,7 +7663,10 @@ function attachAdmin(app, options = {}) {
                 uploadedAt: nowMs(),
             };
             writeJson(paths.meta, meta);
-            console.log(`[ota] ${target} 固件已更新: v${version} ${(meta.size / 1024).toFixed(0)}KB sha256=${meta.sha256.slice(0, 12)}…`);
+            // 新版本发布 → 清掉旧租约，避免上一版卡住的锁挡住这次升级。
+            otaLease.delete(target);
+            console.log(`[ota] ${target} 固件已更新: v${version} ${(meta.size / 1024).toFixed(0)}KB `
+                + `sha256=${meta.sha256.slice(0, 12)}…`);
             return jsonOk(res, { ...meta, target }, '固件已发布');
         } catch (error) {
             console.error('[ota] 固件上传失败:', error.message);

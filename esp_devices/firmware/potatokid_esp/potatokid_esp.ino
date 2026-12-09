@@ -28,6 +28,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#include <new>          // placement new：PSRAM 上的对象要显式构造
 #include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
 
@@ -261,8 +262,32 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.74";
+// oled-7.75：卡死自愈与死亡现场留证。Guard 双计数软看门狗（30s 双停才重启，
+//           OTA/播放/采集/配网全豁免）；BootScene 记死前 phase 与运行时长，
+//           软复位保留、断电靠 NVS 三槽快照兜底；三态模式 normal/safe/rescue，
+//           安全模式 30 分钟自动解除（退避翻倍，封顶 6h），后台可提前清除；
+//           心跳带 prev 字段，后台能看到「上次停在哪个函数」。
+// oled-7.78：补「重启归因」的两处日志缺口。①OTA 成功重启与配置变更重启都会在
+//           事件环里凭空消失（环在 PSRAM，重启即 memset），现场只能靠 RTC 的
+//           gScene，故在 ESP.restart() 前把 phase 标成 P_OTA_DL / P_CONFIG_APPLY，
+//           下次开机 [boot] prev= 一眼可辨，不再被误读成卡死；②[boot] 补 self=
+//           当前版本（fw= 是上一次运行的版本，7.76→7.77 那次就被读成「还是 7.76」）。
+static const char *APP_VER             = "oled-7.81";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
+
+// NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
+// 函数原型插到最前面，原型里一旦用到这个类型而它还没定义，就会报
+// "cannot be used as a function"（本项目 12-02 踩过一次，12-09 又踩一次）。
+typedef struct {
+  uint32_t magic;
+  uint32_t seq;
+  uint32_t up;
+  uint32_t safeLeft;
+  uint8_t  phase;
+  uint8_t  mode;
+  uint8_t  escapeN;
+  char     fw[12];
+} SceneSnap;
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
 // 用 SSD1306 驱动会出现左移 2px + 右侧几列乱码，故用 SH1106 构造。
@@ -414,7 +439,9 @@ static int inboxBatchPos = 0;
 
 // 功放播放（MAX98357）：后台排队 → 设备轮询 → 下载 WAV 播放。
 // 主机专属：主机常供电不会在播放中深睡；从机不承载录音/播放。
-static const uint32_t AMP_POLL_MS   = 5000;   // 每 5 秒问一次有没有要播的语音
+// oled-7.79：5s → 8s。流式开播要先攒 64KB 预缓冲，5s 一轮在弱网下留不出时间
+// （实测长语音 6.14s 一轮重下、永不起播）。8s 给预缓冲多留 60% 余量。
+static const uint32_t AMP_POLL_MS   = 8000;   // 每 8 秒问一次有没有要播的语音
 static const uint32_t AMP_MAX_BYTES = 1536 * 1024;
 int ampVolume = 70;                // 软件音量 0~100，后台可配，随心跳下发
 volatile uint8_t ampUiState = 0;   // 0 空闲 / 1 下载中 / 2 播放中（主循环负责刷屏）
@@ -434,6 +461,10 @@ static volatile bool streamEof = false;              // 下载结束
 static volatile bool streamFail = false;             // 建连/解析失败
 static volatile bool streamAbort = false;            // 主循环请求中止（切条/录音打断）
 static volatile bool streamActive = false;           // streamTask 正在下载/待播
+// oled-7.79：流式下载进展时间戳。pollSpeechPlayback 用它区分「正在正常下载」和
+// 「streamActive 卡住但任务已退出」。只有真的收到字节才刷新（见 streamTask 的 n>0 分支）。
+static volatile uint32_t streamProgressAt = 0;
+static const uint32_t STREAM_STALE_MS = 45000;       // 45s 无新字节视为僵死，允许重新投递
 static bool ampStreaming = false;                    // 当前 ampCur 的数据来自环形缓冲
 // oled-7.51：独立 I2S 播放任务。7.50 实测 gap=74ms（主循环两次喂 I2S 的最大间隔）
 // 远超 ESP_I2S 的 DMA 缓冲(~32ms)，主循环被 OLED I2C/按键/心跳拖住就断供→卡顿。
@@ -447,6 +478,12 @@ static volatile bool ampPlayDone = false;            // 独立任务播完置位
 // 让主循环走失败收尾（不标已读、不续播），不再假装「播放中」静音空等。
 static volatile bool ampI2sStarved = false;
 static TaskHandle_t ampI2sTaskH = nullptr;           // 任务创建失败时降级回主循环写
+// oled-7.76：内存水位观测。net/stream 任务句柄以前没留，栈水位无从测量；
+// 心跳把 heap/minFreePsram/各任务剩余栈一起上报，后台直接看数字判断要不要缩栈。
+static TaskHandle_t netTaskH = nullptr;
+static TaskHandle_t streamTaskH = nullptr;
+static volatile uint32_t gLoopStackFree = 0;         // loop 任务剩余栈（每 10s 采一次）
+static volatile uint32_t gLoopStackAt = 0;
 static uint32_t streamRate = 16000;
 static uint8_t  streamCh = 1;
 static char streamUrl[384] = {0};
@@ -679,6 +716,7 @@ uint32_t lastActionAt = 0;
 // 按下翻页键直接本地绘制（零等待），再由后台拉一次最新状态做微调。
 static const int PAGE_CACHE_MAX = 12;
 struct PageCache {
+  int  pageNo = 0;            // 本槽当前装的是第几页（槽位按 pageNo % MAX 轮转）
   bool valid;
   int pageCount;
   bool pageLoop;
@@ -699,7 +737,17 @@ struct PageCache {
   String gDoubleAct[MAX_BTN + 1];
   String gLongAct[MAX_BTN + 1];
 };
-PageCache pageCache[PAGE_CACHE_MAX];
+// oled-7.76：页面缓存由「12 页整块静态」改为「指针数组 + 按需分配到 PSRAM」。
+// 原来 12 份结构体静态占 24.7KB 内部 SRAM（每页 1KB 点阵 + 62 个 String 对象头），
+// 是内部 SRAM 最大单项。翻页只在切页/收快照时访问，不是高频路径，放 PSRAM
+// 只多一次指针解引用，对翻页手感无影响；未缓存的页与原来「没缓存」行为一致。
+// 槽位按 pageNo % PAGE_CACHE_MAX 轮转，所以页数超过 12 也能正常翻（旧代码
+// 把「缓存容量」当成「页码上限」，第 13 页翻不过去，这是顺带修掉的 bug）。
+static PageCache *pageCache[PAGE_CACHE_MAX] = {nullptr};
+
+// 注意：pageSlot() 的实现放在 switchPageLocal 之前（文件后段）。
+// Arduino 会把所有函数原型插到「第一个函数定义之前」，这里一旦出现函数定义，
+// 插入点就会提前到 RfGestureCfg / PersistedPage 声明之前 → 编译报「does not name a type」。
 
 // 433 遥控手势表：服务端按当前页下发 RG 行（编码 → 三手势）。
 // 切页时清空，等新页的 /actions 回来再填；离线/未命中时退回旧的「一次按下=一次动作」。
@@ -1001,6 +1049,92 @@ RTC_DATA_ATTR int8_t  rtcResetReason = 0;
 RTC_DATA_ATTR int8_t  rtcWakeCause   = 0;
 RTC_DATA_ATTR uint32_t rtcGpioMask   = 0;
 RTC_DATA_ATTR uint32_t rtcExt1Mask   = 0;
+
+/* ================= oled-7.75 死亡现场留证 + 卡死自愈 =================
+ * 背景（12-09 故障）：棠德 S3 在待机状态下 00:01:54 后心跳全无、且没有重启记录，
+ * 后台无法判断「固件卡死」还是「断电」，只能靠人到现场看屏幕。
+ *
+ * 三层机制：
+ *   1. BootScene：RTC_NOINIT 内存记录死前 phase / 运行时长，软复位与看门狗复位都保留；
+ *      再加 NVS 三槽低频快照兜底断电（断电时 RTC 内存全丢）。
+ *   2. Guard：独立任务数 loop / netTask 的拍子，两个都停 30 秒才判定卡死并重启。
+ *      不用 esp_task_wdt：长阻塞（OTA / 流播放 / 采集）会被误杀，本项目吃过这个亏。
+ *   3. 三态模式：normal → safe → rescue，见 MODE_* 注释。
+ *
+ * 死前 phase 与 prev 字段随心跳上报，后台能看到「上次停在哪个函数」。
+ * ================================================================ */
+#define BOOT_SCENE_MAGIC 0x50544B32u   // 'PTK2'
+
+// 死在哪个阶段。只允许在末尾追加，已有序号会随心跳上报到后台，不能改。
+enum : uint8_t {
+  P_BOOT = 0, P_WIFI, P_OTA_CHECK, P_OTA_DL,
+  P_HB_SEND, P_HB_PARSE, P_SPEECH_POLL, P_CONFIG_APPLY,
+  P_AMP_DL, P_AMP_PLAY, P_KWS_OPEN, P_KWS_CAP, P_KWS_UPLOAD,
+  P_PRESS, P_DRAW, P_IDLE, P_HANG, P_COUNT
+};
+static const char *kPhaseName[P_COUNT] = {
+  "P_BOOT", "P_WIFI", "P_OTA_CHECK", "P_OTA_DL",
+  "P_HB_SEND", "P_HB_PARSE", "P_SPEECH_POLL", "P_CONFIG_APPLY",
+  "P_AMP_DL", "P_AMP_PLAY", "P_KWS_OPEN", "P_KWS_CAP", "P_KWS_UPLOAD",
+  "P_PRESS", "P_DRAW", "P_IDLE", "P_HANG"
+};
+
+// 运行模式。安全模式只是「不再主动做危险动作」，不是「功能禁用」：
+// 心跳 / 屏幕 / 按键录音 / 手动播放 / 后台远程更新始终可用。
+#define MODE_NORMAL 0   // 全功能，自动 OTA（只装 stable）+ 自动播放
+#define MODE_SAFE   1   // 停自动 OTA、停自动播放，保留心跳与人工操作；到期自动解除
+#define MODE_RESCUE 2   // 反复崩溃后只保心跳+屏幕，不再自动重启，等人工推稳定版
+
+typedef struct {
+  uint32_t magic;      // 校验；开机不成立即视为首次上电或 RTC 被清
+  uint32_t seq;        // 每次启动 +1
+  uint32_t uptimeMs;   // 死前已运行时长
+  uint32_t phaseAt;    // 进入当前 phase 的时刻
+  uint32_t hbOkAt;     // 最后一次心跳成功时刻
+  uint32_t hangTotal;  // 连续自愈次数（稳定运行 30 分钟后清零）
+  uint32_t heapMin;    // 心跳时记录的最低空闲堆
+  uint32_t runTotalMs; // 同一上电周期内累计运行时长（C6 深睡唤醒多段累加）
+  uint32_t safeLeftMs; // 本次复位前安全模式剩余时长（millis 基准重启后失效，用剩余值续算）
+  uint8_t  phase;      // P_*
+  uint8_t  rstPrev;    // esp_reset_reason()
+  uint8_t  torn;       // 1 = 现场来自 NVS 快照（上一轮是断电，不是复位）
+  uint8_t  mode;       // MODE_*
+  uint8_t  escapeN;    // 安全模式第几次进入（退避指数：30min << escapeN，封顶 6h）
+  uint8_t  fwLen;
+  char     fw[12];
+} BootScene;
+RTC_NOINIT_ATTR BootScene gScene;
+
+// Guard 拍子：两个任务各数各的，只有两个同时停住才算真卡死。
+static volatile uint32_t beatLoop = 0;
+static volatile uint32_t beatNet  = 0;
+static volatile bool guardArmed = false;   // 深睡前解除，避免把入睡过程当卡死
+
+uint8_t  runMode = MODE_NORMAL;
+uint32_t safeModeUntil = 0;    // 0 = 不在安全模式
+bool     prevValid = false;    // gScene 里有可上报的死亡现场
+uint8_t  prevSendLeft = 0;     // 还要带几次 prev（只在开机后前 3 次心跳里报）
+uint32_t sceneLastDecayAt = 0; // 自愈计数的健康衰减基准
+
+// 阈值（单位 ms）。先按宽阈值上线，观测一周再收紧。
+static const uint32_t GUARD_TICK_MS   = 2000;              // 检查周期
+static const uint32_t HANG_REBOOT_MS  = 30000;             // 双任务同时停 30s 才重启
+static const uint32_t SAFE_BASE_MS    = 30UL * 60UL * 1000UL;   // 安全模式首次 30 分钟
+static const uint32_t SAFE_MAX_MS     = 6UL * 60UL * 60UL * 1000UL;  // 退避封顶 6 小时
+static const uint32_t HEALTHY_DECAY_MS = 30UL * 60UL * 1000UL;  // 稳定 30 分钟清零自愈计数
+static const uint32_t SCENE_NVS_MS    = 15UL * 60UL * 1000UL;   // NVS 快照间隔（断电兜底）
+static const uint8_t  SAFE_AFTER_HANG = 3;   // 连续自愈 3 次进安全模式
+static const uint8_t  RESCUE_AFTER_HANG = 8; // 累计 8 次进救援模式（不再自动重启）
+
+BootScene gPrev;       // 上一次的现场快照（普通内存，用于心跳上报，别放 RTC）
+
+// 埋点：只改两个字段，纳秒级，可在任意任务里调。数值随心跳上报。
+static inline void sceneSetPhase(uint8_t p) {
+  gScene.phase = p;
+  gScene.phaseAt = millis();
+}
+#define SCENE(p) sceneSetPhase(p)
+
 int wakeSlotHit = 0;           // 唤醒引脚对应的槽位（0 = 认不出）
 bool peekMode = false;
 uint32_t peekUntil = 0;
@@ -1505,6 +1639,7 @@ void rememberChannel() {
 }
 
 bool connectSTA(uint32_t timeoutMs) {
+  SCENE(P_WIFI);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
   WiFi.begin(ssid.c_str(), pass.c_str());
@@ -1557,7 +1692,10 @@ uint8_t relayMasterMac[6] = {0, 0, 0, 0, 0, 0};
 uint16_t relaySeq = 0;
 
 // 从机侧：等待中的响应
-uint8_t relayRxBuf[RELAY_BUF];
+// oled-7.76：主机只用 relayReq.buf、从机只用 relayRxBuf，而 role 只在 loadCreds
+// 时从 NVS 读、运行期不变 —— 两份 8KB 缓冲永远只有一份在用。改成按角色只分配
+// 一份（PSRAM），省 8KB 内部 SRAM。分配失败回落内部堆。
+uint8_t *relayRxBuf = nullptr;        // 从机专用
 uint16_t relayRxId = 0, relayRxTotal = 0, relayRxGot = 0;
 volatile bool relayRespDone = false;
 volatile bool relayRespOk = false;
@@ -1570,10 +1708,20 @@ struct RelayReq {
   uint16_t total;
   uint16_t got;
   uint32_t at;
-  uint8_t buf[RELAY_BUF];
+  uint8_t *buf;                       // 主机专用，按角色分配
 };
 RelayReq relayReq;
 volatile bool relayReqComplete = false;
+
+/** 按角色分配转发缓冲；幂等，可在 role 变化后重调。 */
+static void relayBufInit() {
+  uint8_t **slot = (deviceRole == "slave") ? &relayRxBuf : &relayReq.buf;
+  if (*slot) return;
+  uint8_t *p = (uint8_t *)ps_malloc(RELAY_BUF);
+  if (!p) p = (uint8_t *)malloc(RELAY_BUF);
+  *slot = p;
+  if (!p) Serial.println("[relay] buf alloc failed");
+}
 
 bool parseMac(const String &text, uint8_t out[6]) {
   unsigned v[6];
@@ -1636,6 +1784,7 @@ void onRelayRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) 
   if (pkt.seq + pkt.len > RELAY_BUF) return;
 
   if (pkt.type == RELAY_REQ && deviceRole == "master") {
+    if (!relayReq.buf) return;        // 缓冲没分配到，丢弃（下轮心跳会重建）
     if (pkt.seq == 0) {
       memcpy(relayReq.mac, mac, 6);
       relayReq.id = pkt.id;
@@ -1656,6 +1805,7 @@ void onRelayRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) 
   }
 
   if (pkt.type == RELAY_RESP && deviceRole == "slave") {
+    if (!relayRxBuf) return;
     if (pkt.id != relayRxId) return;
     if (memcmp(mac, relayMasterMac, 6) != 0) return;
     memcpy(relayRxBuf + pkt.seq, pkt.data, pkt.len);
@@ -1671,7 +1821,7 @@ void onRelayRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) 
 
 // 从机：发一个请求并等回包。成功返回 true（HTTP 200）。
 bool relayRequest(uint8_t method, const String &payload, String &out, bool needBody) {
-  if (!relayReady || !haveMasterMac || payload.length() > RELAY_BUF - 1) return false;
+  if (!relayReady || !haveMasterMac || !relayRxBuf || payload.length() > RELAY_BUF - 1) return false;
   relayRespDone = false;
   relayRespOk = false;
   relayRxGot = 0;
@@ -1712,7 +1862,7 @@ bool relayHttpPost(const String &path, const String &body, String &out) {
 }
 
 void processRelayRequests() {
-  if (deviceRole != "master" || !relayReady || !relayReqComplete) return;
+  if (deviceRole != "master" || !relayReady || !relayReqComplete || !relayReq.buf) return;
   uint8_t mac[6];
   memcpy(mac, relayReq.mac, 6);
   uint16_t id = relayReq.id;
@@ -1853,6 +2003,9 @@ void buildDeviceId() {
   String mac = WiFi.macAddress();  // 30:30:F9:6C:D0:3C
   mac.replace(":", "");
   mac.toLowerCase();
+  // oled-7.75：射频还没起来时 macAddress() 可能返回空串，直接拼会得到 "esp32s3-"，
+  // 这个假 ID 一旦被当成有效值上报/查版本，后台灰度过滤就会认错设备。
+  if (mac.length() < 12) return;
   deviceId = String(CHIP_TAG) + "-" + mac;
 }
 
@@ -1875,8 +2028,14 @@ int batteryPercent() {
 // 433 串口累计收到的字节数（诊断用，随心跳上报）。
 static volatile uint32_t rfByteCount = 0;
 
+/** 任务剩余栈（字节，越小越紧张）。句柄为空（任务没创建）返回 0。 */
+static uint32_t stkFree(TaskHandle_t h) {
+  return h ? (uint32_t)uxTaskGetStackHighWaterMark(h) : 0;
+}
+
 void reportToServer(bool isRegister) {
   if (deviceId.isEmpty()) buildDeviceId();
+  SCENE(P_HB_SEND);
   String body = "{\"deviceId\":\"" + deviceId + "\"";
   if (isRegister) {
     body += ",\"name\":\"" + String(DEVICE_NAME) + "\",\"platform\":\"esp32\",\"model\":\"" + String(CHIP_MODEL) + "\"";
@@ -1906,6 +2065,10 @@ void reportToServer(bool isRegister) {
   body += "]";
   // 远程配置：本机已应用版本 + 当前实际值，后台据此对照并编辑「期望配置」。
   body += ",\"cfgVer\":" + String(cfgVerApplied);
+  // oled-7.75 当前运行模式：0=正常 1=安全 2=救援。后台据此显示并给出「清除安全模式」。
+  body += ",\"runMode\":" + String((int)runMode);
+  // 当前连续自愈次数：后台用来判断「这台设备最近是不是一直在崩」。
+  body += ",\"hangCount\":" + String((unsigned long)gScene.hangTotal);
   // 唤醒诊断：本次唤醒来源 + PIR 唤醒累计次数（RTC 内存，深睡不清零）。
   static const char *wakeTag[] = {"cold", "pir", "button", "timer"};
   body += ",\"wake\":\"" + String(wakeTag[wakeReason <= 3 ? wakeReason : 0]) + "\"";
@@ -1944,6 +2107,17 @@ void reportToServer(bool isRegister) {
           ",\"ef\":" + String((unsigned long)diagEndFrames) +
           ",\"ems\":" + String((unsigned long)diagEndMs) +
           ",\"eu\":" + String((unsigned long)diagEndUnderrun) + "}";
+  // oled-7.76 内存水位：内部 SRAM 待机只剩 ~19KB，所有 NO_MEM / 播放断流都源于此。
+  // 心跳直接上报当前堆、历史最低堆、PSRAM 空闲和各任务剩余栈（字节，越小越紧），
+  // 后台看数字就能判断该缩哪个栈、该把哪块搬 PSRAM，不用再靠猜。
+  body += ",\"mem\":{\"heap\":" + String((unsigned long)ESP.getFreeHeap()) +
+          ",\"min\":" + String((unsigned long)ESP.getMinFreeHeap()) +
+          ",\"ps\":" + String((unsigned long)ESP.getFreePsram()) +
+          ",\"stk\":{\"net\":" + String((unsigned long)stkFree(netTaskH)) +
+          ",\"stream\":" + String((unsigned long)stkFree(streamTaskH)) +
+          ",\"i2s\":" + String((unsigned long)stkFree(ampI2sTaskH)) +
+          ",\"ota\":" + String((unsigned long)stkFree(otaWatchTaskH)) +
+          ",\"loop\":" + String((unsigned long)gLoopStackFree) + "}}";
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -1959,6 +2133,9 @@ void reportToServer(bool isRegister) {
     body += String(btnPins[i]);
   }
   body += "]}";
+  // oled-7.75：上次死亡现场（只在开机后前 3 次心跳带，之后为空串）。
+  // 后台据此显示「上次 7.70 停在 P_HB_PARSE，运行 5 分 12 秒」。
+  body += scenePrevJson();
   if (WiFi.status() == WL_CONNECTED) body += ",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
   else body += "}";
   srvOk = postJson(isRegister ? "/api/device/register" : "/api/device/heartbeat", body);
@@ -2212,8 +2389,12 @@ bool checkFirmwareInto(NetSnapshot &snap) {
   snap.fwNotes = "";
   snap.fwSize = 0;
   if (WiFi.status() != WL_CONNECTED) return false;
+  // oled-7.75：带上 deviceId，服务端据此做发布灰度（beta 版只回给点名设备）。
+  // 不带的话只能拿到 stable 全量版本，定向测试版会查不到。
+  if (deviceId.isEmpty()) buildDeviceId();
   String text;
-  if (!getText("/api/device/firmware/latest?format=text&target=" + String(CHIP_TAG), text)) return false;
+  if (!getText("/api/device/firmware/latest?format=text&target=" + String(CHIP_TAG)
+               + "&deviceId=" + deviceId, text)) return false;
   text.trim();
   if (text.length() == 0) return true;
   int p1 = text.indexOf('|');
@@ -2236,7 +2417,11 @@ bool checkFirmwareInto(NetSnapshot &snap) {
 // 让 readBytes 返回 0 → writeStream abort → runOta 走失败分支并冷却重试。
 void otaWatchTask(void *) {
   for (;;) {
-    vTaskDelay(pdMS_TO_TICKS(5000));
+    vTaskDelay(pdMS_TO_TICKS(GUARD_TICK_MS));
+    // oled-7.75：借用这个常驻任务做卡死自愈检查（每 2 秒一拍）。
+    // 不另建 guard 任务是为了不占内部 SRAM——7.66/7.72 的「无法录音/采集」
+    // 就是内部 SRAM 被常驻任务栈挤压到麦克风 DMA 分配失败。
+    guardTick();
     if (!otaInProgress) continue;
     uint32_t last = otaLastProgressAt;
     if (last && millis() - last > OTA_STALL_MS) {
@@ -2253,13 +2438,18 @@ void runOta() {
   // 升级可能在没人盯着时自动触发（PIR 早已熄屏）。先点亮并锁住屏幕，
   // 否则下面所有 oledShow 进度提示都会被 drawScreen 的 screenOff 拦截。
   otaInProgress = true;
+  SCENE(P_OTA_DL);
   wakeScreen();
   Serial.printf("[ota] start download %s\n", fwVersion.c_str());
   oledShow("Updating", "connecting...");
   WiFiClient client;
   otaWatchClient = &client;
   otaLastProgressAt = millis();   // 7.66：启动即计时，连接阶段卡住也能兜底
-  String url = serverBase + "/api/device/firmware/download?target=" + String(CHIP_TAG);
+  // oled-7.77：下载也带 deviceId。服务端靠它发「升级租约」——同一芯片同时只放一台
+  // 下载，别人等下次心跳。不带 ID 只能用来源 IP 兜底，同一 NAT 下多台会误判成同一台。
+  if (deviceId.isEmpty()) buildDeviceId();
+  String url = serverBase + "/api/device/firmware/download?target=" + String(CHIP_TAG)
+               + "&deviceId=" + deviceId;
   httpUpdate.rebootOnUpdate(false);
   httpUpdate.onProgress([](int cur, int total) {
     otaLastProgressAt = millis(); // 7.66：每次写盘都重置停滞计时
@@ -2275,6 +2465,13 @@ void runOta() {
   otaLastProgressAt = 0;
   if (ret == HTTP_UPDATE_OK) {
     Serial.println("[ota] ok, rebooting");
+    // oled-7.78：事件环在 PSRAM，重启时被 memset 清空，写 espEvent 带不到下一次开机
+    // （只能留在串口）。真正能跨重启保留的只有 RTC 的 gScene，所以把死前 phase 标成
+    // OTA：下次开机 [boot] prev=P_OTA_DL 就能一眼区分「升级重启」和「卡死重启」。
+    // 7.76→7.77 那次重启就是因为这条缺失，在事件环里凭空消失、被误读成崩溃。
+    gScene.phase = P_OTA_DL;
+    gScene.phaseAt = millis();
+    espEvent("[ota] ok %s -> %s, rebooting", APP_VER, fwVersion.c_str());
     oledShow("Update done", "rebooting...");
     delay(1200);
     otaInProgress = false;   // 复位（随即重启，主要为语义完整）
@@ -2298,6 +2495,7 @@ void runOta() {
  */
 void handleServerVars() {
   if (lastPostResp.length() == 0) return;
+  SCENE(P_HB_PARSE);   // 7.70 新增的 kwsTips/kwsCt 解析就在这里，本次故障最可疑的一段
 
   int p = lastPostResp.indexOf("\"fwPush\"");
   if (p >= 0) {
@@ -2476,6 +2674,27 @@ void handleServerVars() {
     }
   }
 
+  // oled-7.75：后台「清除安全模式」标记（一次性）。服务端点一下，这里立刻退出安全/救援
+  // 模式并恢复自动更新，不必等退避到期，也不用跑到设备跟前断电。
+  {
+    static bool safeOffSeen = false;
+    int sp = lastPostResp.indexOf("\"safeOff\"");
+    if (sp >= 0) {
+      int sc = lastPostResp.indexOf(':', sp);
+      String sv = sc >= 0 ? lastPostResp.substring(sc + 1, sc + 6) : String();
+      if (sv.toInt() == 1) {
+        if (!safeOffSeen) {
+          safeOffSeen = true;
+          gScene.hangTotal = 0;
+          gScene.escapeN = 0;
+          sceneEnterMode(MODE_NORMAL, "remote-safeoff");
+        }
+      } else {
+        safeOffSeen = false;
+      }
+    }
+  }
+
   int q = lastPostResp.indexOf("\"latestFw\"");
   if (q < 0) return;
   int c2 = lastPostResp.indexOf(':', q);
@@ -2496,6 +2715,13 @@ void handleServerVars() {
 void queueOtaIfNeeded() {
   if (!fwAvailable || autoOtaAt != 0) return;
   if (!autoUpdate && !fwPushForced) return;
+  // oled-7.75：安全/救援模式不再主动装新版（反复崩溃往往就是新版本带来的），
+  // 但后台点了「远程更新」的 fwPushForced 一律放行——这是把设备救回来的唯一通道，
+  // 所以安全模式只是「不自动升级」，不是「不能升级」。
+  if (runMode != MODE_NORMAL && !fwPushForced) {
+    Serial.println("[ota] hold: safe/rescue mode");
+    return;
+  }
   // 同一版本失败过要冷却：这里每次心跳都会调用，不查 otaTriedVer 会变成
   // 每 20 秒重下一遍固件（下载成功但包内版本没变时就是无限重启）。
   if (!fwPushForced && otaTriedVer == fwVersion
@@ -2674,6 +2900,9 @@ void checkRemoteConfig() {
   if (!getText("/api/device/esp/config?format=text&deviceId=" + deviceId, text)) return;
   if (!applyDeviceConfig(text)) return;
   delay(200);
+  // oled-7.78：同上，标成「配置应用重启」，避免下次开机被当成卡死现场。
+  gScene.phase = P_CONFIG_APPLY;
+  gScene.phaseAt = millis();
   ESP.restart();
 }
 
@@ -3572,6 +3801,7 @@ void kwsStepCapture() {
   // 旧守卫把 recIsKws=false 的普通录音直接 return，导致 recBusy 卡住、一帧不采。
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
+  SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
@@ -4248,9 +4478,24 @@ static void serviceAmpPlayback() {
 // 解码在 netTask 栈（16K words）上完成；成功返回新分配 buffer，失败返回 nullptr。
 static uint8_t *ampMp3ToWav(const uint8_t *mp3, size_t len) {
   if (len < 4 || len > AMP_MAX_BYTES) return nullptr;
-  static mp3dec_t dec;
-  mp3dec_init(&dec);
-  static int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+  // oled-7.76：这是第二套 minimp3 解码器 + 输出缓冲（原来静态占 11.3KB 内部 SRAM，
+  // 与主解码路径 mp3Dec/mp3Pcm 完全重复）。本函数只在「整段下载兜底」路径用，
+  // 不追求实时性，整体挪到 PSRAM；分配失败回落内部堆，功能不丢。
+  static mp3dec_t *dec = nullptr;
+  static int16_t *pcm = nullptr;
+  if (!dec) {
+    void *m = ps_malloc(sizeof(mp3dec_t));
+    if (!m) m = malloc(sizeof(mp3dec_t));
+    if (!m) return nullptr;
+    dec = (mp3dec_t *)m;
+  }
+  if (!pcm) {
+    void *m = ps_malloc(sizeof(int16_t) * MINIMP3_MAX_SAMPLES_PER_FRAME);
+    if (!m) m = malloc(sizeof(int16_t) * MINIMP3_MAX_SAMPLES_PER_FRAME);
+    if (!m) return nullptr;
+    pcm = (int16_t *)m;
+  }
+  mp3dec_init(dec);
   const uint32_t MAX_PCM = AMP_MAX_BYTES - 64;
   uint8_t *out = (uint8_t *)ps_malloc(44 + MAX_PCM);
   if (!out) return nullptr;
@@ -4260,7 +4505,7 @@ static uint8_t *ampMp3ToWav(const uint8_t *mp3, size_t len) {
   while (off + 4 <= len && pcmBytes + MINIMP3_MAX_SAMPLES_PER_FRAME * 2 <= MAX_PCM) {
     mp3dec_frame_info_t info;
     memset(&info, 0, sizeof(info));
-    int samples = mp3dec_decode_frame(&dec, mp3 + off, (int)(len - off), pcm, &info);
+    int samples = mp3dec_decode_frame(dec, mp3 + off, (int)(len - off), pcm, &info);
     if (info.frame_bytes <= 0) { off++; continue; }  // 跳过 ID3/坏字节
     off += info.frame_bytes;
     if (samples > 0 && info.channels >= 1 && info.channels <= 2
@@ -4366,9 +4611,12 @@ static uint8_t *ampDownload(const String &path, int *outLen) {
 // ---- MP3 软解（oled-7.46）：minimp3 增量解码，输出 PCM 写同一环形缓冲 ----
 // 解码器状态只在 streamTask 内使用（单生产者）；scratch 在 decode 内部栈上，故 streamTask 栈需加大。
 static mp3dec_t mp3Dec;
-static uint8_t mp3In[6144];                          // 跨网络块的输入暂存（一帧<=1441 字节，留足 ID3 跳跃余量）
+// oled-7.76：内部 SRAM 只剩 ~19KB，解码输入缓冲改放 PSRAM（顺序访问，无实时性要求）。
+// 分配失败时回落到内部堆，保证功能不丢（只是没省到内存）。
+#define MP3_IN_CAP 6144
+static uint8_t *mp3In = nullptr;                     // 跨网络块的输入暂存（PSRAM）
 static size_t mp3InLen = 0;
-static int16_t mp3Pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; // 1152 帧 × 2 声道
+static int16_t mp3Pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; // 1152 帧 × 2 声道（留在内部：I2S 供数关键路径）
 
 /** 把暂存缓冲里的 MP3 字节尽量解成 PCM 写环形缓冲；采样率/声道由首帧回传。
  *  环形缓冲剩余空间不足一帧时不消费输入（留待外层让出 CPU 后重试），避免丢帧出杂音。
@@ -4383,6 +4631,11 @@ static int16_t mp3Pcm[MINIMP3_MAX_SAMPLES_PER_FRAME]; // 1152 帧 × 2 声道
 static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch, bool flush) {
   const uint32_t FRAME_PCM_MAX = MINIMP3_MAX_SAMPLES_PER_FRAME * 2; // 1152×2ch×2B
   const size_t MP3_MIN_FEED = 4096;    // 约 0.34s@96kbps，足够看清后续帧头
+  if (!mp3In) {                        // 惰性分配：PSRAM 优先，失败回落内部堆
+    mp3In = (uint8_t *)ps_malloc(MP3_IN_CAP);
+    if (!mp3In) mp3In = (uint8_t *)malloc(MP3_IN_CAP);
+    if (!mp3In) return;                // 没缓冲就放弃解码，外层会按失败收尾
+  }
   while (mp3InLen >= 4 && !streamAbort) {
     if (!flush && mp3InLen < MP3_MIN_FEED) break;  // 攒批不足：保留输入等后续字节
     if (STREAM_CAP - streamUsed() < FRAME_PCM_MAX) break;  // 空间不足，保留本帧输入
@@ -4411,7 +4664,7 @@ static void mp3Drain(bool *gotHeader, uint32_t *rate, uint8_t *ch, bool flush) {
       // 待 TCP 窗口打开块变大后才恢复正常，正好对应用户描述。
       // 修法：解不出帧时保留全部暂存字节，等后续数据让解码器在更完整的
       // 缓冲上重新定帧；仅当暂存确实写满才留尾部 4 字节，防止损坏流死锁。
-      if (mp3InLen >= sizeof(mp3In)) {
+      if (mp3InLen >= MP3_IN_CAP) {
         memmove(mp3In, mp3In + mp3InLen - 4, 4);
         mp3InLen = 4;
       }
@@ -4459,6 +4712,7 @@ void ampStreamTask(void *) {
     // streamEpoch。本任务每轮自检，一旦代次变了就静默退出——旧任务的
     // streamEof/streamFail/done 事件绝不能写进新请求的状态（根治「接着播尾巴」）。
     const uint32_t myEpoch = streamEpoch;
+    espEvent("[stream] task go id=%s ep=%u", streamId, (unsigned)myEpoch);   // oled-7.80 诊断
 
     // 本条任务的快照：url/id 由投递方在置 streamActive 前写好
     char *url = streamUrlSnap;
@@ -4496,6 +4750,7 @@ void ampStreamTask(void *) {
         if (myEpoch == streamEpoch && attempt >= STREAM_MAX_RETRY) streamFail = true;
         break;
       }
+      espEvent("[stream] GET %d len=%d id=%s", code, (int)http.getSize(), streamId);   // oled-7.80 诊断
 
       WiFiClient *net = http.getStreamPtr();
       // 嗅探前 4 字节：RIFF=WAV；ID3 或 MPEG 同步字(0xFF + 0xE0 掩码)=MP3。
@@ -4507,7 +4762,10 @@ void ampStreamTask(void *) {
         if (avail) {
           int n = net->readBytes(head + hlen, avail > (4 - hlen) ? (4 - hlen) : avail);
           if (n > 0) { hlen += n; hStart = millis(); }
-        } else if (millis() - hStart > 8000) break;
+        } else if (millis() - hStart > 8000) {
+          espEvent("[stream] head timeout hlen=%u id=%s", (unsigned)hlen, streamId);   // oled-7.80 诊断
+          break;
+        }
         else vTaskDelay(1);
       }
       if (myEpoch != streamEpoch) stale = true;
@@ -4573,6 +4831,16 @@ void ampStreamTask(void *) {
           }
         } else {
           // === MP3 路径：初始化解码器，喂首 4 字节后增量解码 ===
+          // oled-7.81【崩溃根因】mp3In 在 7.76 由静态数组改成惰性 ps_malloc，
+          // 但分配写在 mp3Drain 里，而这里在调 mp3Drain 之前就 memcpy 了 4 字节
+          // → 写地址 0 → StoreProhibited panic。现场表现完全对得上：
+          // 取到 MP3 后 8 秒必重启（poll 一投递就崩）、WAV 走另一分支毫发无损、
+          // seq 每次重启 +1（7.78 那次 15 分钟涨了 98）。
+          if (!mp3In) {
+            mp3In = (uint8_t *)ps_malloc(MP3_IN_CAP);
+            if (!mp3In) mp3In = (uint8_t *)malloc(MP3_IN_CAP);
+          }
+          if (!mp3In) { streamFail = true; break; }   // 没缓冲就别往下走，按失败收尾
           mp3dec_init(&mp3Dec);
           mp3InLen = 0;
           memcpy(mp3In, head, 4); mp3InLen = 4;
@@ -4599,7 +4867,7 @@ void ampStreamTask(void *) {
               // 绝不能 read 后丢弃。
               mp3Drain(&gotHeader, &rate, &channels, false);
               if (gotHeader && streamRate != rate) { streamRate = rate; streamCh = channels; }
-              size_t inSpace = sizeof(mp3In) - mp3InLen;
+              size_t inSpace = MP3_IN_CAP - mp3InLen;
               if (inSpace == 0) { vTaskDelay(5); lastData = millis(); continue; }
               size_t want = avail;
               if (want > sizeof(streamChunk)) want = sizeof(streamChunk);
@@ -4610,6 +4878,7 @@ void ampStreamTask(void *) {
                 diagDownloadBytes = downloaded;
                 releasePrefetchIfReady(downloaded);   // oled-7.73：仅下载完成后真正放行
                 lastData = millis();
+                streamProgressAt = lastData;          // oled-7.79：真实收到字节才算有进展
                 memcpy(mp3In + mp3InLen, chunk, n);
                 mp3InLen += (size_t)n;
                 mp3Drain(&gotHeader, &rate, &channels, false);
@@ -4629,6 +4898,7 @@ void ampStreamTask(void *) {
                 diagDownloadBytes = downloaded;
                 releasePrefetchIfReady(downloaded);   // oled-7.73：仅下载完成后真正放行
                 lastData = millis();
+                streamProgressAt = lastData;          // oled-7.79：真实收到字节才算有进展
                 streamWrite(chunk, n);
               }
             }
@@ -4657,7 +4927,14 @@ void ampStreamTask(void *) {
       }
 
       http.end();
-      if (stale) break;             // 代次失效：静默退出，不污染新请求
+      // oled-7.79：以前这里是纯静默 break，导致「反复重下、永不起播」在设备侧
+      // 一行日志都没有（只能靠服务端数请求猜）。补一条，标明被谁作废。
+      if (stale) {
+        espEvent("[stream] stale abort id=%s dl=%u/%lld ep=%u->%u",
+                 streamId, downloaded, (long long)contentLen,
+                 (unsigned)myEpoch, (unsigned)streamEpoch);
+        break;                      // 代次失效：静默退出，不污染新请求
+      }
 
       if (retryWanted) {
         if (streamRing) streamTail = streamHead;   // 丢弃本次写进 ring 的残缺数据
@@ -4710,6 +4987,7 @@ void ampI2sTask(void *) {
     else { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
     // 本轮播放：持续写，直到流结束或外部中止（录音/切条会置 ampI2sRun=false）
+    SCENE(P_AMP_PLAY);                        // 每次开始播放记一次，死在播放里能看出来
     uint32_t emptySince = millis();           // oled-7.61：缓冲连续空起点
     while (ampI2sRun && ampI2sOpen && ampStreaming && !streamAbort
            && !recBusy && recPhase == REC_IDLE) {
@@ -4848,7 +5126,10 @@ static void serviceAmpRequests() {
       streamFail = false;
       streamAbort = false;
       streamHead = streamTail = 0;
+      streamProgressAt = millis();                    // oled-7.79：投递即计时，避免误判僵死
       streamActive = true;
+      espEvent("[amp] stream go id=%s ep=%u go=%d", streamId, (unsigned)streamEpoch,
+               streamGo ? 1 : 0);                     // oled-7.80 诊断
       if (streamGo) xSemaphoreGive(streamGo);
       continue;                                       // streamTask 异步处理，不在此等待
     }
@@ -4868,6 +5149,7 @@ static void serviceAmpRequests() {
     }
     // 预取 / 无 PSRAM 兜底：原整段下载
     int len = 0;
+    espEvent("[amp] whole id=%s ring=%d", req.id, streamRing ? 1 : 0);   // oled-7.80 诊断
     uint8_t *wav = ampDownload(String(req.url), &len);
     // 下载途中被录音打断：结果直接丢弃，否则录完试听时又会冒出旧留言。
     if (wav && req.epoch != ampEpoch) { free(wav); ampSetUi(0); continue; }
@@ -4897,8 +5179,23 @@ static void serviceAmpRequests() {
 // netTask：问服务端有没有待播任务，有就投递下载请求（下载/播放都不占主循环）。
 static void pollSpeechPlayback() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;   // 该板没有功放
+  // oled-7.75：安全/救援模式停「服务端推来就自动响」这条路径（它要下载+解码+I2S，
+  // 是崩溃高发区）。用户按「新留言 / 语音列表」手动播放不受影响。
+  if (runMode != MODE_NORMAL) return;
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   if (ampBusy()) return;                              // 试听/列表/后台播放中，等下一轮
+  // oled-7.79【长语音永不起播修复】：流式下载攒够 STREAM_PREFILL(64KB) 之前，
+  // ampCur.kind 还是 AMP_NONE，ampBusy() 拦不住 → 每轮轮询都重新投递 → 投递方
+  // streamEpoch++ → 在途 streamTask 检测到代次变化静默退出 → 新连接从头再下。
+  // 只要首块数据在轮询间隔内到不了 64KB（≈13KB/s）就永远攒不满，实测 298s 语音
+  // 每 6.14s 重下一次、70+ 次都不断（服务端 morgan 只有请求行、无完成行）。
+  // 现在：有在途流且 45s 内收到过字节 → 不重复投递；真僵死才允许重来。
+  if (streamActive && (millis() - streamProgressAt) < STREAM_STALE_MS) return;
+  // oled-7.80 诊断：7.79 的门闸在实机没拦住（服务端每 8.9s 一次重下），
+  // 先把三个判据打出来，看是 streamActive 假、progressAt 过期，还是根本没走流式。
+  espEvent("[poll] go act=%d prog=%u ring=%d", (int)streamActive,
+           (unsigned)(millis() - streamProgressAt), streamRing ? 1 : 0);
+  SCENE(P_SPEECH_POLL);
   String body;
   if (!getText("/api/device/esp/speech?deviceId=" + deviceId + "&format=text", body)) return;
   body.trim();
@@ -4908,6 +5205,7 @@ static void pollSpeechPlayback() {
   AmpJob req;
   req.type = AMPREQ_DOWNLOAD;
   req.kind = AMP_SPEECH;
+  req.epoch = ampEpoch;   // oled-7.80：不填会被 serviceAmpRequests 的 epoch 校验整条丢弃
   strncpy(req.id, body.substring(0, bar).c_str(), sizeof(req.id) - 1);
   strncpy(req.url, body.substring(bar + 1).c_str(), sizeof(req.url) - 1);
   ampReqPush(req);
@@ -4917,9 +5215,11 @@ static void pollSpeechPlayback() {
 static void ampBeep() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;
   if (ampBusy()) return;   // 试听/列表/后台播放中，不抢同一路 I2S
-  static uint8_t tone[44 + 8000];   // 最多 250ms @16k
+  // oled-7.76：原 tone[44+8000] 占 8KB 内部 SRAM，但实际只用到 44+1920*2=3884。
+  // 缩到 4096 并同步收紧 frames 上限（(4096-44)/2 = 2026），省 3.9KB。
+  static uint8_t tone[44 + 4096];
   uint32_t frames = (uint32_t)REC_RATE * 120 / 1000;
-  if (frames > 4000) frames = 4000;
+  if (frames > 2000) frames = 2000;
   uint32_t dataLen = frames * 2;
   recWriteWavHeader(tone, dataLen);
   for (uint32_t i = 0; i < frames; i++) {
@@ -5395,6 +5695,7 @@ void drawRecSession() {
 
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
+  SCENE(P_DRAW);           // 刷屏是 I2C 阻塞点：屏幕定格但心跳还在时，看这里
   // oled-7.58：采集阶段 recPhase 还是 IDLE，但麦克风已开；这里必须优先画
   // 采集屏，否则定时刷新/跑马灯/按键 toast 恢复都会把「录音中」盖掉，闪屏。
   // oled-7.71：原来是每轮主循环都画（内部堆反复 new String + 全屏 I2C），
@@ -5548,14 +5849,32 @@ bool restorePage() {
  * 本地切页：有缓存就直接画出来（零等待），随后后台再拉一次最新状态微调。
  * 翻页键不再走按键 HTTP，按下即出内容。
  */
+/** 取某页的缓存槽。create=true 时按需在 PSRAM 分配；返回 nullptr 表示不可用。 */
+static PageCache *pageSlot(int page, bool create) {
+  if (page < 1) return nullptr;
+  int idx = (page - 1) % PAGE_CACHE_MAX;
+  PageCache *p = pageCache[idx];
+  if (p && p->pageNo == page) return p;
+  if (!create) return nullptr;          // 槽里装的是别的页 → 等同于未缓存
+  if (!p) {
+    void *mem = ps_malloc(sizeof(PageCache));
+    if (!mem) return nullptr;
+    p = new (mem) PageCache();          // 含 String 成员，必须显式构造
+    pageCache[idx] = p;
+  }
+  p->valid = false;                     // 换成另一页，旧内容作废
+  p->pageNo = page;
+  return p;
+}
+
 void switchPageLocal(int target) {
   if (target < 1) target = 1;
   if (target > pageCount) target = pageCount;
-  if (target > PAGE_CACHE_MAX) target = PAGE_CACHE_MAX;
   currentPage = target;
   pageIndex = target;
-  PageCache &c = pageCache[target - 1];
-  if (c.valid) {
+  PageCache *cp = pageSlot(target, false);
+  if (cp && cp->valid) {
+    PageCache &c = *cp;
     scrTitle = c.title;
     scrMain  = c.main;
     scrSub   = c.sub;
@@ -5603,7 +5922,8 @@ void schedulePrefetch() {
   if (pageCount < 2) return;
   int limit = pageCount > PAGE_CACHE_MAX ? PAGE_CACHE_MAX : pageCount;
   for (int p = 1; p <= limit; p++) {
-    if (pageCache[p - 1].valid) continue;
+    PageCache *cp = pageSlot(p, false);
+    if (cp && cp->valid) continue;
     netPage = p;
     netRefreshAt = millis();
     lastPrefetchAt = millis();
@@ -5628,8 +5948,16 @@ void publishSnapshot(NetSnapshot &snap) {
  */
 void applyNetSnapshot() {
   if (!netMux) return;
-  // 3.3KB 的快照不放任务栈：loop 任务还要绘制，静态缓冲避免栈溢出。
-  static NetSnapshot snap;
+  // 3.3KB 的快照不放任务栈。oled-7.76 起改放 PSRAM（原来静态占内部 SRAM）；
+  // 里面全是 String，必须显式构造。分配失败就本轮跳过，不阻塞主循环。
+  static NetSnapshot *snapBuf = nullptr;
+  if (!snapBuf) {
+    void *m = ps_malloc(sizeof(NetSnapshot));
+    if (!m) m = malloc(sizeof(NetSnapshot));
+    if (!m) return;
+    snapBuf = new (m) NetSnapshot();
+  }
+  NetSnapshot &snap = *snapBuf;
   if (xSemaphoreTake(netMux, 0) != pdTRUE) return;
   snap = netPending;
   bool dirty = snap.valid || snap.fwKnown;
@@ -5640,8 +5968,9 @@ void applyNetSnapshot() {
 
   if (snap.valid) {
     // 不论这一页是不是当前页，先入缓存：预取回来的邻页也要留着给本地翻页用。
-    if (snap.currentPage >= 1 && snap.currentPage <= PAGE_CACHE_MAX) {
-      PageCache &c = pageCache[snap.currentPage - 1];
+    PageCache *cp = pageSlot(snap.currentPage, true);
+    if (cp) {
+      PageCache &c = *cp;
       c.valid = true;
       c.pageCount = snap.pageCount;
       c.pageLoop  = snap.pageLoop;
@@ -5740,6 +6069,274 @@ void applyNetSnapshot() {
 }
 
 /** 后台任务：心跳 / 拉配置 / 查固件，全部不占用主循环的绘制时间。 */
+/* ---------------- oled-7.75 BootScene / Guard 实现 ----------------
+ * 全部实现集中在这里：数据结构在文件前部（RTC 区块下方），函数在 netTask 之前。
+ * 注意：本区块内不要用 String 拼大串——guardTick 跑在 otaWatchTask 的 4KB 栈上。
+ * ------------------------------------------------------------------ */
+
+// NVS 快照：RTC 内存掉电即失，用三槽环兜底「断电前跑到了哪一步」。
+// 结构体 SceneSnap 定义在文件前部（原型生成需要），这里只留 magic。
+#define BOOT_SNAP_MAGIC 0x50544B33u   // 'PTK3'，与 RTC 的 magic 区分，避免误判
+
+static void sceneNvsWrite() {
+  static Preferences bp;
+  if (!bp.begin("boot", false)) return;
+  SceneSnap s;
+  memset(&s, 0, sizeof(s));
+  s.magic   = BOOT_SNAP_MAGIC;
+  s.seq     = gScene.seq;
+  s.up      = gScene.uptimeMs;
+  s.safeLeft = gScene.safeLeftMs;
+  s.phase   = gScene.phase;
+  s.mode    = gScene.mode;
+  s.escapeN = gScene.escapeN;
+  strncpy(s.fw, APP_VER, sizeof(s.fw) - 1);
+  char key[4];
+  snprintf(key, sizeof(key), "s%u", (unsigned)(gScene.seq % 3));
+  bp.putBytes(key, &s, sizeof(s));
+  bp.end();
+}
+
+static bool sceneNvsRead(SceneSnap *out) {
+  static Preferences bp;
+  if (!bp.begin("boot", true)) return false;
+  bool found = false;
+  SceneSnap best;
+  memset(&best, 0, sizeof(best));
+  for (int i = 0; i < 3; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "s%d", i);
+    SceneSnap t;
+    size_t n = bp.getBytes(key, &t, sizeof(t));
+    if (n != sizeof(t) || t.magic != BOOT_SNAP_MAGIC) continue;
+    // seq 回绕也用有符号差值比较
+    if (!found || (int32_t)(t.seq - best.seq) > 0) { best = t; found = true; }
+  }
+  bp.end();
+  if (found && out) *out = best;
+  return found;
+}
+
+// 切模式。安全模式时长按「第几次进来」退避：30min → 1h → 2h → 4h → 6h（封顶）。
+static void sceneEnterMode(uint8_t m, const char *why) {
+  uint8_t old = runMode;
+  if (old == m) return;
+  runMode = m;
+  gScene.mode = m;
+  if (m == MODE_SAFE) {
+    uint32_t span = SAFE_BASE_MS;
+    for (uint8_t i = 0; i < gScene.escapeN && span < SAFE_MAX_MS; i++) span <<= 1;
+    if (span > SAFE_MAX_MS) span = SAFE_MAX_MS;
+    safeModeUntil = millis() + span;
+    gScene.safeLeftMs = span;
+  } else {
+    safeModeUntil = 0;
+    gScene.safeLeftMs = 0;
+    // 每次从安全/救援里出来，下次安全模式时长翻倍：反复崩的设备别每半小时重试一轮。
+    if (m == MODE_NORMAL && old != MODE_NORMAL && gScene.escapeN < 8) gScene.escapeN++;
+  }
+  espEvent("[mode] %d->%d why=%s hang=%u esc=%u", (int)old, (int)m, why,
+           (unsigned)gScene.hangTotal, (unsigned)gScene.escapeN);
+  sceneNvsWrite();
+}
+
+// 开机：判定上次是「软复位」还是「断电」，把现场搬到 gPrev，再按模式继续。
+static void sceneInit() {
+  uint8_t rst = (uint8_t)esp_reset_reason();
+  bool rtcOk = (gScene.magic == BOOT_SCENE_MAGIC);
+  uint32_t seq = 1, hang = 0, heapMin = 0, safeLeft = 0, runTotal = 0;
+  uint8_t esc = 0, mode = MODE_NORMAL;
+  memset(&gPrev, 0, sizeof(gPrev));
+  prevValid = false;
+
+  if (rtcOk) {
+    gPrev = gScene;                    // RTC 内存里的现场：软复位/看门狗复位都还在
+    seq = gScene.seq + 1;
+    hang = gScene.hangTotal;
+    heapMin = gScene.heapMin;
+    runTotal = gScene.runTotalMs;
+    esc = gScene.escapeN;
+    mode = gScene.mode;
+    safeLeft = gScene.safeLeftMs;
+    // 深睡唤醒是正常复位（C6 每 60 秒一次），不是死亡现场；但上一段运行时长要累加，
+    // 否则电池设备永远攒不够「健康 30 分钟」，自愈计数会一直不清零。
+    bool deepWake = (rst == ESP_RST_DEEPSLEEP);
+    if (deepWake) runTotal += gScene.uptimeMs;
+    // 运行不到 5 秒就没了，没有归因价值（多数是深睡唤醒后的正常复位）。
+    prevValid = !deepWake && (gScene.uptimeMs >= 5000);
+    // 停在救援模式却又重启了 → 人工断电/复位，给一次正常机会。
+    if (mode == MODE_RESCUE) { mode = MODE_NORMAL; hang = 0; }
+  } else {
+    // RTC 被清 = 断电或首次上电，回读 NVS 快照；读不到就算首次。
+    SceneSnap sn;
+    if (sceneNvsRead(&sn)) {
+      gPrev.seq = sn.seq;
+      gPrev.uptimeMs = sn.up;
+      gPrev.phase = sn.phase;
+      gPrev.mode = sn.mode;
+      gPrev.escapeN = sn.escapeN;
+      gPrev.torn = 1;                  // 标记：这是断电现场，不是崩溃
+      strncpy(gPrev.fw, sn.fw, sizeof(gPrev.fw) - 1);
+      seq = sn.seq + 1;
+      esc = sn.escapeN;
+      prevValid = true;
+      // 断电 = 人工介入，自愈计数清零；但安全模式时长继续走完，避免拔电绕过。
+      if (sn.mode == MODE_SAFE) { mode = MODE_SAFE; safeLeft = sn.safeLeft; }
+    }
+  }
+
+  memset(&gScene, 0, sizeof(gScene));
+  gScene.magic = BOOT_SCENE_MAGIC;
+  gScene.seq = seq;
+  gScene.hangTotal = hang;
+  gScene.heapMin = heapMin;
+  gScene.runTotalMs = runTotal;
+  gScene.escapeN = esc;
+  gScene.mode = mode;
+  gScene.phase = P_BOOT;
+  gScene.phaseAt = millis();
+  gScene.uptimeMs = 0;
+  gScene.rstPrev = rst;
+  gScene.safeLeftMs = safeLeft;
+  strncpy(gScene.fw, APP_VER, sizeof(gScene.fw) - 1);
+  gScene.fwLen = (uint8_t)strlen(gScene.fw);
+
+  runMode = mode;
+  if (mode == MODE_SAFE) safeModeUntil = millis() + (safeLeft ? safeLeft : SAFE_BASE_MS);
+  else safeModeUntil = 0;
+  prevSendLeft = prevValid ? 3 : 0;    // 只在前 3 次心跳带 prev，别每分钟刷后台
+  sceneLastDecayAt = millis();
+}
+
+// esp_reset_reason 在 sceneInit 里已取过，这里只为日志取一次，避免重复依赖。
+static uint8_t rst_now() { return (uint8_t)esp_reset_reason(); }
+
+// 开机事件：必须在 espLogRing 分配之后再调（否则进不了 ring，只打到串口）。
+static void sceneAnnounce() {
+  if (prevValid) {
+    uint8_t ph = gPrev.phase < P_COUNT ? gPrev.phase : (uint8_t)P_HANG;
+    // oled-7.78：fw= 是「上一次运行」的版本，容易和当前版本混淆（7.77 那次就被
+    // 误读成「升级后还是 7.76」）。补 self= 明确当前正在跑的版本。
+    espEvent("[boot] prev=%s up=%us hang=%u rst=%u torn=%u heap=%u fw=%s self=%s",
+             kPhaseName[ph], (unsigned)(gPrev.uptimeMs / 1000),
+             (unsigned)gPrev.hangTotal, (unsigned)gPrev.rstPrev,
+             (unsigned)gPrev.torn, (unsigned)gPrev.heapMin, gPrev.fw, APP_VER);
+  } else {
+    espEvent("[boot] no prev rst=%u seq=%u self=%s",
+             (unsigned)rst_now(), (unsigned)gScene.seq, APP_VER);
+  }
+  espEvent("[mode] run=%d hang=%u esc=%u seq=%u safeLeft=%lus",
+           (int)runMode, (unsigned)gScene.hangTotal, (unsigned)gScene.escapeN,
+           (unsigned)gScene.seq, (unsigned long)(gScene.safeLeftMs / 1000));
+}
+
+// 每轮 loop：刷运行时长、健康衰减、安全模式到期、NVS 低频快照。
+static void sceneTick() {
+  uint32_t now = millis();
+  gScene.uptimeMs = now;
+  // 健康衰减：累计运行满 30 分钟没有自愈，就把自愈计数与退避指数清零。
+  // 这样「偶发一次崩溃」不会攒成安全模式，只有密集崩溃才会。
+  uint32_t ran = gScene.runTotalMs + (now - sceneLastDecayAt);
+  if (ran >= HEALTHY_DECAY_MS) {
+    gScene.runTotalMs = 0;
+    sceneLastDecayAt = now;
+    if (gScene.hangTotal) {
+      gScene.hangTotal = 0;
+      gScene.escapeN = 0;
+      espEvent("[guard] healthy 30min, hang counter cleared");
+    }
+  }
+  if (safeModeUntil && (int32_t)(now - safeModeUntil) >= 0) {
+    sceneEnterMode(MODE_NORMAL, "safe-timeout");
+    if (oledOk) oledToast("正常模式", "自动更新已恢复", "", 2500);
+  }
+  static uint32_t lastNvs = 0;
+  if (now - lastNvs >= SCENE_NVS_MS) {
+    lastNvs = now;
+    sceneNvsWrite();
+  }
+}
+
+// 心跳成功：记时刻与最低堆。堆持续下降是「慢慢耗尽 RAM」型卡死的唯一前兆。
+static void sceneHeartbeatOk() {
+  gScene.hbOkAt = millis();
+  uint32_t heap = ESP.getFreeHeap();
+  if (!gScene.heapMin || (int32_t)(heap - gScene.heapMin) < 0) gScene.heapMin = heap;
+}
+
+// 心跳里的 prev 字段（只在开机后前 3 次心跳带）。
+static String scenePrevJson() {
+  if (!prevValid || !prevSendLeft) return String();
+  prevSendLeft--;
+  uint8_t ph = gPrev.phase < P_COUNT ? gPrev.phase : (uint8_t)P_HANG;
+  char b[180];
+  snprintf(b, sizeof(b),
+           ",\"prev\":{\"phase\":\"%s\",\"up\":%lu,\"hang\":%lu,\"heapMin\":%lu,"
+           "\"rst\":%u,\"torn\":%u,\"mode\":%u,\"fw\":\"%s\",\"seq\":%lu}",
+           kPhaseName[ph], (unsigned long)(gPrev.uptimeMs / 1000),
+           (unsigned long)gPrev.hangTotal, (unsigned long)gPrev.heapMin,
+           (unsigned)gPrev.rstPrev, (unsigned)gPrev.torn, (unsigned)gPrev.mode,
+           gPrev.fw, (unsigned long)gPrev.seq);
+  return String(b);
+}
+
+/* Guard：应用级软看门狗。
+ * 判据是「loop 和 netTask 两个拍子同时停 30 秒」——单个任务停住多半是长阻塞
+ * （刷屏、I2C、大文件下载），双判据把误杀率压到接近 0。不用 esp_task_wdt，
+ * 它会把 OTA / 流播放 / 采集的长阻塞当超时杀掉（7.66 前 OTA 假死、7.69 前
+ * 播放被判假连接的根因）。
+ * WiFi 掉线时 netTask 仍在跑重连，beatNet 照样涨，所以网络问题不会触发重启。
+ *
+ * 注意（oled-7.75 铁律）：这里**不新建常驻任务**，由 otaWatchTask 每 2 秒调一次。
+ * 7.66/7.72 的「无法录音/采集」根因就是内部 SRAM 被常驻任务栈挤占，
+ * 麦克风 I2S DMA 要 ~5.8KB 连续内部块，再多一个 3KB 栈就会重现 NO_MEM。 */
+static void guardTick() {
+  static uint32_t lastL = 0, lastN = 0, stillSince = 0;
+  static bool primed = false;
+  if (!guardArmed) { stillSince = 0; primed = false; return; }
+  uint32_t l = beatLoop, n = beatNet;
+  if (!primed) { lastL = l; lastN = n; primed = true; return; }
+  bool loopMove = (l != lastL);
+  bool netMove  = (n != lastN);
+  lastL = l;
+  lastN = n;
+  if (loopMove || netMove) { stillSince = 0; return; }
+  // 豁免窗口：这些长任务天生会长时间不回到主循环，不能当卡死。
+  if (otaInProgress || ampBusy() || recBusy || portal) { stillSince = 0; return; }
+  if (runMode == MODE_RESCUE) return;   // 救援模式不再自动重启
+  if (!stillSince) {
+    stillSince = millis();
+    if (!stillSince) stillSince = 1;
+    sceneSetPhase(P_HANG);
+    return;
+  }
+  if (millis() - stillSince < HANG_REBOOT_MS) return;
+
+  // 判定卡死：先落现场，再决定升级模式还是直接重启。
+  gScene.uptimeMs = millis();
+  gScene.hangTotal++;
+  uint8_t ph = gScene.phase < P_COUNT ? gScene.phase : (uint8_t)P_HANG;
+  if (gScene.hangTotal >= RESCUE_AFTER_HANG) {
+    espEvent("[guard] hang x%u phase=%s up=%us -> rescue, no more auto reboot",
+             (unsigned)gScene.hangTotal, kPhaseName[ph],
+             (unsigned)(gScene.uptimeMs / 1000));
+    sceneEnterMode(MODE_RESCUE, "hang-limit");
+    guardArmed = false;
+    stillSince = 0;
+    return;
+  }
+  espEvent("[guard] hang reboot x%u phase=%s up=%us heap=%u mode=%d",
+           (unsigned)gScene.hangTotal, kPhaseName[ph],
+           (unsigned)(gScene.uptimeMs / 1000), (unsigned)ESP.getFreeHeap(), (int)runMode);
+  sceneNvsWrite();
+  if (runMode == MODE_NORMAL && gScene.hangTotal >= SAFE_AFTER_HANG) {
+    sceneEnterMode(MODE_SAFE, "hang-3");
+  }
+  if (oledOk) oledShow("Restart", "hang detected", kPhaseName[ph]);
+  delay(300);
+  ESP.restart();
+}
+
 void netTask(void *) {
   uint32_t lastHeartbeat = 0;
   uint32_t lastFwCheck = 0;
@@ -5747,6 +6344,7 @@ void netTask(void *) {
   uint32_t pirRetryAt = 0;
   static const uint32_t FW_CHECK_MS = 5UL * 60UL * 1000UL;  // OTA 检查 5 分钟一次
   for (;;) {
+    beatNet++;   // Guard 拍子：netTask 活着（哪怕一直重连失败）就一直涨
     // 主机：先把从机排队的请求转发完，再做自己的心跳/拉页面。
     processRelayRequests();
     // 功放请求：处理主循环投递的下载/回报（列表播放、预取、speech done）。
@@ -5783,7 +6381,7 @@ void netTask(void *) {
         reportToServer(false);
         // oled-7.67：心跳成败计入连续失败数。路由器断电后 WiFi.status() 可能
         // 一直停在 WL_CONNECTED（假连接），只有后台回包才能证伪。
-        if (srvOk) hbFailStreak = 0;
+        if (srvOk) { hbFailStreak = 0; sceneHeartbeatOk(); }
         // oled-7.69：播放/流下载/录音中心跳超时不计入假连接——这些场景 WiFi 负载高，
         // 心跳本就容易超时；累加到 3 会在播放中触发 disconnect 掐断下载（实测播一半断）。
         // 成功后仍清零。用 streamActive || ampBusy() 覆盖「请求已入队但流未启动」的窗口。
@@ -6407,6 +7005,9 @@ void portalRetry() {
 // 唤醒源：已配置按键（低电平）+ 人体感应（高电平，若接了）+ 定时（查 OTA）。
 // quiet=true 时不亮屏、不提示（定时唤醒查 OTA 回来后静默入睡）。
 void enterDeepSleep(bool quiet = false) {
+  // 入睡前解除 Guard：深睡期间所有任务停摆，不解除会被当成卡死而重启。
+  // 这里不写 NVS——深睡唤醒整机复位但 RTC 内存保留，写 NVS 反而白磨擦写寿命。
+  guardArmed = false;
   Serial.printf("[sleep] deep sleep, wake pins:");
   for (int i = 0; i < btnCount; i++) if (btnPins[i] >= 0) Serial.printf(" GPIO%d", btnPins[i]);
   if (pirPin >= 0) Serial.printf(" PIR=GPIO%d(H)", pirPin);
@@ -6584,7 +7185,11 @@ void setup() {
   // 对每次按键唤醒都是纯浪费。C6 走 USB CDC，最早几行日志可能丢，
   // 但随后的 [wake] 日志仍在，排查够用。
   Serial.begin(115200);
+  // oled-7.75：第一件事就判「上次是卡死、panic 还是断电」，后面所有日志才有依据。
+  sceneInit();
   loadCreds();
+  // 转发缓冲按角色只分配一份（PSRAM）：主机 8KB / 从机 8KB 二选一，省 8KB 内部 SRAM。
+  relayBufInit();
 
   // 按键：槽位映射要先由 loadCreds 从 NVS 读出来，再按槽位配置上拉输入。
   // down 取当前电平而不是一律 false：唤醒那颗键可能还按着，
@@ -6638,9 +7243,9 @@ void setup() {
   // 需要 >32KB，所以 16KB 不够；但 7.46 的 48KB 也偏大——全局已占 159KB(48%)，
   // 剩余堆约 168KB，两个任务栈不能无限加。40KB 足够整段兜底解码且留有heap余量。
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-  xTaskCreate(netTask, "net", 40960, nullptr, 1, nullptr);
+  xTaskCreate(netTask, "net", 40960, nullptr, 1, &netTaskH);
 #else
-  xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, &netTaskH, 0);
 #endif
 
   // oled-7.66 OTA 停滞看门狗：4KB 栈、最低优先级，仅升级期间动作。
@@ -6661,6 +7266,11 @@ void setup() {
   } else {
     Serial.println("[log] ps_malloc failed, serial only");
   }
+  // 现场留证的第一条：上次死在哪。必须在 ring 分配之后，才能随事件日志上报。
+  sceneAnnounce();
+  // Guard 不单独建任务（省内部 SRAM，见 guardTick 注释），由后面创建的
+  // otaWatchTask 每 2 秒调一拍；这里只开总开关。
+  guardArmed = true;
 
   // oled-7.47 流式播放：PSRAM 环形缓冲 + 独立下载任务（固定 core 0，与 netTask 同核）。
   // 【7.46 没声音根因】7.46 把 stream 栈提到 96KB，与 netTask 48KB 合计 144KB，
@@ -6678,9 +7288,9 @@ void setup() {
       const uint32_t streamStack = 49152;
       BaseType_t created = pdFAIL;
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
-      created = xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr);
+      created = xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, &streamTaskH);
 #else
-      created = xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, nullptr, 0);
+      created = xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, &streamTaskH, 0);
 #endif
       if (created == pdPASS) {
         Serial.printf("[stream] ring %uKB ready, stack %uB\n",
@@ -6788,6 +7398,13 @@ void setup() {
 }
 
 void loop() {
+  beatLoop++;      // Guard 拍子：与 netTask 的 beatNet 同时不动才算卡死
+  sceneTick();     // 运行时长 / 健康衰减 / 安全模式到期 / NVS 快照
+  // oled-7.76：每 10 秒采一次 loop 任务剩余栈，随心跳上报（缩栈决策的唯一依据）。
+  if (millis() - gLoopStackAt > 10000) {
+    gLoopStackAt = millis();
+    gLoopStackFree = (uint32_t)uxTaskGetStackHighWaterMark(nullptr);
+  }
   if (portal) {
     dns.processNextRequest();
     server.handleClient();
