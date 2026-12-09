@@ -261,7 +261,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           让「12s 断流 → retry → 重新 GET」能完整跑完；最终失败显式置 streamFail，
 //           避免收尾误判成功标已读。另：事件日志加批次号，服务端幂等去重，
 //           根治同一批事件因 POST 超时被重复上报 15 次刷屏。
-static const char *APP_VER             = "oled-7.73";
+static const char *APP_VER             = "oled-7.74";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // 1.3 寸面板控制器为 SH1106（显存 132 列，可见窗口从第 2 列开始）。
@@ -2816,6 +2816,13 @@ static uint32_t rfLastByteAt = 0;
 static uint32_t rfLastCode = 0;
 static uint32_t rfLastAt = 0;
 static const uint32_t RF_REPEAT_MS = 700;   // 长按时重复帧的去重窗口
+// oled-7.74：手势判定不再依赖「帧段边界」。原来长按要求一段连续帧 120ms 内不断，
+// 播放/下载时主循环偶有 >120ms 停顿就把一次长按切成几段短爆 → 长按攒不够 700ms，
+// 退化成单击（=新留言，重建队列从第一条播=「回到第一首」）或双击（=上一条，
+// 已在第一条时只有提示=「没反应」）。现在改用「按住状态机」：同一编码在
+// RF_HOLD_GAP_MS 内续帧都算同一次按住，跨碎段累计；松手静默超过同一阈值才定单击/双击。
+static const uint32_t RF_BURST_GAP_MS = 120;  // 帧段投票边界（只用于投票，不判手势）
+static const uint32_t RF_HOLD_GAP_MS  = 250;  // 同一次按住的续帧窗口 / 松手判定
 // oled-7.67：缓存每个 433 code 的 single 手势动作名。只用来判断
 // 「采集中这一下是不是停止键」，避免把双击=切词的键误当成停止键立即放行。
 #define RF_ACT_CACHE 12
@@ -2928,20 +2935,18 @@ static uint32_t rfTallyCode[4];
 static uint8_t rfTallyCount[4];
 static uint8_t rfTallyLen = 0;
 static uint32_t rfBurstAt = 0;
-static uint32_t rfBurstStart = 0;      // 本段第一帧时间（长按计时）
-static bool rfBurstLongFired = false;  // 本段长按已触发
 static bool rfStuck = false;           // 连续 >5s 视为卡键
 static uint32_t rfTapCode = 0;         // 双击候选编码
 static uint32_t rfTapEndAt = 0;        // 上一段结束时间
 static bool rfTapSecond = false;       // 第二段已确认，松手后算双击
-
-static uint32_t rfTallyBest() {
-  uint8_t best = 0;
-  for (uint8_t i = 1; i < rfTallyLen; i++) {
-    if (rfTallyCount[i] > rfTallyCount[best]) best = i;
-  }
-  return rfTallyLen ? rfTallyCode[best] : 0;
-}
+// oled-7.74：按住状态（跨帧段累计）。rfHoldSeq 每开始新的一次按住 +1，
+// 用来区分「同一次按住的续帧」和「真的又按了一下」，避免续帧被当成双击。
+static uint32_t rfHoldCode = 0;
+static uint32_t rfHoldStart = 0;
+static uint32_t rfHoldLast = 0;
+static uint32_t rfHoldSeq = 0;
+static uint32_t rfTapSeq = 0;
+static bool     rfHoldFired = false;
 
 /** 一段连续帧结束：按该编码的手势开关决定单击/等待双击/忽略。 */
 static void rfFireTap(uint32_t code) {
@@ -2950,6 +2955,13 @@ static void rfFireTap(uint32_t code) {
     // 未配置手势：沿用旧行为，一段帧 = 一次按下。
     handleRfCode(code, "");
     rfTapCode = 0;
+    rfTapSeq = rfHoldSeq;
+    return;
+  }
+  // oled-7.74：这次按住已经判成长按 → 后续碎帧不再走单击/双击。
+  if (rfHoldFired && code == rfHoldCode) {
+    rfTapCode = 0;
+    rfTapSeq = rfHoldSeq;
     return;
   }
   // oled-7.67：只有单击动作确实是「停止」的键，采集中才跳过双击挂起立即放行。
@@ -2976,12 +2988,19 @@ static void rfFireTap(uint32_t code) {
     handleRecAction(String(rfActSingle[stopActIdx]));
     rfTapCode = 0;
     rfTapSecond = false;
+    rfTapSeq = rfHoldSeq;
     return;
   }
   if (g->dbl) {
     uint32_t now = millis();
-    if (rfTapCode == code && now - rfTapEndAt <= BTN_DOUBLE_GAP_MS) {
+    // oled-7.74：只有「真的又按了一下」（新的按住，rfHoldSeq 变了）才算双击。
+    // 同一次按住被主循环停顿切成几段时 rfHoldSeq 不变，绝不会被判成双击。
+    bool newPress = (rfTapSeq != rfHoldSeq);
+    rfTapSeq = rfHoldSeq;
+    if (newPress && rfTapCode == code && now - rfTapEndAt <= BTN_DOUBLE_GAP_MS) {
       rfTapCode = 0;
+      espEvent("[key] rf=0x%06lX g=double gap=%ums", (unsigned long)code,
+               (unsigned)(now - rfTapEndAt));
       handleRfCode(code, "double");
       return;
     }
@@ -2990,6 +3009,7 @@ static void rfFireTap(uint32_t code) {
     rfTapEndAt = now;
     return;
   }
+  rfTapSeq = rfHoldSeq;
   if (g->single) handleRfCode(code, "single");
 }
 
@@ -3015,18 +3035,17 @@ static void rfFlushBurst() {
   uint32_t code = rfTallyLen ? rfTallyCode[best] : 0;
   uint8_t times = rfTallyLen ? rfTallyCount[best] : 0;
   rfTallyLen = 0;
-  bool longFired = rfBurstLongFired;
-  rfBurstLongFired = false;
   if (rfStuck) return;                      // 卡键：本段丢弃，等静默恢复
-  if (code == 0 || times < 2) return;
-  if (longFired) return;                    // 长按已触发，松开不再补单击
-  if (rfTapSecond && code == rfTapCode) {   // 第二段松手 → 双击
-    rfTapSecond = false;
-    rfTapCode = 0;
-    handleRfCode(code, "double");
+  if (code == 0 || times < 2) {
+    // oled-7.74：帧太少解不出编码也要留证据——「按了完全没反应」多半走到这里。
+    // 不在这里判手势：这一下按住的收尾由下面的按住状态机统一处理。
+    if (code) {
+      char hex[9];
+      snprintf(hex, sizeof(hex), "%06lX", (unsigned long)code);
+      espEvent("[key] rf=0x%s g=drop times=%u", hex, (unsigned)times);
+    }
     return;
   }
-  rfTapSecond = false;
   rfFireTap(code);
 }
 
@@ -3042,44 +3061,58 @@ static void pollRf() {
     if (rfTallyLen == 0 && rfStuck && now - rfBurstAt > 1000) rfStuck = false;
     rfLastByteAt = now;
     rfBurstAt = now;
-    if (rfTallyLen == 0) {                  // 新的一段
-      rfBurstStart = now;
-      rfBurstLongFired = false;
-    }
     rfBuf[rfLen++] = ch;
     if (rfLen >= 3) {
       rfLen = 0;
       uint32_t code = ((uint32_t)rfBuf[0] << 16) | ((uint32_t)rfBuf[1] << 8) | rfBuf[2];
-      if (code != 0) rfTallyPush(code);
+      if (code != 0) {
+        rfTallyPush(code);
+        // oled-7.74：按住状态机。同一编码在 RF_HOLD_GAP_MS 内续帧都算同一次
+        // 按住（rfHoldSeq 不变），主循环偶尔卡一下把帧切成两段也不影响计时。
+        if (code == rfHoldCode && now - rfHoldLast <= RF_HOLD_GAP_MS) {
+          rfHoldLast = now;
+        } else {
+          rfHoldCode  = code;
+          rfHoldStart = now;
+          rfHoldLast  = now;
+          rfHoldFired = false;
+          rfHoldSeq++;
+        }
+      }
     }
   }
 
   uint32_t now = millis();
-  // 第二段在双击窗口内出现：标记双击候选；等它松手再触发。
-  // 这样长按第二下、或第二段还没结束，都不会被「单击超时」提前补发。
-  if (rfTallyLen > 0 && rfTapCode != 0 && !rfTapSecond) {
-    uint32_t best = rfTallyBest();
-    if (best == rfTapCode && now - rfTapEndAt <= BTN_DOUBLE_GAP_MS) rfTapSecond = true;
-  }
-  // 长按：同一段连续帧持续 >=700ms，触发一次；连续 >5s 视为卡键。
-  if (rfTallyLen > 0 && now - rfBurstAt <= 120) {
-    if (now - rfBurstStart > 5000) rfStuck = true;
-    if (!rfBurstLongFired && !rfStuck) {
-      uint32_t code = rfTallyBest();
-      RfGestureCfg *g = rfGestureFind(code);
-      if (g && g->lng && now - rfBurstStart >= BTN_LONG_MS) {
-        rfBurstLongFired = true;
+  if (rfHoldCode && now - rfHoldLast <= RF_HOLD_GAP_MS) {
+    // 还按着：跨碎段累计时长到 700ms 判长按，一次按住只触发一次；>5s 视为卡键。
+    if (now - rfHoldStart > 5000) rfStuck = true;
+    if (!rfStuck && !rfHoldFired) {
+      RfGestureCfg *g = rfGestureFind(rfHoldCode);
+      if (g && g->lng && now - rfHoldStart >= BTN_LONG_MS) {
+        rfHoldFired = true;
         rfTapCode = 0;                      // 长按作废单击/双击候选
         rfTapSecond = false;
-        handleRfCode(code, "long");
+        espEvent("[key] rf=0x%06lX g=long hold=%ums",
+                 (unsigned long)rfHoldCode, (unsigned)(now - rfHoldStart));
+        handleRfCode(rfHoldCode, "long");
       }
     }
+  } else if (rfHoldCode) {
+    // 松手：静默超过 RF_HOLD_GAP_MS。整段还没被判定过（帧太少被丢、或长按已触发）
+    // 才在这里补一次；正常碎段在 rfFlushBurst 就判过了，rfTapSeq 已对齐不会重复。
+    uint32_t code = rfHoldCode;
+    bool fired = rfHoldFired;
+    bool judged = (rfTapSeq == rfHoldSeq);
+    rfHoldCode = 0;
+    rfHoldFired = false;
+    if (!fired && !rfStuck && !judged) rfFireTap(code);
   }
-  // 一段帧结束（空闲 120ms）再投票，避免把错位帧当成真编码。
-  if (rfTallyLen > 0 && now - rfBurstAt > 120) rfFlushBurst();
+  // 一段帧结束（空闲 RF_BURST_GAP_MS）清投票表，避免把错位帧当成真编码。
+  if (rfTallyLen > 0 && now - rfBurstAt > RF_BURST_GAP_MS) rfFlushBurst();
   // 双击等待超时：没等到第二下，按单击补发（只开双击则不触发）。
   // 第二段还在接收时（rfTallyLen > 0）不能补发，否则会先单击又双击。
-  if (rfTapCode && rfTallyLen == 0 && !rfTapSecond && now - rfTapEndAt >= BTN_DOUBLE_GAP_MS) {
+  if (rfTapCode && rfTallyLen == 0 && !rfTapSecond
+      && now - rfTapEndAt >= BTN_DOUBLE_GAP_MS) {
     uint32_t code = rfTapCode;
     rfTapCode = 0;
     RfGestureCfg *g = rfGestureFind(code);
