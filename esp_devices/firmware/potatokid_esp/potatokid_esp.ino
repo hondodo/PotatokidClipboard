@@ -272,7 +272,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           gScene，故在 ESP.restart() 前把 phase 标成 P_OTA_DL / P_CONFIG_APPLY，
 //           下次开机 [boot] prev= 一眼可辨，不再被误读成卡死；②[boot] 补 self=
 //           当前版本（fw= 是上一次运行的版本，7.76→7.77 那次就被读成「还是 7.76」）。
-static const char *APP_VER             = "oled-7.82";
+static const char *APP_VER             = "oled-7.83";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -997,6 +997,14 @@ uint32_t autoOtaAt = 0;       // 延迟执行时间点（0 = 未排队）
 String otaTriedVer;           // 上次尝试的版本，失败后按 OTA_RETRY_MS 冷却重试
 uint32_t otaTriedAt = 0;
 static const uint32_t OTA_RETRY_MS = 30UL * 60UL * 1000UL;
+// oled-7.83：「被别人占用」和「升级失败」必须分开。
+// 12-09 两台机同时停在 "auto updating..." 就是这个混为一谈：服务端升级租约一次只放一台，
+// 后到的请求拿到 503；旧逻辑把它记成「该版本升级失败」，进 30 分钟冷却，
+// 而界面又一直显示 "auto updating..."（其实什么都没在干），看起来就是死机。
+// 现在：占用 → 60 秒后自动重试，屏上给倒计时；真失败才吃 30 分钟冷却。
+uint32_t otaDeferAt = 0;      // 被占用/临时失败后的重试点（0 = 无）
+bool otaDeferBusy = false;    // true=别人正在升级，false=临时失败
+volatile uint32_t otaBytesSeen = 0;   // 本次下载已收到的字节数（0 = 一个字节都没来）
 // 最近一次上报（注册/心跳）的响应体：用于解析后台下发的远程更新标记。
 String lastPostResp;
 
@@ -2432,9 +2440,45 @@ void otaWatchTask(void *) {
   }
 }
 
+// oled-7.83：开下前问一句「还轮得到我吗」。
+// 返回 1=有新版可下，0=服务端本轮不给我（别人占着升级租约 / 灰度未命中），-1=查询失败。
+// 服务端在别人升级期间 /firmware/latest 返回 200 + 空正文，正好用「空内容」区分：
+// 两台机同一轮心跳都拿到版本号、随后抢同一把锁时，这一步就能把后到的那台拦下来，
+// 不必先去下 1.4MB 再吃一个 503。
+int otaAskServer() {
+  if (deviceId.isEmpty()) buildDeviceId();
+  String text;
+  if (!getText("/api/device/firmware/latest?format=text&target=" + String(CHIP_TAG)
+               + "&deviceId=" + deviceId, text)) return -1;
+  text.trim();
+  if (text.length() == 0) return 0;
+  int p1 = text.indexOf('|');
+  if (p1 <= 0) return -1;
+  return isNewerVersion(text.substring(0, p1), String(APP_VER)) ? 1 : 0;
+}
+
+// 被占用 / 临时失败：60 秒后自动再试，不进 30 分钟冷却。
+void otaDeferRetry(bool busy, const String &why) {
+  otaDeferBusy = busy;
+  otaDeferAt = millis() + 60000;
+  autoOtaAt = 0;
+  fwAvailable = false;      // 交回心跳重新判定，别让界面停在「正在升级」
+  wakeScreen();             // 熄屏时也让人看见这条，否则只是黑屏等 60 秒
+  Serial.printf("[ota] defer 60s (%s) %s\n", busy ? "busy" : "retry", why.c_str());
+  if (busy) oledShow("Update waiting", "other device", "retry in 60s");
+  else      oledShow("Update retry", "in 60s", why.substring(0, 21));
+  toastUntil = millis() + 5000;
+}
+
 // 下载并写入另一个 OTA 槽；成功自动重启，失败保留旧固件
 void runOta() {
   if (!fwAvailable) return;
+  // oled-7.83：开下前确认租约还在自己手上（见 otaAskServer 注释）。
+  // 强推（后台点「远程更新」）跳过这步——那条路径服务端已经清过租约。
+  if (!fwPushForced) {
+    int ask = otaAskServer();
+    if (ask == 0) { otaDeferRetry(true, "lease held by another device"); return; }
+  }
   // 升级可能在没人盯着时自动触发（PIR 早已熄屏）。先点亮并锁住屏幕，
   // 否则下面所有 oledShow 进度提示都会被 drawScreen 的 screenOff 拦截。
   otaInProgress = true;
@@ -2451,8 +2495,10 @@ void runOta() {
   String url = serverBase + "/api/device/firmware/download?target=" + String(CHIP_TAG)
                + "&deviceId=" + deviceId;
   httpUpdate.rebootOnUpdate(false);
+  otaBytesSeen = 0;
   httpUpdate.onProgress([](int cur, int total) {
     otaLastProgressAt = millis(); // 7.66：每次写盘都重置停滞计时
+    otaBytesSeen = (uint32_t)cur;
     static uint32_t last = 0;
     if (millis() - last < 300) return;
     last = millis();
@@ -2478,10 +2524,17 @@ void runOta() {
     ESP.restart();
   }
   String err = httpUpdate.getLastErrorString();
-  Serial.printf("[ota] failed code=%d msg=%s\n", (int)httpUpdate.getLastError(), err.c_str());
+  Serial.printf("[ota] failed code=%d msg=%s bytes=%u\n", (int)httpUpdate.getLastError(),
+                err.c_str(), (unsigned)otaBytesSeen);
+  otaInProgress = false;     // 失败后恢复常规熄屏节奏
+  // oled-7.83：一个字节都没写进来 = 根本没开始下（503 租约占用 / 连接被拒 / 服务端忙），
+  // 不是「这个包有问题」。这种情况只等 60 秒重试，绝不进 30 分钟冷却。
+  if (otaBytesSeen == 0) {
+    otaDeferRetry(false, err.length() ? err : String("no data"));
+    return;
+  }
   otaTriedVer = fwVersion;   // 自动更新用：记录失败版本与时间，冷却后再试
   otaTriedAt = millis();
-  otaInProgress = false;     // 失败后恢复常规熄屏节奏
   oledShow("Update failed", String(httpUpdate.getLastError()), err.substring(0, 21));
   toastUntil = millis() + 5000;
 }
@@ -2704,10 +2757,25 @@ void handleServerVars() {
   int e = lastPostResp.indexOf('"', s + 1);
   if (e < 0) return;
   String ver = lastPostResp.substring(s + 1, e);
+  if (ver.length() == 0) {
+    // oled-7.83：服务端把 latestFw 下发成空串 = 本轮不给我（别人正占着升级租约）。
+    // 旧代码在这里直接 return，于是 fwAvailable 一直粘着 true，界面永远停在
+    // "Update ready / auto updating..."，实际什么都没在下载 —— 看起来就是死机。
+    if (fwAvailable || autoOtaAt) {
+      fwAvailable = false;
+      autoOtaAt = 0;
+      otaDeferBusy = true;
+      otaDeferAt = millis() + 60000;
+      Serial.println("[ota] server says busy, waiting 60s");
+    }
+    return;
+  }
   if (!isNewerVersion(ver, String(APP_VER))) return;
   fwAvailable = true;
   fwVersion = ver;
   fwNotes = "";
+  otaDeferAt = 0;      // 7.83：轮到了，撤掉「等待中」倒计时
+  otaDeferBusy = false;
   Serial.printf("[ota] latest %s\n", ver.c_str());
 }
 
@@ -5736,6 +5804,14 @@ void drawMain() {
              autoUpdate ? "auto updating..." : "open web page");
     return;
   }
+  // oled-7.83：等租约 / 等重试窗口。旧版这时会回到普通页（其实也是误导），
+  // 现在给倒计时：屏幕在说「在等」，就真在等，不会停在假的 "auto updating..."。
+  if (otaDeferAt && (int32_t)(otaDeferAt - millis()) > 0) {
+    uint32_t left = (otaDeferAt - millis() + 999) / 1000;
+    oledShow("Update waiting", otaDeferBusy ? "other device" : "retry after error",
+             String("retry in ") + left + "s", "");
+    return;
+  }
   // 常规页：优先显示服务端下发的四行（设备类型字典解析），没配置时退回连接信息。
   // haveDisplay 为真但 main 为空是**正常留白**，不能退回到 WiFi 提示。
   if (haveDisplay || scrMain.length()) {
@@ -6066,6 +6142,7 @@ void applyNetSnapshot() {
     fwVersion   = snap.fwVersion;
     fwNotes     = snap.fwNotes;
     fwSize      = snap.fwSize;
+    if (fwAvailable) { otaDeferAt = 0; otaDeferBusy = false; }
     if (!fwAvailable) {
       autoOtaAt = 0;
     } else if (autoUpdate) {

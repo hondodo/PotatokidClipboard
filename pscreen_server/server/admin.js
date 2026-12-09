@@ -7584,6 +7584,20 @@ function attachAdmin(app, options = {}) {
         return !!id && cur.holder === id;   // 自己持有的允许续（重试/分片）
     }
 
+    /**
+     * 本机/运维请求不参与升级租约（2026-12-09 踩坑）。
+     * 发布固件后在服务器上 `curl 127.0.0.1:3000/api/device/firmware/download` 核对 sha256，
+     * 这条请求没有 deviceId，租约持有者被记成 `ip:::ffff:127.0.0.1`，随后 90 秒内
+     * 全家的设备都拿到 503 —— 旧固件又把 503 当「升级失败」冷却 30 分钟，两台机一起卡死。
+     * 校验/镜像类请求本来就只是读文件，放行且不占锁即可。
+     */
+    function otaIsOpsRequest(req) {
+        if (String(req.query.probe || '') === '1') return true;
+        const ip = String(req.ip || (req.connection && req.connection.remoteAddress) || '');
+        return ip === '::1' || ip === '127.0.0.1' || /(^|:)127\.0\.0\.1$/.test(ip)
+            || /(^|:)::1$/.test(ip);
+    }
+
     /** 设备侧：当前发布版本。没上传过固件时返回空文本。 */
     app.get('/api/device/firmware/latest', (req, res) => {
         const target = firmwareTarget(req.query.target);
@@ -7608,7 +7622,8 @@ function attachAdmin(app, options = {}) {
         const target = firmwareTarget(req.query.target);
         if (!readFirmwareMeta(target)) return jsonFail(res, '暂无固件', definds.code.FAILED, 404);
         const deviceId = String(req.query.deviceId || '').trim();
-        if (!otaCanUpgrade(target, deviceId)) {
+        const ops = otaIsOpsRequest(req);   // 本机校验/运维：不占锁也不排队
+        if (!ops && !otaCanUpgrade(target, deviceId)) {
             const cur = otaLeaseHolder(target);
             console.log(`[ota] 拒绝 ${deviceId || '未知设备'} 下载 ${target}：`
                 + `${cur ? cur.holder : '?'} 正在升级，等下次心跳`);
@@ -7617,6 +7632,12 @@ function attachAdmin(app, options = {}) {
         }
         // 没带 deviceId 的老固件用来源 IP 兜底，保证同一台重试不会被自己挡住。
         const holder = deviceId || `ip:${req.ip || req.connection.remoteAddress || ''}`;
+        if (ops) {
+            console.log(`[ota] 本机校验 ${target}（不占租约）`);
+            res.setHeader('Cache-Control', 'no-store');
+            res.type('application/octet-stream');
+            return res.sendFile(FW_TARGETS[target].bin);
+        }
         otaLease.set(target, { holder, at: Date.now(), expiresAt: Date.now() + OTA_LEASE_MS });
         const release = (settleMs) => {
             const cur = otaLease.get(target);
