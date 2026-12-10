@@ -179,10 +179,22 @@
           + `${srcLabel ? ' · ' + srcLabel : ''}`
           + `${h.marked === false && h.langSource !== 'stt' ? ' · 模型漏标记' : ''}）</span>`
         : '';
-      const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
+      // 屏显对照：t=模型原文（繁体/粤语字，用于合成音频），d=设备实际显示的文字
+      // （简繁已转换、字库缺字已清理）。两者不同才在下面补一行，方便逐句核对转换。
+      const rows = (h.sentences || []).map((s, i) => {
+        const raw = String(s.t || '');
+        const disp = String(s.d || '');
+        const diff = disp && disp !== raw
+          ? `<div class="hint" style="margin-top:1px">屏显：${esc(disp)}</div>` : '';
+        return `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>
           <span class="hint" style="min-width:20px">${i + 1}</span>
-          <span>${esc(s.t || '')}</span></div>`).join('');
+          <span style="flex:1">${esc(raw)}${diff}</span></div>`;
+      }).join('');
+      // 整段对照：答=原文，屏显=设备看到的简体；相同（普通话）就不重复显示
+      const wholeDisp = String(h.display || '').trim();
+      const wholeDiff = wholeDisp && wholeDisp !== String(h.answer || '').trim()
+        ? `<div class="hint" style="margin:0 0 6px">屏显：${esc(wholeDisp)}</div>` : '';
       return `<details style="border:1px solid rgba(128,128,128,.28);border-radius:8px;padding:8px 10px;margin-bottom:8px">
         <summary style="cursor:pointer;display:flex;gap:10px;flex-wrap:wrap;align-items:baseline">
           <span class="hint">${esc(when)}</span>
@@ -191,6 +203,7 @@
           ${badge}
         </summary>
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
+        ${wholeDiff}
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
     }).join('');

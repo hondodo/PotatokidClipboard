@@ -218,6 +218,123 @@ function splitSentences(text, maxSentences) {
     return out.slice(0, maxSentences);
 }
 
+// ---------- 屏显文字（GB2312 安全） ----------
+// ESP 屏幕字体是 u8g2_font_wqy12_t_gb2312，只覆盖 GB2312（6763 汉字）。
+// 粤语回答里的 嘅/咗/喺/冇/佢/哋/係/咁/嘢/嚟/啲/㗎 全都不在里面，
+// 繁体字（會/時/個/為/圓/轉…）也不在，直接下发就是方块或空白。
+// 处理原则：音频照用原文合成（粤语发音不变），只有「下发给设备显示的文字」
+// 转成 GB2312 安全的简体书面语；后台历史保留原文与转换结果以便核对。
+let gbCharSet = null;
+function getGbCharSet() {
+    if (gbCharSet) return gbCharSet;
+    try {
+        const raw = fs.readFileSync(path.join(__dirname, 'ai_reply_gb2312.txt'), 'utf8');
+        gbCharSet = new Set(raw.replace(/\s/g, '').split(''));
+    } catch (e) {
+        // 字表缺失时不做过滤：宁可显示不全，也不要整条应答失败
+        gbCharSet = new Set();
+    }
+    return gbCharSet;
+}
+
+let openccConv = null;
+let openccTried = false;
+function toSimplified(text) {
+    if (!openccTried) {
+        openccTried = true;
+        try {
+            openccConv = require('opencc-js').Converter({ from: 'hk', to: 'cn' });
+        } catch (e) {
+            openccConv = null;
+        }
+    }
+    const s = String(text || '');
+    if (!openccConv) return s;
+    try { return openccConv(s); } catch (e) { return s; }
+}
+
+// 粤语口语 → 书面简体。整词优先（按长度降序），再处理单字。
+// 屏显目标是「看得懂、读得顺」，不追求逐字对应；音频与原文不受影响。
+const YUE_WORDS = [
+    ['唔該曬', '谢谢'], ['唔该晒', '谢谢'], ['唔使客氣', '不客气'], ['唔使客气', '不客气'],
+    ['唔好意思', '不好意思'], ['唔怪之得', '难怪'], ['唔記得', '不记得'], ['唔记得', '不记得'],
+    ['唔使', '不用'], ['唔得', '不行'], ['唔知', '不知道'], ['唔係', '不是'], ['唔系', '不是'],
+    ['唔同', '不同'], ['唔會', '不会'], ['唔会', '不会'], ['唔好', '不要'], ['唔夠', '不够'],
+    ['唔够', '不够'], ['唔明', '不明白'], ['唔見', '不见'], ['唔见', '不见'], ['唔該', '麻烦'],
+    ['唔该', '麻烦'], ['唔通', '难道'],
+    ['係唔係', '是不是'], ['系唔系', '是不是'], ['係咪', '是不是'], ['系咪', '是不是'],
+    ['就係', '就是'], ['就系', '就是'], ['唔係', '不是'], ['唔系', '不是'],
+    ['我哋', '我们'], ['你哋', '你们'], ['佢哋', '他们'], ['但哋', '他们'],
+    // 「哋話」= 他们说：先于「哋→们」处理，避免出现「他们话」这种半粤语
+    ['哋話', '们说'], ['哋话', '们说'],
+    ['仲有', '还有'], ['仲要', '还要'], ['仲係', '还是'], ['仲系', '还是'],
+    ['做咩', '做什么'], ['有咩', '有什么'], ['咩事', '什么事'],
+    ['呢個', '这个'], ['呢个', '这个'], ['嗰個', '那个'], ['嗰个', '那个'], ['邊個', '哪个'],
+    ['边个', '哪个'], ['呢啲', '这些'], ['嗰啲', '那些'], ['有啲', '有些'],
+    ['呢度', '这里'], ['嗰度', '那里'], ['邊度', '哪里'], ['边度', '哪里'],
+    ['呢邊', '这边'], ['呢边', '这边'], ['嗰邊', '那边'], ['嗰边', '那边'],
+    ['點解', '为什么'], ['点解', '为什么'], ['點樣', '怎么样'], ['点样', '怎么样'],
+    ['點算', '怎么办'], ['点算', '怎么办'], ['幾時', '什么时候'], ['几时', '什么时候'],
+    ['幾多', '多少'], ['几多', '多少'], ['咩事', '什么事'], ['乜嘢', '什么'], ['做乜', '做什么'],
+    ['得閒', '有空'], ['得闲', '有空'], ['返工', '上班'], ['返學', '上学'], ['返学', '上学'],
+    ['食飯', '吃饭'], ['食饭', '吃饭'], ['冲凉', '洗澡'], ['落雨', '下雨'],
+    ['瞓覺', '睡觉'], ['瞓觉', '睡觉'], ['睇戲', '看戏'], ['睇戏', '看戏'],
+    ['細佬', '弟弟'], ['细佬', '弟弟'], ['細個', '小时候'], ['细个', '小时候'],
+    ['好正', '很棒'], ['鍾意', '喜欢'], ['钟意', '喜欢'], ['識得', '会'], ['识得', '会'],
+    ['而家', '现在'], ['聽日', '明天'], ['听日', '明天'], ['尋日', '昨天'], ['寻日', '昨天'],
+    ['琴日', '昨天'], ['噉樣', '这样'], ['噉样', '这样'], ['咁樣', '这样'], ['咁样', '这样'],
+];
+
+const YUE_CHARS = {
+    '嘅': '的', '咗': '了', '係': '是', '喺': '在', '冇': '没', '佢': '他', '哋': '们',
+    '睇': '看', '咁': '这么', '嘢': '东西', '嚟': '来', '啲': '些', '乜': '什么',
+    '畀': '给', '俾': '给', '揀': '选', '諗': '想', '啱': '合适', '攰': '累', '嚿': '块',
+    '嗌': '叫', '攞': '拿', '掟': '扔', '嬲': '生气', '靚': '漂亮', '唔': '不', '咪': '别',
+    '緊': '紧', '遮': '伞', '瞓': '睡', '噉': '这样', '喇': '啦', '咩': '什么',
+    // 语气词在字库里没有，删掉比显示方块好（句子仍然通顺）
+    '㗎': '', '喎': '', '噃': '', '咋': '', '嗱': '', '啩': '',
+};
+
+// 原文 → 屏显文本：简繁转换 → 粤语口语词替换 → GB2312 过滤（缺字删除）。
+function screenSafe(rawText) {
+    // 顺序很重要：先做粤语口语替换（繁简写法都在表里），再简繁转换。
+    // 反过来的话 opencc 会把「係」转成「系」，而「系」在普通话里是合法字
+    // （系统/关系/系动词），单字盲替会破坏正常句子，只能靠整词兜，覆盖不全。
+    let s = String(rawText || '');
+    const words = YUE_WORDS.slice().sort((a, b) => b[0].length - a[0].length);
+    for (const [k, v] of words) {
+        if (s.indexOf(k) >= 0) s = s.split(k).join(v);
+    }
+    let mapped = '';
+    for (const ch of s) {
+        mapped += Object.prototype.hasOwnProperty.call(YUE_CHARS, ch) ? YUE_CHARS[ch] : ch;
+    }
+    s = toSimplified(mapped);
+    // opencc 不可用时（未安装/加载失败）**不做字库过滤**：此时繁体还是繁体，
+    // 而 GB2312 里没有繁体，过滤会把「會時個為」这类字成片删掉，比显示方块更糟。
+    // 降级为「只做口语替换、原样下发」，最坏情况与不转换时一致。
+    if (!openccConv) {
+        return s.replace(/[ \t]+/g, ' ').trim() || String(rawText || '').trim();
+    }
+    const gb = getGbCharSet();
+    let out = '';
+    for (const ch of s) {
+        if (ch.charCodeAt(0) < 128) { out += ch; continue; }
+        if (Object.prototype.hasOwnProperty.call(YUE_CHARS, ch)) {
+            out += YUE_CHARS[ch];
+            continue;
+        }
+        if (!gb.size || gb.has(ch)) { out += ch; continue; }
+        // 字库没有这个字：跳过（不留方块）
+    }
+    out = out
+        .replace(/[ \t]+/g, ' ')
+        .replace(/([，。！？、；：,.!?])\1+/g, '$1')
+        .replace(/^[，。！？、；：\s]+/, '')
+        .trim();
+    return out || toSimplified(rawText).trim();
+}
+
 function attachAiReply(app, opts) {
     const {
         adminDir,
@@ -659,13 +776,16 @@ function attachAiReply(app, opts) {
                 + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 模型漏标记'));
             // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
             // 单句失败不整单作废：该句只显示文字不播声音（失败信息进日志）。
+            // 每句同时产出：t=原文（合成音频、后台核对用）、d=屏显（GB2312 安全）、u=音频。
+            // 音频与屏显分离：粤语照原文发音，屏幕显示简体书面语，避免方块字。
             const ttsResults = await Promise.all(texts.map(async (t) => {
+                const d = screenSafe(t);
                 try {
                     const mp3 = await tts(t, cfg, voice);
-                    return { t, u: saveAudio(mp3) };
+                    return { t, d, u: saveAudio(mp3) };
                 } catch (e) {
                     log('[ai] 分句 TTS 失败: ' + e.message);
-                    return { t, u: '' };
+                    return { t, d, u: '' };
                 }
             }));
             const sentences = ttsResults;
@@ -679,6 +799,8 @@ function attachAiReply(app, opts) {
                 sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
                 // 模型原始输出（含开头标记），后台「查看原文」用；下发与合成都不含它。
                 answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
+                // 设备实际显示的文字（简繁/粤语口语已转写、字库缺字已清理），后台用来核对转换
+                display: sentences.map((x) => x.d || x.t).join(''),
             });
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
@@ -703,7 +825,8 @@ function attachAiReply(app, opts) {
         const sid = String(r.sid || 0).replace(/[^0-9]/g, '');
         const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
         const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
-        const body = r.sentences.map((s) => clean(s.t) + '^' + clean(s.u)).join('~');
+        // 屏显优先用 d（GB2312 安全文本），音频仍对应 t：设备显示简体、听到粤语原文
+        const body = r.sentences.map((s) => clean(s.d || s.t) + '^' + clean(s.u)).join('~');
         return sid + '|' + seq + '|' + body;
     }
 
@@ -837,6 +960,8 @@ function attachAiReply(app, opts) {
                 // （22:15 用户「刷新了但没显示」就是这个原因，不是浏览器缓存）。
                 lang: h.lang || '', voice: h.voice || '',
                 marked: h.marked === true, answerRaw: h.answerRaw || '',
+                // 设备实际显示的文本（原文对照的简体版），后台核对转换结果用
+                display: h.display || '',
                 // 判定证据链（同样是白名单，不加就永远拿不到）
                 sttLang: h.sttLang || '', langSource: h.langSource || '', sttEngine: h.sttEngine || '',
             })),
