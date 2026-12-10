@@ -6,14 +6,25 @@
   let aiReplyBound = false;
 
   const AI_FIELD_IDS = [
-    'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-tts-voice',
+    'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system',
   ];
 
   function aiSet(id, value) {
     const el = $(id);
-    if (el) el.value = value == null ? '' : String(value);
+    if (!el) return;
+    if (el.tagName === 'SELECT' && value) {
+      const v = String(value);
+      // 配置里的音色可能是手填的自定义值：先补进选项，再选中，避免显示成空白
+      if (!Array.from(el.options).some((o) => o.value === v)) {
+        const opt = document.createElement('option');
+        opt.value = v;
+        opt.textContent = v + '（自定义）';
+        el.insertBefore(opt, el.firstChild);
+      }
+    }
+    el.value = value == null ? '' : String(value);
   }
   function aiVal(id) {
     const el = $(id);
@@ -48,7 +59,8 @@
       if (fbName) fbName.textContent = cfg.hasFallbackAudio ? '已上传兜底语音' : '未上传兜底语音';
       const status = $('ai-status');
       if (status) status.textContent = cfg.enabled
-        ? '已启用 · 音色 ' + (cfg.ttsVoice || '-') + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
+        ? '已启用 · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-')
+          + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
         : '未启用（设备提问会播放兜底语音）';
       await loadAiDeviceStatus(overview);
       await loadAiHistory(overview);
@@ -62,6 +74,7 @@
     const map = {
       'ai-azure-key': 'azureKey', 'ai-ds-key': 'deepseekKey',
       'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage', 'ai-tts-voice': 'ttsVoice',
+      'ai-tts-voice-yue': 'ttsVoiceYue',
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxSentences', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
@@ -148,9 +161,18 @@
     }
     box.innerHTML = items.map((h) => {
       const when = h.ts ? new Date(h.ts).toLocaleString('zh-CN', { hour12: false }) : '—';
+      // 语种标签：模型开头标记 = 判定依据，漏标记时按粤语特征字推断（标「推断」）
+      const langTag = h.lang
+        ? `<span class="hint" style="border:1px solid rgba(128,128,128,.35);border-radius:10px;padding:0 6px">`
+          + `${h.lang === 'zh-HK' ? '粤语' : '普通话'}${h.marked === false ? ' · 推断' : ''}</span>`
+        : '';
       const badge = h.fallback
         ? `<span style="color:#FF7043">兜底${h.error ? ' · ' + esc(h.error) : ''}</span>`
-        : `<span class="hint">${(h.sentences || []).length} 句</span>`;
+        : `<span class="hint">${(h.sentences || []).length} 句</span>${langTag}`;
+      // 模型原始输出（含开头 zh-HK/zh-CN）：只在后台看，下发给设备的文字与音频都已剥离
+      const rawLine = h.answerRaw
+        ? `<div class="hint" style="margin-top:2px">原文：${esc(h.answerRaw)}</div>`
+        : '';
       const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>
           <span class="hint" style="min-width:20px">${i + 1}</span>
@@ -163,6 +185,7 @@
           ${badge}
         </summary>
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${esc(h.answer || '')}</div>
+        ${rawLine}
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
     }).join('');
@@ -181,6 +204,7 @@
       azureRegion: aiVal('ai-azure-region'),
       sttLanguage: aiVal('ai-stt-lang'),
       ttsVoice: aiVal('ai-tts-voice'),
+      ttsVoiceYue: aiVal('ai-tts-voice-yue'),
       deepseekKey: aiVal('ai-ds-key'),
       deepseekUrl: aiVal('ai-ds-url'),
       deepseekModel: aiVal('ai-ds-model'),

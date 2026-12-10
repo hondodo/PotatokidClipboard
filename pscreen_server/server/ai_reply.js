@@ -45,6 +45,7 @@ const DEFAULT_CONFIG = () => ({
     deepseekUrl: 'https://api.deepseek.com/chat/completions',
     deepseekModel: 'deepseek-chat',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
+    ttsVoiceYue: 'zh-HK-HiuMaanNeural',   // 粤语音色：模型开头标 zh-HK 时用它合成
     sttLanguage: 'zh-CN',
     maxChars: 200,        // 回答字数上限（驱动 deepseek max_tokens 与文本截断）
     maxSentences: 8,      // 最多分几句（设备逐句播）
@@ -112,6 +113,40 @@ function cleanAnswer(text, maxChars) {
         .trim();
     if (s.length > maxChars) s = s.slice(0, maxChars);
     return s;
+}
+
+// ---------- 回答语种标记 ----------
+// 提示词要求模型在回答「开头」输出 zh-HK / zh-CN。这里只从开头截取：
+// 回答正文里出现 zh-HK 字样（比如用户正好问「zh-HK 是什么」）属于内容本身，
+// 必须原样下发给设备并参与合成，不能被当成标记剥掉。
+// 标记可能被模型写成 "zh-HK"、【zh-HK】、**zh-HK**、zh-HK：等，统一容错。
+const LANG_PREFIX_RE = /^[\s"'“”‘’「」『』【】\[\]()（）*#`_>~:：,，\-—.]*?(zh-hk|zh-cn)[\s"'“”‘’」』】\]()）*#`_>~:：,，\-—.—\n]*/i;
+
+function parseLangMark(text) {
+    const s = String(text || '').replace(/\r/g, '');
+    const m = s.match(LANG_PREFIX_RE);
+    if (!m) return { lang: '', text: s.trim(), marked: false };
+    return {
+        lang: m[1].toLowerCase() === 'zh-hk' ? 'zh-HK' : 'zh-CN',
+        text: s.slice(m[0].length).trim(),
+        marked: true,
+    };
+}
+
+// 模型偶尔漏标记时的兜底：粤语口语特征字命中 2 个以上判粤语。
+// （「唔/嘅/咗/佢/喺/冇/睇/係/乜/啲/咁/嘢」这类字几乎不会出现在普通话回答里）
+const YUE_HINTS = ['嘅', '咗', '唔', '佢', '嗰', '喺', '冇', '睇', '係', '乜', '啲', '咁', '嘢', '嚟', '畀', '俾', '揀', '嘥', '諗', '啱', '攰', '嚿', '嗌'];
+function looksCantonese(text) {
+    const s = String(text || '');
+    let hits = 0;
+    for (const w of YUE_HINTS) if (s.indexOf(w) >= 0) hits++;
+    return hits >= 2;
+}
+
+// 语种 → 音色。粤语走 ttsVoiceYue，其余（含无标记）走 ttsVoice。
+function voiceFor(lang, cfg) {
+    if (lang === 'zh-HK') return cfg.ttsVoiceYue || 'zh-HK-HiuMaanNeural';
+    return cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
 }
 
 // 按中文句末标点切句；过长句再按逗号/顿号切；最多 maxSentences 句。
@@ -292,7 +327,7 @@ function attachAiReply(app, opts) {
     // 文件是异步落盘的：回调触发时只写了一半（实测 30 字文本回调时 28080B、
     // 最终 34992B；22 字 20880→27936B），读文件就会存成「半句」音频。
     // 实测不给 AudioConfig 时 audioData 是完整的 ArrayBuffer（长度与最终文件一致）。
-    function ttsViaSdk(text, cfg) {
+    function ttsViaSdk(text, cfg, voice) {
         return new Promise((resolve, reject) => {
             const sdk = getSpeechSdk();
             if (!sdk) return reject(new Error('SDK 未安装'));
@@ -307,7 +342,7 @@ function attachAiReply(app, opts) {
             const timer = setTimeout(() => finish(new Error('TTS 超时')), TTS_TIMEOUT_MS);
             try {
                 const speechConfig = sdk.SpeechConfig.fromSubscription(cfg.azureKey, cfg.azureRegion);
-                speechConfig.speechSynthesisVoiceName = cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
+                speechConfig.speechSynthesisVoiceName = voice || cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
                 speechConfig.speechSynthesisOutputFormat = sdk.SpeechSynthesisOutputFormat.Audio24Khz48KBitRateMonoMp3;
                 synthesizer = new sdk.SpeechSynthesizer(speechConfig);
             } catch (e) {
@@ -331,19 +366,22 @@ function attachAiReply(app, opts) {
         });
     }
 
-    async function tts(text, cfg) {
+    async function tts(text, cfg, voice) {
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
+        const useVoice = voice || cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
         // 1) 优先官方 SDK（该 F0 资源 REST 恒 400，SDK 可用）。
         if (getSpeechSdk()) {
             try {
-                return await ttsViaSdk(text, cfg);
+                return await ttsViaSdk(text, cfg, useVoice);
             } catch (e) {
                 log('[ai] SDK TTS 失败，回退 REST: ' + e.message);
             }
         }
-        // 2) 回退 REST（其他区域/DK 可能直接可用）。
-        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/Synthesis" xml:lang="${xmlEscape(cfg.sttLanguage || 'zh-CN')}">`
-            + `<voice name="${xmlEscape(cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural')}">${xmlEscape(text)}</voice></speak>`;
+        // 2) 回退 REST（其他区域/DK 可能直接可用）。xml:lang 跟着音色走，
+        //    粤语音色配 zh-CN 的 xml:lang 会被服务端判为语言不匹配。
+        const ssmlLang = useVoice.toLowerCase().indexOf('zh-hk') === 0 ? 'zh-HK' : (cfg.sttLanguage || 'zh-CN');
+        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/Synthesis" xml:lang="${xmlEscape(ssmlLang)}">`
+            + `<voice name="${xmlEscape(useVoice)}">${xmlEscape(text)}</voice></speak>`;
         const body = Buffer.from(ssml, 'utf8');
         const res = await httpsPost(`https://${cfg.azureRegion}.tts.speech.microsoft.com/cognitiveservices/v1`, {
             'Ocp-Apim-Subscription-Key': cfg.azureKey,
@@ -454,15 +492,27 @@ function attachAiReply(app, opts) {
             const now = Date.now();
             const ctx = buildMessages(deviceId, question, cfg, now);
             const raw = await llm(ctx.messages, cfg);
-            const answer = cleanAnswer(raw, cfg.maxChars);
+            // 先剥「开头语种标记」再截断：标记不参与下发/合成，但后台历史留原文。
+            // cleanAnswer 的 maxChars 是回答字数上限，这里多留 12 字余量给标记。
+            const rawClean = cleanAnswer(raw, cfg.maxChars + 12);
+            const mark = parseLangMark(rawClean);
+            let answer = mark.text;
+            // 模型只吐了标记没有正文：宁可走兜底语音，也不能把「zh-HK」念给用户听
+            if (!answer) throw new Error('回答为空（只有语种标记）');
+            if (answer.length > cfg.maxChars) answer = answer.slice(0, cfg.maxChars);
+            // 漏标记兜底：按粤语特征字判；两个分支都记 lang 便于后台核对。
+            const lang = mark.lang || (looksCantonese(answer) ? 'zh-HK' : 'zh-CN');
+            const voice = voiceFor(lang, cfg);
             finishSession(deviceId, answer, ctx, ctx.sessions);
             const texts = splitSentences(answer, cfg.maxSentences);
             if (!texts.length) throw new Error('分句为空');
+            log('[ai] ' + deviceId + ' 语种 ' + lang + (mark.marked ? '（模型标记）' : '（特征兜底）')
+                + ' 音色 ' + voice);
             // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
             // 单句失败不整单作废：该句只显示文字不播声音（失败信息进日志）。
             const ttsResults = await Promise.all(texts.map(async (t) => {
                 try {
-                    const mp3 = await tts(t, cfg);
+                    const mp3 = await tts(t, cfg, voice);
                     return { t, u: saveAudio(mp3) };
                 } catch (e) {
                     log('[ai] 分句 TTS 失败: ' + e.message);
@@ -475,6 +525,9 @@ function attachAiReply(app, opts) {
             appendHistory({
                 id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
                 deviceId, sid, question, answer, sentences, fallback: false, error: '',
+                lang, voice, marked: mark.marked,
+                // 模型原始输出（含开头标记），后台「查看原文」用；下发与合成都不含它。
+                answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
             });
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {

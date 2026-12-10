@@ -876,7 +876,19 @@
             <label>Key<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
             <label>Region<input id="ai-azure-region" type="text" placeholder="如 eastasia" style="margin-top:6px"></label>
             <label>识别语言<input id="ai-stt-lang" type="text" placeholder="zh-CN" style="margin-top:6px"></label>
-            <label>TTS 音色<input id="ai-tts-voice" type="text" placeholder="zh-CN-XiaoxiaoNeural" style="margin-top:6px"></label>
+            <label>TTS 音色（普通话）<select id="ai-tts-voice" style="margin-top:3px">
+              <option value="zh-CN-XiaoxiaoNeural">晓晓 · 女声（默认）</option>
+              <option value="zh-CN-XiaoyiNeural">晓伊 · 女声</option>
+              <option value="zh-CN-XiaochenNeural">晓辰 · 女声</option>
+              <option value="zh-CN-YunxiNeural">云希 · 男声</option>
+              <option value="zh-CN-YunyangNeural">云扬 · 男声</option>
+              <option value="zh-CN-YunjianNeural">云健 · 男声</option>
+            </select></label>
+            <label>TTS 音色（粤语）<select id="ai-tts-voice-yue" style="margin-top:6px">
+              <option value="zh-HK-HiuMaanNeural">晓曼 · 女声（默认）</option>
+              <option value="zh-HK-HiuGaaiNeural">晓佳 · 女声</option>
+              <option value="zh-HK-WanLungNeural">云龙 · 男声</option>
+            </select></label>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">DeepSeek</h3>
@@ -957,4 +969,4 @@
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>
 </body>
-</html>
+</html>
