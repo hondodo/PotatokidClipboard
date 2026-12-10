@@ -29,12 +29,17 @@
       if (!cfg) return;
       const enabled = $('ai-enabled');
       if (enabled) enabled.checked = !!cfg.enabled;
-      // 密钥框留空：打码值只作为 placeholder 提示，不填进 value，避免用户误存成打码串。
+      // 密钥框 value 恒为空（避免误把打码串当成真值存回去），状态只通过 placeholder 表达：
+      // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = { 'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey };
       AI_FIELD_IDS.forEach((id) => {
-        if (keyHints[id]) {
-          const el = $(id);
-          if (el) el.placeholder = '已保存：' + keyHints[id] + '（留空不修改）';
+        const el = $(id);
+        if (!el) return;
+        if (Object.prototype.hasOwnProperty.call(keyHints, id)) {
+          el.value = '';
+          el.placeholder = keyHints[id]
+            ? '已保存：' + keyHints[id] + '（留空不修改）'
+            : '未配置，请填写密钥';
         } else {
           aiSet(id, cfg[aiCfgKey(id)]);
         }
@@ -54,6 +59,7 @@
 
   function aiCfgKey(id) {
     const map = {
+      'ai-azure-key': 'azureKey', 'ai-ds-key': 'deepseekKey',
       'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage', 'ai-tts-voice': 'ttsVoice',
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxSentences', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',

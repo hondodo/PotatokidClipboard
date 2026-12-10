@@ -148,9 +148,7 @@ function attachAiReply(app, opts) {
     const fallbackFile = path.join(dir, 'fallback.mp3');
     fs.mkdirSync(audioDir, { recursive: true });
 
-    function readConfig() {
-        const raw = readJson(configFile, null);
-        const cfg = Object.assign(DEFAULT_CONFIG(), raw && typeof raw === 'object' ? raw : {});
+    function clampCfg(cfg) {
         cfg.maxChars = Math.min(1000, Math.max(40, Number(cfg.maxChars) || 200));
         cfg.maxSentences = Math.min(MAX_REPLY_SENTENCES, Math.max(1, Number(cfg.maxSentences) || 8));
         cfg.ctxRounds = Math.min(20, Math.max(0, Number(cfg.ctxRounds) || 0));
@@ -158,18 +156,42 @@ function attachAiReply(app, opts) {
         return cfg;
     }
 
+    function readConfig() {
+        const raw = readJson(configFile, null);
+        return clampCfg(Object.assign(DEFAULT_CONFIG(), raw && typeof raw === 'object' ? raw : {}));
+    }
+
+    // 基于「已有配置」合并，而不是从默认值重建：
+    // - 密钥：前端只把打码放 placeholder、value 恒为空，空串/打码一律视为「不修改」；
+    // - fallbackAudio 由上传接口单独管理，配置表单不提交，必须原样保留；
+    // - 数字字段要真正写回（此前被整段忽略，改成啥都存不住）。
     function normalizeConfig(raw) {
-        const next = DEFAULT_CONFIG();
+        const input = (raw && typeof raw === 'object') ? raw : {};
+        const prev = readConfig();
+        const next = Object.assign({}, prev);
+        const SECRET_KEYS = ['azureKey', 'deepseekKey'];
         for (const k of CFG_KEYS) {
-            if (k === 'enabled') { next.enabled = !!(raw && raw.enabled); continue; }
+            if (k === 'enabled') { next.enabled = !!input.enabled; continue; }
+            if (k === 'fallbackAudio') continue; // 保留由上传接口维护的兜底语音
+            if (typeof next[k] === 'number') {
+                if (input[k] !== undefined && input[k] !== null && String(input[k]) !== '') {
+                    const n = Number(input[k]);
+                    if (Number.isFinite(n)) next[k] = n;
+                }
+                continue;
+            }
             if (typeof next[k] === 'string') {
-                const incoming = String((raw && raw[k]) || '');
-                // 打码值原样回填：前端看不到明文，保存时不能覆盖已有密钥。
+                const incoming = String(input[k] || '');
                 const isMasked = incoming.includes('****');
-                next[k] = isMasked ? String(readConfig()[k] || '') : incoming.slice(0, MAX_CONFIG_TEXT);
+                if (SECRET_KEYS.includes(k)) {
+                    if (!incoming || isMasked) continue; // 空 / 打码 = 不修改
+                    next[k] = incoming.slice(0, MAX_CONFIG_TEXT);
+                } else {
+                    next[k] = isMasked ? String(prev[k] || '') : incoming.slice(0, MAX_CONFIG_TEXT);
+                }
             }
         }
-        return next;
+        return clampCfg(next);
     }
 
     function readSessions() {
