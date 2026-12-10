@@ -64,6 +64,11 @@
       bindKwsOnce();
       loadKws();
     }
+    // 智能应答：首次进入拉配置与各设备状态，事件委托只绑一次。
+    if (tab === 'ai-reply') {
+      bindAiReplyOnce();
+      loadAiReply();
+    }
   }
 
   document.querySelectorAll('[data-tab]').forEach((btn) => {

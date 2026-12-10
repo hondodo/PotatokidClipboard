@@ -1,0 +1,478 @@
+// ESP 智能应答（提问 → Azure STT → DeepSeek → Azure TTS → 分句清单下发）。
+//
+// 设计边界：
+// - 密钥只存服务端 <adminDir>/ai_reply/config.json，前端读取打码，绝不下发设备。
+// - 每台设备一个会话，带上下文；超过空闲时间自动开新会话（防止 token 无限累积/话题跑偏）。
+// - 应答切成短句，每句一段 mp3，逐句下载播放，天然「语音配文字」，且_device_端只复用现有
+//   流式播放链路，不新增任务/大缓冲（内部 SRAM 连续块一分不加，规避历史内存事故）。
+// - 会话号 sid 由设备提问时生成并随上传带来，应答带回同一 sid；设备中断后换新 sid，
+//   迟到的旧应答被设备丢弃，避免「幽灵应答」。
+//
+// 数据落 <adminDir>/ai_reply/：
+// - config.json   全局配置（密钥/参数/兜底）
+// - sessions.json { deviceId: { messages:[], lastAt, sid } }
+// - replies.json  { deviceId: { sid, seq, sentences:[{t,u}], ts, fallback } }
+// - audio/<sha>.mp3  分句合成音频（按 mtime 清理旧的）
+// - fallback.mp3   兜底语音（admin 上传）
+//
+// 依赖：只用 Node 内置模块，不改 package.json。
+
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const https = require('https');
+const crypto = require('crypto');
+
+const DEFAULT_CONFIG = () => ({
+    enabled: false,
+    azureKey: '',
+    azureRegion: 'eastasia',
+    deepseekKey: '',
+    deepseekUrl: 'https://api.deepseek.com/chat/completions',
+    deepseekModel: 'deepseek-chat',
+    ttsVoice: 'zh-CN-XiaoxiaoNeural',
+    sttLanguage: 'zh-CN',
+    maxChars: 200,        // 回答字数上限（驱动 deepseek max_tokens 与文本截断）
+    maxSentences: 8,      // 最多分几句（设备逐句播）
+    ctxRounds: 6,         // 保留最近几轮问答
+    idleTimeoutMin: 10,   // 会话空闲超时（分钟），超过自动开新会话
+    systemPrompt: '你是小朋友的语音助手，回答要简短、亲切、口语化，尽量一句话说完，不要使用列表、编号或特殊符号。',
+    fallbackText: '暂时无法回答，稍后再试',
+    fallbackAudio: '',    // fallback.mp3 的相对 URL（上传后填）
+});
+
+const CFG_KEYS = Object.keys(DEFAULT_CONFIG());
+const MAX_CONFIG_TEXT = 500;
+const MAX_REPLY_SENTENCES = 12;
+const AUDIO_KEEP = 200;                 // 最多保留 200 段分句音频
+const STT_TIMEOUT_MS = 30000;
+const TTS_TIMEOUT_MS = 30000;
+const LLM_TIMEOUT_MS = 40000;
+
+function mask(value) {
+    const s = String(value || '');
+    if (!s) return '';
+    if (s.length <= 8) return '*'.repeat(s.length);
+    return s.slice(0, 3) + '****' + s.slice(-4);
+}
+
+function xmlEscape(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+function httpsPost(url, headers, body, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        let u;
+        try { u = new URL(url); } catch (e) { return reject(new Error('URL 无效')); }
+        if (u.protocol !== 'https:') return reject(new Error('仅支持 https'));
+        const req = https.request({
+            hostname: u.hostname,
+            port: u.port || 443,
+            path: u.pathname + u.search,
+            method: 'POST',
+            headers,
+        }, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({
+                status: res.statusCode || 0,
+                headers: res.headers || {},
+                body: Buffer.concat(chunks),
+            }));
+        });
+        req.setTimeout(timeoutMs || 30000, () => req.destroy(new Error('请求超时')));
+        req.on('error', reject);
+        if (body) req.write(body);
+        req.end();
+    });
+}
+
+// 清洗回答：去 markdown 代码/标题符号，按字数上限截断。
+function cleanAnswer(text, maxChars) {
+    let s = String(text || '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/[#*_>`~\[\]()]/g, '')
+        .replace(/\r/g, '')
+        .trim();
+    if (s.length > maxChars) s = s.slice(0, maxChars);
+    return s;
+}
+
+// 按中文句末标点切句；过长句再按逗号/顿号切；最多 maxSentences 句。
+function splitSentences(text, maxSentences) {
+    const parts = String(text || '')
+        .split(/(?<=[。！？!?；;])/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const out = [];
+    for (const p of parts) {
+        if (out.length >= maxSentences) break;
+        if (p.length <= 40) { out.push(p); continue; }
+        const sub = p.split(/(?<=[，,、])/).map((s) => s.trim()).filter(Boolean);
+        let buf = '';
+        for (const piece of sub) {
+            if ((buf + piece).length > 40 && buf) {
+                if (out.length >= maxSentences) break;
+                out.push(buf); buf = '';
+            }
+            buf += piece;
+        }
+        if (buf && out.length < maxSentences) out.push(buf);
+    }
+    return out.slice(0, maxSentences);
+}
+
+function attachAiReply(app, opts) {
+    const {
+        adminDir,
+        requireAdmin,
+        readJson,
+        writeJson,
+        jsonOk,
+        jsonFail,
+        safeDeviceId,
+        espMachineOrFail,
+        log = () => {},
+    } = opts || {};
+    if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
+        throw new Error('attachAiReply 缺少必要依赖');
+    }
+
+    const dir = path.join(adminDir, 'ai_reply');
+    const audioDir = path.join(dir, 'audio');
+    const configFile = path.join(dir, 'config.json');
+    const sessionsFile = path.join(dir, 'sessions.json');
+    const repliesFile = path.join(dir, 'replies.json');
+    const fallbackFile = path.join(dir, 'fallback.mp3');
+    fs.mkdirSync(audioDir, { recursive: true });
+
+    function readConfig() {
+        const raw = readJson(configFile, null);
+        const cfg = Object.assign(DEFAULT_CONFIG(), raw && typeof raw === 'object' ? raw : {});
+        cfg.maxChars = Math.min(1000, Math.max(40, Number(cfg.maxChars) || 200));
+        cfg.maxSentences = Math.min(MAX_REPLY_SENTENCES, Math.max(1, Number(cfg.maxSentences) || 8));
+        cfg.ctxRounds = Math.min(20, Math.max(0, Number(cfg.ctxRounds) || 0));
+        cfg.idleTimeoutMin = Math.min(1440, Math.max(1, Number(cfg.idleTimeoutMin) || 10));
+        return cfg;
+    }
+
+    function normalizeConfig(raw) {
+        const next = DEFAULT_CONFIG();
+        for (const k of CFG_KEYS) {
+            if (k === 'enabled') { next.enabled = !!(raw && raw.enabled); continue; }
+            if (typeof next[k] === 'string') {
+                const incoming = String((raw && raw[k]) || '');
+                // 打码值原样回填：前端看不到明文，保存时不能覆盖已有密钥。
+                const isMasked = incoming.includes('****');
+                next[k] = isMasked ? String(readConfig()[k] || '') : incoming.slice(0, MAX_CONFIG_TEXT);
+            }
+        }
+        return next;
+    }
+
+    function readSessions() {
+        const raw = readJson(sessionsFile, null);
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+    function saveSessions(s) { writeJson(sessionsFile, s); }
+    function readReplies() {
+        const raw = readJson(repliesFile, null);
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+    function saveReplies(r) { writeJson(repliesFile, r); }
+
+    function publicConfig() {
+        const c = readConfig();
+        const out = Object.assign({}, c);
+        out.azureKey = mask(c.azureKey);
+        out.deepseekKey = mask(c.deepseekKey);
+        out.hasFallbackAudio = fs.existsSync(fallbackFile);
+        return out;
+    }
+
+    // ---------- 云端调用 ----------
+
+    async function stt(wav, cfg) {
+        if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
+        const url = `https://${cfg.azureRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${encodeURIComponent(cfg.sttLanguage || 'zh-CN')}`;
+        const res = await httpsPost(url, {
+            'Ocp-Apim-Subscription-Key': cfg.azureKey,
+            'Content-Type': 'audio/wav; codec=audio/pcm; samplerate=16000',
+            'Content-Length': wav.length,
+        }, wav, STT_TIMEOUT_MS);
+        if (res.status !== 200) throw new Error('STT HTTP ' + res.status);
+        let data;
+        try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('STT 响应异常'); }
+        if (data.RecognitionStatus !== 'Success' || !data.DisplayText) {
+            throw new Error('STT 未识别');
+        }
+        return String(data.DisplayText).trim();
+    }
+
+    async function llm(messages, cfg) {
+        if (!cfg.deepseekKey) throw new Error('未配置 DeepSeek 密钥');
+        const body = JSON.stringify({
+            model: cfg.deepseekModel || 'deepseek-chat',
+            messages,
+            max_tokens: Math.max(64, Math.round(cfg.maxChars * 2)),
+            temperature: 0.7,
+            stream: false,
+        });
+        const res = await httpsPost(cfg.deepseekUrl, {
+            'Authorization': 'Bearer ' + cfg.deepseekKey,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+        }, Buffer.from(body, 'utf8'), LLM_TIMEOUT_MS);
+        if (res.status !== 200) throw new Error('DeepSeek HTTP ' + res.status + ' ' + res.body.toString('utf8').slice(0, 120));
+        let data;
+        try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('DeepSeek 响应异常'); }
+        const answer = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+        if (!answer) throw new Error('DeepSeek 空回答');
+        return String(answer);
+    }
+
+    async function tts(text, cfg) {
+        if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
+        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/Synthesis" xml:lang="${xmlEscape(cfg.sttLanguage || 'zh-CN')}">`
+            + `<voice name="${xmlEscape(cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural')}">${xmlEscape(text)}</voice></speak>`;
+        const body = Buffer.from(ssml, 'utf8');
+        const res = await httpsPost(`https://${cfg.azureRegion}.tts.speech.microsoft.com/cognitiveservices/v1`, {
+            'Ocp-Apim-Subscription-Key': cfg.azureKey,
+            'Content-Type': 'application/ssml+xml',
+            'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
+            'Content-Length': body.length,
+        }, body, TTS_TIMEOUT_MS);
+        if (res.status !== 200) throw new Error('TTS HTTP ' + res.status);
+        if (res.body.length < 100) throw new Error('TTS 音频过短');
+        return res.body;
+    }
+
+    function saveAudio(buf) {
+        const sha = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 24);
+        const name = sha + '.mp3';
+        const file = path.join(audioDir, name);
+        if (!fs.existsSync(file)) fs.writeFileSync(file, buf);
+        return `/api/device/esp/ai-reply/audio/${name}`;
+    }
+
+    function pruneAudio() {
+        try {
+            const files = fs.readdirSync(audioDir)
+                .filter((n) => /^[a-f0-9]{24}\.mp3$/i.test(n))
+                .map((n) => ({ n, t: fs.statSync(path.join(audioDir, n)).mtimeMs }))
+                .sort((a, b) => b.t - a.t);
+            for (const item of files.slice(AUDIO_KEEP)) {
+                try { fs.unlinkSync(path.join(audioDir, item.n)); } catch (_) {}
+            }
+        } catch (e) { log('[ai] 音频清理失败: ' + e.message); }
+    }
+
+    // 会话：按空闲超时决定是否开启新会话；返回裁剪后的上下文 messages。
+    function buildMessages(deviceId, question, cfg, now) {
+        const sessions = readSessions();
+        let s = sessions[deviceId];
+        const idle = cfg.idleTimeoutMin * 60 * 1000;
+        if (!s || !Array.isArray(s.messages) || !s.lastAt || (now - s.lastAt) > idle) {
+            s = { messages: [], lastAt: now };
+        }
+        s.messages.push({ role: 'user', content: String(question).slice(0, 200) });
+        const keep = cfg.ctxRounds * 2;
+        const history = keep > 0 ? s.messages.slice(-keep - 1, -1) : [];
+        const messages = [{ role: 'system', content: cfg.systemPrompt }]
+            .concat(history)
+            .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
+        s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
+        s.messages = s.messages.slice(-(Math.max(2, cfg.ctxRounds * 2 + 2)));
+        s.lastAt = now;
+        sessions[deviceId] = s;
+        saveSessions(sessions);
+        return { messages, session: s, sessions };
+    }
+
+    function finishSession(deviceId, answer, ctx, sessions) {
+        const s = sessions[deviceId];
+        if (s && Array.isArray(s.messages) && s.messages.length) {
+            s.messages[s.messages.length - 1] = { role: 'assistant', content: String(answer).slice(0, 300) };
+            sessions[deviceId] = s;
+            saveSessions(sessions);
+        }
+    }
+
+    function fallbackReply(cfg) {
+        const fallback = cfg.fallbackAudio || '';
+        return {
+            sentences: [{ t: cfg.fallbackText || '暂时无法回答', u: fallback }],
+            fallback: true,
+            ts: Date.now(),
+        };
+    }
+
+    // 只允许更新的提问结果覆盖：设备中断后会换更大 sid 重问，
+    // 若旧的慢应答晚完成，不能把新应答冲掉（否则设备两侧都收不到）。
+    function commitReply(deviceId, reply) {
+        const replies = readReplies();
+        const prev = replies[deviceId];
+        const sid = Number(reply.sid) || 0;
+        const prevSid = Number(prev && prev.sid) || 0;
+        if (prev && sid < prevSid) {
+            log('[ai] ' + deviceId + ' 丢弃过期应答 sid=' + sid + ' < ' + prevSid);
+            return;
+        }
+        reply.seq = sid; // seq 直接用 sid，天然单调递增，设备只需比对一个数
+        replies[deviceId] = reply;
+        saveReplies(replies);
+    }
+
+    // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。
+    async function processQuestion(deviceId, sid, wav) {
+        const cfg = readConfig();
+        if (!cfg.enabled) {
+            commitReply(deviceId, Object.assign({ sid }, fallbackReply(cfg)));
+            log('[ai] ' + deviceId + ' 功能未开启');
+            return;
+        }
+        try {
+            const question = await stt(wav, cfg);
+            log('[ai] ' + deviceId + ' 识别: ' + question);
+            const now = Date.now();
+            const ctx = buildMessages(deviceId, question, cfg, now);
+            const raw = await llm(ctx.messages, cfg);
+            const answer = cleanAnswer(raw, cfg.maxChars);
+            finishSession(deviceId, answer, ctx, ctx.sessions);
+            const texts = splitSentences(answer, cfg.maxSentences);
+            if (!texts.length) throw new Error('分句为空');
+            const sentences = [];
+            for (const t of texts) {
+                try {
+                    const mp3 = await tts(t, cfg);
+                    sentences.push({ t, u: saveAudio(mp3) });
+                } catch (e) {
+                    log('[ai] 分句 TTS 失败: ' + e.message);
+                    // 单句失败不整单作废：该句只显示文字不播声音。
+                    sentences.push({ t, u: '' });
+                }
+            }
+            commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
+            pruneAudio();
+            log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
+        } catch (e) {
+            log('[ai] ' + deviceId + ' 编排失败: ' + e.message);
+            commitReply(deviceId, Object.assign({ sid }, fallbackReply(cfg)));
+        }
+    }
+
+    // ---------- 下发 ----------
+
+    // 心跳响应字段：字符串 "sid|seq|text1^url1~text2^url2~..."
+    // 分隔符 | ~ ^ 服务端写 config 时已清洗；固件按同样的分隔符解析（与 kwsWords 模式一致）。
+    function replyFor(deviceId) {
+        const r = readReplies()[deviceId];
+        if (!r || !Array.isArray(r.sentences) || !r.sentences.length) return '';
+        const sid = String(r.sid || 0).replace(/[^0-9]/g, '');
+        const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
+        const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
+        const body = r.sentences.map((s) => clean(s.t) + '^' + clean(s.u)).join('~');
+        return sid + '|' + seq + '|' + body;
+    }
+
+    function clearReply(deviceId) {
+        const r = readReplies();
+        if (r[deviceId]) { delete r[deviceId]; saveReplies(r); }
+    }
+
+    // ---------- 路由 ----------
+
+    app.get('/api/admin/ai-reply/config', requireAdmin, (req, res) => {
+        return jsonOk(res, publicConfig());
+    });
+
+    app.post('/api/admin/ai-reply/config', requireAdmin, (req, res) => {
+        try {
+            const next = normalizeConfig(req.body || {});
+            writeJson(configFile, next);
+            return jsonOk(res, publicConfig(), '智能应答配置已保存');
+        } catch (e) {
+            return jsonFail(res, e.message);
+        }
+    });
+
+    // 兜底语音上传：只接受 mp3，固定文件名覆盖，走服务端本地存储。
+    app.post('/api/admin/ai-reply/fallback',
+        requireAdmin,
+        (req, res, next) => {
+            // 复用 admin.js 注入的 multer 中间件（若提供），否则用简单 raw。
+            if (typeof opts.fallbackUpload === 'function') return opts.fallbackUpload(req, res, next);
+            return next();
+        },
+        (req, res) => {
+            try {
+                const buf = req.file ? req.file.buffer
+                    : (Buffer.isBuffer(req.body) ? req.body : null);
+                if (!buf || buf.length < 100) return jsonFail(res, '音频为空或过短');
+                if (buf.slice(0, 3).toString('ascii').toUpperCase() !== 'ID3'
+                    && !(buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0)) {
+                    return jsonFail(res, '不是合法的 MP3');
+                }
+                if (buf.length > 2 * 1024 * 1024) return jsonFail(res, '音频超过 2MB');
+                fs.writeFileSync(fallbackFile, buf);
+                const cfg = readConfig();
+                cfg.fallbackAudio = '/api/device/esp/ai-reply/fallback';
+                writeJson(configFile, cfg);
+                return jsonOk(res, { size: buf.length }, '兜底语音已上传');
+            } catch (e) {
+                return jsonFail(res, e.message);
+            }
+        });
+
+    app.get('/api/device/esp/ai-reply/audio/:name', (req, res) => {
+        const name = String(req.params.name || '');
+        if (!/^[a-f0-9]{24}\.mp3$/i.test(name)) return res.status(404).end();
+        const file = path.join(audioDir, name);
+        if (!fs.existsSync(file)) return res.status(404).end();
+        res.type('audio/mpeg');
+        res.set('Cache-Control', 'public, max-age=86400');
+        return res.sendFile(file);
+    });
+
+    app.get('/api/device/esp/ai-reply/fallback', (req, res) => {
+        if (!fs.existsSync(fallbackFile)) return res.status(404).end();
+        res.type('audio/mpeg');
+        return res.sendFile(fallbackFile);
+    });
+
+    // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。
+    // 暴露给 admin.js 的 processQuestion 引用；路由本体仍在 esp/audio。
+    function handleAiUpload(reqBuf, deviceId, sid) {
+        const id = safeDeviceId ? safeDeviceId(deviceId) : String(deviceId || '').replace(/[^A-Za-z0-9_-]/g, '');
+        if (!id) return false;
+        // 异步执行，不阻塞上传响应；Promise 内已全量 try/catch。
+        Promise.resolve(processQuestion(id, Number(sid) || 0, reqBuf)).catch((e) => {
+            log('[ai] 未捕获异常: ' + (e && e.message));
+        });
+        return true;
+    }
+
+    // 调试/管理：查看某设备最近应答与会话轮数。
+    app.get('/api/admin/ai-reply/status/:deviceId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        const r = readReplies()[id];
+        const s = readSessions()[id];
+        return jsonOk(res, {
+            reply: r ? { sid: r.sid, seq: r.seq, fallback: r.fallback, ts: r.ts, count: (r.sentences || []).length } : null,
+            sessionRounds: s && Array.isArray(s.messages) ? Math.floor(s.messages.length / 2) : 0,
+            lastAt: s ? s.lastAt : 0,
+        });
+    });
+
+    app.post('/api/admin/ai-reply/clear/:deviceId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        clearReply(id);
+        return jsonOk(res, null, '已清除该设备应答');
+    });
+
+    return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply };
+}
+
+module.exports = { attachAiReply, DEFAULT_CONFIG };

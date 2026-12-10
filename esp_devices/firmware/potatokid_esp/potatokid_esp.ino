@@ -445,8 +445,19 @@ static const int VOICE_LIST_MAX = 10;
 VoiceItem voiceList[VOICE_LIST_MAX];
 int voiceListCount = 0;
 int voiceListSel = 0;
-int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 新留言（收件箱）
+int voiceListMode = 0;        // 0 关闭 / 1 本机录音 / 2 新留言（收件箱）/ 3 智能应答应答
 uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
+
+// ---- 智能应答（AI Reply）状态 ----
+// 内存铁律：只加标量 + 复用 voiceList/recCapBuf，不新增任务/栈/大缓冲。
+bool     recIsAi = false;     // 本次采集是 AI 提问（区别于留言录音 / KWS 采集）
+uint32_t aiSid = 0;           // 当前提问会话号（递增，随上传带给服务端）
+uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，防重启重播）
+uint32_t aiBatchPos = 0;      // 逐句连播位置
+uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
+uint32_t aiTextHoldUntil = 0; // 纯文字句停留截止（无 URL 时按字数延时，0=无等待）
+uint32_t aiLastCount = 0;     // 当前应答句数（voiceList 前 N 项即应答内容，供重播）
+void aiTick();                // 主循环：纯文字句自动推进
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
 // count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
@@ -625,6 +636,13 @@ static void drawRecCapture();   // oled-7.58：采集覆盖屏（闪烁/丢采�
 void kwsStepCapture();
 void kwsFinishCapture();
 void kwsSelectWord(int delta);
+// 智能应答：提问切换 / 中断 / 重播 / 上传 / 解析清单。
+void aiTalkToggle();
+void aiAbort();
+void aiReplay();
+void aiUploadCapture();
+void aiParseReply(const String &raw);
+void aiPlayNext();
 bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
 // 常驻语音识别：录音/试听等要独占麦克风前，必须先关掉监听。
 void kwsCloseMic();
@@ -824,7 +842,7 @@ static RfGestureCfg *rfGestureFind(uint32_t code) {
 }
 
 // ---- 功放队列辅助函数 ----
-bool ampBusy() { return recBusy || recPhase != REC_IDLE || ampCur.kind != AMP_NONE; }
+bool ampBusy() { return recBusy || recPhase != REC_IDLE || ampCur.kind != AMP_NONE || aiBatchCount > 0; }
 
 // ---- oled-7.60：ESP 事件日志后台化（PSRAM 环形缓冲）----
 // 关键串口行 + 播放开播/结束事件写这里，netTask 定量/定时 POST 到后台。
@@ -1574,6 +1592,9 @@ void loadCreds() {
   kwsWordsVer = prefs.getUInt("kwsv", 0);
   kwsWordCount = prefs.getUChar("kwsn", 0);
   if (kwsWordCount > KWS_WORD_MAX) kwsWordCount = 0;
+  // 智能应答：恢复会话号与已播序号。sid 从上次+1 起，避免重启后与服务端旧应答撞号。
+  aiSid = prefs.getUInt("aisid", 0);
+  aiLastSeq = prefs.getUInt("aiseq", 0);
   for (uint8_t i = 0; i < kwsWordCount; i++) {
     String key = "kw" + String(i);
     String val = prefs.getString(key.c_str(), "");
@@ -2850,6 +2871,19 @@ void handleServerVars() {
     }
   }
 
+  // 智能应答：心跳响应里 aiReply="sid|seq|text^url~..."。必须在 latestFw 的
+  // 多处 return 之前解析，否则没有 OTA 版本时应答永远取不到。
+  int ar = lastPostResp.indexOf("\"aiReply\"");
+  if (ar >= 0) {
+    int ac = lastPostResp.indexOf(':', ar);
+    int as = ac >= 0 ? lastPostResp.indexOf('"', ac + 1) : -1;
+    int ae = as >= 0 ? lastPostResp.indexOf('"', as + 1) : -1;
+    if (as >= 0 && ae > as) {
+      String reply = lastPostResp.substring(as + 1, ae);
+      if (reply.length() > 0) aiParseReply(reply);
+    }
+  }
+
   int q = lastPostResp.indexOf("\"latestFw\"");
   if (q < 0) return;
   int c2 = lastPostResp.indexOf(':', q);
@@ -3130,7 +3164,10 @@ void onButtonPress(int slot, const char *gesture = "single") {
   // 放到最前面，避免列表页上的「上/下」被当成普通动作。
   if (handleRecAction(act)) return;
   // 其他按键一律退出语音列表覆盖，回到正常页面。
-  if (voiceListMode) voiceListMode = 0;
+  if (voiceListMode) {
+    if (voiceListMode == 3) { ampStopPlay(); aiBatchCount = 0; aiBatchPos = 0; aiTextHoldUntil = 0; }
+    voiceListMode = 0;
+  }
 
   // PIR peek 期间（还没开射频）：把槽位交给主循环，由它决定开射频执行还是进后台。
   if (peekMode) {
@@ -4244,11 +4281,12 @@ static void drawRecCapture() {
   } else {
     snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
-  snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
+  if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
+  else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
   // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
   // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
   if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
-  oledShow(recIsKws ? "采集中" : "录音中",
+  oledShow(recIsAi ? "提问中…" : (recIsKws ? "采集中" : "录音中"),
            String(mainBuf), String(subBuf),
            recIsKws && kwsTips ? String(kwsTips) : String(""));
 }
@@ -4304,6 +4342,19 @@ void kwsFinishCapture() {
   espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s", isKws ? 1 : 0,
            (unsigned)recordedMs, (unsigned)recCapLen,
            (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key");
+  // 智能应答：跳过试听/倒计时，直接上传（purpose=ai），屏幕进「思考中」。
+  if (recIsAi) {
+    bool tooShort = recCapLen < REC_RATE / 4;
+    if (discard || tooShort) {
+      free(recCapBuf); recCapBuf = nullptr; recCapLen = 0;
+      recBusy = false; recIsAi = false;
+      oledToast("提问", tooShort ? "太短没听清" : "已取消", "再按提问键重来", 2500);
+      drawMain();
+      return;
+    }
+    aiUploadCapture();   // 内部完成后处理 WAV、写头、POST、释放 recCapBuf
+    return;
+  }
   if (discard) {
     free(recCapBuf);
     recCapBuf = nullptr;
@@ -4342,6 +4393,217 @@ void kwsFinishCapture() {
   recIsKws = isKws;
   recCountdownMs = 5000;
   startRecPreview();
+}
+
+// ------------------------------------------------------------ 智能应答（AI Reply）
+//
+// 交互：提问键点按切换（空闲录音 / 录音中提交）→ 直接上传 purpose=ai → 屏幕「思考中」；
+//       后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发 → 设备逐句播 + 显示文字；
+//       中断键随时取消；重播键重播上一条。
+// 内存铁律：复用 recCapBuf(PSRAM) 采集、voiceList(全局) 播放、现有 amp 下载/连播机制，
+//           不新增任何任务/栈/大缓冲。所有新分配都检查失败并降级。
+
+// 提问键：空闲→开始录音；录音中→提交（停止）。
+void aiTalkToggle() {
+  if (deviceRole == "slave") {
+    oledToast("智能提问", "从机不支持", "请在主机上操作");
+    return;
+  }
+  if (recBusy && recIsAi && recCapMicOpen) {
+    recStopReq = true;   // 提交：kwsStepCapture 收尾走 aiUploadCapture
+    return;
+  }
+  if (recBusy || recPhase != REC_IDLE) {
+    oledToast("智能提问", "请先处理当前操作", "中断或播完再提问");
+    return;
+  }
+  if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
+    oledToast("智能提问", "本机没有麦克风", "请用 S3 板");
+    return;
+  }
+  // 新提问：中断正在进行的应答播放，递增会话号。
+  aiAbort();
+  aiSid++;
+  prefs.begin("cfg", false);
+  prefs.putUInt("aisid", aiSid);
+  prefs.end();
+  recIsAi = true;
+  kwsStartCapture(false);   // 复用留言采集通道；kwsFinishCapture 见 recIsAi 分支
+  // 采集屏文案改为「提问中」系（drawRecCapture 内按 recIsAi 选择，见该函数）。
+}
+
+// 中断：录音中丢弃 / 应答播放中停播 / 思考中清等待态。
+void aiAbort() {
+  if (recBusy && recIsAi && recCapMicOpen) {
+    kwsDiscardPending = true;
+    recStopReq = true;
+  }
+  if (voiceListMode == 3) {
+    ampStopPlay();          // 停当前句 + 打断在途下载（epoch++）
+    cancelInboxBatch();
+    aiBatchCount = 0;
+    aiBatchPos = 0;
+    aiTextHoldUntil = 0;
+    voiceListMode = 0;
+    voiceListCount = 0;
+    aiLastCount = 0;
+    for (int i = 0; i < VOICE_LIST_MAX; i++) voiceList[i] = VoiceItem();
+  }
+  recIsAi = false;
+}
+
+// 重播：用缓存的清单原文重建 voiceList 并从第一句播。
+void aiReplay() {
+  if (voiceListMode == 3) ampStopPlay();
+  // 不缓存清单原文（省内部堆）：播放结束只清 mode/count，voiceList 前 aiLastCount 项保留。
+  if (aiLastCount == 0 || aiLastCount > (uint32_t)voiceListCount) {
+    oledToast("重播应答", "还没有应答", "先提问一次");
+    return;
+  }
+  if (recBusy || recPhase != REC_IDLE) {
+    oledToast("重播应答", "请先处理当前操作", "中断或录完再重播");
+    return;
+  }
+  voiceListMode = 3;
+  voiceListCount = (int)aiLastCount;
+  aiBatchCount = aiLastCount;
+  aiBatchPos = 0;
+  aiTextHoldUntil = 0;
+  voiceListAt = millis();
+  aiPlayNext();
+}
+
+// AI 提问上传：写 WAV 头 → POST /api/device/esp/audio?purpose=ai&sid= → 释放缓冲。
+// 在主循环调用（kwsFinishCapture 内），HTTP 阻塞约 1~3s，此期间无采集/播放进行，可接受。
+void aiUploadCapture() {
+  if (!recCapBuf || recCapLen < 44) {
+    recBusy = false; recIsAi = false;
+    oledToast("提问", "录音无效", "再按提问键重来");
+    return;
+  }
+  recPostProcess(recCapBuf, recCapLen);
+  recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
+  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
+  oledShow("思考中…", "已发送 " + String(audioMs / 1000) + " 秒", "请稍候");
+  if (deviceId.isEmpty()) buildDeviceId();
+  String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
+             + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
+  bool ok = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClient client;
+    HTTPClient http;
+    http.setTimeout(20000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "audio/wav");
+      int code = http.POST((uint8_t *)recCapBuf, recCapLen + 44);
+      http.end();
+      ok = (code == 200);
+      espEvent("[ai] upload sid=%u bytes=%u HTTP=%d", (unsigned)aiSid,
+               (unsigned)(recCapLen + 44), code);
+    }
+  }
+  free(recCapBuf);
+  recCapBuf = nullptr;
+  recCapLen = 0;
+  recBusy = false;
+  recIsAi = false;
+  if (!ok) {
+    // 上传失败：显示兜底文字（服务端未生成应答，本地给即时反馈）。
+    oledShow("提问", "发送失败", "检查网络后重试", 3000);
+  }
+  drawMain();
+}
+
+// 解析心跳下发的应答清单：sid|seq|text^url~text^url~...
+// 只接受更新的 seq（防重启/乱序重播）；填入 voiceList(mode=3)，逐句连播。
+void aiParseReply(const String &raw) {
+  if (raw.length() == 0) return;
+  // 新应答到达时若上一条还在播，先停掉再重建 voiceList，避免 ampCur 引用错乱。
+  if (voiceListMode == 3) aiAbort();
+  int p1 = raw.indexOf('|');
+  if (p1 < 0) return;
+  int p2 = raw.indexOf('|', p1 + 1);
+  if (p2 < 0) return;
+  uint32_t sid = (uint32_t)raw.substring(0, p1).toInt();
+  uint32_t seq = (uint32_t)raw.substring(p1 + 1, p2).toInt();
+  if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期
+  String body = raw.substring(p2 + 1);
+  // 逐句切分：~ 分句，^ 分文字与 URL。
+  int n = 0;
+  int pos = 0;
+  while (pos < (int)body.length() && n < VOICE_LIST_MAX) {
+    int tilde = body.indexOf('~', pos);
+    if (tilde < 0) tilde = body.length();
+    String seg = body.substring(pos, tilde);
+    pos = tilde + 1;
+    int caret = seg.indexOf('^');
+    String text = caret >= 0 ? seg.substring(0, caret) : seg;
+    String url  = caret >= 0 ? seg.substring(caret + 1) : "";
+    text.trim(); url.trim();
+    VoiceItem &it = voiceList[n];
+    it.id = "";
+    it.name = text.length() ? text : "应答";   // 显示用：句子文字
+    it.url = url;
+    it.ts = 0; it.ms = 0; it.size = 0; it.read = false;
+    n++;
+  }
+  if (!n) return;
+  aiLastSeq = seq;
+  prefs.begin("cfg", false);
+  prefs.putUInt("aiseq", aiLastSeq);
+  prefs.end();
+  voiceListCount = n;
+  voiceListMode = 3;
+  aiBatchCount = n;
+  aiLastCount = n;
+  aiBatchPos = 0;
+  voiceListSel = 0;
+  voiceListAt = millis();
+  aiPlayNext();
+  espEvent("[ai] reply sid=%u seq=%u sentences=%d", (unsigned)sid, (unsigned)seq, n);
+}
+
+// 播放当前句（voiceListSel）；无 URL 的句子（仅文字）按延时跳过。
+void aiPlayNext() {
+  if (voiceListMode != 3 || aiBatchPos >= aiBatchCount) return;
+  voiceListSel = (int)aiBatchPos;
+  const VoiceItem &it = voiceList[voiceListSel];
+  showVoiceList();   // 显示当前句文字（超长走 oledShow 跑马灯）
+  if (it.url.length() == 0) {
+    // 只有文字没有音频：按字数停留（至少 2 秒），由主循环 aiTick 推进。
+    uint32_t hold = (uint32_t)it.name.length() * 180;
+    if (hold < 2000) hold = 2000;
+    if (hold > 12000) hold = 12000;
+    aiTextHoldUntil = millis() + hold;
+    return;
+  }
+  aiTextHoldUntil = 0;
+  AmpJob req;
+  req.type = AMPREQ_DOWNLOAD;
+  req.kind = AMP_LIST;
+  req.listSel = (uint32_t)voiceListSel;
+  req.prefetch = false;
+  strncpy(req.url, it.url.c_str(), sizeof(req.url) - 1);
+  strncpy(req.id, ("ai" + String(aiLastSeq)), sizeof(req.id) - 1);
+  ampReqPush(req);
+}
+
+// 主循环 tick：纯文字句（无音频）到点自动推进；不阻塞、不分配。
+void aiTick() {
+  if (voiceListMode != 3 || aiBatchCount == 0) return;
+  if (aiTextHoldUntil == 0) return;          // 当前句是音频句，由 ampFinishPlay 推进
+  if (millis() < aiTextHoldUntil) return;
+  if (recBusy || recPhase != REC_IDLE) return;
+  aiTextHoldUntil = 0;
+  aiBatchPos++;
+  if (aiBatchPos < aiBatchCount && aiBatchPos < (uint32_t)voiceListCount) {
+    aiPlayNext();
+  } else {
+    aiBatchCount = 0;
+    aiBatchPos = 0;
+    voiceListMode = 0;
+    drawMain();
+  }
 }
 
 // 采集上传：POST /api/device/kws/sample?deviceId=&label=&ms=  （裸 WAV）。
@@ -4786,6 +5048,20 @@ static void ampFinishPlay(bool ok) {
     } else {
       inboxBatchCount = 0;
       inboxBatchPos = 0;
+    }
+  }
+  // 智能应答逐句连播：本句播完自动推进下一句。
+  // 仅文字句（无 URL）不经过这里，由主循环 aiTick 延时推进。
+  if (j.kind == AMP_LIST && voiceListMode == 3 && aiBatchCount > 0
+      && recPhase == REC_IDLE && !recBusy) {
+    aiBatchPos++;
+    if (aiBatchPos < aiBatchCount && aiBatchPos < (uint32_t)voiceListCount) {
+      aiPlayNext();
+    } else {
+      aiBatchCount = 0;
+      aiBatchPos = 0;
+      voiceListMode = 0;
+      drawMain();
     }
   }
 }
@@ -5788,6 +6064,15 @@ static void addVoiceLine(const String &line, int mode) {
 }
 
 static void showVoiceList() {
+  // 智能应答：句子文字是主角，放第 2 行走跑马灯；序号放第 3 行。
+  if (voiceListMode == 3) {
+    if (!voiceListCount) { oledShow("智能应答", "列表为空", ""); return; }
+    const VoiceItem &it = voiceList[voiceListSel];
+    oledShow("智能应答", it.name,
+             String(voiceListSel + 1) + "/" + String(voiceListCount) + " · 播放中",
+             "中断键可停止");
+    return;
+  }
   const char *title = (voiceListMode == 1) ? "本机录音" : "新留言";
   if (!voiceListCount) {
     oledShow(title, "列表为空", "");
@@ -6033,6 +6318,10 @@ bool handleRecAction(const String &act) {
     } else oledToast("丢弃采集", "没有可丢弃的采集", "先按开始/停止采集");
     return true;
   }
+  // ---- 智能应答（提问 / 中断 / 重播）----
+  if (act == "rec_ai_talk") { aiTalkToggle(); return true; }
+  if (act == "rec_ai_abort") { aiAbort(); return true; }
+  if (act == "rec_ai_replay") { aiReplay(); return true; }
   return false;
 }
 
@@ -7976,6 +8265,7 @@ void loop() {
   pollRf();
   kwsStepCapture();     // 训练采集 / 点按录音：非阻塞分块读 I2S
   serviceRecSession();
+  aiTick();               // 智能应答：纯文字句停留到点自动推进下一句
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
   kwsService();           // 常驻语音识别：分块读麦克风 + 每 500ms 推理一次
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。

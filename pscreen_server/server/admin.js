@@ -31,6 +31,7 @@ const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
 const { createEspSys, lunarText } = require('./esp_sys');
 const { attachKwsDataset } = require('./kws_dataset');
+const { attachAiReply } = require('./ai_reply');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
 
 /** 按文件魔数给下载响应设置正确 Content-Type（MP3 与存量 WAV 混用）。 */
@@ -131,6 +132,10 @@ const ESP_REC_MODES = new Map([
     ['kws_toggle', 'rec_kws_toggle'],
     ['kws_send', 'rec_kws_send'],
     ['kws_delete', 'rec_kws_delete'],
+    // 智能应答：提问/提交切换 + 中断 + 重播（动作码下发到固件 handleRecAction）。
+    ['ai_talk', 'rec_ai_talk'],
+    ['ai_abort', 'rec_ai_abort'],
+    ['ai_replay', 'rec_ai_replay'],
 ]);
 // 屏显短名：与后台 ESP_REC_MODE_LABELS 对齐，用户没填名称时用它（受屏幕宽度限制，取短名）。
 const ESP_REC_NAME = {
@@ -155,6 +160,9 @@ const ESP_REC_NAME = {
     kws_toggle: '开始/停采集',
     kws_send: '发送采集',
     kws_delete: '丢弃采集',
+    ai_talk: '智能提问',
+    ai_abort: '中断应答',
+    ai_replay: '重播应答',
 };
 
 // 433 遥控（接收板串口模式）：每个按键一个 24bit 编码（20 位地址 + 4 位按键码），
@@ -2272,6 +2280,22 @@ function attachAdmin(app, options = {}) {
             if (spec.kind === 'rec' && spec.action.startsWith('rec_kws_')) return null;
             return spec;
         },
+        log: (msg) => console.log(msg),
+    });
+
+    // AI 智能应答：ESP 上传提问音频 → Azure STT → DeepSeek → Azure TTS 分句 → 心跳下发。
+    // 密钥/参数全局一份，落 datas/admin/ai_reply/；上传音频路由在 esp/audio 里按 purpose=ai 分流。
+    const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
+    const aiReply = attachAiReply(app, {
+        adminDir,
+        requireAdmin,
+        readJson,
+        writeJson,
+        jsonOk,
+        jsonFail,
+        safeDeviceId,
+        espMachineOrFail,
+        fallbackUpload: aiReplyUpload.single('file'),
         log: (msg) => console.log(msg),
     });
 
@@ -4529,6 +4553,9 @@ function attachAdmin(app, options = {}) {
                 // 固件不内置任何文案，拿到什么显示什么；改文案只需改服务端。
                 kwsTips: ESP_KWS_TIPS,
                 kwsCt: espKwsCountSeries(),
+                // AI 智能应答：设备听到 seq 变化就取新清单逐句播放（字符串 "sid|seq|text^url~..."）。
+                // 只有开启智能应答且该设备有应答时才有值，否则空串。
+                aiReply: aiReply.replyFor(machine.id),
             },
         };
     }
@@ -5470,6 +5497,14 @@ function attachAdmin(app, options = {}) {
             if (buf.slice(0, 4).toString('ascii') !== 'RIFF'
                 || buf.slice(8, 12).toString('ascii') !== 'WAVE') {
                 return jsonFail(res, '不是合法的 WAV 数据');
+            }
+            // AI 智能应答提问：不进留言列表、不转发镜像，直接交给异步编排。
+            // 设备提问时带 purpose=ai&sid=<递增会话号>；应答走心跳 aiReply 字段回传，
+            // sid 由设备生成，中断后换新 sid，迟到的旧应答被设备丢弃。
+            if (String(req.query.purpose || '') === 'ai') {
+                const sid = Math.min(4294967295, Math.max(0, Number(req.query.sid) || 0));
+                aiReply.handleAiUpload(buf, id, sid);
+                return jsonOk(res, { accepted: true, sid }, '问题已收到');
             }
             const slot = Math.min(MAX_ESP_BUTTONS, Math.max(0, Number(req.query.slot) || 0));
             const ms = Math.min(60000, Math.max(0, Number(req.query.ms) || 0));

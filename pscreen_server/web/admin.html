@@ -59,6 +59,7 @@
       <button class="tab" type="button" data-tab="device-placements">软硬件设备归属</button>
       <button class="tab" type="button" data-tab="smart">智能</button>
       <button class="tab" type="button" data-tab="kws">语音训练集</button>
+      <button class="tab" type="button" data-tab="ai-reply">智能应答</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -849,6 +850,74 @@
         </table>
       </div>
     </section>
+
+    <section id="tab-ai-reply" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>智能应答</h2>
+          <p>ESP 提问 → Azure 语音识别 → DeepSeek 回答 → Azure 语音合成 → 逐句下发播放。密钥只存服务端，前端打码显示。</p>
+          <p class="hint">按键配置在「ESP 设备分类」里，动作组「智能应答」下有「提问 / 中断 / 重播」三个动作。设备提问录音走 16kHz WAV，最长时长同「单条录音上限」。回答按标点分句，边播边显示；超长句自动滚动。</p>
+          <p class="hint" id="ai-status">—</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="ai-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <label style="display:flex;gap:6px;align-items:center">
+            <input id="ai-enabled" type="checkbox"> 启用智能应答
+          </label>
+          <span class="hint">关闭时设备提问会播放兜底语音</span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
+          <div>
+            <h3 style="margin:0 0 8px;font-size:13px">Azure 语音（STT + TTS）</h3>
+            <label>Key<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
+            <label>Region<input id="ai-azure-region" type="text" placeholder="如 eastasia" style="margin-top:6px"></label>
+            <label>识别语言<input id="ai-stt-lang" type="text" placeholder="zh-CN" style="margin-top:6px"></label>
+            <label>TTS 音色<input id="ai-tts-voice" type="text" placeholder="zh-CN-XiaoxiaoNeural" style="margin-top:6px"></label>
+          </div>
+          <div>
+            <h3 style="margin:0 0 8px;font-size:13px">DeepSeek</h3>
+            <label>API Key<input id="ai-ds-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
+            <label>接口地址<input id="ai-ds-url" type="text" placeholder="https://api.deepseek.com/chat/completions" style="margin-top:6px"></label>
+            <label>模型<input id="ai-ds-model" type="text" placeholder="deepseek-chat" style="margin-top:6px"></label>
+          </div>
+          <div>
+            <h3 style="margin:0 0 8px;font-size:13px">回答与会话</h3>
+            <label>回答字数上限<input id="ai-max-chars" type="number" min="40" max="1000" style="margin-top:3px"></label>
+            <label>最多分几句<input id="ai-max-sent" type="number" min="1" max="12" style="margin-top:6px"></label>
+            <label>上下文轮数（0=单轮）<input id="ai-ctx" type="number" min="0" max="20" style="margin-top:6px"></label>
+            <label>会话空闲超时（分钟）<input id="ai-idle" type="number" min="1" max="1440" style="margin-top:6px"></label>
+          </div>
+          <div>
+            <h3 style="margin:0 0 8px;font-size:13px">兜底（失败时播放）</h3>
+            <label>兜底文字<input id="ai-fallback-text" type="text" style="margin-top:3px"></label>
+            <label style="margin-top:6px;display:block">兜底语音 MP3
+              <input id="ai-fallback-file" type="file" accept=".mp3,audio/mpeg" style="display:block;margin-top:3px">
+            </label>
+            <span class="hint" id="ai-fallback-name">—</span>
+          </div>
+        </div>
+        <label style="margin-top:12px;display:block">系统提示词（决定回答风格，面向小朋友建议简短口语化）
+          <textarea id="ai-system" rows="3" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
+        </label>
+        <div style="margin-top:14px;display:flex;gap:10px;align-items:center">
+          <button class="btn small primary" id="ai-save-btn" type="button">保存配置</button>
+          <button class="btn small" id="ai-fallback-upload" type="button">上传兜底语音</button>
+          <span class="hint">密钥输入框留空即保留原值；带 * 的是已保存密钥的打码显示。</span>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <h3 style="margin:0 0 8px;font-size:13px">各设备应答状态</h3>
+        <p class="hint">查看每台设备最近一次应答与会话轮数，便于排查「问了没反应」。</p>
+        <table class="esp-btn-table">
+          <thead><tr><th>设备</th><th>最近应答</th><th>会话轮数</th><th>最近提问</th><th></th></tr></thead>
+          <tbody id="ai-dev-body"></tbody>
+        </table>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -870,6 +939,7 @@
   <script src="admin_js/12b-wrappers.js"></script>
   <script src="admin_js/13-device-placements.js"></script>
   <script src="admin_js/14-kws.js"></script>
+  <script src="admin_js/15-ai-reply.js"></script>
   <script src="admin_js/99-boot.js"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
