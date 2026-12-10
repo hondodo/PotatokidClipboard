@@ -56,6 +56,8 @@ function safeName(name) {
 // 当前有效词表：优先读 kwsWords.json，坏文件/空表回落默认 9 词。
 // 每个 attach 实例注入 adminDir 后初始化一次；未初始化时用默认，保证模块级函数可用。
 let WORDS_STATE = { ver: 0, words: DEFAULT_WORDS() };
+// 词动作归一函数由 admin.js 注入（复用按键动作白名单）；未注入时只保留空动作。
+let WORD_ACTION_NORMALIZER = null;
 
 function normalizeWords(raw) {
     const out = [];
@@ -65,7 +67,12 @@ function normalizeWords(raw) {
         if (!KWS_WORD_ID_RE.test(id) || seen.has(id)) continue;
         const name = String((item && item.name) || '').trim().slice(0, KWS_WORD_NAME_MAX) || id;
         seen.add(id);
-        out.push({ id, name });
+        const word = { id, name };
+        // 词 → 动作：识别命中后设备本地执行（系统/录音类）或回服务端执行（HA/场景/遥控）。
+        const action = typeof WORD_ACTION_NORMALIZER === 'function'
+            ? WORD_ACTION_NORMALIZER(item && item.action) : null;
+        if (action) word.action = action;
+        out.push(word);
         if (out.length >= KWS_WORD_MAX) break;
     }
     if (!out.length) return DEFAULT_WORDS();
@@ -201,11 +208,15 @@ function attachKwsDataset(app, opts) {
         // 设备侧采集上传用：校验 deviceId 是否已注册；不注入则不挂载设备上传接口。
         safeDeviceId,
         espMachineOrFail,
+        // 词动作归一（admin.js 传 normalizeEspActionPart）：与按键动作同一套白名单，
+        // 返回 null 表示「不执行」。
+        normalizeWordAction,
         log = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
         throw new Error('attachKwsDataset 缺少必要依赖');
     }
+    WORD_ACTION_NORMALIZER = typeof normalizeWordAction === 'function' ? normalizeWordAction : null;
 
     const datasetDir = path.join(adminDir, 'kws_dataset');
     const wavDir = path.join(datasetDir, 'wav');
