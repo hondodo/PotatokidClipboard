@@ -167,9 +167,11 @@
       // 回答语言：把「模型原始标记 + 判定后的语种」贴在答案开头，例如
       // （zh-CN 普通话）因为月亮绕着地球转… / （zh-HK 粤语）因为月亮绕住地球转…
       // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
+      // 标记与判定并排显示：有标记写原始 zh-CN/zh-HK，没标记明确写「无标记 · 推断」，
+      // 这样一眼能区分「模型没返回标记」和「判错了」。
       const langPrefix = h.lang
-        ? `<span class="hint">（${esc(h.lang)} ${h.lang === 'zh-HK' ? '粤语' : '普通话'}`
-          + `${h.marked === false ? ' · 推断' : ''}）</span>`
+        ? `<span class="hint">（${h.marked === false ? '无标记 · 推断' : esc(h.lang)} `
+          + `${h.lang === 'zh-HK' ? '粤语' : '普通话'}）</span>`
         : '';
       const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>

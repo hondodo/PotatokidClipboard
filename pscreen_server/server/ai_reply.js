@@ -133,14 +133,15 @@ function parseLangMark(text) {
     };
 }
 
-// 模型偶尔漏标记时的兜底：粤语口语特征字命中 2 个以上判粤语。
-// （「唔/嘅/咗/佢/喺/冇/睇/係/乜/啲/咁/嘢」这类字几乎不会出现在普通话回答里）
-const YUE_HINTS = ['嘅', '咗', '唔', '佢', '嗰', '喺', '冇', '睇', '係', '乜', '啲', '咁', '嘢', '嚟', '畀', '俾', '揀', '嘥', '諗', '啱', '攰', '嚿', '嗌'];
+// 模型偶尔漏标记时的兜底：粤语专用字命中 1 个即判粤语。
+// 这些字（嘅/咗/唔/佢/喺/冇/睇/係/乜/啲/咁/嘢/㗎/哋…）几乎不会出现在普通话回答里，
+// 早先要求「命中 2 个」导致短句被判成普通话（实测「…咁远…㗎～」只命中 1 个，
+// 粤语文字配普通话音色读出来，听感就是「粤语用了普通话表达」）。
+const YUE_HINTS = ['嘅', '咗', '唔', '佢', '嗰', '喺', '冇', '睇', '係', '乜', '啲', '咁', '嘢', '嚟', '哋', '畀', '俾', '揀', '嘥', '諗', '啱', '攰', '嚿', '嗌', '攞', '掟', '嬲', '靚', '㗎', '喇', '喎', '噃', '咋', '嗱', '啩', '緊', '晒', '咩', '嚿'];
 function looksCantonese(text) {
     const s = String(text || '');
-    let hits = 0;
-    for (const w of YUE_HINTS) if (s.indexOf(w) >= 0) hits++;
-    return hits >= 2;
+    for (const w of YUE_HINTS) if (s.indexOf(w) >= 0) return true;
+    return false;
 }
 
 // 语种 → 音色。粤语走 ttsVoiceYue，其余（含无标记）走 ttsVoice。
@@ -425,7 +426,14 @@ function attachAiReply(app, opts) {
         s.messages.push({ role: 'user', content: String(question).slice(0, 200) });
         const keep = cfg.ctxRounds * 2;
         const history = keep > 0 ? s.messages.slice(-keep - 1, -1) : [];
-        const messages = [{ role: 'system', content: cfg.systemPrompt }]
+        // 在用户提示词之后追加「硬格式」约束：模型对「开头输出 zh-CN/zh-HK」
+        // 这条经常漏（实测 19 条里 3 条漏），漏了就只剩特征字兜底，容易配色错误。
+        // 不改用户自己维护的 systemPrompt，只在请求里追加。
+        const systemContent = String(cfg.systemPrompt || '')
+            + '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
+            + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
+            + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
+        const messages = [{ role: 'system', content: systemContent }]
             .concat(history)
             .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
         s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
@@ -500,8 +508,10 @@ function attachAiReply(app, opts) {
             // 模型只吐了标记没有正文：宁可走兜底语音，也不能把「zh-HK」念给用户听
             if (!answer) throw new Error('回答为空（只有语种标记）');
             if (answer.length > cfg.maxChars) answer = answer.slice(0, cfg.maxChars);
-            // 漏标记兜底：按粤语特征字判；两个分支都记 lang 便于后台核对。
-            const lang = mark.lang || (looksCantonese(answer) ? 'zh-HK' : 'zh-CN');
+            // 漏标记兜底：回答里有粤语专用字 → 粤语；回答说满了普通话但用户是用
+            // 粤语问的（模型没照提示词答），也按粤语处理——音色跟用户语言走。
+            const lang = mark.lang
+                || ((looksCantonese(answer) || looksCantonese(question)) ? 'zh-HK' : 'zh-CN');
             const voice = voiceFor(lang, cfg);
             finishSession(deviceId, answer, ctx, ctx.sessions);
             const texts = splitSentences(answer, cfg.maxSentences);
@@ -682,6 +692,10 @@ function attachAiReply(app, opts) {
                 question: h.question || '', answer: h.answer || '',
                 sentences: Array.isArray(h.sentences) ? h.sentences : [],
                 fallback: !!h.fallback, error: h.error || '',
+                // 语种信息必须显式带出：这个 map 是白名单，漏一个字段前端就永远拿不到
+                // （22:15 用户「刷新了但没显示」就是这个原因，不是浏览器缓存）。
+                lang: h.lang || '', voice: h.voice || '',
+                marked: h.marked === true, answerRaw: h.answerRaw || '',
             })),
         });
     });
