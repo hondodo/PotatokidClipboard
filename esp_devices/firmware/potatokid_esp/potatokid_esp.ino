@@ -294,7 +294,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.92";
+static const char *APP_VER             = "oled-7.93";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -1357,11 +1357,11 @@ int utf8Width(const String &s) {
 // 用 u8g2 的 clip 把文字限制在本行显示带，避免滚出界压到相邻行。
 // 只重绘变化的行带——不整屏 30fps，避免拖慢 I2C / 心跳 / 按键轮询。
 static const float MARQUEE_SPEED[4] = { 0.45, 0.75, 1.1, 1.6 };  // 基准 15px/s 的倍率
-// oled-7.92：智能应答屏的正文（第 2 行）读得比配音快才「跟得上字幕」。
-// 基准 15px/s × 3.2 ≈ 48px/s ≈ 4 字/秒，接近 TTS 的朗读速度（普通话/粤语都在
-// 4~5 字/秒），40 字的长句约 10 秒滚完一轮；7.90 的 1.6 档（24px/s ≈ 2 字/秒）
-// 实测明显落后于语音。
-static const float AI_TEXT_SPEED = 3.2f;
+// oled-7.93：应答正文的滚动速度。实测三档：1.6 档（24px/s ≈ 2 字/秒）明显落后
+// 语音；3.2 档（48px/s ≈ 4 字/秒）字幕跑在配音前面、读着赶。取中间 2.4 档
+// （36px/s ≈ 3 字/秒），40 字长句约 13 秒滚完一轮，跟读节奏基本同步。
+// 这是唯一的速度旋钮：嫌快调小、嫌慢调大，改完重新编译发布即可。
+static const float AI_TEXT_SPEED = 2.4f;
 // 换词后在行首停多久再开始滚：给眼睛一点时间咬住第一个字。
 // 否则相位从 0 起滚的瞬间开头两个字直接窜过去（用户 7.90 实测反馈）。
 static const uint32_t MARQUEE_HOLD_MS = 800;
