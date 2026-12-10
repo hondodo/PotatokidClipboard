@@ -51,6 +51,7 @@
         ? '已启用 · 音色 ' + (cfg.ttsVoice || '-') + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
         : '未启用（设备提问会播放兜底语音）';
       await loadAiDeviceStatus(overview);
+      await loadAiHistory(overview);
     } catch (error) {
       const status = $('ai-status');
       if (status) status.textContent = '加载失败：' + error.message;
@@ -68,12 +69,24 @@
     return map[id] || '';
   }
 
+  // 智能应答只支持 ESP 主机：从机（电池机）不做录音/播放，其它类型的设备根本没有提问通道。
+  // 后台两张表如果列全部设备，全是「永远 —」的噪音，也容易让人误以为功能坏了。
+  function aiEspHosts(overview) {
+    const machines = (overview && overview.machines) || [];
+    const list = Array.isArray(machines) ? machines : Object.values(machines);
+    return list.filter((m) => {
+      const id = String(m.id || m.deviceId || '');
+      if (!/^esp/i.test(id)) return false;
+      const role = m.role || (m.espCfg && m.espCfg.role) || 'master';
+      return role !== 'slave';
+    });
+  }
+
   async function loadAiDeviceStatus(overview) {
     const tbody = $('ai-dev-body');
     if (!tbody) return;
-    const machines = (overview && overview.machines) || [];
-    const list = Array.isArray(machines) ? machines : Object.values(machines);
-    if (!list.length) { tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无设备</td></tr>'; return; }
+    const list = aiEspHosts(overview);
+    if (!list.length) { tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无 ESP 主机</td></tr>'; return; }
     tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
     const rows = [];
     for (const m of list) {
@@ -94,7 +107,71 @@
         <td><button class="btn small" data-ai-clear="${esc(id)}" type="button">清除</button></td>
       </tr>`);
     }
-    tbody.innerHTML = rows.join('') || '<tr><td colspan="5" class="empty">暂无设备</td></tr>';
+    tbody.innerHTML = rows.join('') || '<tr><td colspan="5" class="empty">暂无 ESP 主机</td></tr>';
+  }
+
+  // 应答历史：设备取走应答后 replies.json 会被清，历史必须单独留痕，
+  // 否则后台永远看不到「刚才问了什么、答了什么、有没有声音」。
+  async function loadAiHistory(overview) {
+    const box = $('ai-history-list');
+    if (!box) return;
+    const sel = $('ai-history-dev');
+    const hosts = aiEspHosts(overview);
+    const nameOf = (id) => {
+      const m = hosts.find((x) => String(x.id || x.deviceId) === String(id));
+      return m ? (m.name || id) : id;
+    };
+    if (sel) {
+      const cur = sel.value;
+      sel.innerHTML = '<option value="">全部 ESP 主机</option>'
+        + hosts.map((m) => {
+          const id = m.id || m.deviceId;
+          return `<option value="${esc(id)}">${esc(m.name || id)}</option>`;
+        }).join('');
+      sel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : '';
+    }
+    const dev = sel ? sel.value : '';
+    const q = dev ? '&deviceId=' + encodeURIComponent(dev) : '';
+    let data = null;
+    try {
+      data = await api('/api/admin/ai-reply/history?limit=50' + q);
+    } catch (error) {
+      box.innerHTML = `<p class="hint">加载失败：${esc(error.message)}</p>`;
+      return;
+    }
+    const items = (data && data.items) || [];
+    const cnt = $('ai-history-count');
+    if (cnt) cnt.textContent = items.length ? `共 ${data.total} 条，显示 ${items.length} 条` : '暂无记录';
+    if (!items.length) {
+      box.innerHTML = '<p class="hint">还没有提问记录。先在 ESP 主机上按「提问」说一句。</p>';
+      return;
+    }
+    box.innerHTML = items.map((h) => {
+      const when = h.ts ? new Date(h.ts).toLocaleString('zh-CN', { hour12: false }) : '—';
+      const badge = h.fallback
+        ? `<span style="color:#FF7043">兜底${h.error ? ' · ' + esc(h.error) : ''}</span>`
+        : `<span class="hint">${(h.sentences || []).length} 句</span>`;
+      const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
+          <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>
+          <span class="hint" style="min-width:20px">${i + 1}</span>
+          <span>${esc(s.t || '')}</span></div>`).join('');
+      return `<details style="border:1px solid rgba(128,128,128,.28);border-radius:8px;padding:8px 10px;margin-bottom:8px">
+        <summary style="cursor:pointer;display:flex;gap:10px;flex-wrap:wrap;align-items:baseline">
+          <span class="hint">${esc(when)}</span>
+          <b>${esc(nameOf(h.deviceId))}</b>
+          <span>问：${esc(h.question || '（未识别到语音）')}</span>
+          ${badge}
+        </summary>
+        <div style="margin:8px 0 4px"><span class="hint">答：</span>${esc(h.answer || '')}</div>
+        ${rows || '<p class="hint">本次没有分句内容</p>'}
+      </details>`;
+    }).join('');
+  }
+
+  async function aiRefreshHistory() {
+    let overview = null;
+    try { overview = await api('/api/admin/overview'); } catch (_) {}
+    await loadAiHistory(overview);
   }
 
   async function saveAiConfig() {
@@ -149,6 +226,31 @@
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
     $('ai-reload-btn')?.addEventListener('click', loadAiReply);
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);
+    $('ai-history-reload')?.addEventListener('click', () => { aiRefreshHistory(); });
+    $('ai-history-dev')?.addEventListener('change', () => { aiRefreshHistory(); });
+    $('ai-history-clear')?.addEventListener('click', async () => {
+      const sel = $('ai-history-dev');
+      const dev = sel ? sel.value : '';
+      if (!window.confirm(dev ? '清空该设备的历史记录？' : '清空全部历史记录？')) return;
+      try {
+        await api('/api/admin/ai-reply/history/clear' + (dev ? '?deviceId=' + encodeURIComponent(dev) : ''), { method: 'POST' });
+        toast('已清空历史', 'ok');
+        await aiRefreshHistory();
+      } catch (error) {
+        toast('清空失败：' + error.message, 'err');
+      }
+    });
+    $('ai-history-list')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-ai-play]');
+      if (!btn) return;
+      const url = btn.dataset.aiPlay;
+      if (!url) return;
+      const audio = $('ai-audio');
+      if (!audio) return;
+      audio.src = url;
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') p.catch(() => toast('无法播放该音频', 'err'));
+    });
     $('ai-dev-body')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-ai-clear]');
       if (!btn) return;

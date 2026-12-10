@@ -59,6 +59,7 @@ const CFG_KEYS = Object.keys(DEFAULT_CONFIG());
 const MAX_CONFIG_TEXT = 500;
 const MAX_REPLY_SENTENCES = 12;
 const AUDIO_KEEP = 200;                 // 最多保留 200 段分句音频
+const HISTORY_KEEP = 200;               // 后台历史记录最多保留条数
 const STT_TIMEOUT_MS = 30000;
 const TTS_TIMEOUT_MS = 30000;
 const LLM_TIMEOUT_MS = 40000;
@@ -158,6 +159,7 @@ function attachAiReply(app, opts) {
     const configFile = path.join(dir, 'config.json');
     const sessionsFile = path.join(dir, 'sessions.json');
     const repliesFile = path.join(dir, 'replies.json');
+    const historyFile = path.join(dir, 'history.json');
     const fallbackFile = path.join(dir, 'fallback.mp3');
     fs.mkdirSync(audioDir, { recursive: true });
 
@@ -217,6 +219,23 @@ function attachAiReply(app, opts) {
         return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
     }
     function saveReplies(r) { writeJson(repliesFile, r); }
+
+    // ---------- 历史记录 ----------
+    // 每次提问都留痕：识别文本、完整回答、分句与音频、兜底原因。
+    // 单独一份 history.json，与 replies.json（只存「当前未取走的应答」）解耦：
+    // 设备取走应答后 replies 会被清，历史必须留下，否则后台永远看不到刚才问了什么。
+    function readHistory() {
+        const raw = readJson(historyFile, null);
+        return Array.isArray(raw) ? raw : [];
+    }
+    function appendHistory(entry) {
+        try {
+            const all = readHistory();
+            all.unshift(entry);
+            if (all.length > HISTORY_KEEP) all.length = HISTORY_KEEP;
+            writeJson(historyFile, all);
+        } catch (e) { log('[ai] 历史写入失败: ' + e.message); }
+    }
 
     function publicConfig() {
         const c = readConfig();
@@ -417,13 +436,21 @@ function attachAiReply(app, opts) {
     // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。
     async function processQuestion(deviceId, sid, wav) {
         const cfg = readConfig();
+        let question = '';
+        const begunAt = Date.now();
         if (!cfg.enabled) {
-            commitReply(deviceId, Object.assign({ sid }, fallbackReply(cfg)));
+            const fb = fallbackReply(cfg);
+            commitReply(deviceId, Object.assign({ sid }, fb));
+            appendHistory({
+                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+                deviceId, sid, question: '', answer: fb.sentences[0].t,
+                sentences: fb.sentences, fallback: true, error: '功能未开启',
+            });
             log('[ai] ' + deviceId + ' 功能未开启');
             return;
         }
         try {
-            const question = await stt(wav, cfg);
+            question = await stt(wav, cfg);
             log('[ai] ' + deviceId + ' 识别: ' + question);
             const now = Date.now();
             const ctx = buildMessages(deviceId, question, cfg, now);
@@ -445,10 +472,20 @@ function attachAiReply(app, opts) {
             }
             commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
             pruneAudio();
+            appendHistory({
+                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+                deviceId, sid, question, answer, sentences, fallback: false, error: '',
+            });
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
             log('[ai] ' + deviceId + ' 编排失败: ' + e.message);
-            commitReply(deviceId, Object.assign({ sid }, fallbackReply(cfg)));
+            const fb = fallbackReply(cfg);
+            commitReply(deviceId, Object.assign({ sid }, fb));
+            appendHistory({
+                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+                deviceId, sid, question, answer: fb.sentences[0].t,
+                sentences: fb.sentences, fallback: true, error: e.message,
+            });
         }
     }
 
@@ -561,7 +598,35 @@ function attachAiReply(app, opts) {
         return jsonOk(res, null, '已清除该设备应答');
     });
 
-    return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply };
+    // 历史记录：按时间倒序，可按设备过滤。前端用它渲染「问了什么/答了什么/每句音频」。
+    app.get('/api/admin/ai-reply/history', requireAdmin, (req, res) => {
+        const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+        const device = req.query.deviceId ? safeDeviceId(req.query.deviceId) : '';
+        let list = readHistory();
+        if (device) list = list.filter((h) => h && h.deviceId === device);
+        return jsonOk(res, {
+            total: list.length,
+            items: list.slice(0, limit).map((h) => ({
+                id: h.id, ts: h.ts, deviceId: h.deviceId, sid: h.sid,
+                question: h.question || '', answer: h.answer || '',
+                sentences: Array.isArray(h.sentences) ? h.sentences : [],
+                fallback: !!h.fallback, error: h.error || '',
+            })),
+        });
+    });
+
+    app.post('/api/admin/ai-reply/history/clear', requireAdmin, (req, res) => {
+        const device = req.query.deviceId ? safeDeviceId(req.query.deviceId) : '';
+        if (!device) {
+            writeJson(historyFile, []);
+            return jsonOk(res, null, '已清空全部历史');
+        }
+        const rest = readHistory().filter((h) => h && h.deviceId !== device);
+        writeJson(historyFile, rest);
+        return jsonOk(res, null, '已清空该设备历史');
+    });
+
+    return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory };
 }
 
 module.exports = { attachAiReply, DEFAULT_CONFIG };

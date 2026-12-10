@@ -910,8 +910,20 @@
         </div>
       </div>
       <div class="card" style="margin-bottom:12px">
+        <h3 style="margin:0 0 8px;font-size:13px">应答历史</h3>
+        <p class="hint">最近 50 条提问与回答（含每句合成音频，可直接试听）。设备取走应答后仍保留，排查「问了没反应」先看这里。</p>
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+          <select id="ai-history-dev"><option value="">全部 ESP 主机</option></select>
+          <button class="btn small" id="ai-history-reload" type="button">刷新</button>
+          <button class="btn small" id="ai-history-clear" type="button">清空当前</button>
+          <span class="hint" id="ai-history-count">—</span>
+        </div>
+        <div id="ai-history-list"></div>
+        <audio id="ai-audio" style="display:none"></audio>
+      </div>
+      <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">各设备应答状态</h3>
-        <p class="hint">查看每台设备最近一次应答与会话轮数，便于排查「问了没反应」。</p>
+        <p class="hint">只列 ESP 主机（从机不做录音/播放，不参与智能应答）。</p>
         <table class="esp-btn-table">
           <thead><tr><th>设备</th><th>最近应答</th><th>会话轮数</th><th>最近提问</th><th></th></tr></thead>
           <tbody id="ai-dev-body"></tbody>
