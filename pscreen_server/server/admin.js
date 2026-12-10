@@ -1010,6 +1010,9 @@ function normalizeEspCfg(value) {
         role: src.role === 'slave' ? 'slave' : 'master',
         masterMac: typeof src.masterMac === 'string' ? src.masterMac.trim().toUpperCase().slice(0, 32) : '',
         autoUpdate: src.autoUpdate !== false,
+        // oled-7.87：播放/等待应答期间暂停常驻语音识别（默认开）。
+        // 唤醒词模型会把喇叭回声听成命中，触发词表动作打断播放。
+        kwsQuietOnPlay: src.kwsQuietOnPlay !== false,
         idleSleep: clamp(src.idleSleep, 0, 3600, 0),
         otaCheckSec: clamp(src.otaCheckSec, 300, 21600, 21600),
         pirPin: Number.isInteger(Number(src.pirPin)) ? Number(src.pirPin) : -1,
@@ -6976,6 +6979,7 @@ function attachAdmin(app, options = {}) {
             `role=${cfg.role}`,
             `master=${cfg.masterMac}`,
             `auto=${cfg.autoUpdate ? 1 : 0}`,
+            `kwsquiet=${cfg.kwsQuietOnPlay ? 1 : 0}`,
             `sleep=${cfg.idleSleep}`,
             `otachk=${cfg.otaCheckSec}`,
             `pir=${cfg.pirPin}`,

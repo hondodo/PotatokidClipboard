@@ -3192,6 +3192,7 @@
       <div class="esp-field-row"><label>唤醒间隔</label>
         <select data-field="otaCheckSec">${intervalOptions}</select></div>
       <label class="inline-check"><input data-field="autoUpdate" type="checkbox" ${cfg.autoUpdate !== false ? 'checked' : ''}> 自动更新</label>
+      <label class="inline-check" title="播报/等待应答/试听期间关闭麦克风识别，避免喇叭回声被当成唤醒词而打断播放"><input data-field="kwsQuietOnPlay" type="checkbox" ${cfg.kwsQuietOnPlay !== false ? 'checked' : ''}> 播报时暂停语音识别</label>
       <div class="esp-field-row"><label>人体感应引脚</label>
         <input data-field="pirPin" type="number" min="-1" max="48" value="${Number(cfg.pirPin)}" placeholder="-1=未接${now ? `（实际 ${Number(now.pir)}）` : ''}"></div>
       <div class="esp-field-row"><label>联网键槽位</label>
@@ -3212,6 +3213,7 @@
           masterMac: field('masterMac').value,
           idleSleep: Number(field('idleSleep').value) || 0,
           autoUpdate: field('autoUpdate').checked,
+          kwsQuietOnPlay: field('kwsQuietOnPlay').checked,
           otaCheckSec: Number(field('otaCheckSec').value) || 21600,
           pirPin: Number(field('pirPin').value),
           netSlot: Number(field('netSlot').value) || 0,

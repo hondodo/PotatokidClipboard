@@ -289,7 +289,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           上传 purpose=ai&sid → 后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发
 //           「sid|seq|文字^URL~...」→ 复用 voiceList/AMP_LIST 逐句播放并显示文字，
 //           另加中断/重播两动作。零新增任务/栈/大缓冲；会话号与已播序号存 NVS 防重播。
-static const char *APP_VER             = "oled-7.86";
+static const char *APP_VER             = "oled-7.87";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -460,6 +460,19 @@ uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，�
 uint32_t aiBatchPos = 0;      // 逐句连播位置
 uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
 uint32_t aiTextHoldUntil = 0; // 纯文字句停留截止（无 URL 时按字数延时，0=无等待）
+// oled-7.87：播放/等待应答期间暂停常驻语音识别（后台可关）。
+// 唤醒词模型会把喇叭自己的声音当成命中，触发词表动作 → 打断播放/跳回主界面。
+bool     kwsQuietOnPlay = true;
+// ---- 重启现场快照（跨重启保留，定位「播放中突然重启」）----
+// RTC_NOINIT 掉电即丢，软件/看门狗复位都保留；magic 用来识别"这份快照是否有效"。
+#define RT_DIAG_MAGIC 0x544B4431u    // 'TKD1'
+RTC_NOINIT_ATTR uint32_t rtDiagMagic;
+RTC_NOINIT_ATTR uint32_t rtRebootSrc;    // ESP.restart() 调用点行号，0=不是固件主动重启
+RTC_NOINIT_ATTR uint32_t rtLastHeap;     // 死前最后一次刷新的空闲堆
+RTC_NOINIT_ATTR uint32_t rtLastMinHeap;  // 死前最低空闲堆
+// 重启统一入口：记下调用点行号，下次开机 [boot] rebootSrc= 直接指出「谁重启的」。
+// rebootSrc=0 且 rst=3 时，说明不是固件主动重启（panic/abort 类），需按崩溃查。
+#define PTK_RESTART(srcLine) do { rtRebootSrc = (uint32_t)(srcLine); delay(20); ESP.restart(); } while (0)
 uint32_t aiLastCount = 0;     // 当前应答句数（voiceList 前 N 项即应答内容，供重播）
 uint32_t aiPendingUntil = 0;  // 「思考中」保持截止：上传成功→等心跳下发应答期间占屏，0=不在等
 void aiTick();                // 主循环：纯文字句自动推进
@@ -1630,6 +1643,8 @@ void loadCreds() {
   }
   kwsSel = 0;
   autoUpdate = prefs.getBool("auto", true);
+  // oled-7.87：播放/思考期间暂停唤醒识别（默认开，后台可关）。
+  kwsQuietOnPlay = prefs.getBool("kwsquiet", true);
   deviceRole = prefs.getString("role", "master");
   if (deviceRole != "slave") deviceRole = "master";
   masterMac = prefs.getString("master", "");
@@ -2607,7 +2622,7 @@ void runOta() {
     oledShow("Update done", "rebooting...");
     delay(1200);
     otaInProgress = false;   // 复位（随即重启，主要为语义完整）
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   }
   String err = httpUpdate.getLastErrorString();
   Serial.printf("[ota] failed code=%d msg=%s bytes=%u\n", (int)httpUpdate.getLastError(),
@@ -2947,6 +2962,7 @@ void queueOtaIfNeeded() {
 bool applyDeviceConfig(const String &text) {
   String role = deviceRole, master = masterMac;
   bool autoUpd = autoUpdate;
+  bool quietPlay = kwsQuietOnPlay;   // oled-7.87：播放期间暂停唤醒（后台可关）
   int sleepS = sleepSeconds, pir = pirPin, net = netSlot, batp = batPin, batd = batDiv;
   int recs = recMaxSec;
   int count = btnCount;
@@ -2978,6 +2994,9 @@ bool applyDeviceConfig(const String &text) {
       master.toUpperCase();
     } else if (k == "auto") {
       autoUpd = (v == "1");
+    } else if (k == "kwsquiet") {
+      // oled-7.87：播放/思考期间是否暂停唤醒识别（默认开）。
+      quietPlay = (v != "0");
     } else if (k == "sleep") {
       sleepS = v.toInt();
     } else if (k == "otachk") {
@@ -3062,6 +3081,8 @@ bool applyDeviceConfig(const String &text) {
   prefs.putString("role", role);
   prefs.putString("master", master);
   prefs.putBool("auto", autoUpd);
+  prefs.putBool("kwsquiet", quietPlay);
+  kwsQuietOnPlay = quietPlay;
   prefs.putInt("sleep", sleepS);
   prefs.putInt("pir", pir);
   prefs.putInt("netslot", net);
@@ -3119,7 +3140,7 @@ void checkRemoteConfig() {
   // oled-7.78：同上，标成「配置应用重启」，避免下次开机被当成卡死现场。
   gScene.phase = P_CONFIG_APPLY;
   gScene.phaseAt = millis();
-  ESP.restart();
+  PTK_RESTART(__LINE__);
 }
 
 // 本地执行系统动作（翻页/回首页），返回 true 表示已处理。
@@ -3921,7 +3942,12 @@ static bool kwsInPaused() {
   return PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0
       || deviceRole == "slave"
       || recBusy || recPhase != REC_IDLE || recCapMicOpen
-      || otaInProgress || portal || peekMode;
+      || otaInProgress || portal || peekMode
+      // oled-7.87：播放/等待应答/试听期间暂停唤醒识别。喇叭声会被模型当成命中，
+      // 触发词表动作（录音/开列表）→ ampStopPlay + voiceListMode=0，听感上就是
+      // 「句子没播完就跳回主界面」。后台可由 kwsquiet=0 关掉这个屏蔽。
+      || (kwsQuietOnPlay && (aiPendingUntil || voiceListMode || recAmpOpen
+                             || streamActive || ampBusy()));
 }
 
 void kwsCloseMic() {
@@ -7004,6 +7030,17 @@ static void sceneAnnounce() {
   espEvent("[mode] run=%d hang=%u esc=%u seq=%u safeLeft=%lus",
            (int)runMode, (unsigned)gScene.hangTotal, (unsigned)gScene.escapeN,
            (unsigned)gScene.seq, (unsigned long)(gScene.safeLeftMs / 1000));
+  // oled-7.87：上一次运行死前的堆快照 + 是哪个 ESP.restart() 触发的重启。
+  // rebootSrc=0 表示「不是固件主动重启」——那才是 panic/掉电类，需要另查。
+  if (rtDiagMagic == RT_DIAG_MAGIC) {
+    espEvent("[boot] prevHeap=%u prevMinHeap=%u rebootSrc=%u rst=%u",
+             (unsigned)rtLastHeap, (unsigned)rtLastMinHeap, (unsigned)rtRebootSrc,
+             (unsigned)rst_now());
+    rtDiagMagic = 0;
+    rtRebootSrc = 0;
+  } else {
+    espEvent("[boot] no diag snapshot (rtc lost) rst=%u", (unsigned)rst_now());
+  }
 }
 
 // 每轮 loop：刷运行时长、健康衰减、安全模式到期、NVS 低频快照。
@@ -7030,6 +7067,15 @@ static void sceneTick() {
   if (now - lastNvs >= SCENE_NVS_MS) {
     lastNvs = now;
     sceneNvsWrite();
+  }
+  // oled-7.87：每秒把「死前现场」写进 RTC —— 崩溃/看门狗/主动重启都能活到下次开机。
+  // 用户实测「播放中突然重启」，只有这一份数据能回答「是不是内存撑爆」。
+  static uint32_t lastRt = 0;
+  if (now - lastRt >= 1000) {
+    lastRt = now;
+    rtDiagMagic   = RT_DIAG_MAGIC;
+    rtLastHeap    = ESP.getFreeHeap();
+    rtLastMinHeap = ESP.getMinFreeHeap();
   }
 }
 
@@ -7110,7 +7156,7 @@ static void guardTick() {
   }
   if (oledOk) oledShow("Restart", "hang detected", kPhaseName[ph]);
   delay(300);
-  ESP.restart();
+  PTK_RESTART(__LINE__);
 }
 
 void netTask(void *) {
@@ -7521,7 +7567,7 @@ void setupServer() {
       server.send(200, "text/html; charset=utf-8",
                   "<meta charset='utf-8'><h3>已保存，设备正在重启…</h3>");
       delay(1200);
-      ESP.restart();
+      PTK_RESTART(__LINE__);
     } else {
       server.send(400, "text/html; charset=utf-8", "<meta charset='utf-8'><h3>SSID 不能为空</h3>");
     }
@@ -7557,7 +7603,7 @@ void setupServer() {
     server.send(200, "text/html; charset=utf-8",
                 "<meta charset='utf-8'><h3>已保存，设备正在重启…</h3>");
     delay(1200);
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   });
 
   // 角色切换：master 会自动解除原本机作为从机的绑定；slave 保留填写的所属主机。
@@ -7581,7 +7627,7 @@ void setupServer() {
     server.send(200, "text/html; charset=utf-8",
                 "<meta charset='utf-8'><h3>角色已保存，设备正在重启…</h3>");
     delay(1200);
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   });
 
   // 电池与休眠（仅 C6）：校验引脚后写入 NVS，重启生效。
@@ -7604,7 +7650,7 @@ void setupServer() {
     server.send(200, "text/html; charset=utf-8",
                 "<meta charset='utf-8'><h3>电池与休眠已保存，设备正在重启…</h3>");
     delay(1200);
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   });
 
   // 按键槽位映射：槽位号 = 表单行号，空 / -1 / 重复引脚视为停用；保存后重启生效。
@@ -7665,7 +7711,7 @@ void setupServer() {
     server.send(200, "text/html; charset=utf-8",
                 "<meta charset='utf-8'><h3>已保存，设备正在重启…</h3>");
     delay(1200);
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   });
 
   // 自动更新开关：只写 NVS，不重启；开启时若已有待装版本则立刻排队
@@ -7767,7 +7813,7 @@ void portalRetry() {
     Serial.println("portal retry ok, restarting into STA mode");
     espEvent("[wifi] portal retry ok -> restart");
     delay(300);
-    ESP.restart();
+    PTK_RESTART(__LINE__);
   }
   WiFi.mode(WIFI_AP);
   espEvent("[wifi] portal retry fail sta=%d", (int)WiFi.status());
