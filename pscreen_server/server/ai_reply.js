@@ -20,9 +20,22 @@
 'use strict';
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
+
+// Azure TTS：该 F0+eastasia 资源上 REST POST /cognitiveservices/v1 恒 400（网关拒绝），
+// 但官方 SDK 的 WebSocket 通道可用。因此优先走 SDK，失败再回退 REST（兼容其他区域/资源）。
+let speechSdk = null;
+let speechSdkTried = false;
+function getSpeechSdk() {
+    if (speechSdkTried) return speechSdk;
+    speechSdkTried = true;
+    try { speechSdk = require('microsoft-cognitiveservices-speech-sdk'); }
+    catch (e) { speechSdk = null; }
+    return speechSdk;
+}
 
 const DEFAULT_CONFIG = () => ({
     enabled: false,
@@ -255,8 +268,62 @@ function attachAiReply(app, opts) {
         return String(answer);
     }
 
+    // SDK 合成：输出 24k 48kbps mono mp3 到临时文件再读回，与设备 minimp3 链路一致。
+    function ttsViaSdk(text, cfg) {
+        return new Promise((resolve, reject) => {
+            const sdk = getSpeechSdk();
+            if (!sdk) return reject(new Error('SDK 未安装'));
+            const tmp = path.join(os.tmpdir(), 'ai_tts_' + process.pid + '_' + Date.now() + '_' + Math.floor(Math.random() * 1e6) + '.mp3');
+            let done = false;
+            const finish = (err, buf) => {
+                if (done) return;
+                done = true;
+                try { fs.unlinkSync(tmp); } catch (_) {}
+                if (err) reject(err); else resolve(buf);
+            };
+            const timer = setTimeout(() => { try { synthesizer.close(); } catch (_) {} finish(new Error('TTS 超时')); }, TTS_TIMEOUT_MS);
+            let synthesizer;
+            try {
+                const speechConfig = sdk.SpeechConfig.fromSubscription(cfg.azureKey, cfg.azureRegion);
+                speechConfig.speechSynthesisVoiceName = cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
+                speechConfig.speechSynthesisOutputFormat = sdk.SpeechSynthesisOutputFormat.Audio24Khz48KBitRateMonoMp3;
+                const audioConfig = sdk.AudioConfig.fromAudioFileOutput(tmp);
+                synthesizer = new sdk.SpeechSynthesizer(speechConfig, audioConfig);
+            } catch (e) {
+                clearTimeout(timer);
+                return finish(new Error('SDK 初始化失败: ' + e.message));
+            }
+            synthesizer.speakTextAsync(text, (result) => {
+                clearTimeout(timer);
+                try { synthesizer.close(); } catch (_) {}
+                if (result.reason !== sdk.ResultReason.SynthesizingAudioCompleted) {
+                    const d = result.cancellationDetails;
+                    return finish(new Error('TTS 取消: ' + (d ? d.errorDetails || d.reason : result.reason)));
+                }
+                try {
+                    const buf = fs.readFileSync(tmp);
+                    if (!buf || buf.length < 100) return finish(new Error('TTS 音频过短'));
+                    return finish(null, buf);
+                } catch (e) { return finish(new Error('TTS 读音频失败: ' + e.message)); }
+            }, (err) => {
+                clearTimeout(timer);
+                try { synthesizer.close(); } catch (_) {}
+                finish(new Error('SDK 合成错误: ' + (err && err.message ? err.message : err)));
+            });
+        });
+    }
+
     async function tts(text, cfg) {
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
+        // 1) 优先官方 SDK（该 F0 资源 REST 恒 400，SDK 可用）。
+        if (getSpeechSdk()) {
+            try {
+                return await ttsViaSdk(text, cfg);
+            } catch (e) {
+                log('[ai] SDK TTS 失败，回退 REST: ' + e.message);
+            }
+        }
+        // 2) 回退 REST（其他区域/DK 可能直接可用）。
         const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/Synthesis" xml:lang="${xmlEscape(cfg.sttLanguage || 'zh-CN')}">`
             + `<voice name="${xmlEscape(cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural')}">${xmlEscape(text)}</voice></speak>`;
         const body = Buffer.from(ssml, 'utf8');
