@@ -289,7 +289,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           上传 purpose=ai&sid → 后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发
 //           「sid|seq|文字^URL~...」→ 复用 voiceList/AMP_LIST 逐句播放并显示文字，
 //           另加中断/重播两动作。零新增任务/栈/大缓冲；会话号与已播序号存 NVS 防重播。
-static const char *APP_VER             = "oled-7.85";
+static const char *APP_VER             = "oled-7.86";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -461,6 +461,7 @@ uint32_t aiBatchPos = 0;      // 逐句连播位置
 uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
 uint32_t aiTextHoldUntil = 0; // 纯文字句停留截止（无 URL 时按字数延时，0=无等待）
 uint32_t aiLastCount = 0;     // 当前应答句数（voiceList 前 N 项即应答内容，供重播）
+uint32_t aiPendingUntil = 0;  // 「思考中」保持截止：上传成功→等心跳下发应答期间占屏，0=不在等
 void aiTick();                // 主循环：纯文字句自动推进
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
@@ -4438,6 +4439,8 @@ void aiTalkToggle() {
 
 // 中断：录音中丢弃 / 应答播放中停播 / 思考中清等待态。
 void aiAbort() {
+  bool wasPending = aiPendingUntil != 0;
+  aiPendingUntil = 0;          // 思考中按中断：撤掉占屏，回主界面
   if (recBusy && recIsAi && recCapMicOpen) {
     kwsDiscardPending = true;
     recStopReq = true;
@@ -4454,6 +4457,11 @@ void aiAbort() {
     for (int i = 0; i < VOICE_LIST_MAX; i++) voiceList[i] = VoiceItem();
   }
   recIsAi = false;
+  // 思考中按下中断：没有播放态接管屏幕，这里主动回主界面。
+  if (wasPending && voiceListMode != 3 && !recBusy && recPhase == REC_IDLE) {
+    toastUntil = 0;
+    drawMain();
+  }
 }
 
 // 重播：用缓存的清单原文重建 voiceList 并从第一句播。
@@ -4516,7 +4524,10 @@ void aiUploadCapture() {
     oledToast("提问", "发送失败", "检查网络后重试", 3000);
     return;   // 不调 drawMain，让 toast 占屏
   }
-  drawMain();
+  // 上传成功：保持「思考中」占屏直到应答到达（最长 75s，覆盖 20s 心跳×2 轮余量）。
+  // 不能在这里 drawMain —— 否则刚画的「思考中」被立刻覆盖回主界面（用户实测的 bug）。
+  // 主循环重绘时会因为 aiPendingUntil 有效而跳过 drawMain。
+  aiPendingUntil = millis() + 75000;
 }
 
 // 解析心跳下发的应答清单：sid|seq|text^url~text^url~...
@@ -4553,6 +4564,7 @@ void aiParseReply(const String &raw) {
     n++;
   }
   if (!n) return;
+  aiPendingUntil = 0;          // 应答到了，撤掉「思考中」占屏
   aiLastSeq = seq;
   prefs.begin("cfg", false);
   prefs.putUInt("aiseq", aiLastSeq);
@@ -6827,7 +6839,9 @@ void applyNetSnapshot() {
     }
   }
 
-  if (!toastUntil) drawMain();
+  // 思考中等待期：屏幕必须保持「思考中…」，不能被快照刷新冲回主界面。
+  // （播放中 voiceListMode=3 时 drawMain 内部会自动 showVoiceList，无需拦。）
+  if (!toastUntil && !aiPendingUntil) drawMain();
 }
 
 /** 后台任务：心跳 / 拉配置 / 查固件，全部不占用主循环的绘制时间。 */
@@ -8275,7 +8289,9 @@ void loop() {
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
   kwsService();           // 常驻语音识别：分块读麦克风 + 每 500ms 推理一次
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。
-  if (voiceListMode && !inboxBatchCount && millis() - voiceListAt > 30000UL) {
+  // 智能应答（mode=3）同理：aiBatchCount>0 表示还有句子没播完，不能被 30s 定时器打断。
+  if (voiceListMode && !inboxBatchCount && !(voiceListMode == 3 && aiBatchCount)
+      && millis() - voiceListAt > 30000UL) {
     voiceListMode = 0;
     drawMain();
   }
@@ -8341,19 +8357,34 @@ void loop() {
   if (ampUiSeq != ampUiSeen) {
     ampUiSeen = ampUiSeq;
     uint8_t st = ampUiState;
-    if (st == 1) oledToast("语音", "下载中…", "", 60000);
+    if (voiceListMode == 3) {
+      // 智能应答：主角是「当前句文字」，不能被通用「语音/播放中」盖掉。
+      // 每次状态变化重画当前句；播完(st=0)交由 ampFinishPlay 推进/回主界面。
+      toastUntil = 0;
+      if (st != 0) showVoiceList();
+    }
+    else if (st == 1) oledToast("语音", "下载中…", "", 60000);
     else if (st == 2) oledToast("语音", "播放中", "", 60000);
     else { toastUntil = 0; drawMain(); }
   }
 
   static uint32_t lastDraw = 0;
+  // 「思考中」等待期：保持占屏，超时自动退出（心跳 20s，留 75s 兜底）。
+  if (aiPendingUntil) {
+    if (millis() > aiPendingUntil) {
+      aiPendingUntil = 0;
+      toastUntil = 0;
+      drawMain();          // 超时没等到应答：回主界面，别一直卡在思考中
+    }
+  }
   if (toastUntil && millis() > toastUntil) {
     toastUntil = 0;
-    drawMain();
+    if (!aiPendingUntil) drawMain();
   }
   if (millis() - lastDraw > 5000) {
     lastDraw = millis();
-    if (!toastUntil) drawMain();
+    // 思考中屏幕归「思考中…」；（播放中 drawMain 会自动 showVoiceList 当前句）
+    if (!toastUntil && !aiPendingUntil) drawMain();
     // 放在联网之后打印：USB 原生串口在复位时会重新枚举，启动最早那几行常丢失。
     static const char *wakeNames[] = {"cold", "pir", "button", "timer"};
     Serial.printf("[boot] wake=%s slot=%d reset=%d\n",
