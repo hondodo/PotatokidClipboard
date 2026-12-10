@@ -4512,8 +4512,9 @@ void aiUploadCapture() {
   recBusy = false;
   recIsAi = false;
   if (!ok) {
-    // 上传失败：显示兜底文字（服务端未生成应答，本地给即时反馈）。
-    oledShow("提问", "发送失败", "检查网络后重试", 3000);
+    // 上传失败：toast 提示（服务端未生成应答，本地给即时反馈）。
+    oledToast("提问", "发送失败", "检查网络后重试", 3000);
+    return;   // 不调 drawMain，让 toast 占屏
   }
   drawMain();
 }
@@ -4588,7 +4589,8 @@ void aiPlayNext() {
   req.listSel = (uint32_t)voiceListSel;
   req.prefetch = false;
   strncpy(req.url, it.url.c_str(), sizeof(req.url) - 1);
-  strncpy(req.id, ("ai" + String(aiLastSeq)), sizeof(req.id) - 1);
+  String aiId = "ai" + String(aiLastSeq);   // 先落具名 String，避免 StringSumHelper 不能转 const char*
+  strncpy(req.id, aiId.c_str(), sizeof(req.id) - 1);
   ampReqPush(req);
 }
 
