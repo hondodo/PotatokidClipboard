@@ -285,7 +285,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           （kwsact=，存 PSRAM/NVS）。系统翻页与录音/留言类动作在本地执行，
 //           HA / 手动控制 / 遥控回服务端 /api/device/esp/kws 执行并留痕；
 //           命中仍打一条 [kws] hit 事件日志。
-static const char *APP_VER             = "oled-7.84";
+// oled-7.85：智能应答——提问键点按录音（无回放，直接提交，最长 recMaxSec 秒），
+//           上传 purpose=ai&sid → 后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发
+//           「sid|seq|文字^URL~...」→ 复用 voiceList/AMP_LIST 逐句播放并显示文字，
+//           另加中断/重播两动作。零新增任务/栈/大缓冲；会话号与已播序号存 NVS 防重播。
+static const char *APP_VER             = "oled-7.85";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
