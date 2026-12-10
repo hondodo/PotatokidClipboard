@@ -31,6 +31,15 @@
 #include <new>          // placement new：PSRAM 上的对象要显式构造
 #include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
+// Edge Impulse 关键词模型（本地 Arduino 库，离线推理）。
+// 注意：该头文件会 undef Arduino 的 min/max 宏，本文件后面仍在用 min()，这里补回。
+#include <potatokid-cantonese-kws_inferencing.h>
+#ifndef min
+#define min(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef max
+#define max(a, b) ((a) > (b) ? (a) : (b))
+#endif
 
 // 芯片分流：S3 与 C6 共用同一份固件逻辑，仅引脚、设备 ID、型号和可用 GPIO 不同。
 // S3 保持原接线与原 NVS 配置不变；C6 只用已焊的外排针（内部 12/13/21/22/23 不接）。
@@ -272,7 +281,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           gScene，故在 ESP.restart() 前把 phase 标成 P_OTA_DL / P_CONFIG_APPLY，
 //           下次开机 [boot] prev= 一眼可辨，不再被误读成卡死；②[boot] 补 self=
 //           当前版本（fw= 是上一次运行的版本，7.76→7.77 那次就被读成「还是 7.76」）。
-static const char *APP_VER             = "oled-7.83";
+// oled-7.84：语音控制——后台「语音训练集」给每个识别词配置动作，随词表下发
+//           （kwsact=，存 PSRAM/NVS）。系统翻页与录音/留言类动作在本地执行，
+//           HA / 手动控制 / 遥控回服务端 /api/device/esp/kws 执行并留痕；
+//           命中仍打一条 [kws] hit 事件日志。
+static const char *APP_VER             = "oled-7.84";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -381,6 +394,10 @@ char     kwsWords[KWS_WORD_MAX][KWS_WORD_ID_MAX + 1] = {0};
 static char (*kwsNames)[KWS_WORD_NAME_MAX + 1] = nullptr;
 // 显示名缺失时回落到 id（老版本 NVS 没有 kn* 键）。
 #define KWS_NAME(i) ((kwsNames && kwsNames[i][0]) ? kwsNames[i] : kwsWords[i])
+// oled-7.84：词 → 动作。后台随词表一起下发（kwsact=），空 = 不执行，@ = 回服务端执行。
+// 与 kwsNames 一样放 PSRAM：32 词 × 25 字节的静态数组会挤占麦克风 I2S DMA 所需的内部 SRAM。
+#define KWS_ACT_MAX 24
+static char (*kwsActs)[KWS_ACT_MAX + 1] = nullptr;
 uint8_t  kwsWordCount = 0;
 uint32_t kwsWordsVer = 0;
 uint8_t  kwsSel = 0;              // 当前选中的采集词索引
@@ -609,6 +626,13 @@ void kwsStepCapture();
 void kwsFinishCapture();
 void kwsSelectWord(int delta);
 bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
+// 常驻语音识别：录音/试听等要独占麦克风前，必须先关掉监听。
+void kwsCloseMic();
+void kwsService();
+// 语音类按键的本地动作（录音/留言列表/训练采集），定义在文件后部。
+bool handleRecAction(const String &act);
+// 识别命中后让服务端执行 HA/场景/遥控动作，返回 `ok|原因` / `fail|原因`。
+static String kwsRemoteAction(const char *word, float conf);
 
 // ---- 后台网络任务 ----
 // 心跳 / 拉配置 / 查 OTA 以前都塞在 loop 里同步执行，每次 HTTP 会阻塞
@@ -1078,13 +1102,13 @@ enum : uint8_t {
   P_BOOT = 0, P_WIFI, P_OTA_CHECK, P_OTA_DL,
   P_HB_SEND, P_HB_PARSE, P_SPEECH_POLL, P_CONFIG_APPLY,
   P_AMP_DL, P_AMP_PLAY, P_KWS_OPEN, P_KWS_CAP, P_KWS_UPLOAD,
-  P_PRESS, P_DRAW, P_IDLE, P_HANG, P_COUNT
+  P_PRESS, P_DRAW, P_IDLE, P_HANG, P_KWS_INFER, P_COUNT
 };
 static const char *kPhaseName[P_COUNT] = {
   "P_BOOT", "P_WIFI", "P_OTA_CHECK", "P_OTA_DL",
   "P_HB_SEND", "P_HB_PARSE", "P_SPEECH_POLL", "P_CONFIG_APPLY",
   "P_AMP_DL", "P_AMP_PLAY", "P_KWS_OPEN", "P_KWS_CAP", "P_KWS_UPLOAD",
-  "P_PRESS", "P_DRAW", "P_IDLE", "P_HANG"
+  "P_PRESS", "P_DRAW", "P_IDLE", "P_HANG", "P_KWS_INFER"
 };
 
 // 运行模式。安全模式只是「不再主动做危险动作」，不是「功能禁用」：
@@ -1530,6 +1554,10 @@ void loadCreds() {
     kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
         (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
   }
+  if (!kwsActs) {
+    kwsActs = (char (*)[KWS_ACT_MAX + 1])ps_malloc(
+        (size_t)KWS_WORD_MAX * (KWS_ACT_MAX + 1));
+  }
   // oled-7.71：条数缓冲从静态内部 SRAM 移到 PSRAM，给 mic 的 32bit DMA 让路。
   if (!kwsCt) kwsCt = (uint16_t *)ps_calloc(KWS_WORD_MAX, sizeof(uint16_t));
   prefs.begin("wifi", true);
@@ -1556,6 +1584,12 @@ void loadCreds() {
       String nv = prefs.getString(nk.c_str(), "");
       strncpy(kwsNames[i], nv.c_str(), KWS_WORD_NAME_MAX);
       kwsNames[i][KWS_WORD_NAME_MAX] = '\0';
+    }
+    if (kwsActs) {
+      String ak = "ka" + String(i);
+      String av = prefs.getString(ak.c_str(), "");
+      strncpy(kwsActs[i], av.c_str(), KWS_ACT_MAX);
+      kwsActs[i][KWS_ACT_MAX] = '\0';
     }
   }
   // oled-7.68：有词表但没有中文名 → 标记待同步，心跳守卫据此强制拉配置。
@@ -2365,6 +2399,32 @@ bool fetchActionsInto(int page, NetSnapshot &snap) {
   return true;
 }
 
+// oled-7.84：识别词命中后让服务端执行 HA / 手动控制 / 遥控动作。
+// 回执为纯文本 `ok|原因` / `fail|原因`；网络失败返回空串。
+static String kwsRemoteAction(const char *word, float conf) {
+  char confBuf[12];
+  snprintf(confBuf, sizeof(confBuf), "%.3f", conf);
+  String body = String("{\"deviceId\":\"") + deviceId + "\",\"word\":\"" + word
+              + "\",\"conf\":" + confBuf + "}";
+  if (deviceRole == "slave" && relayReady) {
+    String out;
+    relayRequest(1, String("/api/device/esp/kws\n") + body, out, true);
+    out.trim();
+    return out;
+  }
+  WiFiClient client;
+  HTTPClient http;
+  String out;
+  if (!http.begin(client, serverBase + "/api/device/esp/kws")) return out;
+  http.setTimeout(6000);
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST((uint8_t *)body.c_str(), body.length());
+  if (code == 200) out = http.getString();
+  http.end();
+  out.trim();
+  return out;
+}
+
 // 让服务端执行某个按钮 / 控制项对应的 HA 动作。
 // 返回服务端响应体（含 sys 翻页回执），失败返回空串。
 String pressAction(const String &body) {
@@ -2540,6 +2600,37 @@ void runOta() {
 }
 
 /**
+ * oled-7.84：解析 `kwsact=id:code|id:code`，写入 PSRAM 动作表。
+ * 每次先清空——后台删掉某个词的动作后，设备不能残留旧配置继续触发。
+ */
+static void kwsApplyActList(const String &v) {
+  if (!kwsActs) return;
+  memset(kwsActs, 0, (size_t)KWS_WORD_MAX * (KWS_ACT_MAX + 1));
+  int pos = 0;
+  while (pos < (int)v.length()) {
+    int bar = v.indexOf('|', pos);
+    if (bar < 0) bar = v.length();
+    String pair = v.substring(pos, bar);
+    pair.trim();
+    pos = bar + 1;
+    int colon = pair.indexOf(':');
+    if (colon <= 0) continue;
+    String id = pair.substring(0, colon);
+    id.trim();
+    String code = pair.substring(colon + 1);
+    code.trim();
+    if (!id.length() || !code.length() || code.length() > KWS_ACT_MAX) continue;
+    for (uint8_t i = 0; i < kwsWordCount && i < KWS_WORD_MAX; i++) {
+      if (id == kwsWords[i]) {
+        strncpy(kwsActs[i], code.c_str(), KWS_ACT_MAX);
+        kwsActs[i][KWS_ACT_MAX] = '\0';
+        break;
+      }
+    }
+  }
+}
+
+/**
  * 解析注册/心跳响应里服务端下发的字段：
  *  - fwPush：后台「远程更新」时间戳，比本机记录新就强制升级一次（无视 autoUpdate）
  *  - latestFw：服务端当前发布版本，与本机不同就标记有新版
@@ -2597,6 +2688,7 @@ void handleServerVars() {
           String wtext;
           if (getText("/api/device/esp/config?format=text&deviceId=" + deviceId, wtext)) {
             uint8_t n = 0;
+            String wacts;   // kwsact 行可能先于 kws 行解析，先攒着，等词表落定再套用
             int pos = 0;
             while (pos < (int)wtext.length() && n < KWS_WORD_MAX) {
               int e = wtext.indexOf('\n', pos);
@@ -2627,6 +2719,11 @@ void handleServerVars() {
                 }
                 continue;
               }
+              // oled-7.84：识别词动作（id:code|...），与 kws= 同批下发。
+              if (line.startsWith("kwsact=")) {
+                wacts = line.substring(7);
+                continue;
+              }
               if (!line.startsWith("kws=")) continue;
               String v = line.substring(4);
               int vp2 = 0;
@@ -2646,6 +2743,7 @@ void handleServerVars() {
             kwsWordCount = n;
             if (kwsSel >= kwsWordCount) kwsSel = 0;
             kwsWordsVer = wver;
+            kwsApplyActList(wacts);
             // oled-7.68：同步完成，重算「缺中文名」标志（同步到了就清掉）。
             kwsNamesMissing = (kwsWordCount > 0);
             if (kwsNames) {
@@ -2662,6 +2760,10 @@ void handleServerVars() {
               if (kwsNames) {
                 String nk = "kn" + String(i);
                 prefs.putString(nk.c_str(), kwsNames[i]);
+              }
+              if (kwsActs) {
+                String ak = "ka" + String(i);
+                prefs.putString(ak.c_str(), kwsActs[i]);
               }
             }
             prefs.end();
@@ -2862,6 +2964,9 @@ bool applyDeviceConfig(const String &text) {
       count = v.toInt();
     } else if (k == "kwsv") {
       kwsWordsVer = (uint32_t)strtoull(v.c_str(), nullptr, 10);  // oled-7.64：13 位毫秒版本号，32 位 strtoul 会溢出
+    } else if (k == "kwsact") {
+      // oled-7.84：识别词动作（id:code|...）。
+      kwsApplyActList(v);
     } else if (k == "kwsname") {
       // oled-7.67：中文显示名，按 | 切，索引与 kws= 严格对齐。
       if (!kwsNames) {
@@ -2934,6 +3039,10 @@ bool applyDeviceConfig(const String &text) {
     if (kwsNames) {
       String nk = "kn" + String(i);
       prefs.putString(nk.c_str(), kwsNames[i]);
+    }
+    if (kwsActs) {
+      String ak = "ka" + String(i);
+      prefs.putString(ak.c_str(), kwsActs[i]);
     }
   }
   prefs.end();
@@ -3495,6 +3604,7 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
     oledToast("录音", "从机暂不支持", "请在主机上录音");
     return;
   }
+  kwsCloseMic();   // 常驻监听先让出麦克风，避免与录音路径抢 I2S
   uint32_t capSec = remote ? constrain(fixedSec, 1U, 30U) : (uint32_t)recMaxSec;
   const size_t dataCap = (size_t)REC_RATE * 2 * capSec;
   uint8_t *buf = (uint8_t *)ps_malloc(dataCap + 44);
@@ -3739,6 +3849,270 @@ void kwsSelectWord(int delta) {
             String(KWS_NAME(kwsSel)), 2500);
 }
 
+// ================= 常驻语音识别（Edge Impulse 离线模型） =================
+// 训练侧：16kHz、1 秒窗、MFCC 13×50，标签 c1/c2/noise/unknown/wake。
+// 这里复用 INMP441 采集链路：环形缓冲保留最近 1 秒，每 500ms 推理一次。
+// 结果只做屏幕提示 + 日志上报，不触发任何设备动作（后续再扩动作映射）。
+static const uint32_t KWS_INFER_SAMPLES = 16000;      // 1 秒窗，与训练一致
+static const uint32_t KWS_INFER_HOP     = 4000;       // 250ms 推理一次（覆盖更密，减少漏识别）
+static const float    KWS_INFER_MIN_CONF = 0.65f;     // 单窗直接命中阈值
+static const float    KWS_INFER_SOFT_CONF = 0.55f;    // 软阈值：连续两窗同标签也命中
+static const uint32_t KWS_SOFT_GAP_MS   = 1500;       // 两窗确认的最大间隔
+static const uint32_t KWS_HIT_GAP_MS    = 3000;       // 同一结果提示冷却
+static int16_t *kwsInRing = nullptr;   // PSRAM：最近 1 秒
+static int16_t *kwsInWin  = nullptr;   // PSRAM：推理用连续副本
+static size_t   kwsInPos = 0;
+static uint32_t kwsInSinceHop = 0;
+static uint32_t kwsInLastHit = 0;
+static bool     kwsInMicOpen = false;
+static bool     kwsInWarned = false;
+static char     kwsCandLab[8] = { 0 };  // 软阈值候选标签
+static uint32_t kwsCandAt = 0;
+static uint32_t kwsCmdUntil = 0;        // 唤醒词命中后的命令窗口截止时刻
+// 40Hz 高通（与训练前处理一致），状态跨块连续。
+static float    kwsInHpY = 0.0f;
+static int32_t  kwsInHpX = 0;
+static bool     kwsInHpInit = false;
+
+// 录音/试听/配网/OTA 期间必须让出麦克风。
+static bool kwsInPaused() {
+  return PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0
+      || deviceRole == "slave"
+      || recBusy || recPhase != REC_IDLE || recCapMicOpen
+      || otaInProgress || portal || peekMode;
+}
+
+void kwsCloseMic() {
+  if (!kwsInMicOpen) return;
+  kwsInMicOpen = false;
+  kwsInPos = 0;
+  kwsInSinceHop = 0;
+  kwsInHpInit = false;
+  i2sMic.end();
+}
+
+static bool kwsOpenMic() {
+  i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+  // readBytes 的超时单位是 tick(约1ms)：给 40ms，避免麦克风异常时卡死主循环。
+  i2sMic.setTimeout(40);
+  static const uint16_t retryDelay[3] = { 60, 300, 900 };
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      i2sMic.end();
+      delay(retryDelay[attempt]);
+      i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
+      i2sMic.setTimeout(40);
+    }
+    if (i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+      // 丢掉 I2S 启动的满幅毛刺（与采集路径一致）。
+      static uint8_t dump[REC_READ_FRAMES * 4];
+      size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
+      while (drop) {
+        size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
+        size_t got = i2sMic.readBytes((char *)dump, want);
+        if (!got) break;
+        drop -= got;
+      }
+      kwsInHpInit = false;
+      kwsInPos = 0;
+      kwsInSinceHop = 0;
+      kwsInMicOpen = true;
+      espEvent("[kws] listen mic ok heap=%u psram=%u",
+               (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+      return true;
+    }
+  }
+  espEvent("[kws] mic-begin FAIL err=%d heap=%u", i2sMic.lastError(),
+           (unsigned)ESP.getFreeHeap());
+  i2sMic.end();
+  return false;
+}
+
+static int kwsInGetData(size_t offset, size_t length, float *out_ptr) {
+  for (size_t i = 0; i < length; i++) {
+    out_ptr[i] = (float)kwsInWin[offset + i] / 32768.0f;
+  }
+  return 0;
+}
+
+// 取最近 1 秒 → 峰值归一化（与采集后处理同参），再跑一次离线推理。
+static void kwsInRun() {
+  for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
+    kwsInWin[i] = kwsInRing[(kwsInPos + i) % KWS_INFER_SAMPLES];
+  }
+  int32_t peak = 1;
+  for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
+    int32_t v = kwsInWin[i] < 0 ? -(int32_t)kwsInWin[i] : kwsInWin[i];
+    if (v > peak) peak = v;
+  }
+  if (peak < 30000) {
+    float gain = 30000.0f / (float)peak;
+    if (gain > 64.0f) gain = 64.0f;
+    for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
+      int32_t v = (int32_t)(kwsInWin[i] * gain);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      kwsInWin[i] = (int16_t)v;
+    }
+  }
+
+  signal_t sig;
+  sig.total_length = KWS_INFER_SAMPLES;
+  sig.get_data = &kwsInGetData;
+  static ei_impulse_result_t result;
+  memset(&result, 0, sizeof(result));
+  SCENE(P_KWS_INFER);
+  EI_IMPULSE_ERROR err = run_classifier(&sig, &result, false);
+  if (err != EI_IMPULSE_OK) {
+    espEvent("[kws] infer err=%d", (int)err);
+    return;
+  }
+  int best = -1;
+  float bestV = 0.0f;
+  for (uint16_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+    if (result.classification[i].value > bestV) {
+      bestV = result.classification[i].value;
+      best = (int)i;
+    }
+  }
+  if (best < 0) return;
+  const char *lab = ei_classifier_inferencing_categories[best];
+  // 十秒一次的心跳行：没有命中时也能确认模型在跑、各类置信度与耗时。
+  static uint32_t lastBeat = 0;
+  if (millis() - lastBeat >= 10000) {
+    lastBeat = millis();
+    Serial.printf("[kws] best=%s %.2f", lab, bestV);
+    for (uint16_t i = 0; i < EI_CLASSIFIER_LABEL_COUNT; i++) {
+      Serial.printf(" %s=%.2f", ei_classifier_inferencing_categories[i],
+                    result.classification[i].value);
+    }
+    Serial.printf(" dsp=%ums nn=%ums heap=%u\n",
+                  (unsigned)result.timing.dsp, (unsigned)result.timing.classification,
+                  (unsigned)ESP.getFreeHeap());
+  }
+  bool isCmd = strcmp(lab, "c1") == 0 || strcmp(lab, "c2") == 0
+            || strcmp(lab, "wake") == 0;
+  if (!isCmd) { kwsCandLab[0] = 0; return; }
+  // 唤醒后 4 秒是命令窗口：c1/c2 的模型置信度偏低（实测 0.6~0.66），
+  // 窗口内放宽到 0.45，窗口外维持严格阈值，避免安静时误触发。
+  bool inCmdWindow = kwsCmdUntil != 0
+                  && (int32_t)(millis() - kwsCmdUntil) < 0
+                  && strcmp(lab, "wake") != 0;
+  float needConf = inCmdWindow ? 0.45f : KWS_INFER_MIN_CONF;
+  // 单窗高置信直接命中；软区间内的模糊结果需要连续两窗同标签确认。
+  bool hit = bestV >= needConf;
+  if (!hit && bestV >= KWS_INFER_SOFT_CONF) {
+    if (strcmp(kwsCandLab, lab) == 0 && millis() - kwsCandAt <= KWS_SOFT_GAP_MS) {
+      hit = true;
+    } else {
+      strncpy(kwsCandLab, lab, sizeof(kwsCandLab) - 1);
+      kwsCandLab[sizeof(kwsCandLab) - 1] = 0;
+      kwsCandAt = millis();
+    }
+  } else {
+    kwsCandLab[0] = 0;
+  }
+  if (!hit) return;
+  if (millis() - kwsInLastHit < KWS_HIT_GAP_MS) return;
+  kwsInLastHit = millis();
+  lastActivityAt = millis();   // 有语音交互就重置休眠计时
+  if (strcmp(lab, "wake") == 0) kwsCmdUntil = millis() + 4000;
+
+  // 词表里配置的中文名（服务端下发），没有就显示 id。
+  const char *shown = lab;
+  const char *hitAct = "";   // 后台给该词配置的动作（空 = 不执行，@ = 服务端执行）
+  int hitIdx = -1;
+  for (uint8_t i = 0; i < kwsWordCount && i < KWS_WORD_MAX; i++) {
+    if (strcmp(kwsWords[i], lab) == 0) {
+      shown = KWS_NAME(i);
+      hitAct = (kwsActs && kwsActs[i][0]) ? kwsActs[i] : "";
+      hitIdx = i;
+      break;
+    }
+  }
+  char conf[12];
+  snprintf(conf, sizeof(conf), "%.2f", bestV);
+  Serial.printf("[kws] HIT %s(%.2f) dsp=%ums nn=%ums\n", lab, bestV,
+                (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
+  // 上报走设备日志通道（随心跳发到服务端），不新增常驻上报。
+  espEvent("[kws] hit %s conf=%.2f act=%s dsp=%ums nn=%ums", lab, bestV,
+           hitAct[0] ? hitAct : "-",
+           (unsigned)result.timing.dsp, (unsigned)result.timing.classification);
+  wakeScreen();
+  oledToast("语音识别", String(shown), String(conf), 2500);
+
+  // oled-7.84：按后台配置执行「词 → 动作」。
+  // 系统/录音类动作在本地执行（不联网）；HA/手动控制/遥控回服务端执行并留痕。
+  if (hitIdx >= 0 && kwsActs && kwsActs[hitIdx][0]) {
+    const String act = String(kwsActs[hitIdx]);
+    if (act == "@") {
+      String resp = kwsRemoteAction(lab, bestV);
+      String info;
+      if (resp.startsWith("ok|")) info = resp.substring(3);
+      else if (resp.startsWith("fail|")) info = "失败 " + resp.substring(5);
+      else if (!resp.length()) info = "网络不可用";
+      else info = resp;
+      oledToast("语音控制", String(shown), info, 2500);
+    } else if (applySysActionLocal(act)) {
+      oledToast("语音控制", String(shown), "翻页", 2000);
+    } else {
+      // 录音/留言列表等动作会自己画界面，这里不再覆盖提示。
+      handleRecAction(act);
+    }
+  }
+}
+
+// 主循环每轮调用：按块读麦克风填环形缓冲；每 500ms 推理一次。
+void kwsService() {
+  if (kwsInPaused()) { kwsCloseMic(); return; }
+  if (!kwsInRing) {
+    kwsInRing = (int16_t *)ps_malloc(KWS_INFER_SAMPLES * 2);
+    kwsInWin  = (int16_t *)ps_malloc(KWS_INFER_SAMPLES * 2);
+    if (!kwsInRing || !kwsInWin) {
+      if (kwsInRing) { free(kwsInRing); kwsInRing = nullptr; }
+      if (kwsInWin)  { free(kwsInWin);  kwsInWin = nullptr; }
+      if (!kwsInWarned) {
+        kwsInWarned = true;
+        espEvent("[kws] psram alloc fail free=%u", (unsigned)ESP.getFreePsram());
+      }
+      return;
+    }
+    espEvent("[kws] buffers ready psram=%u", (unsigned)ESP.getFreePsram());
+  }
+  if (!kwsInMicOpen) { kwsOpenMic(); return; }
+  if (i2sMic.getPort() < 0) { kwsCloseMic(); return; }   // 端口被其他路径关掉
+
+  static int16_t raw[REC_READ_FRAMES * 2];
+  // 每轮最多两块（32ms），保证按键/屏幕不被拖住；DMA 缓冲 ~90ms 足够覆盖推理耗时。
+  for (int n = 0; n < 2; n++) {
+    size_t got = i2sMic.readBytes((char *)raw, sizeof(raw));
+    if (!got) break;
+    got -= got % 4;
+    size_t frames = got / 4;
+    if (!frames) break;
+    const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+    for (size_t f = 0; f < frames; f++) {
+      int32_t x = raw[f * 2];                 // 左声道
+      if (!kwsInHpInit) { kwsInHpInit = true; kwsInHpX = x; kwsInHpY = 0.0f; }
+      float y = hpA * (kwsInHpY + (float)x - (float)kwsInHpX);
+      kwsInHpX = x;
+      kwsInHpY = y;
+      int32_t v = (int32_t)y;
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      kwsInRing[kwsInPos] = (int16_t)v;
+      kwsInPos = (kwsInPos + 1) % KWS_INFER_SAMPLES;
+      kwsInSinceHop++;
+    }
+    if (frames < REC_READ_FRAMES) break;
+  }
+  if (kwsInSinceHop < KWS_INFER_HOP) return;
+  kwsInSinceHop -= KWS_INFER_HOP;
+  // 播报/提示音期间麦克风会收到喇叭声，先不推理（避免自己触发自己）。
+  if (ampBusy()) return;
+  kwsInRun();
+}
+
 // 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
 void kwsStartCapture(bool isKws) {
   // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地状态，哪个守卫拒绝一目了然。
@@ -3767,6 +4141,7 @@ void kwsStartCapture(bool isKws) {
     return;
   }
   espEvent("[kws] pass start-mic");
+  kwsCloseMic();   // 常驻监听先让出麦克风，采集路径自己 begin
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
@@ -7051,6 +7426,7 @@ void setupServer() {
 }
 
 void startPortal() {
+  kwsCloseMic();   // 配网期间让出麦克风/内存
   Serial.println("STA failed -> starting setup AP");
   if (serverStarted) {
     server.stop();
@@ -7097,6 +7473,7 @@ void portalRetry() {
 // 唤醒源：已配置按键（低电平）+ 人体感应（高电平，若接了）+ 定时（查 OTA）。
 // quiet=true 时不亮屏、不提示（定时唤醒查 OTA 回来后静默入睡）。
 void enterDeepSleep(bool quiet = false) {
+  kwsCloseMic();   // 入睡前关掉麦克风，别把 I2S 留在打开状态
   // 入睡前解除 Guard：深睡期间所有任务停摆，不解除会被当成卡死而重启。
   // 这里不写 NVS——深睡唤醒整机复位但 RTC 内存保留，写 NVS 反而白磨擦写寿命。
   guardArmed = false;
@@ -7600,6 +7977,7 @@ void loop() {
   kwsStepCapture();     // 训练采集 / 点按录音：非阻塞分块读 I2S
   serviceRecSession();
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
+  kwsService();           // 常驻语音识别：分块读麦克风 + 每 500ms 推理一次
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。
   if (voiceListMode && !inboxBatchCount && millis() - voiceListAt > 30000UL) {
     voiceListMode = 0;

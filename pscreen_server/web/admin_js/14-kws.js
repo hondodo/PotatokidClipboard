@@ -40,6 +40,61 @@
     }
   }
 
+  // 词 → 动作：与 ESP 按键动作共用同一套模型（kind/action/param/entityId/sceneId/recMode），
+  // 设备拉配置后本地执行系统/录音动作，HA/场景/遥控回服务端执行（oled-7.84）。
+  function kwsDefaultAction(kind) {
+    if (kind === 'ha') return { kind: 'ha', action: 'toggle', param: '', entityId: '' };
+    if (kind === 'sys') return { kind: 'sys', action: 'next_page', param: '', entityId: '' };
+    if (kind === 'scene') {
+      const first = (state.scenes || []).find((item) => item.kind === 'manual');
+      return { kind: 'scene', action: 'run', sceneId: first ? first.id : '', param: '', entityId: '' };
+    }
+    if (kind === 'rec') return { kind: 'rec', action: 'record', recMode: 'record', param: '', entityId: '' };
+    return null;
+  }
+
+  function kwsActionEditor(word, idx) {
+    const a = (word.action && typeof word.action === 'object') ? word.action : null;
+    const kind = a && ['ha', 'sys', 'scene', 'rec'].includes(a.kind) ? a.kind : '';
+    let detail = '';
+    if (kind === 'ha') {
+      const value = `${a.action || 'toggle'}${a.param ? `(${a.param})` : ''}`;
+      const opts = ESP_HA_ACTIONS.map(([v, label]) =>
+        `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(label)}</option>`).join('');
+      const extra = ESP_HA_ACTIONS.some(([v]) => v === value)
+        ? '' : `<option value="${esc(value)}" selected>${esc(value)}</option>`;
+      detail = `<select data-kws-act-idx="${idx}" data-kws-act-field="action" title="HA 动作">${extra}${opts}</select>
+        <input data-kws-act-idx="${idx}" data-kws-act-field="entityId" value="${esc(a.entityId || '')}" placeholder="entity_id" style="width:200px">
+        <input data-kws-act-idx="${idx}" data-kws-act-field="param" value="${esc(a.param || '')}" placeholder="参数（可空）" style="width:110px">`;
+    } else if (kind === 'sys') {
+      const opts = ESP_SYS_ACTION_LABELS.map(([v, label]) =>
+        `<option value="${esc(v)}" ${v === a.action ? 'selected' : ''}>${esc(label)}</option>`).join('');
+      detail = `<select data-kws-act-idx="${idx}" data-kws-act-field="action" title="系统动作">${opts}</select>`;
+    } else if (kind === 'scene') {
+      const manuals = (state.scenes || []).filter((item) => item.kind === 'manual');
+      const opts = manuals.map((item) =>
+        `<option value="${esc(item.id)}" ${item.id === a.sceneId ? 'selected' : ''}>${esc(item.name)}</option>`).join('')
+        || '<option value="">（先到「智能」页建一个手动控制）</option>';
+      detail = `<select data-kws-act-idx="${idx}" data-kws-act-field="sceneId" title="手动控制">${opts}</select>`;
+    } else if (kind === 'rec') {
+      // 训练采集组不开放：识别命中就切换采集词/开始采集会与常驻识别互相打架。
+      const groups = ESP_REC_MODE_GROUPS.filter(([group]) => group !== '训练采集');
+      const opts = groups.map(([group, values]) =>
+        `<optgroup label="${esc(group)}">${values.map((value) => {
+          const pair = ESP_REC_MODE_LABELS.find(([v]) => v === value) || [value, value];
+          return `<option value="${esc(value)}" ${(a.recMode || 'record') === value ? 'selected' : ''}>${esc(pair[1])}</option>`;
+        }).join('')}</optgroup>`).join('');
+      detail = `<select data-kws-act-idx="${idx}" data-kws-act-field="recMode" title="语音动作">${opts}</select>`;
+    }
+    return `<select data-kws-act-kind="${idx}" title="识别命中后做什么">
+        <option value="" ${kind ? '' : 'selected'}>不执行</option>
+        <option value="ha" ${kind === 'ha' ? 'selected' : ''}>HA 动作</option>
+        <option value="sys" ${kind === 'sys' ? 'selected' : ''}>系统动作</option>
+        <option value="scene" ${kind === 'scene' ? 'selected' : ''}>手动控制</option>
+        <option value="rec" ${kind === 'rec' ? 'selected' : ''}>语音动作</option>
+      </select>${detail}`;
+  }
+
   function renderKwsWords() {
     const el = $('kws-words-body');
     if (!el) return;
@@ -47,10 +102,12 @@
     const meta = $('kws-words-meta');
     if (meta) meta.textContent = `${words.length} 个采集词 · 版本 ${state.kwsWordsVer || 0}`;
     if (!words.length) { el.innerHTML = '<div class="empty">还没有采集词，点「恢复默认」或手动添加</div>'; return; }
-    el.innerHTML = words.map((w, i) => `<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+    el.innerHTML = words.map((w, i) => `<div style="display:flex;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
       <span class="pill">${i + 1}</span>
       <input data-kws-word-idx="${i}" data-kws-field="id" value="${esc(w.id)}" title="标签 id（英文/数字/下划线，Edge Impulse 分类名）" style="width:140px">
       <input data-kws-word-idx="${i}" data-kws-field="name" value="${esc(w.name)}" title="屏幕显示名" style="width:220px">
+      <span class="hint">识别后</span>
+      ${kwsActionEditor(w, i)}
       <button class="btn small" type="button" data-kws-word-up="${i}" title="上移">↑</button>
       <button class="btn small" type="button" data-kws-word-down="${i}" title="下移">↓</button>
       <button class="btn small" type="button" data-kws-word-del="${i}">删除</button>
@@ -264,6 +321,25 @@
       }
     };
     $('kws-words-body')?.addEventListener('change', (event) => {
+      // 识别词动作：切类型时重建默认动作，改字段时原地更新后整表保存。
+      const kindEl = event.target.closest('[data-kws-act-kind]');
+      if (kindEl) {
+        const idx = Number(kindEl.dataset.kwsActKind);
+        if (!state.kwsWords || !state.kwsWords[idx]) return;
+        state.kwsWords[idx].action = kwsDefaultAction(kindEl.value);
+        saveWords(state.kwsWords);
+        return;
+      }
+      const fieldEl = event.target.closest('[data-kws-act-idx]');
+      if (fieldEl) {
+        const idx = Number(fieldEl.dataset.kwsActIdx);
+        const field = fieldEl.dataset.kwsActField;
+        if (!state.kwsWords || !state.kwsWords[idx] || !field) return;
+        if (!state.kwsWords[idx].action) state.kwsWords[idx].action = {};
+        state.kwsWords[idx].action[field] = fieldEl.value.trim();
+        saveWords(state.kwsWords);
+        return;
+      }
       const input = event.target.closest('[data-kws-word-idx]');
       if (!input) return;
       const idx = Number(input.dataset.kwsWordIdx);

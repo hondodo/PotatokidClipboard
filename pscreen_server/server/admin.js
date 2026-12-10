@@ -2252,6 +2252,26 @@ function attachAdmin(app, options = {}) {
         jsonFail,
         safeDeviceId,
         espMachineOrFail,
+        // 词动作与按键动作共用同一套白名单；训练采集动作（rec_kws_*）不允许绑到识别词，
+        // 否则说一句话就切换采集词/开始采集，会与常驻识别互相打架。
+        normalizeWordAction: (raw) => {
+            const spec = normalizeEspActionPart(raw);
+            if (!spec) {
+                // 允许「选了 HA 但还没填实体」的草稿落盘。否则切到 HA 后整行马上
+                // 弹回「不执行」，用户连实体输入框都看不到；真正命中时再明确报错。
+                if (raw && raw.kind === 'ha') {
+                    return {
+                        kind: 'ha',
+                        action: String(raw.action || 'toggle').slice(0, 40) || 'toggle',
+                        param: String(raw.param || '').slice(0, 40),
+                        entityId: '',
+                    };
+                }
+                return null;
+            }
+            if (spec.kind === 'rec' && spec.action.startsWith('rec_kws_')) return null;
+            return spec;
+        },
         log: (msg) => console.log(msg),
     });
 
@@ -6731,6 +6751,49 @@ function attachAdmin(app, options = {}) {
         return jsonOk(res, result.data, result.msg);
     });
 
+    /**
+     * 设备侧：语音识别命中上报 + 远程动作执行（oled-7.84）。
+     *
+     * 系统动作 / 录音类动作由固件本地执行，这里只回 `sys|` / `local|`；
+     * HA / 手动控制 / 遥控必须回服务端执行，结果用 `ok|` / `fail|原因` 回给屏幕。
+     * 命中本身由设备侧 [kws] hit 事件日志留痕；这里再记一条远程动作执行结果。
+     */
+    app.post('/api/device/esp/kws', async (req, res) => {
+        const body = req.body || {};
+        const id = safeDeviceId(body.deviceId);
+        res.setHeader('Cache-Control', 'no-store');
+        const send = (text) => res.type('text/plain; charset=utf-8').send(`${text}\n`);
+        if (!id) return send('none');
+        const machines = readMachines();
+        const machine = machines[id];
+        if (!machine || !isEspMachine(machine)) return send('none');
+        const word = String(body.word || '').trim().toLowerCase().slice(0, 24);
+        const conf = Math.max(0, Math.min(1, Number(body.conf) || 0));
+        const found = kwsDataset.readWords().words.find((w) => w.id === word);
+        if (!found || !found.action) return send('none');
+        const name = found.name || word;
+        const action = { ...found.action, name };
+        if (action.kind === 'sys') return send(`sys|${action.action}`);
+        if (action.kind === 'rec') return send(`local|${action.action}`);
+        if (action.kind === 'ha' && !action.entityId) return send('fail|还没选实体');
+
+        const result = await runEspAction(id, null, 0, action, `语音「${name}」`);
+        const text = result.ok ? String(result.msg || 'ok') : String(result.msg || '执行失败');
+        try {
+            appendEspLog([{
+                deviceId: id,
+                t: Date.now(),
+                s: `[kws] 语音「${name}」conf=${conf.toFixed(2)} → ${result.ok ? 'ok' : 'fail'} ${text}`,
+            }]);
+        } catch (error) {
+            console.error('[kws] 命中日志写入失败:', error.message);
+        }
+        if (!result.ok) {
+            return send(`fail|${text.replace(/[|\r\n]+/g, ' ').slice(0, 80)}`);
+        }
+        return send(`ok|${text.replace(/[|\r\n]+/g, ' ').slice(0, 80)}`);
+    });
+
     // ------------------------------------------------------------ 433 遥控
     //
     // 接收板切到「串口模式」后，D0(TX) 把每个按键的 24bit 编码（前 20 位地址码 +
@@ -6892,6 +6955,14 @@ function attachAdmin(app, options = {}) {
             // oled-7.67：中文显示名单独一行下发（id 仍用于上传/标签）。
             // 分隔符 | 与中文内容冲突时替换为空格，避免固件按 | 切错词数。
             `kwsname=${kwsDataset.readWords().words.map((w) => String(w.name || w.id).replace(/[|\r\n]/g, ' ')).join('|')}`,
+            // oled-7.84：词 → 动作。id:code 用 | 分隔；code 为固件本地动作名
+            // （next_page/prev_page/home_page/record/rec_inbox...），`@` 表示交给服务端执行
+            // （HA / 手动控制 / 遥控），固件命中后调 /api/device/esp/kws。
+            `kwsact=${kwsDataset.readWords().words.filter((w) => w.action).map((w) => {
+                const a = w.action;
+                const code = (a.kind === 'sys' || a.kind === 'rec') ? a.action : '@';
+                return `${w.id}:${code}`;
+            }).join('|')}`,
         ];
         cfg.pins.forEach((pin, index) => lines.push(`p${index + 1}=${pin}`));
         res.setHeader('Cache-Control', 'no-store');
