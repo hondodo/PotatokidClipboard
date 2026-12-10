@@ -289,7 +289,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           上传 purpose=ai&sid → 后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发
 //           「sid|seq|文字^URL~...」→ 复用 voiceList/AMP_LIST 逐句播放并显示文字，
 //           另加中断/重播两动作。零新增任务/栈/大缓冲；会话号与已播序号存 NVS 防重播。
-static const char *APP_VER             = "oled-7.88";
+// oled-7.89：修「应答播到一半跳回主界面」。aiParseReply 旧顺序是「先 aiAbort 再判
+//           seq」，而心跳每 20s 会把同一 seq 的应答重复下发（replies.json 保留到
+//           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
+//           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
+//           seq 再停播，重复下发一律忽略。
+static const char *APP_VER             = "oled-7.89";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4573,15 +4578,19 @@ void aiUploadCapture() {
 // 只接受更新的 seq（防重启/乱序重播）；填入 voiceList(mode=3)，逐句连播。
 void aiParseReply(const String &raw) {
   if (raw.length() == 0) return;
-  // 新应答到达时若上一条还在播，先停掉再重建 voiceList，避免 ampCur 引用错乱。
-  if (voiceListMode == 3) aiAbort();
   int p1 = raw.indexOf('|');
   if (p1 < 0) return;
   int p2 = raw.indexOf('|', p1 + 1);
   if (p2 < 0) return;
   uint32_t sid = (uint32_t)raw.substring(0, p1).toInt();
   uint32_t seq = (uint32_t)raw.substring(p1 + 1, p2).toInt();
-  if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期
+  // oled-7.89：判重必须放在停播之前。心跳每 20s 会把「同一条应答」重复下发
+  // （replies.json 保留到下次提问），旧顺序先 aiAbort 再判 seq，于是每次重复
+  // 心跳都把正在播的句子掐断一次——现场就是「第一句/第三句播 1.5~18s 后跳回
+  // 主界面」，而事件日志里只有一条 [ai] reply（被判重 return 的那次不打日志）。
+  if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期：直接忽略，绝不动播放
+  // 确认是新应答：上一条还在播才停，避免 ampCur 引用错乱后重建 voiceList。
+  if (voiceListMode == 3) aiAbort();
   String body = raw.substring(p2 + 1);
   // 逐句切分：~ 分句，^ 分文字与 URL。
   int n = 0;
