@@ -1538,7 +1538,7 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
 
   // 组装四行：优先 ROWS（服务端已合并 + 过滤空行），老服务端回落 DISPLAY 四段。
   String lines[4];
-  String keys[4];    // 「内容是否换了」的比较键：用替换 {sys.*} 之前的原文，
+  String rawKeys[4]; // 「内容是否换了」的比较键：用替换 {sys.*} 之前的原文，
                      // 这样 RSSI/电量/在线状态这类每轮心跳都会变的实时值
                      // 不会把静止页面判成「换词」而把跑马灯重置回行首。
   int count = 0;
@@ -1546,20 +1546,20 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
   if (!abnormal && !useArgs && scrRowCount > 0) {
     for (int i = 0; i < scrRowCount && i < 4; i++) {
       lines[i] = resolveLocalSys(scrRows[i]);
-      keys[i]  = scrRows[i];
+      rawKeys[i]  = scrRows[i];
       if (lines[i].length()) count = i + 1;  // 保序，空行仍占位但最后不计
     }
     //  Servers 已经过滤过空行；这里再压实一次，避免中间空行留白。
     String packed[4], keyPacked[4]; int p = 0;
     for (int i = 0; i < scrRowCount && i < 4; i++) {
-      if (lines[i].length()) { packed[p] = lines[i]; keyPacked[p] = keys[i]; p++; }
+      if (lines[i].length()) { packed[p] = lines[i]; keyPacked[p] = rawKeys[i]; p++; }
     }
-    for (int i = 0; i < 4; i++) { lines[i] = packed[i]; keys[i] = keyPacked[i]; }
+    for (int i = 0; i < 4; i++) { lines[i] = packed[i]; rawKeys[i] = keyPacked[i]; }
     count = p;
   } else {
     String src[4] = { title, main, sub, keys };
     for (int i = 0; i < 4; i++) {
-      keys[i]  = src[i];
+      rawKeys[i]  = src[i];
       lines[i] = resolveLocalSys(src[i]);
       if (lines[i].length()) count = i + 1;
     }
@@ -1570,8 +1570,8 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
   // 比较用 keys[]（原文），页面心跳重复拉同样的内容不会触发归零。
   for (int i = 0; i < 4; i++) {
     if (i < count) {
-      if (keys[i] != lastRowKey[i]) {
-        lastRowKey[i] = keys[i];
+      if (rawKeys[i] != lastRowKey[i]) {
+        lastRowKey[i] = rawKeys[i];
         switch (i) {
           case 0:  phaseTitle = 0; break;
           case 1:  phaseMain  = 0; break;
