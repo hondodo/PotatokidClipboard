@@ -161,17 +161,15 @@
     }
     box.innerHTML = items.map((h) => {
       const when = h.ts ? new Date(h.ts).toLocaleString('zh-CN', { hour12: false }) : '—';
-      // 语种标签：模型开头标记 = 判定依据，漏标记时按粤语特征字推断（标「推断」）
-      const langTag = h.lang
-        ? `<span class="hint" style="border:1px solid rgba(128,128,128,.35);border-radius:10px;padding:0 6px">`
-          + `${h.lang === 'zh-HK' ? '粤语' : '普通话'}${h.marked === false ? ' · 推断' : ''}</span>`
-        : '';
       const badge = h.fallback
         ? `<span style="color:#FF7043">兜底${h.error ? ' · ' + esc(h.error) : ''}</span>`
-        : `<span class="hint">${(h.sentences || []).length} 句</span>${langTag}`;
-      // 模型原始输出（含开头 zh-HK/zh-CN）：只在后台看，下发给设备的文字与音频都已剥离
-      const rawLine = h.answerRaw
-        ? `<div class="hint" style="margin-top:2px">原文：${esc(h.answerRaw)}</div>`
+        : `<span class="hint">${(h.sentences || []).length} 句</span>`;
+      // 回答语言：把「模型原始标记 + 判定后的语种」贴在答案开头，例如
+      // （zh-CN 普通话）因为月亮绕着地球转… / （zh-HK 粤语）因为月亮绕住地球转…
+      // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
+      const langPrefix = h.lang
+        ? `<span class="hint">（${esc(h.lang)} ${h.lang === 'zh-HK' ? '粤语' : '普通话'}`
+          + `${h.marked === false ? ' · 推断' : ''}）</span>`
         : '';
       const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>
@@ -184,8 +182,7 @@
           <span>问：${esc(h.question || '（未识别到语音）')}</span>
           ${badge}
         </summary>
-        <div style="margin:8px 0 4px"><span class="hint">答：</span>${esc(h.answer || '')}</div>
-        ${rawLine}
+        <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
     }).join('');
