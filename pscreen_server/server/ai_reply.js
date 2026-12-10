@@ -37,6 +37,25 @@ function getSpeechSdk() {
     return speechSdk;
 }
 
+// STT 单独加载一份「完整安装」的 SDK（server/speech_sdk/）。
+// 原因：server/node_modules 里那份 SDK 当初是按 TTS 需要增量拷进去的，文件版本不齐——
+// 合成（speakTextAsync）正常，但 SpeechRecognizer / AudioConfig.fromWavFileInput 会抛
+// "privAudioSource.id is not a function"。而自动语种检测只能通过 SpeechRecognizer 拿。
+let sttSdk = null;
+let sttSdkTried = false;
+function getSttSdk() {
+    if (sttSdkTried) return sttSdk;
+    sttSdkTried = true;
+    const candidates = [
+        path.join(__dirname, 'speech_sdk', 'node_modules', 'microsoft-cognitiveservices-speech-sdk'),
+        'microsoft-cognitiveservices-speech-sdk',
+    ];
+    for (const p of candidates) {
+        try { sttSdk = require(p); break; } catch (e) { sttSdk = null; }
+    }
+    return sttSdk;
+}
+
 const DEFAULT_CONFIG = () => ({
     enabled: false,
     azureKey: '',
@@ -142,6 +161,31 @@ function looksCantonese(text) {
     const s = String(text || '');
     for (const w of YUE_HINTS) if (s.indexOf(w) >= 0) return true;
     return false;
+}
+
+function countYueHints(text) {
+    const s = String(text || '');
+    let n = 0;
+    for (const w of YUE_HINTS) if (s.indexOf(w) >= 0) n++;
+    return n;
+}
+
+// 语种判定（提问侧）——优先级从高到低：
+//  ① STT 声学检测（Azure auto-detect 返回 zh-CN/zh-HK）：最可信，实测普通话/粤语
+//     + 15dB 噪声 4/4 正确；
+//  ② 转写文本里的粤语专用字：只在「声学漏检（空值）」或「声学判普通话但文本命中
+//     ≥2 个粤语专用字」时生效。不能只靠它——用普通话音色读粤语词照样输出粤语字
+//     （实测「你好呀，今日天气点样」被判 zh-CN，是对的）；
+//  ③ 都没有 → 普通话。
+function decideLang(sttLang, question) {
+    const l = String(sttLang || '');
+    if (l === 'zh-HK') return { lang: 'zh-HK', source: 'stt' };
+    if (l === 'zh-CN') {
+        if (countYueHints(question) >= 2) return { lang: 'zh-HK', source: 'stt+text' };
+        return { lang: 'zh-CN', source: 'stt' };
+    }
+    if (looksCantonese(question)) return { lang: 'zh-HK', source: 'text' };
+    return { lang: 'zh-CN', source: 'default' };
 }
 
 // 语种 → 音色。粤语走 ttsVoiceYue，其余（含无标记）走 ttsVoice。
@@ -284,8 +328,87 @@ function attachAiReply(app, opts) {
 
     // ---------- 云端调用 ----------
 
+    // SDK 识别 + 自动语种检测：候选 zh-CN / zh-HK，返回 { text, lang }。
+    //
+    // 实测（F0/eastasia，16k 单声道 wav）：普通话 → lang=zh-CN 且转写简体；粤语 →
+    // lang=zh-HK 且转写**繁体粤语字**（「點解月亮有時睇唔到有時又好圓嘅？」），
+    // 加 15dB 白噪声后 4/4 仍判对。这比原来固定 language=zh-CN 强很多：旧做法用普通话
+    // 模型听粤语，出来的是谐音普通话文字，DeepSeek 自然按普通话作答，听感就是
+    // 「粤语用了普通话表达」。
+    //
+    // 两个 API 坑（1.53.0 的 JS SDK）：
+    //  1) 没有三参构造，必须 sdk.SpeechRecognizer.FromConfig(sc, autoConfig, audioConfig)，
+    //     写成 new SpeechRecognizer(sc, auto, audio) 会报 privAudioSource.id is not a function；
+    //  2) sc.speechRecognitionLanguage 必须先给一个非空值（识别器构造时校验）。
+    function sttViaSdk(wav, cfg) {
+        return new Promise((resolve, reject) => {
+            const sdk = getSttSdk();
+            if (!sdk) return reject(new Error('STT SDK 未安装'));
+            let done = false;
+            let rec = null;
+            const finish = (err, out) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (rec) { try { rec.close(); } catch (_) {} }
+                if (err) reject(err); else resolve(out);
+            };
+            const timer = setTimeout(() => finish(new Error('STT 超时')), STT_TIMEOUT_MS);
+            try {
+                const sc = sdk.SpeechConfig.fromSubscription(cfg.azureKey, cfg.azureRegion);
+                sc.speechRecognitionLanguage = 'zh-CN';
+                const auto = sdk.AutoDetectSourceLanguageConfig.fromLanguages(['zh-CN', 'zh-HK']);
+                const audio = sdk.AudioConfig.fromWavFileInput(wav);
+                rec = sdk.SpeechRecognizer.FromConfig(sc, auto, audio);
+                rec.recognizeOnceAsync((r) => {
+                    // reason: 3 = RecognizedSpeech
+                    if (String(r.reason) !== '3' && !r.text) return finish(new Error('STT 未识别'));
+                    let lang = '';
+                    try { lang = sdk.AutoDetectSourceLanguageResult.fromResult(r).language || ''; } catch (_) {}
+                    finish(null, { text: String(r.text || '').trim(), lang: String(lang || '') });
+                }, (e) => finish(new Error('STT 回调失败: ' + (e && e.message))));
+            } catch (e) {
+                finish(e);
+            }
+        });
+    }
+
+    // Azure F0 免费层的并发识别只有 1 路：两台设备同时提问时，第二个 SDK 请求会一直
+    // 排队到超时（实测 4 条并发 → 1 条 SDT 超时并回退 REST，丢掉语种）。这里串行排队，
+    // 排队超过 STT_QUEUE_WAIT_MS 直接回退 REST——宁可这一次少一份语种，也不让「思考中」卡住。
+    const STT_QUEUE_WAIT_MS = 4000;
+    let sttChain = Promise.resolve();
+    function sttViaSdkSerial(wav, cfg) {
+        const queuedAt = Date.now();
+        const prev = sttChain;
+        let release;
+        sttChain = new Promise((r) => { release = r; });
+        return prev.then(() => {
+            if (Date.now() - queuedAt > STT_QUEUE_WAIT_MS) {
+                release();
+                return Promise.reject(new Error('STT 排队超时'));
+            }
+            return sttViaSdk(wav, cfg).then(
+                (v) => { release(); return v; },
+                (e) => { release(); throw e; },
+            );
+        });
+    }
+
+    // 返回 { text, lang, engine }：lang 为空表示「没拿到语种」（REST 回退时有此情况）。
     async function stt(wav, cfg) {
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
+        // 1) 优先 SDK + 自动语种检测（同时改善粤语转写用字）。
+        if (getSttSdk()) {
+            try {
+                const r = await sttViaSdkSerial(wav, cfg);
+                if (r.text) return { text: r.text, lang: r.lang, engine: 'sdk' };
+                throw new Error('STT 未识别');
+            } catch (e) {
+                log('[ai] SDK STT 失败，回退 REST: ' + e.message);
+            }
+        }
+        // 2) REST 回退：只有文本，没有语种信息（语言交给文本特征/模型标记推）。
         const url = `https://${cfg.azureRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${encodeURIComponent(cfg.sttLanguage || 'zh-CN')}`;
         const res = await httpsPost(url, {
             'Ocp-Apim-Subscription-Key': cfg.azureKey,
@@ -298,7 +421,7 @@ function attachAiReply(app, opts) {
         if (data.RecognitionStatus !== 'Success' || !data.DisplayText) {
             throw new Error('STT 未识别');
         }
-        return String(data.DisplayText).trim();
+        return { text: String(data.DisplayText).trim(), lang: '', engine: 'rest' };
     }
 
     async function llm(messages, cfg) {
@@ -416,7 +539,7 @@ function attachAiReply(app, opts) {
     }
 
     // 会话：按空闲超时决定是否开启新会话；返回裁剪后的上下文 messages。
-    function buildMessages(deviceId, question, cfg, now) {
+    function buildMessages(deviceId, question, cfg, now, hintLang) {
         const sessions = readSessions();
         let s = sessions[deviceId];
         const idle = cfg.idleTimeoutMin * 60 * 1000;
@@ -426,10 +549,20 @@ function attachAiReply(app, opts) {
         s.messages.push({ role: 'user', content: String(question).slice(0, 200) });
         const keep = cfg.ctxRounds * 2;
         const history = keep > 0 ? s.messages.slice(-keep - 1, -1) : [];
-        // 在用户提示词之后追加「硬格式」约束：模型对「开头输出 zh-CN/zh-HK」
-        // 这条经常漏（实测 19 条里 3 条漏），漏了就只剩特征字兜底，容易配色错误。
-        // 不改用户自己维护的 systemPrompt，只在请求里追加。
+        // 在用户提示词之后追加两条硬约束（不改用户自己维护的 systemPrompt）：
+        //  1) 本次语言：语种已由 STT 声学判定，直接指定，不让模型自己猜——此前模型
+        //     要自己判断，19 条里 3 条漏标记，还有粤语问、普通话答的情况；
+        //  2) 开头标记格式：标记只用于核对，音色由服务端按 hintLang 决定。
+        let langRule = '';
+        if (hintLang === 'zh-HK') {
+            langRule = '\n\n【本次语言：粤语】用户刚才说的是粤语。你必须用粤语口语回答'
+                + '（「嘅/係/唔/咗/睇/佢/咁/㗎」这类用字)，并在回答第一个词输出 zh-HK，紧跟一个空格再写正文。';
+        } else if (hintLang === 'zh-CN') {
+            langRule = '\n\n【本次语言：普通话】用户刚才说的是普通话。你必须用普通话回答，'
+                + '并在回答第一个词输出 zh-CN，紧跟一个空格再写正文。';
+        }
         const systemContent = String(cfg.systemPrompt || '')
+            + langRule
             + '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
             + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
             + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
@@ -495,10 +628,16 @@ function attachAiReply(app, opts) {
             return;
         }
         try {
-            question = await stt(wav, cfg);
-            log('[ai] ' + deviceId + ' 识别: ' + question);
+            const sttRes = await stt(wav, cfg);
+            question = sttRes.text;
+            // 语种在「提问侧」就定下来（STT 声学检测最可信），后面直接把语言指令
+            // 交给 DeepSeek，而不是等模型自己猜、再拿回答去反推音色。
+            const decided = decideLang(sttRes.lang, question);
+            const hintLang = decided.lang;
+            log('[ai] ' + deviceId + ' 识别(' + (sttRes.lang || '无语种') + '/' + decided.source
+                + '/' + sttRes.engine + '): ' + question);
             const now = Date.now();
-            const ctx = buildMessages(deviceId, question, cfg, now);
+            const ctx = buildMessages(deviceId, question, cfg, now, hintLang);
             const raw = await llm(ctx.messages, cfg);
             // 先剥「开头语种标记」再截断：标记不参与下发/合成，但后台历史留原文。
             // cleanAnswer 的 maxChars 是回答字数上限，这里多留 12 字余量给标记。
@@ -508,16 +647,16 @@ function attachAiReply(app, opts) {
             // 模型只吐了标记没有正文：宁可走兜底语音，也不能把「zh-HK」念给用户听
             if (!answer) throw new Error('回答为空（只有语种标记）');
             if (answer.length > cfg.maxChars) answer = answer.slice(0, cfg.maxChars);
-            // 漏标记兜底：回答里有粤语专用字 → 粤语；回答说满了普通话但用户是用
-            // 粤语问的（模型没照提示词答），也按粤语处理——音色跟用户语言走。
-            const lang = mark.lang
-                || ((looksCantonese(answer) || looksCantonese(question)) ? 'zh-HK' : 'zh-CN');
+            // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对：
+            // 已明确指定语言后，模型若还答成另一种语言，那是回答质量问题，
+            // 不该反过来把音色切走（否则粤语提问会突然冒出普通话音色）。
+            const lang = hintLang;
             const voice = voiceFor(lang, cfg);
             finishSession(deviceId, answer, ctx, ctx.sessions);
             const texts = splitSentences(answer, cfg.maxSentences);
             if (!texts.length) throw new Error('分句为空');
-            log('[ai] ' + deviceId + ' 语种 ' + lang + (mark.marked ? '（模型标记）' : '（特征兜底）')
-                + ' 音色 ' + voice);
+            log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
+                + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 模型漏标记'));
             // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
             // 单句失败不整单作废：该句只显示文字不播声音（失败信息进日志）。
             const ttsResults = await Promise.all(texts.map(async (t) => {
@@ -536,6 +675,8 @@ function attachAiReply(app, opts) {
                 id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
                 deviceId, sid, question, answer, sentences, fallback: false, error: '',
                 lang, voice, marked: mark.marked,
+                // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
+                sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
                 // 模型原始输出（含开头标记），后台「查看原文」用；下发与合成都不含它。
                 answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
             });
@@ -696,6 +837,8 @@ function attachAiReply(app, opts) {
                 // （22:15 用户「刷新了但没显示」就是这个原因，不是浏览器缓存）。
                 lang: h.lang || '', voice: h.voice || '',
                 marked: h.marked === true, answerRaw: h.answerRaw || '',
+                // 判定证据链（同样是白名单，不加就永远拿不到）
+                sttLang: h.sttLang || '', langSource: h.langSource || '', sttEngine: h.sttEngine || '',
             })),
         });
     });

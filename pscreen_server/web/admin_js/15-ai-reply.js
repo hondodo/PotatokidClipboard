@@ -169,9 +169,15 @@
       // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
       // 标记与判定并排显示：有标记写原始 zh-CN/zh-HK，没标记明确写「无标记 · 推断」，
       // 这样一眼能区分「模型没返回标记」和「判错了」。
+      // 判定来源：语音判定=STT 声学自动检测（最可信）；语音+文字=声学判普通话但
+      // 转写里多个粤语专用字纠偏；文字推断=没拿到语种、只靠用字；默认=都没信号。
+      const srcMap = { stt: '语音判定', 'stt+text': '语音+文字', text: '文字推断', default: '默认' };
+      const srcLabel = srcMap[h.langSource] || '';
       const langPrefix = h.lang
-        ? `<span class="hint">（${h.marked === false ? '无标记 · 推断' : esc(h.lang)} `
-          + `${h.lang === 'zh-HK' ? '粤语' : '普通话'}）</span>`
+        ? `<span class="hint">（${esc(h.lang)} ${h.lang === 'zh-HK' ? '粤语' : '普通话'}`
+          // 语音判定时模型标记只是核对项，漏了不影响音色，不必打扰用户
+          + `${srcLabel ? ' · ' + srcLabel : ''}`
+          + `${h.marked === false && h.langSource !== 'stt' ? ' · 模型漏标记' : ''}）</span>`
         : '';
       const rows = (h.sentences || []).map((s, i) => `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>

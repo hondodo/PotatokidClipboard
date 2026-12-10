@@ -875,7 +875,8 @@
             <h3 style="margin:0 0 8px;font-size:13px">Azure 语音（STT + TTS）</h3>
             <label>Key<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
             <label>Region<input id="ai-azure-region" type="text" placeholder="如 eastasia" style="margin-top:6px"></label>
-            <label>识别语言<input id="ai-stt-lang" type="text" placeholder="zh-CN" style="margin-top:6px"></label>
+            <label>识别语言（仅回退用）<input id="ai-stt-lang" type="text" placeholder="zh-CN" style="margin-top:6px"></label>
+            <div class="hint" style="margin:-2px 0 4px">正常走 SDK 自动检测（普通话 / 粤语），此项只在 SDK 失败回退 REST 时使用</div>
             <label>TTS 音色（普通话）<select id="ai-tts-voice" style="margin-top:3px">
               <option value="zh-CN-XiaoxiaoNeural">晓晓 · 女声（默认）</option>
               <option value="zh-CN-XiaoyiNeural">晓伊 · 女声</option>
@@ -947,24 +948,24 @@
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261210"></script>
-  <script src="admin_js/02-machines.js?v=20261210"></script>
-  <script src="admin_js/03-dialogs.js?v=20261210"></script>
-  <script src="admin_js/04-ha.js?v=20261210"></script>
-  <script src="admin_js/04b-ha-devices.js?v=20261210"></script>
-  <script src="admin_js/05-config.js?v=20261210"></script>
-  <script src="admin_js/06-parental.js?v=20261210"></script>
-  <script src="admin_js/07-layouts.js?v=20261210"></script>
-  <script src="admin_js/08-traffic.js?v=20261210"></script>
-  <script src="admin_js/09-programs.js?v=20261210"></script>
-  <script src="admin_js/10-device-types.js?v=20261210"></script>
-  <script src="admin_js/11-esp.js?v=20261210"></script>
-  <script src="admin_js/12-smart.js?v=20261210"></script>
-  <script src="admin_js/12b-wrappers.js?v=20261210"></script>
-  <script src="admin_js/13-device-placements.js?v=20261210"></script>
-  <script src="admin_js/14-kws.js?v=20261210"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261210"></script>
-  <script src="admin_js/99-boot.js?v=20261210"></script>
+  <script src="admin_js/01-core.js?v=20261210d"></script>
+  <script src="admin_js/02-machines.js?v=20261210d"></script>
+  <script src="admin_js/03-dialogs.js?v=20261210d"></script>
+  <script src="admin_js/04-ha.js?v=20261210d"></script>
+  <script src="admin_js/04b-ha-devices.js?v=20261210d"></script>
+  <script src="admin_js/05-config.js?v=20261210d"></script>
+  <script src="admin_js/06-parental.js?v=20261210d"></script>
+  <script src="admin_js/07-layouts.js?v=20261210d"></script>
+  <script src="admin_js/08-traffic.js?v=20261210d"></script>
+  <script src="admin_js/09-programs.js?v=20261210d"></script>
+  <script src="admin_js/10-device-types.js?v=20261210d"></script>
+  <script src="admin_js/11-esp.js?v=20261210d"></script>
+  <script src="admin_js/12-smart.js?v=20261210d"></script>
+  <script src="admin_js/12b-wrappers.js?v=20261210d"></script>
+  <script src="admin_js/13-device-placements.js?v=20261210d"></script>
+  <script src="admin_js/14-kws.js?v=20261210d"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261210d"></script>
+  <script src="admin_js/99-boot.js?v=20261210d"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>
