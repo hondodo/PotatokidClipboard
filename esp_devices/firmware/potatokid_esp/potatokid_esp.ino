@@ -289,7 +289,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           上传 purpose=ai&sid → 后台 STT→DeepSeek→TTS 分句 → 心跳 aiReply 下发
 //           「sid|seq|文字^URL~...」→ 复用 voiceList/AMP_LIST 逐句播放并显示文字，
 //           另加中断/重播两动作。零新增任务/栈/大缓冲；会话号与已播序号存 NVS 防重播。
-static const char *APP_VER             = "oled-7.87";
+static const char *APP_VER             = "oled-7.88";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -474,8 +474,15 @@ RTC_NOINIT_ATTR uint32_t rtLastMinHeap;  // 死前最低空闲堆
 // rebootSrc=0 且 rst=3 时，说明不是固件主动重启（panic/abort 类），需按崩溃查。
 #define PTK_RESTART(srcLine) do { rtRebootSrc = (uint32_t)(srcLine); delay(20); ESP.restart(); } while (0)
 uint32_t aiLastCount = 0;     // 当前应答句数（voiceList 前 N 项即应答内容，供重播）
-uint32_t aiPendingUntil = 0;  // 「思考中」保持截止：上传成功→等心跳下发应答期间占屏，0=不在等
+uint32_t aiPendingUntil = 0;  // 「思考中」保持截止：上传成功→等应答期间占屏，0=不在等
+uint32_t aiWaitSec = 0;       // 本次提问的录音时长（秒），思考屏显示用
+uint32_t aiWaitStartAt = 0;   // 进入「思考中」的时刻（显示已等待秒数）
+// 思考中快速轮询（netTask 拉 /api/device/esp/ai-reply/pending，1.2s 一次）：
+// 心跳要 20s 才带应答，这里拿到就交给主循环解析，回应快一个量级。
+String aiPollRaw;
+volatile bool aiPollHit = false;
 void aiTick();                // 主循环：纯文字句自动推进
+void drawThinking();          // 「思考中…」占屏（drawMain 也走它）
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
 // count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
@@ -4467,6 +4474,8 @@ void aiTalkToggle() {
 void aiAbort() {
   bool wasPending = aiPendingUntil != 0;
   aiPendingUntil = 0;          // 思考中按中断：撤掉占屏，回主界面
+  aiPollHit = false;           // 丢掉在途的快速轮询结果，别让已中断的应答又弹出来
+  if (aiPollRaw.length()) aiPollRaw = "";
   if (recBusy && recIsAi && recCapMicOpen) {
     kwsDiscardPending = true;
     recStopReq = true;
@@ -4522,7 +4531,9 @@ void aiUploadCapture() {
   recPostProcess(recCapBuf, recCapLen);
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
-  oledShow("思考中…", "已发送 " + String(audioMs / 1000) + " 秒", "请稍候");
+  aiWaitSec = audioMs / 1000;
+  aiWaitStartAt = millis();
+  drawThinking();   // 立刻进「思考中」，不等上传返回
   if (deviceId.isEmpty()) buildDeviceId();
   String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
              + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
@@ -4550,10 +4561,12 @@ void aiUploadCapture() {
     oledToast("提问", "发送失败", "检查网络后重试", 3000);
     return;   // 不调 drawMain，让 toast 占屏
   }
-  // 上传成功：保持「思考中」占屏直到应答到达（最长 75s，覆盖 20s 心跳×2 轮余量）。
+  // 上传成功：保持「思考中」占屏直到应答到达（最长 75s，覆盖心跳/轮询多轮余量）。
   // 不能在这里 drawMain —— 否则刚画的「思考中」被立刻覆盖回主界面（用户实测的 bug）。
-  // 主循环重绘时会因为 aiPendingUntil 有效而跳过 drawMain。
+  // 现在 drawMain 内部优先画思考屏，所以这里补一次重绘是安全的（也顺便刷新已等待秒数）。
   aiPendingUntil = millis() + 75000;
+  aiWaitStartAt = millis();
+  drawMain();
 }
 
 // 解析心跳下发的应答清单：sid|seq|text^url~text^url~...
@@ -6484,6 +6497,15 @@ void drawRecSession() {
   }
 }
 
+// 「思考中…」占屏。放在 drawMain 的最前面判断，是为了让**所有**重绘路径
+// （5s 定时、快照刷新、切页、跑马灯、wifi 恢复）都保持这一屏 —— 之前只在
+// 几处调用点加条件，仍有一条路径把「思考中」冲回主界面（用户实测 21:02）。
+void drawThinking() {
+  uint32_t waited = aiWaitStartAt ? (millis() - aiWaitStartAt) / 1000UL : 0;
+  oledShow("思考中…", "已发送 " + String(aiWaitSec) + " 秒",
+           "已等待 " + String(waited) + " 秒");
+}
+
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
   SCENE(P_DRAW);           // 刷屏是 I2C 阻塞点：屏幕定格但心跳还在时，看这里
@@ -6503,6 +6525,12 @@ void drawMain() {
   // 语音列表是本地覆盖层：打开期间优先显示，不被服务端页面刷新盖掉。
   if (voiceListMode) {
     showVoiceList();
+    return;
+  }
+  // 思考中等待应答：屏幕归「思考中…」，任何重绘都保持这一屏，直到应答到达/
+  // 中断/超时（aiPendingUntil 清零）。放在页面与固件提示之前，避免 OTA 提示等抢占。
+  if (aiPendingUntil && (int32_t)(aiPendingUntil - millis()) > 0) {
+    drawThinking();
     return;
   }
   if (fwAvailable) {
@@ -7163,6 +7191,7 @@ void netTask(void *) {
   uint32_t lastHeartbeat = 0;
   uint32_t lastFwCheck = 0;
   uint32_t lastSpeechPoll = 0;
+  uint32_t lastAiPoll = 0;
   uint32_t pirRetryAt = 0;
   static const uint32_t FW_CHECK_MS = 5UL * 60UL * 1000UL;  // OTA 检查 5 分钟一次
   for (;;) {
@@ -7185,6 +7214,18 @@ void netTask(void *) {
     if (millis() - lastSpeechPoll >= AMP_POLL_MS) {
       lastSpeechPoll = millis();
       if (netEnabled) pollSpeechPlayback();
+    }
+    // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 1.2s 问一次，
+    // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
+    if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
+        && !otaInProgress && millis() - lastAiPoll >= 1200) {
+      lastAiPoll = millis();
+      String body;
+      if (getText("/api/device/esp/ai-reply/pending?deviceId=" + deviceId
+                  + "&sid=" + String(aiSid), body)) {
+        body.trim();
+        if (body.length() && !aiPollHit) { aiPollRaw = body; aiPollHit = true; }
+      }
     }
     // 到点刷新：翻页是立即，按键动作后延迟 ~0.7 秒等 HA 状态机更新。
     // 用有符号差值比较，millis() 回绕也不会漏触发。
@@ -8346,11 +8387,18 @@ void loop() {
   // 没接感应（pirPin=-1）或后台设为常亮（screenOnSec=0）时这里什么都不做。
   pollPir();
   if (pirPin >= 0 && screenOnSec > 0 && !screenOff && !otaInProgress
-      && recPhase == REC_IDLE && !voiceListMode
+      && recPhase == REC_IDLE && !voiceListMode && !aiPendingUntil
       && millis() - lastPresenceAt > (uint32_t)screenOnSec * 1000UL) {
     sleepScreen();
   }
 
+  // 思考中快速轮询取回的应答：在主循环解析（netTask 不碰 NVS / voiceList / 播放链）。
+  if (aiPollHit) {
+    aiPollHit = false;
+    String raw = aiPollRaw;
+    aiPollRaw = "";
+    if (raw.length()) aiParseReply(raw);
+  }
   // 应用后台任务刚拉到的配置（非阻塞；没有新数据时立刻返回）。
   applyNetSnapshot();
   // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。

@@ -287,46 +287,45 @@ function attachAiReply(app, opts) {
         return String(answer);
     }
 
-    // SDK 合成：输出 24k 48kbps mono mp3 到临时文件再读回，与设备 minimp3 链路一致。
+    // SDK 合成：输出 24k 48kbps mono mp3，与设备 minimp3 链路一致。
+    // 【必须用 result.audioData，不能读 fromAudioFileOutput 的临时文件】
+    // 文件是异步落盘的：回调触发时只写了一半（实测 30 字文本回调时 28080B、
+    // 最终 34992B；22 字 20880→27936B），读文件就会存成「半句」音频。
+    // 实测不给 AudioConfig 时 audioData 是完整的 ArrayBuffer（长度与最终文件一致）。
     function ttsViaSdk(text, cfg) {
         return new Promise((resolve, reject) => {
             const sdk = getSpeechSdk();
             if (!sdk) return reject(new Error('SDK 未安装'));
-            const tmp = path.join(os.tmpdir(), 'ai_tts_' + process.pid + '_' + Date.now() + '_' + Math.floor(Math.random() * 1e6) + '.mp3');
             let done = false;
+            let synthesizer = null;
             const finish = (err, buf) => {
                 if (done) return;
                 done = true;
-                try { fs.unlinkSync(tmp); } catch (_) {}
+                if (synthesizer) { try { synthesizer.close(); } catch (_) {} }
                 if (err) reject(err); else resolve(buf);
             };
-            const timer = setTimeout(() => { try { synthesizer.close(); } catch (_) {} finish(new Error('TTS 超时')); }, TTS_TIMEOUT_MS);
-            let synthesizer;
+            const timer = setTimeout(() => finish(new Error('TTS 超时')), TTS_TIMEOUT_MS);
             try {
                 const speechConfig = sdk.SpeechConfig.fromSubscription(cfg.azureKey, cfg.azureRegion);
                 speechConfig.speechSynthesisVoiceName = cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
                 speechConfig.speechSynthesisOutputFormat = sdk.SpeechSynthesisOutputFormat.Audio24Khz48KBitRateMonoMp3;
-                const audioConfig = sdk.AudioConfig.fromAudioFileOutput(tmp);
-                synthesizer = new sdk.SpeechSynthesizer(speechConfig, audioConfig);
+                synthesizer = new sdk.SpeechSynthesizer(speechConfig);
             } catch (e) {
                 clearTimeout(timer);
                 return finish(new Error('SDK 初始化失败: ' + e.message));
             }
             synthesizer.speakTextAsync(text, (result) => {
                 clearTimeout(timer);
-                try { synthesizer.close(); } catch (_) {}
                 if (result.reason !== sdk.ResultReason.SynthesizingAudioCompleted) {
                     const d = result.cancellationDetails;
                     return finish(new Error('TTS 取消: ' + (d ? d.errorDetails || d.reason : result.reason)));
                 }
-                try {
-                    const buf = fs.readFileSync(tmp);
-                    if (!buf || buf.length < 100) return finish(new Error('TTS 音频过短'));
-                    return finish(null, buf);
-                } catch (e) { return finish(new Error('TTS 读音频失败: ' + e.message)); }
+                let buf = null;
+                if (result.audioData) buf = Buffer.from(result.audioData);
+                if (!buf || buf.length < 100) return finish(new Error('TTS 音频为空'));
+                return finish(null, buf);
             }, (err) => {
                 clearTimeout(timer);
-                try { synthesizer.close(); } catch (_) {}
                 finish(new Error('SDK 合成错误: ' + (err && err.message ? err.message : err)));
             });
         });
@@ -459,17 +458,18 @@ function attachAiReply(app, opts) {
             finishSession(deviceId, answer, ctx, ctx.sessions);
             const texts = splitSentences(answer, cfg.maxSentences);
             if (!texts.length) throw new Error('分句为空');
-            const sentences = [];
-            for (const t of texts) {
+            // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
+            // 单句失败不整单作废：该句只显示文字不播声音（失败信息进日志）。
+            const ttsResults = await Promise.all(texts.map(async (t) => {
                 try {
                     const mp3 = await tts(t, cfg);
-                    sentences.push({ t, u: saveAudio(mp3) });
+                    return { t, u: saveAudio(mp3) };
                 } catch (e) {
                     log('[ai] 分句 TTS 失败: ' + e.message);
-                    // 单句失败不整单作废：该句只显示文字不播声音。
-                    sentences.push({ t, u: '' });
+                    return { t, u: '' };
                 }
-            }
+            }));
+            const sentences = ttsResults;
             commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
             pruneAudio();
             appendHistory({
@@ -566,6 +566,24 @@ function attachAiReply(app, opts) {
         if (!fs.existsSync(fallbackFile)) return res.status(404).end();
         res.type('audio/mpeg');
         return res.sendFile(fallbackFile);
+    });
+
+    // 设备「思考中」快速轮询：心跳要 20s 才带 aiReply，这里 1~2s 拉一次，
+    // 应答一出来就能播。格式与心跳 aiReply 完全一致：sid|seq|text^url~text^url。
+    // 只回传本设备当前 sid 的应答，避免把上一条已播过的应答又下发一次。
+    app.get('/api/device/esp/ai-reply/pending', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('text/plain');
+        const rawId = req.query.deviceId || '';
+        const id = safeDeviceId ? safeDeviceId(rawId) : String(rawId).replace(/[^A-Za-z0-9_-]/g, '');
+        if (!id) return res.status(204).end();
+        const raw = replyFor(id);
+        if (!raw) return res.end('');
+        const bar = raw.indexOf('|');
+        const gotSid = String(bar > 0 ? raw.slice(0, bar) : '').replace(/[^0-9]/g, '');
+        const wantSid = String(req.query.sid || '').replace(/[^0-9]/g, '');
+        if (wantSid && gotSid !== wantSid) return res.end('');   // 不是这次提问的应答
+        return res.end(raw);
     });
 
     // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。
