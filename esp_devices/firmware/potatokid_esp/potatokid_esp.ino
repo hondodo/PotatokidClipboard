@@ -294,7 +294,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.90";
+static const char *APP_VER             = "oled-7.91";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -8503,6 +8503,19 @@ void loop() {
   }
 
   tickMarquee();   // E3：~10fps 分速滚动（仅超长文本触发）
+
+  // 「思考中…」的「已等待 N 秒」必须每秒走一格（7.90 修）。
+  // 这个刷新过去是**顺带**来的：跑马灯按 scr* 判超宽，只要当前页正文够长就 10fps
+  // 重画，思考屏跟着被刷到。7.90 把跑马灯改成「只重画屏上真实超宽的行」后，
+  // 思考屏三行都短 → 再没人画它，秒数就冻在 0。这里给它自己的 1 秒节拍，
+  // 不依赖跑马灯，也不动 5s 定时（那段在思考期本来就跳过 drawMain）。
+  static uint32_t lastThinkDraw = 0;
+  if (aiPendingUntil && (int32_t)(aiPendingUntil - millis()) > 0
+      && millis() - lastThinkDraw >= 1000) {
+    lastThinkDraw = millis();
+    // drawMain 内部优先画思考屏，并会按优先级避开录音/列表/toast，不会盖错屏。
+    if (!toastUntil) drawMain();
+  }
 
   // 语音播放状态由网络任务置位，这里统一刷屏（避免两个任务同时操作 I2C）。
   static uint32_t ampUiSeen = 0;
