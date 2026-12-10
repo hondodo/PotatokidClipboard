@@ -294,7 +294,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.91";
+static const char *APP_VER             = "oled-7.92";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -769,7 +769,11 @@ uint8_t curImageBits[1024];             // 当前页 128×64 1-bit 点阵
 bool curImageInvert = false;
 String barTime = "";                    // 状态栏时间（服务端 TIME 行下发 HH:MM，设备本地走秒）
 uint32_t lastMarquee = 0;               // 跑马灯相位推进节拍（~10fps）
-uint32_t phaseTitle = 0, phaseMain = 0, phaseSub = 0, phaseKeys = 0;  // 各行独立相位
+// 相位用 float：整数相位在低速档会被「每帧不足 1px」截断成 0（0.45 档 × 1.5px
+// = 0.675 → 0），标题行实际上根本不滚。改成浮点累加，慢速行也能真的动。
+float phaseTitle = 0, phaseMain = 0, phaseSub = 0, phaseKeys = 0;  // 各行独立相位
+// 每行「相位刚归零的时刻」：换词后先在行首停一下再开始滚（见 MARQUEE_HOLD_MS）。
+uint32_t rowPhaseAt[4] = { 0, 0, 0, 0 };
 // oled-7.90：上次绘制时「实际超宽、正在滚动」的行（bit0..bit3）。
 // 旧写法 tickMarquee 用 scr*（服务端页面缓存）判断要不要滚，可智能应答屏的正文
 // 不在 scr* 里，判断结果与屏上真实内容无关 → 偶尔不滚 / 滚得不对。改成绘制时回填。
@@ -1353,10 +1357,14 @@ int utf8Width(const String &s) {
 // 用 u8g2 的 clip 把文字限制在本行显示带，避免滚出界压到相邻行。
 // 只重绘变化的行带——不整屏 30fps，避免拖慢 I2C / 心跳 / 按键轮询。
 static const float MARQUEE_SPEED[4] = { 0.45, 0.75, 1.1, 1.6 };  // 基准 15px/s 的倍率
-// oled-7.90：智能应答屏的正文（第 2 行）要读得快些——句长常在 20~40 字，
-// 0.75 档（11px/s）要滚二十多秒，听完了字还在爬。这里给应答正文单独一档，
-// 与第 4 行同速（1.6 → 24px/s），实测一句话 2~4 秒滚完一轮，节奏跟配音对得上。
-static const float AI_TEXT_SPEED = 1.6f;
+// oled-7.92：智能应答屏的正文（第 2 行）读得比配音快才「跟得上字幕」。
+// 基准 15px/s × 3.2 ≈ 48px/s ≈ 4 字/秒，接近 TTS 的朗读速度（普通话/粤语都在
+// 4~5 字/秒），40 字的长句约 10 秒滚完一轮；7.90 的 1.6 档（24px/s ≈ 2 字/秒）
+// 实测明显落后于语音。
+static const float AI_TEXT_SPEED = 3.2f;
+// 换词后在行首停多久再开始滚：给眼睛一点时间咬住第一个字。
+// 否则相位从 0 起滚的瞬间开头两个字直接窜过去（用户 7.90 实测反馈）。
+static const uint32_t MARQUEE_HOLD_MS = 800;
 // 行速度：默认按行号分档；智能应答（voiceListMode==3）的正文行用 AI_TEXT_SPEED。
 // drawScreen 与 tickMarquee 必须都走这个函数，否则「画」和「推进相位」两张皮，
 // 实际速度仍由 tickMarquee 决定，改 drawScreen 等于没改。
@@ -1366,7 +1374,7 @@ float rowSpeed(int i) {
 }
 
 void marqueeLine(const String &txt, int x, int baseline, int maxPx,
-                 uint32_t &phase, float speed, bool useCn) {
+                 float phase, bool useCn) {
   u8g2.setClipWindow(x, baseline - 10, min((int)(x + maxPx), 128), min(baseline + 3, 64));
   int w = useCn ? utf8Width(txt) : (int)txt.length() * 6;
   if (w <= maxPx) {
@@ -1375,7 +1383,8 @@ void marqueeLine(const String &txt, int x, int baseline, int maxPx,
   } else {
     int gap = 18;
     int cycle = w + gap;
-    int shift = (int)(phase % (uint32_t)cycle);
+    int shift = (int)fmodf(phase, (float)cycle);   // 浮点相位取模，慢速行不再被截断成 0
+    if (shift < 0) shift += cycle;
     if (useCn) {
       u8g2.drawUTF8(x - shift, baseline, txt.c_str());
       u8g2.drawUTF8(x - shift + cycle, baseline, txt.c_str());
@@ -1568,10 +1577,12 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
   // oled-7.90：换词即从行首开始。任何一行文字变了就把该行相位归零，
   // 否则（智能应答逐句切换时最明显）新句子会从上一句已经滚到的中间位置继续滚。
   // 比较用 keys[]（原文），页面心跳重复拉同样的内容不会触发归零。
+  // 7.92：归零时记下时刻，tickMarquee 据此在行首停 MARQUEE_HOLD_MS 再起滚。
   for (int i = 0; i < 4; i++) {
     if (i < count) {
       if (rawKeys[i] != lastRowKey[i]) {
         lastRowKey[i] = rawKeys[i];
+        rowPhaseAt[i] = millis();
         switch (i) {
           case 0:  phaseTitle = 0; break;
           case 1:  phaseMain  = 0; break;
@@ -1584,21 +1595,20 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
     }
   }
 
-  uint32_t phases[4] = { phaseTitle, phaseMain, phaseSub, phaseKeys };
+  float phases[4] = { phaseTitle, phaseMain, phaseSub, phaseKeys };
   uint8_t overflow = 0;
   for (int i = 0; i < count; i++) {
     int baseline = rowTop + rowStep * (i + 1) - 2;
     // 只画在屏幕内，避免超出行带。
     if (baseline > 63) baseline = 63;
     if (utf8Width(lines[i]) > 122) overflow |= (uint8_t)(1u << i);
-    float spd = rowSpeed(i);
     if (abnormal && i == 1) {
       invertBlock(2, baseline - 11, 124, 14);
       u8g2.setDrawColor(0);
-      marqueeLine(lines[i], 3, baseline, 122, phases[i], spd, true);
+      marqueeLine(lines[i], 3, baseline, 122, phases[i], true);
       u8g2.setDrawColor(1);
     } else {
-      marqueeLine(lines[i], 3, baseline, 122, phases[i], spd, true);
+      marqueeLine(lines[i], 3, baseline, 122, phases[i], true);
     }
   }
   scrScrollRows = overflow;
@@ -7337,14 +7347,17 @@ void netTask(void *) {
   }
 }
 
-// 跑马灯节拍（E3）：~10fps 推进各行相位，只在有超长文本被滚动时才重绘，
-// 避免整屏高频刷新拖慢 I2C / 心跳 / 按键轮询。相位 = 时间 × 15px/s × 各行倍率。
+// 跑马灯节拍（E3）：只在屏上真有超长行被滚动时才重绘，避免整屏高频刷新拖慢
+// I2C / 心跳 / 按键轮询。相位 = 时间 × 15px/s × 各行倍率（浮点，慢速行不被截断）。
+// 7.92：滚动中按 ~17fps（60ms）走，24~48px/s 时每帧 1.5~3px，看不出台阶；
+// 静止页仍然是 100ms 的判定节拍，代价几乎为零。
 void tickMarquee() {
   if (!oledOk || screenOff) return;
   if (recPhase != REC_IDLE) return;           // 录音会话屏由 serviceRecSession 刷新
   static uint32_t lastTickMs = 0;
   uint32_t now = millis();
-  if (now - lastTickMs < 100) return;         // ~10fps
+  uint32_t interval = scrScrollRows ? 60 : 100;   // 有滚动才提帧率
+  if (now - lastTickMs < interval) return;
   uint32_t dt = now - lastTickMs;
   lastTickMs = now;
   if (toastUntil && now < toastUntil) return; // 按键反馈占屏期间不滚
@@ -7353,10 +7366,16 @@ void tickMarquee() {
   // 会出现「屏上是长句却不滚 / 屏上短句却在空转推进相位」两种误判。
   if (!scrScrollRows) return;
   float base = 15.0f * dt / 1000.0f;          // 基准 15px/s
-  if (scrScrollRows & 0x01) phaseTitle += (uint32_t)(base * rowSpeed(0));
-  if (scrScrollRows & 0x02) phaseMain  += (uint32_t)(base * rowSpeed(1));
-  if (scrScrollRows & 0x04) phaseSub   += (uint32_t)(base * rowSpeed(2));
-  if (scrScrollRows & 0x08) phaseKeys  += (uint32_t)(base * rowSpeed(3));
+  float *ph[4] = { &phaseTitle, &phaseMain, &phaseSub, &phaseKeys };
+  uint8_t moved = 0;
+  for (int i = 0; i < 4; i++) {
+    if (!(scrScrollRows & (uint8_t)(1u << i))) continue;
+    // 换词后先在行首停 MARQUEE_HOLD_MS：开头的字不会一上来就被推走。
+    if (now - rowPhaseAt[i] < MARQUEE_HOLD_MS) continue;
+    *ph[i] += base * rowSpeed(i);
+    moved |= (uint8_t)(1u << i);
+  }
+  if (!moved) return;                          // 全在停顿窗口里，省一次整屏重绘
   drawMain();                                  // 用新相位重绘
 }
 
