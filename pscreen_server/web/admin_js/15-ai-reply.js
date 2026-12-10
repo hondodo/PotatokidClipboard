@@ -176,11 +176,13 @@
     }
     box.innerHTML = '<div class="hint" style="margin-bottom:4px">勾选允许该设备执行的手动控制：</div>'
       + list.map((s) => {
-        const desc = Array.isArray(s.actionTexts) && s.actionTexts.length
-          ? ' · ' + esc(s.actionTexts.join('、')) : '';
+        // 只显示动作数量，完整动作清单放进 title（悬停可看），避免一屏塞满长实体 id
+        const n = Array.isArray(s.actionTexts) ? s.actionTexts.length : 0;
+        const desc = n ? ` · ${n} 个动作` : '';
+        const title = n ? esc(s.actionTexts.join('、')) : '';
         return `<label style="display:flex;gap:6px;align-items:flex-start;margin:3px 0">
           <input type="checkbox" data-ai-cmd-scene="${esc(s.id)}"${allowed.has(s.id) ? ' checked' : ''}>
-          <span>${esc(s.name || s.id)}<span class="hint">${desc}</span></span>
+          <span title="${title}">${esc(s.name || s.id)}<span class="hint">${desc}</span></span>
         </label>`;
       }).join('');
   }
