@@ -2300,6 +2300,14 @@ function attachAdmin(app, options = {}) {
         espMachineOrFail,
         fallbackUpload: aiReplyUpload.single('file'),
         log: (msg) => console.log(msg),
+        // 语音指令控制只开放「手动控制」，执行前 ai_reply 还会按设备白名单再校验一次。
+        // 用惰性函数包一层：sceneEngine 在本函数稍后才初始化，注册时不能直接调用。
+        listManualScenes: () => sceneEngine.list()
+            .filter((s) => s && s.kind === 'manual' && !s.deletedAt)
+            .map((s) => ({ id: s.id, name: s.name, actionTexts: s.actionTexts || [] })),
+        runManualScene: (sceneId) => sceneEngine.run(sceneId, { reason: 'voice', force: true }),
+        getStates: (ids) => haCatalogService.getStates(ids),
+        machineOf: (id) => readMachines()[id] || null,
     });
 
     // 节目编辑：全局一份，仅 admin 可读写。数据目录沿用线上 screen/datas。

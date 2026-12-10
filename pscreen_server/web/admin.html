@@ -868,7 +868,13 @@
           <label style="display:flex;gap:6px;align-items:center">
             <input id="ai-enabled" type="checkbox"> 启用智能应答
           </label>
-          <span class="hint">关闭时设备提问会播放兜底语音</span>
+          <label style="display:flex;gap:6px;align-items:center">
+            <input id="ai-cmd-enabled" type="checkbox"> 启用语音指令控制
+          </label>
+          <label style="display:flex;gap:6px;align-items:center">
+            单次最多动作 <input id="ai-cmd-max" type="number" min="1" max="5" style="width:64px" value="3">
+          </label>
+          <span class="hint">关闭智能应答时设备会播放兜底语音；关闭指令控制时只做问答</span>
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
           <div>
@@ -923,6 +929,20 @@
         </div>
       </div>
       <div class="card" style="margin-bottom:12px">
+        <h3 style="margin:0 0 8px;font-size:13px">语音指令白名单</h3>
+        <p class="hint">按设备授权：只有勾选的手动控制会被执行，只有填写的实体/属性会被读取。模型返回的 id 不在白名单内会被直接拒绝，不会报错也不会执行。普通话和粤语都支持：确认语跟随提问语言，执行结果播报也会自动切换。可读状态每行一个，格式「实体 id 名称 [属性]」，例如 sensor.living_temperature 客厅温度，或 climate.living_room 客厅空调 current_temperature。</p>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <span class="hint">设备</span>
+          <select id="ai-cmd-dev"><option value="">选择 ESP 主机</option></select>
+          <button class="btn small" id="ai-cmd-save" type="button">保存该设备白名单</button>
+          <span class="hint" id="ai-cmd-status">—</span>
+        </div>
+        <div id="ai-cmd-scenes" class="hint" style="margin-bottom:10px">选择设备后加载可执行的手动控制</div>
+        <label style="display:block">可读取的状态（每行一个）
+          <textarea id="ai-cmd-reads" rows="3" placeholder="sensor.living_temperature 客厅温度&#10;climate.living_room 客厅空调 current_temperature" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
+        </label>
+      </div>
+      <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">应答历史</h3>
         <p class="hint">最近 50 条提问与回答（含每句合成音频，可直接试听）。设备取走应答后仍保留，排查「问了没反应」先看这里。</p>
         <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
@@ -948,24 +968,24 @@
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261210e"></script>
-  <script src="admin_js/02-machines.js?v=20261210e"></script>
-  <script src="admin_js/03-dialogs.js?v=20261210e"></script>
-  <script src="admin_js/04-ha.js?v=20261210e"></script>
-  <script src="admin_js/04b-ha-devices.js?v=20261210e"></script>
-  <script src="admin_js/05-config.js?v=20261210e"></script>
-  <script src="admin_js/06-parental.js?v=20261210e"></script>
-  <script src="admin_js/07-layouts.js?v=20261210e"></script>
-  <script src="admin_js/08-traffic.js?v=20261210e"></script>
-  <script src="admin_js/09-programs.js?v=20261210e"></script>
-  <script src="admin_js/10-device-types.js?v=20261210e"></script>
-  <script src="admin_js/11-esp.js?v=20261210e"></script>
-  <script src="admin_js/12-smart.js?v=20261210e"></script>
-  <script src="admin_js/12b-wrappers.js?v=20261210e"></script>
-  <script src="admin_js/13-device-placements.js?v=20261210e"></script>
-  <script src="admin_js/14-kws.js?v=20261210e"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261210e"></script>
-  <script src="admin_js/99-boot.js?v=20261210e"></script>
+  <script src="admin_js/01-core.js?v=20261211c"></script>
+  <script src="admin_js/02-machines.js?v=20261211c"></script>
+  <script src="admin_js/03-dialogs.js?v=20261211c"></script>
+  <script src="admin_js/04-ha.js?v=20261211c"></script>
+  <script src="admin_js/04b-ha-devices.js?v=20261211c"></script>
+  <script src="admin_js/05-config.js?v=20261211c"></script>
+  <script src="admin_js/06-parental.js?v=20261211c"></script>
+  <script src="admin_js/07-layouts.js?v=20261211c"></script>
+  <script src="admin_js/08-traffic.js?v=20261211c"></script>
+  <script src="admin_js/09-programs.js?v=20261211c"></script>
+  <script src="admin_js/10-device-types.js?v=20261211c"></script>
+  <script src="admin_js/11-esp.js?v=20261211c"></script>
+  <script src="admin_js/12-smart.js?v=20261211c"></script>
+  <script src="admin_js/12b-wrappers.js?v=20261211c"></script>
+  <script src="admin_js/13-device-placements.js?v=20261211c"></script>
+  <script src="admin_js/14-kws.js?v=20261211c"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261211c"></script>
+  <script src="admin_js/99-boot.js?v=20261211c"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

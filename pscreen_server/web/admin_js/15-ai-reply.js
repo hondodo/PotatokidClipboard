@@ -4,11 +4,12 @@
   // 查看每台设备最近应答状态。后端在 server/ai_reply.js。
 
   let aiReplyBound = false;
+  let aiCmdScenes = null;   // 手动控制清单缓存，切设备时不必重复请求
 
   const AI_FIELD_IDS = [
     'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
-    'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system',
+    'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-cmd-max',
   ];
 
   function aiSet(id, value) {
@@ -40,6 +41,8 @@
       if (!cfg) return;
       const enabled = $('ai-enabled');
       if (enabled) enabled.checked = !!cfg.enabled;
+      const cmdEnabled = $('ai-cmd-enabled');
+      if (cmdEnabled) cmdEnabled.checked = !!cfg.cmdEnabled;
       // 密钥框 value 恒为空（避免误把打码串当成真值存回去），状态只通过 placeholder 表达：
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = { 'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey };
@@ -61,9 +64,11 @@
       if (status) status.textContent = cfg.enabled
         ? '已启用 · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-')
           + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
+          + ' · 指令控制 ' + (cfg.cmdEnabled ? '开' : '关')
         : '未启用（设备提问会播放兜底语音）';
       await loadAiDeviceStatus(overview);
       await loadAiHistory(overview);
+      await loadAiCommandEditor(overview);
     } catch (error) {
       const status = $('ai-status');
       if (status) status.textContent = '加载失败：' + error.message;
@@ -78,6 +83,7 @@
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxSentences', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
+      'ai-cmd-max': 'cmdMaxActions',
     };
     return map[id] || '';
   }
@@ -93,6 +99,120 @@
       const role = m.role || (m.espCfg && m.espCfg.role) || 'master';
       return role !== 'slave';
     });
+  }
+
+  // ---------- 语音指令白名单 ----------
+  // 只允许勾选「手动控制」：自动场景有触发条件，不适合被一句话直接执行。
+  async function loadAiCommandEditor(overview) {
+    const sel = $('ai-cmd-dev');
+    if (!sel) return;
+    const hosts = aiEspHosts(overview);
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">选择 ESP 主机</option>' + hosts.map((m) => {
+      const id = m.id || m.deviceId;
+      return `<option value="${esc(id)}">${esc(m.name || id)}</option>`;
+    }).join('');
+    sel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : '';
+    // 默认选中第一台主机：场景清单是全局的，但白名单按设备保存，
+    // 不预选会让用户以为「手动控制没显示」。
+    if (!sel.value && hosts.length) sel.value = String(hosts[0].id || hosts[0].deviceId);
+    aiCmdScenes = null;
+    if (sel.value) await loadAiDeviceCommands();
+    else {
+      const box = $('ai-cmd-scenes');
+      if (box) {
+        box.innerHTML = hosts.length
+          ? '<span class="hint">先选择上面的设备，再勾选允许执行的手动控制。</span>'
+          : '<span class="hint">暂无 ESP 主机，请先在「ESP 设备」里添加一台主机。</span>';
+      }
+      const reads = $('ai-cmd-reads');
+      if (reads) reads.value = '';
+      const status = $('ai-cmd-status');
+      if (status) status.textContent = hosts.length ? '先选择设备' : '暂无 ESP 主机';
+    }
+  }
+
+  async function loadAiDeviceCommands() {
+    const sel = $('ai-cmd-dev');
+    const id = sel ? sel.value : '';
+    const status = $('ai-cmd-status');
+    if (!id) {
+      const box = $('ai-cmd-scenes');
+      if (box) box.innerHTML = '<span class="hint">先选择上面的设备，再勾选允许执行的手动控制。</span>';
+      const reads = $('ai-cmd-reads');
+      if (reads) reads.value = '';
+      if (status) status.textContent = '先选择设备';
+      return;
+    }
+    if (status) status.textContent = '加载中…';
+    try {
+      const [allow, sceneData] = await Promise.all([
+        api('/api/admin/ai-reply/commands/' + encodeURIComponent(id)),
+        aiCmdScenes ? Promise.resolve(aiCmdScenes) : api('/api/admin/scenes'),
+      ]);
+      if (!aiCmdScenes) aiCmdScenes = (sceneData && sceneData.scenes) || [];
+      const manual = aiCmdScenes.filter((s) => s && s.kind === 'manual');
+      const allowed = new Set((allow && allow.scenes) || []);
+      renderAiCmdScenes(manual, allowed);
+      const readsEl = $('ai-cmd-reads');
+      if (readsEl) {
+        readsEl.value = ((allow && allow.reads) || [])
+          .map((r) => [r.entityId, r.name, r.attr].filter(Boolean).join(' ')).join('\n');
+      }
+      if (status) {
+        status.textContent = `已授权 ${allowed.size} 个控制 · ${((allow && allow.reads) || []).length} 个状态`;
+      }
+    } catch (error) {
+      if (status) status.textContent = '加载失败：' + error.message;
+    }
+  }
+
+  function renderAiCmdScenes(list, allowed) {
+    const box = $('ai-cmd-scenes');
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<span class="hint">还没有手动控制。先到「智能」页创建一个，或把已有场景设为手动控制。</span>';
+      return;
+    }
+    box.innerHTML = '<div class="hint" style="margin-bottom:4px">勾选允许该设备执行的手动控制：</div>'
+      + list.map((s) => {
+        const desc = Array.isArray(s.actionTexts) && s.actionTexts.length
+          ? ' · ' + esc(s.actionTexts.join('、')) : '';
+        return `<label style="display:flex;gap:6px;align-items:flex-start;margin:3px 0">
+          <input type="checkbox" data-ai-cmd-scene="${esc(s.id)}"${allowed.has(s.id) ? ' checked' : ''}>
+          <span>${esc(s.name || s.id)}<span class="hint">${desc}</span></span>
+        </label>`;
+      }).join('');
+  }
+
+  async function saveAiDeviceCommands() {
+    const sel = $('ai-cmd-dev');
+    const id = sel ? sel.value : '';
+    if (!id) { toast('先选择设备', 'err'); return; }
+    const scenes = Array.from(document.querySelectorAll('[data-ai-cmd-scene]:checked'))
+      .map((el) => el.dataset.aiCmdScene);
+    const reads = [];
+    const text = ($('ai-cmd-reads') && $('ai-cmd-reads').value) || '';
+    for (const line of text.split(/\r?\n/)) {
+      const s = line.trim();
+      if (!s) continue;
+      // 格式：实体 id 名称 [属性]；名称只取一个词，属性可省略
+      const m = s.match(/^([a-z_]+\.[a-z0-9_]+)\s+(\S+)(?:\s+(\S+))?$/i);
+      if (!m) continue;
+      reads.push({ entityId: m[1], name: m[2], attr: m[3] || '' });
+    }
+    try {
+      const saved = await api('/api/admin/ai-reply/commands/' + encodeURIComponent(id), {
+        method: 'POST', body: JSON.stringify({ scenes, reads }),
+      });
+      toast('语音指令白名单已保存', 'ok');
+      const status = $('ai-cmd-status');
+      if (status) {
+        status.textContent = `已授权 ${((saved && saved.scenes) || []).length} 个控制 · ${((saved && saved.reads) || []).length} 个状态`;
+      }
+    } catch (error) {
+      toast('保存失败：' + error.message, 'err');
+    }
   }
 
   async function loadAiDeviceStatus(overview) {
@@ -167,6 +287,14 @@
       // 语言异常（模型混入粤语词被服务端改写）用醒目色标出来，便于回看是否提示词问题
       const warnTag = h.langWarn
         ? `<span style="color:#FF7043"> · ${esc(h.langWarn)}</span>` : '';
+      // 语音指令：把意图和执行结果贴在标题行，排查「说了没反应」时先看这里
+      const intentLabel = { action: '动作', query: '查状态' }[h.intent] || '聊天';
+      const cmdTag = h.cmdMode
+        ? `<span class="hint"> · ${intentLabel}`
+          + (h.cmdCalls && h.cmdCalls.length ? ` · ${h.cmdCalls.length} 个控制` : '')
+          + (h.cmdStatus ? ` · ${esc(h.cmdStatus)}` : '')
+          + '</span>'
+        : '';
       // 回答语言：把「模型原始标记 + 判定后的语种」贴在答案开头，例如
       // （zh-CN 普通话）因为月亮绕着地球转… / （zh-HK 粤语）因为月亮绕住地球转…
       // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
@@ -180,7 +308,8 @@
         ? `<span class="hint">（${esc(h.lang)} ${h.lang === 'zh-HK' ? '粤语' : '普通话'}`
           // 语音判定时模型标记只是核对项，漏了不影响音色，不必打扰用户
           + `${srcLabel ? ' · ' + srcLabel : ''}`
-          + `${h.marked === false && h.langSource !== 'stt' ? ' · 模型漏标记' : ''}）</span>`
+          // 指令模式的回答是 JSON，本来就不该有语种标记，不能误报「漏标记」
+          + `${h.marked === false && h.langSource !== 'stt' && !h.cmdMode ? ' · 模型漏标记' : ''}）</span>`
         : '';
       // 屏显对照：t=模型原文（繁体/粤语字，用于合成音频），d=设备实际显示的文字
       // （简繁已转换、字库缺字已清理）。两者不同才在下面补一行，方便逐句核对转换。
@@ -188,12 +317,24 @@
       const lr = h.llmReq && typeof h.llmReq === 'object' ? h.llmReq : null;
       const ctxLines = (lr && Array.isArray(lr.ctx) ? lr.ctx : [])
         .map((m) => `[${m.role}] ${m.content}`).join('\n');
+      // 默认只露一行摘要；完整 system/上下文收进第二层，避免一条记录撑满屏幕。
+      const rawText = String(h.answerRaw || '').replace(/\s+/g, ' ').trim();
+      const rawShort = rawText.slice(0, 220);
+      const cmdDetail = h.cmdMode
+        ? `意图：${intentLabel}`
+          + (h.cmdCalls && h.cmdCalls.length ? ` · 控制：${h.cmdCalls.join('、')}` : '')
+          + (h.cmdStatus ? ` · ${h.cmdStatus}` : '')
+        : '';
       const reqBlock = (lr || h.answerRaw)
         ? `<details style="margin:6px 0 2px">
-            <summary class="hint" style="cursor:pointer">发给模型的请求 / 原始返回</summary>
-            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【system 尾部】${esc((lr && lr.systemTail) || '（本次未记录）')}</div>
-            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【上下文 ${(lr && lr.ctx ? lr.ctx.length : 0)} 条${lr && lr.langSwitched ? ' · 因语言切换已清空' : ''}】\n${esc(ctxLines || '（无）')}</div>
-            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【原始返回】${esc(h.answerRaw || '（未记录）')}</div>
+            <summary class="hint" style="cursor:pointer">模型返回${cmdDetail ? ' · ' + esc(cmdDetail) : ''}</summary>
+            <div class="hint" style="white-space:pre-wrap;margin-top:4px">${esc(rawShort || '（未记录）')}${rawText.length > rawShort.length ? '…' : ''}</div>
+            <details style="margin-top:4px">
+              <summary class="hint" style="cursor:pointer">完整请求 / 上下文</summary>
+              <div class="hint" style="white-space:pre-wrap;margin-top:4px">【system 尾部】${esc((lr && lr.systemTail) || '（本次未记录）')}</div>
+              <div class="hint" style="white-space:pre-wrap;margin-top:4px">【上下文 ${(lr && lr.ctx ? lr.ctx.length : 0)} 条${lr && lr.langSwitched ? ' · 因语言切换已清空' : ''}】\n${esc(ctxLines || '（无）')}</div>
+              <div class="hint" style="white-space:pre-wrap;margin-top:4px">【原始返回】${esc(h.answerRaw || '（未记录）')}</div>
+            </details>
           </details>`
         : '';
       const rows = (h.sentences || []).map((s, i) => {
@@ -217,6 +358,7 @@
           <span>问：${esc(h.question || '（未识别到语音）')}</span>
           ${badge}
           ${warnTag}
+          ${cmdTag}
         </summary>
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
@@ -249,6 +391,8 @@
       idleTimeoutMin: Number(aiVal('ai-idle')) || 10,
       fallbackText: aiVal('ai-fallback-text'),
       systemPrompt: aiVal('ai-system'),
+      cmdEnabled: !!($('ai-cmd-enabled') && $('ai-cmd-enabled').checked),
+      cmdMaxActions: Number(aiVal('ai-cmd-max')) || 3,
     };
     try {
       await api('/api/admin/ai-reply/config', { method: 'POST', body: JSON.stringify(payload) });
@@ -285,6 +429,8 @@
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
     $('ai-reload-btn')?.addEventListener('click', loadAiReply);
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);
+    $('ai-cmd-dev')?.addEventListener('change', loadAiDeviceCommands);
+    $('ai-cmd-save')?.addEventListener('click', saveAiDeviceCommands);
     $('ai-history-reload')?.addEventListener('click', () => { aiRefreshHistory(); });
     $('ai-history-dev')?.addEventListener('change', () => { aiRefreshHistory(); });
     $('ai-history-clear')?.addEventListener('click', async () => {

@@ -73,6 +73,10 @@ const DEFAULT_CONFIG = () => ({
     systemPrompt: '你是小朋友的语音助手，回答要简短、亲切、口语化，尽量一句话说完，不要使用列表、编号或特殊符号。',
     fallbackText: '暂时无法回答，稍后再试',
     fallbackAudio: '',    // fallback.mp3 的相对 URL（上传后填）
+    // 语音指令控制：模型只返回 JSON，服务端按每台设备的白名单校验后执行手动控制/读状态。
+    // 默认关闭，避免升级后设备突然能控制家电。
+    cmdEnabled: false,
+    cmdMaxActions: 3,     // 单次语音最多执行几个手动控制
 });
 
 const CFG_KEYS = Object.keys(DEFAULT_CONFIG());
@@ -83,6 +87,14 @@ const HISTORY_KEEP = 200;               // 后台历史记录最多保留条数
 const STT_TIMEOUT_MS = 30000;
 const TTS_TIMEOUT_MS = 30000;
 const LLM_TIMEOUT_MS = 40000;
+const MAX_CMD_SCENES = 40;              // 每台设备最多授权多少个手动控制
+const MAX_CMD_READS = 40;               // 每台设备最多授权多少个可读实体
+const MAX_CMD_READ_ITEMS = 5;           // 单次提问最多读几个状态
+const CMD_ACTION_TIMEOUT_MS = 8000;     // 单个手动控制执行超时（超时视为已转后台）
+const CMD_STATE_TIMEOUT_MS = 6000;
+const ENTITY_ID_RE = /^[a-z_]+\.[a-z0-9_]+$/i;
+const SCENE_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
+const ATTR_RE = /^[A-Za-z0-9_]{1,40}$/;
 
 function mask(value) {
     const s = String(value || '');
@@ -354,6 +366,11 @@ function attachAiReply(app, opts) {
         jsonFail,
         safeDeviceId,
         espMachineOrFail,
+        // 语音指令控制的执行/读取能力由 admin.js 注入，ai_reply 本身不直接碰 HA/场景引擎。
+        listManualScenes,
+        runManualScene,
+        getStates,
+        machineOf,
         log = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
@@ -367,13 +384,22 @@ function attachAiReply(app, opts) {
     const repliesFile = path.join(dir, 'replies.json');
     const historyFile = path.join(dir, 'history.json');
     const fallbackFile = path.join(dir, 'fallback.mp3');
+    // 每台设备的语音指令白名单：{ deviceId: { scenes:[id], reads:[{entityId,name,attr}] } }
+    // 单独一份文件，避免和密钥配置混在一起，也方便手工备份/回滚。
+    const commandsFile = path.join(dir, 'commands.json');
     fs.mkdirSync(audioDir, { recursive: true });
+
+    const commandSceneList = typeof listManualScenes === 'function' ? listManualScenes : () => [];
+    const commandSceneRun = typeof runManualScene === 'function' ? runManualScene : null;
+    const commandGetStates = typeof getStates === 'function' ? getStates : null;
+    const commandMachineOf = typeof machineOf === 'function' ? machineOf : () => null;
 
     function clampCfg(cfg) {
         cfg.maxChars = Math.min(1000, Math.max(40, Number(cfg.maxChars) || 200));
         cfg.maxSentences = Math.min(MAX_REPLY_SENTENCES, Math.max(1, Number(cfg.maxSentences) || 8));
         cfg.ctxRounds = Math.min(20, Math.max(0, Number(cfg.ctxRounds) || 0));
         cfg.idleTimeoutMin = Math.min(1440, Math.max(1, Number(cfg.idleTimeoutMin) || 10));
+        cfg.cmdMaxActions = Math.min(5, Math.max(1, Number(cfg.cmdMaxActions) || 3));
         return cfg;
     }
 
@@ -392,7 +418,7 @@ function attachAiReply(app, opts) {
         const next = Object.assign({}, prev);
         const SECRET_KEYS = ['azureKey', 'deepseekKey'];
         for (const k of CFG_KEYS) {
-            if (k === 'enabled') { next.enabled = !!input.enabled; continue; }
+            if (k === 'enabled' || k === 'cmdEnabled') { next[k] = !!input[k]; continue; }
             if (k === 'fallbackAudio') continue; // 保留由上传接口维护的兜底语音
             if (typeof next[k] === 'number') {
                 if (input[k] !== undefined && input[k] !== null && String(input[k]) !== '') {
@@ -441,6 +467,288 @@ function attachAiReply(app, opts) {
             if (all.length > HISTORY_KEEP) all.length = HISTORY_KEEP;
             writeJson(historyFile, all);
         } catch (e) { log('[ai] 历史写入失败: ' + e.message); }
+    }
+
+    // ---------- 语音指令白名单 ----------
+    // 模型输出永远不可信：这里存的是「这台设备允许做什么」，执行前逐条比对。
+    function readCommands() {
+        const raw = readJson(commandsFile, null);
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+
+    function normalizeDeviceCommands(input) {
+        const src = input && typeof input === 'object' ? input : {};
+        const scenes = [];
+        const sceneSeen = new Set();
+        // 只认当前仍存在的手动控制：避免保存一个已被删除/拼错的 id，执行时永远失败。
+        const knownScenes = new Set(commandSceneList().map((item) => item && item.id).filter(Boolean));
+        for (const raw of (Array.isArray(src.scenes) ? src.scenes : [])) {
+            const id = String(raw || '').trim();
+            if (!SCENE_ID_RE.test(id) || sceneSeen.has(id) || !knownScenes.has(id)) continue;
+            sceneSeen.add(id);
+            scenes.push(id);
+            if (scenes.length >= MAX_CMD_SCENES) break;
+        }
+        const reads = [];
+        const readSeen = new Set();
+        for (const raw of (Array.isArray(src.reads) ? src.reads : [])) {
+            const item = raw && typeof raw === 'object' ? raw : {};
+            const entityId = String(item.entityId || '').trim();
+            const name = String(item.name || '').trim().slice(0, 40);
+            const attr = ATTR_RE.test(String(item.attr || '').trim()) ? String(item.attr).trim() : '';
+            // 同一实体可以配多个属性（如 current_temperature / current_humidity），按「实体+属性」去重。
+            const key = entityId + '|' + attr;
+            if (!ENTITY_ID_RE.test(entityId) || readSeen.has(key)) continue;
+            readSeen.add(key);
+            reads.push({ entityId, name, attr });
+            if (reads.length >= MAX_CMD_READS) break;
+        }
+        return { scenes, reads };
+    }
+
+    function commandsOf(deviceId) {
+        return normalizeDeviceCommands(readCommands()[deviceId]);
+    }
+
+    function saveCommandsFor(deviceId, input) {
+        const all = readCommands();
+        all[deviceId] = normalizeDeviceCommands(input);
+        writeJson(commandsFile, all);
+        return all[deviceId];
+    }
+
+    // 把白名单翻译成「模型能看懂、也足够短」的目录；已被删除的场景自动过滤。
+    function commandCatalog(deviceId) {
+        const allow = commandsOf(deviceId);
+        const sceneById = new Map();
+        for (const scene of commandSceneList()) {
+            if (scene && scene.id) sceneById.set(scene.id, scene);
+        }
+        const scenes = allow.scenes
+            .filter((id) => sceneById.has(id))
+            .map((id) => {
+                const scene = sceneById.get(id);
+                return {
+                    id,
+                    name: String(scene.name || id).slice(0, 40),
+                    desc: (Array.isArray(scene.actionTexts) ? scene.actionTexts.join('、') : '').slice(0, 120),
+                };
+            });
+        return { scenes, reads: allow.reads };
+    }
+
+    function buildCommandPrompt(deviceId, cfg) {
+        const machine = commandMachineOf(deviceId);
+        const machineName = machine && machine.name ? machine.name : deviceId;
+        const catalog = commandCatalog(deviceId);
+        const sceneLines = catalog.scenes.length
+            ? catalog.scenes.map((s, i) => `${i + 1}. id=${s.id}｜名称=${s.name}${s.desc ? '｜动作=' + s.desc : ''}`).join('\n')
+            : '（无，当前设备没有授权任何手动控制）';
+        const readLines = catalog.reads.length
+            ? catalog.reads.map((r, i) => {
+                const attr = r.attr ? `｜属性=${r.attr}` : '';
+                return `${i + 1}. id=${r.entityId}｜名称=${r.name || r.entityId}${attr}`;
+            }).join('\n')
+            : '（无，当前设备没有授权读取任何状态）';
+        return `\n\n【语音指令模式，必须遵守】
+你可以控制家庭设备，也可以读取状态。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
+当前提问设备：${machineName}（${deviceId}）。
+
+可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
+${sceneLines}
+
+可读取的状态（只能选这些；同一实体的多个属性会一起返回）：
+${readLines}
+
+输出格式（三选一）：
+1) 执行动作：{"intent":"action","say":"给用户的一句确认语","calls":[{"kind":"scene","id":"上面列出的 id"}]}
+2) 查询状态：{"intent":"query","say":"一句简短回应，不要编造具体数值","reads":["上面列出的实体 id"]}
+3) 普通聊天或做不到：{"intent":"chat","say":"口语化回答"}
+
+要求：
+- 一次最多 ${cfg.cmdMaxActions} 个动作，同一件事只选一个最合适的。
+- 用户没明确要求控制设备时，用 chat，不要硬凑动作。
+- 用户要求的动作不在清单里时，用 chat 说明做不到，不要编造 id。
+- say 要口语化、简短，适合语音朗读；查询状态时不要在 say 里猜数值。
+- 不要输出 lang 字段，语言由系统按用户提问决定。`;
+    }
+
+    function sceneNameMap(deviceId) {
+        const map = new Map();
+        for (const scene of commandSceneList()) {
+            if (scene && scene.id) map.set(scene.id, String(scene.name || scene.id));
+        }
+        return map;
+    }
+
+    function sceneNameOf(deviceId, sceneId) {
+        const scene = commandSceneList().find((item) => item && item.id === sceneId);
+        return scene ? String(scene.name || sceneId) : sceneId;
+    }
+
+    // 解析模型返回：容忍 ```json 围栏、前后多余文字；失败返回 null 走普通文本兜底。
+    function parseCommand(raw) {
+        const s = String(raw || '').replace(/```json/gi, '```').replace(/```/g, '').trim();
+        const start = s.indexOf('{');
+        const end = s.lastIndexOf('}');
+        if (start < 0 || end <= start) return null;
+        try {
+            const obj = JSON.parse(s.slice(start, end + 1));
+            if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+            return obj;
+        } catch (e) { return null; }
+    }
+
+    // 模型可能返回 ["s_xxx"]，也可能返回 [{"kind":"scene","id":"s_xxx"}]，
+    // 两种都必须认，否则会出现「嘴上说打开了，实际没执行」。
+    function sceneIdOfCall(raw) {
+        if (typeof raw === 'string') return raw.trim();
+        if (!raw || typeof raw !== 'object') return '';
+        if (raw.kind && String(raw.kind) !== 'scene') return '';
+        return String(raw.id || raw.sceneId || '').trim();
+    }
+
+    function pickSceneCalls(obj, deviceId, cfg) {
+        const allow = new Set(commandsOf(deviceId).scenes);
+        const out = [];
+        const seen = new Set();
+        for (const raw of (Array.isArray(obj.calls) ? obj.calls : [])) {
+            const id = sceneIdOfCall(raw);
+            if (!id || !allow.has(id) || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+            if (out.length >= cfg.cmdMaxActions) break;
+        }
+        return out;
+    }
+
+    function pickReads(obj, deviceId) {
+        // 模型只返回实体 id；同一实体配了几个属性就一起读，避免它去猜属性名。
+        const byId = new Map();
+        for (const item of commandsOf(deviceId).reads) {
+            if (!byId.has(item.entityId)) byId.set(item.entityId, []);
+            byId.get(item.entityId).push(item);
+        }
+        const out = [];
+        const seen = new Set();
+        for (const raw of (Array.isArray(obj.reads) ? obj.reads : [])) {
+            const id = String(raw && typeof raw === 'object' ? raw.entityId : raw || '').trim();
+            if (seen.has(id) || !byId.has(id)) continue;
+            seen.add(id);
+            for (const item of byId.get(id)) {
+                out.push(item);
+                if (out.length >= MAX_CMD_READ_ITEMS) break;
+            }
+            if (out.length >= MAX_CMD_READ_ITEMS) break;
+        }
+        return out;
+    }
+
+    function commandEcho(intent, say, extra) {
+        const obj = { intent, say: String(say || '').slice(0, 120) };
+        // 回显统一写成 prompt 要求的对象格式，避免下一轮模型照着历史用字符串。
+        if (extra && Array.isArray(extra.calls) && extra.calls.length) {
+            obj.calls = extra.calls.map((id) => ({ kind: 'scene', id }));
+        }
+        if (extra && Array.isArray(extra.reads) && extra.reads.length) obj.reads = extra.reads;
+        return JSON.stringify(obj).slice(0, 300);
+    }
+
+    function withTimeout(promise, ms, message) {
+        let timer = null;
+        return Promise.race([
+            Promise.resolve(promise),
+            new Promise((resolve, reject) => {
+                timer = setTimeout(() => reject(new Error(message || '超时')), ms);
+            }),
+        ]).finally(() => { if (timer) clearTimeout(timer); });
+    }
+
+    // 并行执行多个手动控制。超时不等于失败：场景可能还在后台跑，播报要说「已开始执行」。
+    async function executeSceneCalls(ids) {
+        if (!commandSceneRun) return ids.map((id) => ({ id, ok: false, reason: '动作执行器未就绪' }));
+        return Promise.all(ids.map(async (id) => {
+            try {
+                const result = await withTimeout(commandSceneRun(id), CMD_ACTION_TIMEOUT_MS, '执行超时');
+                const ok = !!(result && result.ok);
+                return {
+                    id,
+                    ok,
+                    pending: false,
+                    reason: ok ? '' : String((result && (result.reason || result.error)) || '执行失败').slice(0, 80),
+                };
+            } catch (e) {
+                return { id, ok: false, pending: true, reason: String(e && e.message || '执行超时').slice(0, 80) };
+            }
+        }));
+    }
+
+    async function readStatesOf(items) {
+        if (!commandGetStates || !items.length) {
+            return items.map((item) => ({ ...item, value: '', unit: '', ok: false }));
+        }
+        const ids = [...new Set(items.map((item) => item.entityId))];
+        let states = null;
+        try {
+            states = await withTimeout(commandGetStates(ids), CMD_STATE_TIMEOUT_MS, '读取状态超时');
+        } catch (e) {
+            log('[ai] 读取状态失败: ' + e.message);
+        }
+        return items.map((item) => {
+            const state = states && states[item.entityId];
+            const attrs = (state && state.attributes) || {};
+            const raw = item.attr ? attrs[item.attr] : (state && state.state);
+            // 只播报标量；数组/对象属性（如 supported_features）念出来没有意义。
+            const value = (raw == null || typeof raw === 'object') ? '' : String(raw);
+            const bad = !value || value === 'unknown' || value === 'unavailable';
+            const unit = attrs.unit_of_measurement ? String(attrs.unit_of_measurement) : '';
+            return { ...item, value: bad ? '' : value, unit, ok: !bad };
+        });
+    }
+
+    // 状态句是服务端模板，必须跟随提问语言：粤语提问不能回一段普通话播报。
+    function cmdPhrase(lang, cn, hk) {
+        return lang === 'zh-HK' ? hk : cn;
+    }
+
+    function actionStatusText(results, deviceId, lang) {
+        if (!results.length) {
+            return cmdPhrase(lang, '这个操作不在授权范围内，我没有执行', '呢個操作未獲授權，我冇執行');
+        }
+        const names = sceneNameMap(deviceId);
+        const label = (item) => names.get(item.id) || item.id;
+        const okNames = results.filter((item) => item.ok).map(label);
+        const pendingNames = results.filter((item) => !item.ok && item.pending).map(label);
+        const badNames = results.filter((item) => !item.ok && !item.pending).map(label);
+        const parts = [];
+        if (okNames.length) parts.push(okNames.join('、') + cmdPhrase(lang, '已经执行好了', '已經做好咗'));
+        if (pendingNames.length) parts.push(pendingNames.join('、') + cmdPhrase(lang, '已经开始执行了', '已經開始執行'));
+        if (badNames.length) parts.push(badNames.join('、') + cmdPhrase(lang, '没执行成功', '執行唔到'));
+        return parts.join('，') || cmdPhrase(lang, '没有执行任何动作', '冇執行到任何動作');
+    }
+
+    function stateStatusText(rows, deviceId, lang) {
+        const reads = commandsOf(deviceId).reads;
+        const nameOf = new Map(reads.map((item) => [item.entityId, item.name]));
+        const okRows = rows.filter((item) => item.ok && item.value);
+        if (!okRows.length) return cmdPhrase(lang, '现在读不到这个状态', '而家讀唔到呢個狀態');
+        return okRows.map((item) => {
+            const name = item.name || nameOf.get(item.entityId) || item.entityId;
+            return name + cmdPhrase(lang, '是', '係') + item.value + (item.unit ? item.unit : '');
+        }).join('，');
+    }
+
+    // 单句合成（失败只丢声音，不丢文字）。
+    async function ttsPart(text, cfg, voice) {
+        const t = String(text || '').trim();
+        const d = screenSafe(t);
+        try {
+            const mp3 = await tts(t, cfg, voice);
+            return { t, d, u: saveAudio(mp3) };
+        } catch (e) {
+            log('[ai] 分句 TTS 失败: ' + e.message);
+            return { t, d, u: '' };
+        }
     }
 
     function publicConfig() {
@@ -552,18 +860,30 @@ function attachAiReply(app, opts) {
 
     async function llm(messages, cfg) {
         if (!cfg.deepseekKey) throw new Error('未配置 DeepSeek 密钥');
-        const body = JSON.stringify({
-            model: cfg.deepseekModel || 'deepseek-chat',
-            messages,
-            max_tokens: Math.max(64, Math.round(cfg.maxChars * 2)),
-            temperature: 0.7,
-            stream: false,
-        });
-        const res = await httpsPost(cfg.deepseekUrl, {
-            'Authorization': 'Bearer ' + cfg.deepseekKey,
-            'Content-Type': 'application/json',
-            'Content-Length': Buffer.byteLength(body),
-        }, Buffer.from(body, 'utf8'), LLM_TIMEOUT_MS);
+        const call = async (withJsonMode) => {
+            const payload = {
+                model: cfg.deepseekModel || 'deepseek-chat',
+                messages,
+                max_tokens: Math.max(64, Math.round(cfg.maxChars * 2 + 80)),
+                // 指令模式要稳定抽取 JSON，温度压低；普通聊天保持原来的活泼语气。
+                temperature: cfg.cmdEnabled ? 0.2 : 0.7,
+                stream: false,
+            };
+            if (withJsonMode && cfg.cmdEnabled) payload.response_format = { type: 'json_object' };
+            const body = JSON.stringify(payload);
+            const res = await httpsPost(cfg.deepseekUrl, {
+                'Authorization': 'Bearer ' + cfg.deepseekKey,
+                'Content-Type': 'application/json',
+                'Content-Length': Buffer.byteLength(body),
+            }, Buffer.from(body, 'utf8'), LLM_TIMEOUT_MS);
+            return res;
+        };
+        let res = await call(true);
+        // 自建/代理接口可能不认 response_format：退一次纯提示词约束，避免整个功能不可用。
+        if (cfg.cmdEnabled && (res.status === 400 || res.status === 422)) {
+            log('[ai] 接口不支持 response_format，已改为提示词约束 JSON');
+            res = await call(false);
+        }
         if (res.status !== 200) throw new Error('DeepSeek HTTP ' + res.status + ' ' + res.body.toString('utf8').slice(0, 120));
         let data;
         try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('DeepSeek 响应异常'); }
@@ -665,7 +985,7 @@ function attachAiReply(app, opts) {
     }
 
     // 会话：按空闲超时决定是否开启新会话；返回裁剪后的上下文 messages。
-    function buildMessages(deviceId, question, cfg, now, hintLang) {
+    function buildMessages(deviceId, question, cfg, now, hintLang, cmdMode) {
         const sessions = readSessions();
         let s = sessions[deviceId];
         const idle = cfg.idleTimeoutMin * 60 * 1000;
@@ -691,20 +1011,23 @@ function attachAiReply(app, opts) {
         //  2) 开头标记格式：标记只用于核对，音色由服务端按 hintLang 决定。
         let langRule = '';
         if (hintLang === 'zh-HK') {
-            langRule = '\n\n【本次语言：粤语】用户刚才说的是粤语。你必须用粤语口语回答'
-                + '（「嘅/係/唔/咗/睇/佢/咁/㗎」这类用字)，并在回答第一个词输出 zh-HK，紧跟一个空格再写正文。';
+            langRule = '\n\n【本次语言：粤语】用户刚才说的是粤语，回答（JSON 里的 say）必须用粤语口语'
+                + '（「嘅/係/唔/咗/睇/佢/咁/㗎」这类用字）。';
+            // 指令模式输出 JSON，不能再让模型在开头写 zh-HK 标记，否则 JSON 直接解析失败。
+            if (!cmdMode) langRule += '并在回答第一个词输出 zh-HK，紧跟一个空格再写正文。';
         } else if (hintLang === 'zh-CN') {
             // 禁用清单是必要的：模型会混进「咩/嘅/咁」这类粤语字，听起来很怪
-            langRule = '\n\n【本次语言：普通话】用户刚才说的是普通话。你必须用普通话回答，'
+            langRule = '\n\n【本次语言：普通话】用户刚才说的是普通话，回答（JSON 里的 say）必须用普通话，'
                 + '禁止使用粤语字词（咩/嘅/咗/係/喺/冇/佢/哋/睇/咁/嘢/嚟/啲/㗎/噉），'
-                + '也不要用「有咩/點解/點樣/邊度」这类粤语说法，'
-                + '并在回答第一个词输出 zh-CN，紧跟一个空格再写正文。';
+                + '也不要用「有咩/點解/點樣/邊度」这类粤语说法。';
+            if (!cmdMode) langRule += '并在回答第一个词输出 zh-CN，紧跟一个空格再写正文。';
         }
-        const systemContent = String(cfg.systemPrompt || '')
-            + langRule
-            + '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
-            + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
-            + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
+        const formatRule = cmdMode
+            ? buildCommandPrompt(deviceId, cfg)
+            : '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
+                + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
+                + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
+        const systemContent = String(cfg.systemPrompt || '') + langRule + formatRule;
         const messages = [{ role: 'system', content: systemContent }]
             .concat(history)
             .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
@@ -720,6 +1043,7 @@ function attachAiReply(app, opts) {
             messages, session: s, sessions,
             debug: {
                 systemTail: systemContent.slice(-380),
+                cmdMode: !!cmdMode,
                 ctx: history.slice(-6).map((m) => ({
                     role: m.role, content: String(m.content || '').slice(0, 90),
                 })),
@@ -731,12 +1055,15 @@ function attachAiReply(app, opts) {
     // 上下文里的回答**必须带语种标记**（和 system 要求一致）。此前存的是剥掉标记的
     // 正文，模型在历史里看到的都是「不带标记的回答」，于是学着不带 → 漏标记频发；
     // 带标记的示例同时能强化「按用户语言切换」。
-    function finishSession(deviceId, answer, ctx, sessions, markLang) {
+    function finishSession(deviceId, answer, ctx, sessions, markLang, echo) {
         const s = sessions[deviceId];
         if (s && Array.isArray(s.messages) && s.messages.length) {
             const tag = markLang === 'zh-HK' ? 'zh-HK ' : (markLang === 'zh-CN' ? 'zh-CN ' : '');
+            // 指令模式下上下文里存 JSON 回显，让模型下一轮继续按同样格式输出；
+            // 普通模式仍存「标记 + 正文」，用于语言风格延续。
+            const content = echo ? String(echo) : (tag + String(answer));
             s.messages[s.messages.length - 1] = {
-                role: 'assistant', content: (tag + String(answer)).slice(0, 300),
+                role: 'assistant', content: content.slice(0, 300),
             };
             sessions[deviceId] = s;
             saveSessions(sessions);
@@ -794,54 +1121,119 @@ function attachAiReply(app, opts) {
             log('[ai] ' + deviceId + ' 识别(' + (sttRes.lang || '无语种') + '/' + decided.source
                 + '/' + sttRes.engine + '): ' + question);
             const now = Date.now();
-            const ctx = buildMessages(deviceId, question, cfg, now, hintLang);
+            // 指令模式：system 里追加「当前设备 + 白名单 + JSON 格式」，并要求模型只输出 JSON。
+            const ctx = buildMessages(deviceId, question, cfg, now, hintLang, cfg.cmdEnabled);
             const raw = await llm(ctx.messages, cfg);
-            // 先剥「开头语种标记」再截断：标记不参与下发/合成，但后台历史留原文。
-            // cleanAnswer 的 maxChars 是回答字数上限，这里多留 12 字余量给标记。
-            const rawClean = cleanAnswer(raw, cfg.maxChars + 12);
-            const mark = parseLangMark(rawClean);
-            let answer = mark.text;
-            // 模型只吐了标记没有正文：宁可走兜底语音，也不能把「zh-HK」念给用户听
-            if (!answer) throw new Error('回答为空（只有语种标记）');
-            if (answer.length > cfg.maxChars) answer = answer.slice(0, cfg.maxChars);
-            // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对：
-            // 已明确指定语言后，模型若还答成另一种语言，那是回答质量问题，
-            // 不该反过来把音色切走（否则粤语提问会突然冒出普通话音色）。
+            // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对。
             const lang = hintLang;
             const voice = voiceFor(lang, cfg);
-            // 普通话提问但回答里混进粤语字词（模型被历史示例或惯性带偏）：就地净化成
-            // 普通话。音频与屏显都用净化后的文本，否则就是「普通话音色念粤语词」的怪味。
+            const cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
+            let intent = 'chat';
+            if (cmdObj) {
+                const wanted = String(cmdObj.intent || '').trim();
+                if (wanted === 'action' || wanted === 'query') intent = wanted;
+            }
+            let mark = { lang: '', text: '', marked: false };
+            let answer = '';
+            let sentences = null;
+            let cmdCalls = [];
+            let cmdReads = [];
+            let cmdResults = [];
+            let cmdStatus = '';
+            let echo = '';
             let langWarn = '';
-            // 判定用「净化前后是否变化」，而不是「含不含粤语特征字」：
-            // 特征表里的「晒」「喇」在普通话里也常用（晒太阳、喇叭），按字判会误伤。
-            if (lang === 'zh-CN') {
-                const fixed = mandarinize(answer);
-                if (fixed && fixed !== answer) {
-                    langWarn = '模型混入粤语词，已按普通话改写';
-                    log('[ai] ' + deviceId + ' ' + langWarn + '：' + answer + ' → ' + fixed);
-                    answer = fixed;
+
+            // 说出口的文本统一净化：普通话提问时把模型偶发的粤语用字改回普通话。
+            const speak = (text) => {
+                let s = cleanAnswer(typeof text === 'string' ? text : '', cfg.maxChars);
+                if (lang === 'zh-CN') {
+                    const fixed = mandarinize(s);
+                    if (fixed && fixed !== s) s = fixed;
+                }
+                return s;
+            };
+
+            if (cmdObj && intent === 'action') {
+                const ids = pickSceneCalls(cmdObj, deviceId, cfg);
+                if (!ids.length) {
+                    // 模型想执行但白名单里没有：绝不能沿用模型「已经打开」的确认语，
+                    // 否则用户会以为执行成功，实际什么都没发生。
+                    const denied = cmdPhrase(lang, '这个动作不在授权范围内，我没有执行', '呢個動作未獲授權，我冇執行');
+                    intent = 'chat';
+                    answer = denied;
+                    cmdStatus = denied;
+                    echo = commandEcho('chat', denied, null);
+                    log('[ai] ' + deviceId + ' 未执行动作，原始 calls：' + JSON.stringify(cmdObj.calls).slice(0, 200));
+                } else {
+                    let say = speak(cmdObj.say);
+                    if (!say) say = cmdPhrase(lang, '好的，我帮你处理', '好，我幫你處理');
+                    // 执行与「确认语」合成并行：总延迟约 max(执行, 合成)，不是相加。
+                    const execP = executeSceneCalls(ids);
+                    const sayPart = await ttsPart(say, cfg, voice);
+                    const results = await execP;
+                    cmdStatus = actionStatusText(results, deviceId, lang);
+                    const statusPart = await ttsPart(cmdStatus, cfg, voice);
+                    sentences = [sayPart, statusPart];
+                    answer = [say, cmdStatus].filter(Boolean).join('。');
+                    cmdCalls = ids;
+                    cmdResults = results;
+                    echo = commandEcho('action', say, { calls: ids });
+                }
+            } else if (cmdObj && intent === 'query') {
+                const reads = pickReads(cmdObj, deviceId);
+                if (!reads.length) {
+                    const denied = cmdPhrase(lang, '这个状态还没授权读取，我查不到', '呢個狀態未獲授權，我讀唔到');
+                    intent = 'chat';
+                    answer = denied;
+                    cmdStatus = denied;
+                    echo = commandEcho('chat', denied, null);
+                    log('[ai] ' + deviceId + ' 未读取状态，原始 reads：' + JSON.stringify(cmdObj.reads).slice(0, 200));
+                } else {
+                    let say = speak(cmdObj.say);
+                    if (!say) say = cmdPhrase(lang, '我看看', '我睇睇');
+                    // 读状态与「我看看」合成并行，读到真实值后再补状态句。
+                    const readP = readStatesOf(reads);
+                    const sayPart = await ttsPart(say, cfg, voice);
+                    const rows = await readP;
+                    cmdStatus = stateStatusText(rows, deviceId, lang);
+                    const statusPart = await ttsPart(cmdStatus, cfg, voice);
+                    sentences = [sayPart, statusPart];
+                    answer = [say, cmdStatus].filter(Boolean).join('。');
+                    cmdReads = reads.map((item) => item.entityId);
+                    cmdResults = rows;
+                    echo = commandEcho('query', say, { reads: cmdReads });
                 }
             }
-            finishSession(deviceId, answer, ctx, ctx.sessions, lang);
-            const texts = splitSentences(answer, cfg.maxSentences);
-            if (!texts.length) throw new Error('分句为空');
-            log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
-                + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 模型漏标记'));
-            // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
-            // 单句失败不整单作废：该句只显示文字不播声音（失败信息进日志）。
-            // 每句同时产出：t=原文（合成音频、后台核对用）、d=屏显（GB2312 安全）、u=音频。
-            // 音频与屏显分离：粤语照原文发音，屏幕显示简体书面语，避免方块字。
-            const ttsResults = await Promise.all(texts.map(async (t) => {
-                const d = screenSafe(t);
-                try {
-                    const mp3 = await tts(t, cfg, voice);
-                    return { t, d, u: saveAudio(mp3) };
-                } catch (e) {
-                    log('[ai] 分句 TTS 失败: ' + e.message);
-                    return { t, d, u: '' };
+
+            if (!sentences) {
+                // 普通聊天：优先用 JSON 里的 say；解析失败才回退到纯文本清洗。
+                const rawClean = cleanAnswer(raw, cfg.maxChars + 12);
+                mark = parseLangMark(rawClean);
+                answer = (cfg.cmdEnabled ? speak(cmdObj && cmdObj.say) : '') || mark.text;
+                if (!answer) throw new Error('回答为空');
+                if (answer.length > cfg.maxChars) answer = answer.slice(0, cfg.maxChars);
+                if (lang === 'zh-CN') {
+                    const fixed = mandarinize(answer);
+                    if (fixed && fixed !== answer) {
+                        langWarn = '模型混入粤语词，已按普通话改写';
+                        log('[ai] ' + deviceId + ' ' + langWarn + '：' + answer + ' → ' + fixed);
+                        answer = fixed;
+                    }
                 }
-            }));
-            const sentences = ttsResults;
+                echo = cfg.cmdEnabled ? commandEcho('chat', answer, null) : '';
+            }
+
+            finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);
+            if (!sentences) {
+                const texts = splitSentences(answer, cfg.maxSentences);
+                if (!texts.length) throw new Error('分句为空');
+                // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
+                sentences = await Promise.all(texts.map((t) => ttsPart(t, cfg, voice)));
+            }
+            if (!sentences.length) throw new Error('分句为空');
+            log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
+                + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 无标记')
+                + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
             pruneAudio();
             appendHistory({
@@ -850,12 +1242,15 @@ function attachAiReply(app, opts) {
                 lang, voice, marked: mark.marked,
                 // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
                 sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
-                // 模型原始输出（含开头标记），后台「查看原文」用；下发与合成都不含它。
+                // 模型原始输出（含 JSON/标记），后台「查看原文」用；下发与合成都不含它。
                 answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
                 // 设备实际显示的文字（简繁/粤语口语已转写、字库缺字已清理），后台用来核对转换
                 display: sentences.map((x) => x.d || x.t).join(''),
                 // 语言异常/净化提示：后台据此判断「是模型跑偏还是判定错了」
                 langWarn,
+                // 指令控制的执行证据：意图、选中的动作/读取项、结果、播报状态句
+                cmdMode: !!cfg.cmdEnabled, intent,
+                cmdCalls, cmdReads, cmdResults, cmdStatus,
                 // 实际发给模型的请求摘要（system 尾部 + 上下文），后台可展开核对
                 llmReq: ctx.debug,
             });
@@ -900,9 +1295,32 @@ function attachAiReply(app, opts) {
 
     app.post('/api/admin/ai-reply/config', requireAdmin, (req, res) => {
         try {
+            const prev = readConfig();
             const next = normalizeConfig(req.body || {});
+            // 聊天上下文里存的是「标记+正文」，指令上下文里存的是 JSON 回显；
+            // 切换模式时清空会话，避免模型模仿上一种格式。
+            if (!!prev.cmdEnabled !== !!next.cmdEnabled) writeJson(sessionsFile, {});
             writeJson(configFile, next);
             return jsonOk(res, publicConfig(), '智能应答配置已保存');
+        } catch (e) {
+            return jsonFail(res, e.message);
+        }
+    });
+
+    // 每台设备的语音指令白名单：手动控制 id + 可读实体（可指定属性）。
+    app.get('/api/admin/ai-reply/commands/:deviceId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        if (!id) return jsonFail(res, 'deviceId 无效');
+        if (!commandMachineOf(id)) return jsonFail(res, '设备不存在');
+        return jsonOk(res, commandsOf(id));
+    });
+
+    app.post('/api/admin/ai-reply/commands/:deviceId', requireAdmin, (req, res) => {
+        try {
+            const id = safeDeviceId(req.params.deviceId);
+            if (!id) return jsonFail(res, 'deviceId 无效');
+            if (!commandMachineOf(id)) return jsonFail(res, '设备不存在');
+            return jsonOk(res, saveCommandsFor(id, req.body || {}), '语音指令白名单已保存');
         } catch (e) {
             return jsonFail(res, e.message);
         }
@@ -1022,6 +1440,12 @@ function attachAiReply(app, opts) {
                 // 判定证据链（同样是白名单，不加就永远拿不到）
                 sttLang: h.sttLang || '', langSource: h.langSource || '', sttEngine: h.sttEngine || '',
                 langWarn: h.langWarn || '', llmReq: h.llmReq || null,
+                // 语音指令执行证据（白名单同样要显式带出）
+                cmdMode: h.cmdMode === true, intent: h.intent || '',
+                cmdCalls: Array.isArray(h.cmdCalls) ? h.cmdCalls : [],
+                cmdReads: Array.isArray(h.cmdReads) ? h.cmdReads : [],
+                cmdResults: Array.isArray(h.cmdResults) ? h.cmdResults : [],
+                cmdStatus: h.cmdStatus || '',
             })),
         });
     });
