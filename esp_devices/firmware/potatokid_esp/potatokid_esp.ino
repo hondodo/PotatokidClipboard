@@ -774,9 +774,11 @@ uint32_t phaseTitle = 0, phaseMain = 0, phaseSub = 0, phaseKeys = 0;  // 各行�
 // 旧写法 tickMarquee 用 scr*（服务端页面缓存）判断要不要滚，可智能应答屏的正文
 // 不在 scr* 里，判断结果与屏上真实内容无关 → 偶尔不滚 / 滚得不对。改成绘制时回填。
 uint8_t scrScrollRows = 0;
-// 上次绘制各行的文字：换词就把该行相位归零（否则新句子从上一句滚到的中间位置接着滚，
-// 屏上看起来就是「一句从半中间开始」）。
-String lastRowText[4] = { "", "", "", "" };
+// 上次绘制各行的「比较键」（未替换 {sys.*} 的原文）：换词才把该行相位归零，
+// 否则新句子从上一句滚到的中间位置接着滚，屏上就是「一句从半中间开始」。
+// 用原文而不是渲染后的文字：RSSI / 电量 / 在线状态每轮心跳都在变，
+// 拿渲染结果比会让静止页每次心跳都重置回行首。
+String lastRowKey[4] = { "", "", "", "" };
 
 // 分页：每个按键槽可绑到一个动作；翻页由服务端回执 sys 动作驱动。
 // 当前页号随回执变化，屏幕提示与按键映射由服务端随页下发。
@@ -1536,23 +1538,28 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
 
   // 组装四行：优先 ROWS（服务端已合并 + 过滤空行），老服务端回落 DISPLAY 四段。
   String lines[4];
+  String keys[4];    // 「内容是否换了」的比较键：用替换 {sys.*} 之前的原文，
+                     // 这样 RSSI/电量/在线状态这类每轮心跳都会变的实时值
+                     // 不会把静止页面判成「换词」而把跑马灯重置回行首。
   int count = 0;
   // 异常态（toast / 升级提示）用自己的参数画，不复用页面缓存的 ROWS。
   if (!abnormal && !useArgs && scrRowCount > 0) {
     for (int i = 0; i < scrRowCount && i < 4; i++) {
       lines[i] = resolveLocalSys(scrRows[i]);
+      keys[i]  = scrRows[i];
       if (lines[i].length()) count = i + 1;  // 保序，空行仍占位但最后不计
     }
     //  Servers 已经过滤过空行；这里再压实一次，避免中间空行留白。
-    String packed[4]; int p = 0;
+    String packed[4], keyPacked[4]; int p = 0;
     for (int i = 0; i < scrRowCount && i < 4; i++) {
-      if (lines[i].length()) packed[p++] = lines[i];
+      if (lines[i].length()) { packed[p] = lines[i]; keyPacked[p] = keys[i]; p++; }
     }
-    for (int i = 0; i < 4; i++) lines[i] = packed[i];
+    for (int i = 0; i < 4; i++) { lines[i] = packed[i]; keys[i] = keyPacked[i]; }
     count = p;
   } else {
     String src[4] = { title, main, sub, keys };
     for (int i = 0; i < 4; i++) {
+      keys[i]  = src[i];
       lines[i] = resolveLocalSys(src[i]);
       if (lines[i].length()) count = i + 1;
     }
@@ -1560,10 +1567,11 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
 
   // oled-7.90：换词即从行首开始。任何一行文字变了就把该行相位归零，
   // 否则（智能应答逐句切换时最明显）新句子会从上一句已经滚到的中间位置继续滚。
+  // 比较用 keys[]（原文），页面心跳重复拉同样的内容不会触发归零。
   for (int i = 0; i < 4; i++) {
     if (i < count) {
-      if (lines[i] != lastRowText[i]) {
-        lastRowText[i] = lines[i];
+      if (keys[i] != lastRowKey[i]) {
+        lastRowKey[i] = keys[i];
         switch (i) {
           case 0:  phaseTitle = 0; break;
           case 1:  phaseMain  = 0; break;
@@ -1571,8 +1579,8 @@ void drawScreen(const String &title, const String &main, const String &sub, cons
           default: phaseKeys  = 0; break;
         }
       }
-    } else if (lastRowText[i].length()) {
-      lastRowText[i] = "";            // 该行没内容了：同步清缓存，下次出现算新词
+    } else if (lastRowKey[i].length()) {
+      lastRowKey[i] = "";            // 该行没内容了：同步清缓存，下次出现算新词
     }
   }
 
