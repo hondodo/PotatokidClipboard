@@ -164,6 +164,9 @@
       const badge = h.fallback
         ? `<span style="color:#FF7043">兜底${h.error ? ' · ' + esc(h.error) : ''}</span>`
         : `<span class="hint">${(h.sentences || []).length} 句</span>`;
+      // 语言异常（模型混入粤语词被服务端改写）用醒目色标出来，便于回看是否提示词问题
+      const warnTag = h.langWarn
+        ? `<span style="color:#FF7043"> · ${esc(h.langWarn)}</span>` : '';
       // 回答语言：把「模型原始标记 + 判定后的语种」贴在答案开头，例如
       // （zh-CN 普通话）因为月亮绕着地球转… / （zh-HK 粤语）因为月亮绕住地球转…
       // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
@@ -181,6 +184,18 @@
         : '';
       // 屏显对照：t=模型原文（繁体/粤语字，用于合成音频），d=设备实际显示的文字
       // （简繁已转换、字库缺字已清理）。两者不同才在下面补一行，方便逐句核对转换。
+      // 请求/返回核对区：怀疑模型跑偏时先看这里，而不是猜提示词
+      const lr = h.llmReq && typeof h.llmReq === 'object' ? h.llmReq : null;
+      const ctxLines = (lr && Array.isArray(lr.ctx) ? lr.ctx : [])
+        .map((m) => `[${m.role}] ${m.content}`).join('\n');
+      const reqBlock = (lr || h.answerRaw)
+        ? `<details style="margin:6px 0 2px">
+            <summary class="hint" style="cursor:pointer">发给模型的请求 / 原始返回</summary>
+            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【system 尾部】${esc((lr && lr.systemTail) || '（本次未记录）')}</div>
+            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【上下文 ${(lr && lr.ctx ? lr.ctx.length : 0)} 条${lr && lr.langSwitched ? ' · 因语言切换已清空' : ''}】\n${esc(ctxLines || '（无）')}</div>
+            <div class="hint" style="white-space:pre-wrap;margin-top:4px">【原始返回】${esc(h.answerRaw || '（未记录）')}</div>
+          </details>`
+        : '';
       const rows = (h.sentences || []).map((s, i) => {
         const raw = String(s.t || '');
         const disp = String(s.d || '');
@@ -201,9 +216,11 @@
           <b>${esc(nameOf(h.deviceId))}</b>
           <span>问：${esc(h.question || '（未识别到语音）')}</span>
           ${badge}
+          ${warnTag}
         </summary>
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
+        ${reqBlock}
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
     }).join('');

@@ -276,11 +276,13 @@ const YUE_WORDS = [
     ['點解', '为什么'], ['点解', '为什么'], ['點樣', '怎么样'], ['点样', '怎么样'],
     ['點算', '怎么办'], ['点算', '怎么办'], ['幾時', '什么时候'], ['几时', '什么时候'],
     ['幾多', '多少'], ['几多', '多少'], ['咩事', '什么事'], ['乜嘢', '什么'], ['做乜', '做什么'],
-    ['得閒', '有空'], ['得闲', '有空'], ['返工', '上班'], ['返學', '上学'], ['返学', '上学'],
+    ['得閒', '有空'], ['得闲', '有空'], ['返學', '上学'], ['返学', '上学'],
     ['食飯', '吃饭'], ['食饭', '吃饭'], ['冲凉', '洗澡'], ['落雨', '下雨'],
+    // 「带遮」用整词：单字「遮→伞」会把普通话「遮住/遮阳」变成「伞住」
+    ['帶遮', '带伞'], ['带遮', '带伞'], ['擔遮', '打伞'],
     ['瞓覺', '睡觉'], ['瞓觉', '睡觉'], ['睇戲', '看戏'], ['睇戏', '看戏'],
     ['細佬', '弟弟'], ['细佬', '弟弟'], ['細個', '小时候'], ['细个', '小时候'],
-    ['好正', '很棒'], ['鍾意', '喜欢'], ['钟意', '喜欢'], ['識得', '会'], ['识得', '会'],
+    ['鍾意', '喜欢'], ['钟意', '喜欢'],
     ['而家', '现在'], ['聽日', '明天'], ['听日', '明天'], ['尋日', '昨天'], ['寻日', '昨天'],
     ['琴日', '昨天'], ['噉樣', '这样'], ['噉样', '这样'], ['咁樣', '这样'], ['咁样', '这样'],
 ];
@@ -289,17 +291,19 @@ const YUE_CHARS = {
     '嘅': '的', '咗': '了', '係': '是', '喺': '在', '冇': '没', '佢': '他', '哋': '们',
     '睇': '看', '咁': '这么', '嘢': '东西', '嚟': '来', '啲': '些', '乜': '什么',
     '畀': '给', '俾': '给', '揀': '选', '諗': '想', '啱': '合适', '攰': '累', '嚿': '块',
-    '嗌': '叫', '攞': '拿', '掟': '扔', '嬲': '生气', '靚': '漂亮', '唔': '不', '咪': '别',
-    '緊': '紧', '遮': '伞', '瞓': '睡', '噉': '这样', '喇': '啦', '咩': '什么',
+    '嗌': '叫', '攞': '拿', '掟': '扔', '嬲': '生气', '靚': '漂亮', '唔': '不',
+    // 注意：遮/咪/喇 不能做单字替换——普通话里「遮住、喇叭、咪咪」都是正常词，
+    // 盲替会把「遮住」变「伞住」。粤语里的「带遮」用整词处理。
+    '緊': '紧', '瞓': '睡', '噉': '这样', '咩': '什么',
     // 语气词在字库里没有，删掉比显示方块好（句子仍然通顺）
     '㗎': '', '喎': '', '噃': '', '咋': '', '嗱': '', '啩': '',
 };
 
-// 原文 → 屏显文本：简繁转换 → 粤语口语词替换 → GB2312 过滤（缺字删除）。
-function screenSafe(rawText) {
-    // 顺序很重要：先做粤语口语替换（繁简写法都在表里），再简繁转换。
-    // 反过来的话 opencc 会把「係」转成「系」，而「系」在普通话里是合法字
-    // （系统/关系/系动词），单字盲替会破坏正常句子，只能靠整词兜，覆盖不全。
+// 粤语口语 → 普通话书面语（不做字库过滤，供「普通话净化」复用）。
+// 顺序很重要：先做口语替换（繁简写法都在表里），再简繁转换。反过来的话
+// opencc 会把「係」转成「系」，而「系」在普通话里是合法字（系统/关系/系动词），
+// 单字盲替会破坏正常句子，只能靠整词兜，覆盖不全。
+function mandarinize(rawText) {
     let s = String(rawText || '');
     const words = YUE_WORDS.slice().sort((a, b) => b[0].length - a[0].length);
     for (const [k, v] of words) {
@@ -309,7 +313,12 @@ function screenSafe(rawText) {
     for (const ch of s) {
         mapped += Object.prototype.hasOwnProperty.call(YUE_CHARS, ch) ? YUE_CHARS[ch] : ch;
     }
-    s = toSimplified(mapped);
+    return toSimplified(mapped);
+}
+
+// 原文 → 屏显文本：粤语口语替换 + 简繁转换 → GB2312 过滤（缺字删除）。
+function screenSafe(rawText) {
+    let s = mandarinize(rawText);
     // opencc 不可用时（未安装/加载失败）**不做字库过滤**：此时繁体还是繁体，
     // 而 GB2312 里没有繁体，过滤会把「會時個為」这类字成片删掉，比显示方块更糟。
     // 降级为「只做口语替换、原样下发」，最坏情况与不转换时一致。
@@ -663,6 +672,16 @@ function attachAiReply(app, opts) {
         if (!s || !Array.isArray(s.messages) || !s.lastAt || (now - s.lastAt) > idle) {
             s = { messages: [], lastAt: now };
         }
+        // 语言切换就丢掉旧上下文：上下文里的示例（assistant 回答）比 system 指令更有
+        // 说服力，实测「粤语聊几轮 → 改说普通话」时模型会顺着前面的粤语示例继续用
+        // 粤语词（22:41:38 那条「你好啊」被答成「有咩可以帮到你」就是这个原因）。
+        let langSwitched = false;
+        const prevLang = s.lastLang || '';
+        if (prevLang && hintLang && prevLang !== hintLang) {
+            s = { messages: [], lastAt: now };
+            langSwitched = true;
+            log('[ai] ' + deviceId + ' 语言切换 ' + prevLang + '→' + hintLang + '，清空上下文');
+        }
         s.messages.push({ role: 'user', content: String(question).slice(0, 200) });
         const keep = cfg.ctxRounds * 2;
         const history = keep > 0 ? s.messages.slice(-keep - 1, -1) : [];
@@ -675,7 +694,10 @@ function attachAiReply(app, opts) {
             langRule = '\n\n【本次语言：粤语】用户刚才说的是粤语。你必须用粤语口语回答'
                 + '（「嘅/係/唔/咗/睇/佢/咁/㗎」这类用字)，并在回答第一个词输出 zh-HK，紧跟一个空格再写正文。';
         } else if (hintLang === 'zh-CN') {
+            // 禁用清单是必要的：模型会混进「咩/嘅/咁」这类粤语字，听起来很怪
             langRule = '\n\n【本次语言：普通话】用户刚才说的是普通话。你必须用普通话回答，'
+                + '禁止使用粤语字词（咩/嘅/咗/係/喺/冇/佢/哋/睇/咁/嘢/嚟/啲/㗎/噉），'
+                + '也不要用「有咩/點解/點樣/邊度」这类粤语说法，'
                 + '并在回答第一个词输出 zh-CN，紧跟一个空格再写正文。';
         }
         const systemContent = String(cfg.systemPrompt || '')
@@ -689,15 +711,33 @@ function attachAiReply(app, opts) {
         s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
         s.messages = s.messages.slice(-(Math.max(2, cfg.ctxRounds * 2 + 2)));
         s.lastAt = now;
+        s.lastLang = hintLang || s.lastLang || '';
         sessions[deviceId] = s;
         saveSessions(sessions);
-        return { messages, session: s, sessions };
+        // debug 给后台「请求/返回」用：上下文里存的是带标记的回答（见 finishSession），
+        // system 尾部即实际追加的两条硬约束。
+        return {
+            messages, session: s, sessions,
+            debug: {
+                systemTail: systemContent.slice(-380),
+                ctx: history.slice(-6).map((m) => ({
+                    role: m.role, content: String(m.content || '').slice(0, 90),
+                })),
+                langSwitched,
+            },
+        };
     }
 
-    function finishSession(deviceId, answer, ctx, sessions) {
+    // 上下文里的回答**必须带语种标记**（和 system 要求一致）。此前存的是剥掉标记的
+    // 正文，模型在历史里看到的都是「不带标记的回答」，于是学着不带 → 漏标记频发；
+    // 带标记的示例同时能强化「按用户语言切换」。
+    function finishSession(deviceId, answer, ctx, sessions, markLang) {
         const s = sessions[deviceId];
         if (s && Array.isArray(s.messages) && s.messages.length) {
-            s.messages[s.messages.length - 1] = { role: 'assistant', content: String(answer).slice(0, 300) };
+            const tag = markLang === 'zh-HK' ? 'zh-HK ' : (markLang === 'zh-CN' ? 'zh-CN ' : '');
+            s.messages[s.messages.length - 1] = {
+                role: 'assistant', content: (tag + String(answer)).slice(0, 300),
+            };
             sessions[deviceId] = s;
             saveSessions(sessions);
         }
@@ -769,7 +809,20 @@ function attachAiReply(app, opts) {
             // 不该反过来把音色切走（否则粤语提问会突然冒出普通话音色）。
             const lang = hintLang;
             const voice = voiceFor(lang, cfg);
-            finishSession(deviceId, answer, ctx, ctx.sessions);
+            // 普通话提问但回答里混进粤语字词（模型被历史示例或惯性带偏）：就地净化成
+            // 普通话。音频与屏显都用净化后的文本，否则就是「普通话音色念粤语词」的怪味。
+            let langWarn = '';
+            // 判定用「净化前后是否变化」，而不是「含不含粤语特征字」：
+            // 特征表里的「晒」「喇」在普通话里也常用（晒太阳、喇叭），按字判会误伤。
+            if (lang === 'zh-CN') {
+                const fixed = mandarinize(answer);
+                if (fixed && fixed !== answer) {
+                    langWarn = '模型混入粤语词，已按普通话改写';
+                    log('[ai] ' + deviceId + ' ' + langWarn + '：' + answer + ' → ' + fixed);
+                    answer = fixed;
+                }
+            }
+            finishSession(deviceId, answer, ctx, ctx.sessions, lang);
             const texts = splitSentences(answer, cfg.maxSentences);
             if (!texts.length) throw new Error('分句为空');
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
@@ -801,6 +854,10 @@ function attachAiReply(app, opts) {
                 answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
                 // 设备实际显示的文字（简繁/粤语口语已转写、字库缺字已清理），后台用来核对转换
                 display: sentences.map((x) => x.d || x.t).join(''),
+                // 语言异常/净化提示：后台据此判断「是模型跑偏还是判定错了」
+                langWarn,
+                // 实际发给模型的请求摘要（system 尾部 + 上下文），后台可展开核对
+                llmReq: ctx.debug,
             });
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
@@ -964,6 +1021,7 @@ function attachAiReply(app, opts) {
                 display: h.display || '',
                 // 判定证据链（同样是白名单，不加就永远拿不到）
                 sttLang: h.sttLang || '', langSource: h.langSource || '', sttEngine: h.sttEngine || '',
+                langWarn: h.langWarn || '', llmReq: h.llmReq || null,
             })),
         });
     });
