@@ -88,18 +88,20 @@ def best_window(env, hop, target):
 
 
 def detect(env, hop, target):
-    """返回 (onset_frame, offset_frame, thr, coverage)；frame 单位 = hop。"""
+    """返回 (start, onset, offset, thr, coverage)，单位都是帧；start 是最响 TARGET 窗的起点。"""
     w = max(1, int(round(target / hop)))
-    start = best_window(env, hop, target)
+    skip = max(1, int(CLICK_SKIP / hop))
+    head = env[skip:] if len(env) > skip + w else env
+    start = best_window(head, hop, target) + (skip if len(env) > skip + w else 0)
+    start = max(0, min(start, max(0, len(env) - w)))
     win = env[start:start + w]
     vals_all = sorted(env)
     noise = pct(vals_all, 0.20)
     peak = pct(sorted(win), 0.95)
-    if peak < 200:                       # 整条都很安静，视为无有效语音
-        return None
+    if peak < 200:                       # 整条都很安静：只给最响窗，不做 VAD
+        return start, start, start + w, 0.0, 1.0
     thr = noise + SPEECH_RATIO * (peak - noise)
 
-    skip = int(CLICK_SKIP / hop)
     lo = start + skip if start <= skip else start
     hi = min(len(env), start + w)
     anchor = max(range(lo, hi), key=lambda i: env[i]) if hi > lo else start
@@ -128,16 +130,15 @@ def detect(env, hop, target):
     offset = i - quiet
 
     # coverage：全文件语音能量里有多少落进裁剪窗（开头按键瞬态不算，否则永远偏低）
-    skip = max(skip, 1)
     total = sum(v * v for v in env[skip:] if v >= thr) or 1.0
     inside = sum(v * v for v in env[start:start + w] if v >= thr)
-    return max(skip, onset), offset, thr, inside / total
+    return start, max(skip, onset), offset, thr, inside / total
 
 
-def crop(data, sr, onset_f, offset_f, hop, target):
+def crop_at(data, sr, start_frame, hop, target):
+    """从 start_frame 起切 target 秒。"""
     n = int(round(target * sr))
-    center = int((onset_f + offset_f) / 2.0 * hop * sr)
-    s = center - n // 2
+    s = int(start_frame * hop * sr)
     s = max(0, min(s, max(0, len(data) - n)))
     out = data[s:s + n]
     if len(out) < n:                  # 源文件不足 1s，前补零
@@ -165,10 +166,16 @@ def main():
     ap.add_argument('--out', default='')
     ap.add_argument('--classes', default='wake,c1,c2')
     ap.add_argument('--target', type=float, default=1.0)
+    ap.add_argument('--mode', default='auto', choices=['auto', 'speech', 'window'],
+                    help='speech=按检测到的语音段居中（wake/c1/c2/unknown）；'
+                         'window=直接取最响 TARGET 窗（noise 这类没有词中心的）；'
+                         'auto=noise 用 window，其余 speech')
+    ap.add_argument('--in-place', action='store_true', help='直接覆盖 src/<cls> 下的同名文件')
     ap.add_argument('--dry-run', action='store_true')
     args = ap.parse_args()
 
     out_root = args.out or os.path.join(args.src, '_cropped')
+    wf = max(1, int(round(args.target / HOP)))
     report, warn = [], []
     for cls in args.classes.split(','):
         cls = cls.strip()
@@ -176,32 +183,37 @@ def main():
         if not os.path.isdir(d):
             print('跳过（无此目录）: %s' % cls)
             continue
+        mode = args.mode
+        if mode == 'auto':
+            mode = 'window' if cls in ('noise',) else 'speech'
         files = sorted(f for f in os.listdir(d) if f.lower().endswith('.wav'))
-        if not args.dry_run:
+        if not args.dry_run and not args.in_place:
             os.makedirs(os.path.join(out_root, cls), exist_ok=True)
         for fn in files:
             fp = os.path.join(d, fn)
             data, sr = read_wav(fp)
             env, _ = envelope(data, sr)
-            seg = detect(env, HOP, args.target)
+            st, on_f, off_f, thr, cov = detect(env, HOP, args.target)
             total = len(data) / float(sr)
-            if seg is None:
-                warn.append((cls, fn, 'nospeech'))
-                report.append(dict(cls=cls, fn=fn, total=total, on=0, off=0,
-                                   dur=0, cov=0, at=0, tag='nospeech'))
-                continue
-            on_f, off_f, _thr, cov = seg
             c_on, c_off = on_f * HOP, off_f * HOP
-            tag = 'ok'
-            if cov < 0.90 or (c_off - c_on) > args.target:
-                tag = 'check'
-                warn.append((cls, fn, 'cov %.2f dur %.2f' % (cov, c_off - c_on)))
-            if args.dry_run:
-                at = max(0.0, min((c_on + c_off) / 2.0 - args.target / 2.0,
-                                  max(0.0, total - args.target)))
+            if mode == 'window':
+                s_f = st
             else:
-                cs, at = crop(data, sr, on_f, off_f, HOP, args.target)
-                write_wav(os.path.join(out_root, cls, fn), cs, sr)
+                s_f = int((on_f + off_f) / 2) - wf // 2
+            s_f = max(0, min(s_f, max(0, len(env) - wf)))
+            at = s_f * HOP
+
+            tag = 'ok'
+            if mode == 'speech':
+                if cov < 0.90 or (c_off - c_on) > args.target:
+                    tag = 'check'
+                    warn.append((cls, fn, 'cov %.2f dur %.2f' % (cov, c_off - c_on)))
+                if at < CLICK_SKIP:
+                    tag = 'head-click'
+            if not args.dry_run:
+                cs, at = crop_at(data, sr, s_f, HOP, args.target)
+                dst = os.path.join(d if args.in_place else os.path.join(out_root, cls), fn)
+                write_wav(dst, cs, sr)
             report.append(dict(cls=cls, fn=fn, total=total, on=c_on, off=c_off,
                                dur=c_off - c_on, cov=cov, at=at, tag=tag))
 
@@ -227,14 +239,14 @@ def main():
         if len(warn) > 20:
             print('  …… 其余 %d 条见 report.csv' % (len(warn) - 20))
     if not args.dry_run:
-        csv_path = os.path.join(out_root, 'report.csv')
+        csv_path = os.path.join(args.src if args.in_place else out_root, 'report.csv')
         with open(csv_path, 'w') as f:
             f.write('class,file,src_len,onset,offset,speech_dur,coverage,cut_start,tag\n')
             for r in report:
                 f.write('%s,%s,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%s\n' % (
                     r['cls'], r['fn'], r['total'], r['on'], r['off'],
                     r['dur'], r['cov'], r['at'], r['tag']))
-        print('\n输出目录: %s' % out_root)
+        print('\n输出目录: %s' % (args.src if args.in_place else out_root))
         print('报告: %s' % csv_path)
 
 
