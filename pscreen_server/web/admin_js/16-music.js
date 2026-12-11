@@ -54,16 +54,37 @@ async function refreshMusicLibrary() {
     try { await api('/api/admin/music/track/' + t.id,{method:'POST',body:JSON.stringify({name,artist,album,aliases})}); await refreshMusicLibrary(); } catch(e) { toast(e.message,'err'); }
   });
 }
+function bindMusicBulkPicker(host, rows, changed) {
+  const search = document.createElement('input'); search.placeholder = '搜索歌曲、歌手、专辑或列表';
+  const toolbar = document.createElement('div'); toolbar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin:10px 0';
+  const count = document.createElement('span');
+  const update = () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    rows.forEach(row => { row.hidden = !row.textContent.toLocaleLowerCase().includes(query); row.style.display = row.hidden ? 'none' : 'flex'; });
+    count.textContent = `显示 ${rows.filter(r => !r.hidden).length} 项 / 已选 ${rows.filter(r => r.querySelector('input').checked).length} 项`;
+  };
+  toolbar.appendChild(search);
+  for (const [label, checked] of [['全选筛选结果', true], ['取消筛选结果选择', false]]) {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'btn small'; button.textContent = label;
+    button.onclick = () => { rows.filter(r => !r.hidden).forEach(r => { r.querySelector('input').checked = checked; }); changed(); update(); };
+    toolbar.appendChild(button);
+  }
+  toolbar.appendChild(count); host.prepend(toolbar); search.oninput = update;
+  rows.forEach(r => r.querySelector('input').addEventListener('change', () => { changed(); update(); }));
+  update();
+}
 async function editMusicPlaylist(id) {
   try { musicLibrary = await api('/api/admin/music'); } catch(e) { toast(e.message,'err'); return; }
   const old = musicLibrary.playlists.find(p => p.id === id);
   let name = old ? old.name : '', tracks = old ? old.tracks.slice() : [];
   const overlay = document.createElement('div'); overlay.className='overlay'; overlay.style.zIndex='10050'; document.body.appendChild(overlay);
   const render = () => {
-    overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true" style="max-height:85vh;overflow:auto"><h3>编辑播放列表</h3><label>列表名称<input data-name maxlength="80" value="${esc(name)}"></label><p class="hint">已授权此列表的主机，下次启动播放时自动包含新增歌曲。</p><div>${tracks.map((id,i) => `<div style="display:flex;gap:8px;margin:6px 0"><span>${i+1}. ${esc((musicLibrary.tracks.find(t=>t.id===id)||{}).name||'已删除')}</span><button class="btn small" data-up="${i}" ${i?'':'disabled'}>上移</button><button class="btn small" data-down="${i}" ${i<tracks.length-1?'':'disabled'}>下移</button><button class="btn small" data-remove="${i}">移出</button></div>`).join('')}</div><select data-add><option value="">添加歌曲…</option>${musicLibrary.tracks.filter(t=>!tracks.includes(t.id)).map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join('')}</select><div style="margin-top:16px"><button class="btn" data-close>取消</button> <button class="btn primary" data-save>保存列表</button></div></div>`;
+    overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true" style="max-height:85vh;overflow:auto"><h3>编辑播放列表</h3><label>列表名称<input data-name maxlength="80" value="${esc(name)}"></label><p class="hint">已授权此列表的主机，下次启动播放时自动包含新增歌曲。</p><div>${tracks.map((id,i) => `<div style="display:flex;gap:8px;margin:6px 0"><span>${i+1}. ${esc((musicLibrary.tracks.find(t=>t.id===id)||{}).name||'已删除')}</span><button class="btn small" data-up="${i}" ${i?'':'disabled'}>上移</button><button class="btn small" data-down="${i}" ${i<tracks.length-1?'':'disabled'}>下移</button><button class="btn small" data-remove="${i}">移出</button></div>`).join('')}</div><h4>批量添加歌曲</h4><div data-picker>${musicLibrary.tracks.filter(t=>!tracks.includes(t.id)).map(t=>`<label data-pick-row style="display:flex;align-items:center;gap:8px;margin:6px 0"><input type="checkbox" value="${t.id}" style="width:16px;flex:0 0 16px"><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}</div><button class="btn primary" type="button" data-add>将勾选歌曲加入列表</button><div style="margin-top:16px"><button class="btn" data-close>取消</button> <button class="btn primary" data-save>保存列表</button></div></div>`;
     overlay.querySelector('[data-name]').oninput=e=>name=e.target.value;
     overlay.querySelector('[data-close]').onclick=()=>overlay.remove();
-    overlay.querySelector('[data-add]').onchange=e=>{if(e.target.value)tracks.push(e.target.value);render();};
+    const picker = overlay.querySelector('[data-picker]');
+    bindMusicBulkPicker(picker, Array.from(picker.querySelectorAll('[data-pick-row]')), () => {});
+    overlay.querySelector('[data-add]').onclick=()=>{picker.querySelectorAll('input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});render();};
     overlay.querySelectorAll('[data-up],[data-down],[data-remove]').forEach(el=>el.onclick=()=>{const k=Number(el.dataset.up??el.dataset.down??el.dataset.remove);if(el.hasAttribute('data-remove'))tracks.splice(k,1);else{const j=k+(el.hasAttribute('data-up')?-1:1);[tracks[k],tracks[j]]=[tracks[j],tracks[k]];}render();});
     overlay.querySelector('[data-save]').onclick=async()=>{try{await api('/api/admin/music/playlist',{method:'POST',body:JSON.stringify({id,name,tracks})});overlay.remove();await refreshMusicLibrary();}catch(e){toast(e.message,'err');}};
   };render();
@@ -77,19 +98,19 @@ async function loadMusicGrants() {
   try {
     const [lib,g]=await Promise.all([api('/api/admin/music'),api('/api/admin/music/grants/'+encodeURIComponent(id))]);
     if(seq!==musicGrantsLoadSeq || document.getElementById('ai-cmd-dev')?.value!==id)return;
-    box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc(t.name)}</span></label>`).join('')}`).join('')+'<p data-dirty style="color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button>';
-    box.querySelectorAll('[data-grant]').forEach(el=>el.onchange=()=>{musicGrantsDirty=true;box.querySelector('[data-dirty]').textContent='音乐授权有未保存变更';});
+    box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<p data-dirty style="color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button>';
+    bindMusicBulkPicker(box, Array.from(box.querySelectorAll('[data-grant]')).map(el=>el.closest('label')), ()=>{musicGrantsDirty=true;box.querySelector('[data-dirty]').textContent='音乐授权有未保存变更，请保存';});
     box.querySelector('[data-save]').onclick=async()=>{if(document.getElementById('ai-cmd-dev')?.value!==id)return;try{const payload={tracks:[],playlists:[]};box.querySelectorAll('[data-grant]:checked').forEach(el=>payload[el.dataset.grant].push(el.value));await api('/api/admin/music/grants/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify(payload)});if(seq===musicGrantsLoadSeq && document.getElementById('ai-cmd-dev')?.value===id){musicGrantsDirty=false;box.querySelector('[data-dirty]').textContent='已保存';}}catch(e){toast(e.message,'err');}};
   }catch(e){box.textContent=e.message;}
 }
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));
 document.getElementById('music-new-list')?.addEventListener('click',()=>editMusicPlaylist());
 document.getElementById('music-grants-load')?.addEventListener('click',loadMusicGrants);
-let musicUploads = [], musicUploading = false;
+let musicUploads = [], musicUploading = false, musicUploadCompleted = 0;
 function renderMusicUploads() {
   const box = document.getElementById('music-upload-queue');
   if (!box) return;
-  box.innerHTML = musicUploads.map((x, i) => `<div style="margin:8px 0"><b>${esc(x.file.name)}</b> — ${esc(x.status)} ${x.failed ? `<button class="btn small" type="button" data-retry="${i}" ${musicUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`).join('');
+  box.innerHTML = `<p>已完成 ${musicUploadCompleted} 首（含重复文件），剩余 ${musicUploads.length} 首；成功项已自动移出。</p>` + musicUploads.map((x, i) => `<div style="margin:8px 0"><b>${esc(x.file.name)}</b> — ${esc(x.status)} ${x.failed ? `<button class="btn small" type="button" data-retry="${i}" ${musicUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`).join('');
   box.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => uploadMusicBatch([musicUploads[Number(b.dataset.retry)]]));
 }
 async function uploadMusicBatch(items) {
@@ -105,16 +126,17 @@ async function uploadMusicBatch(items) {
         const data = new FormData(); data.append('file', item.file); data.append('filename', item.file.name);
         const r = await fetch('/api/admin/music/upload', { method: 'POST', body: data, credentials: 'same-origin' });
         const j = await r.json(); if (!r.ok || j.code !== 0) throw new Error(j.msg || j.message || '上传失败');
-        item.status = (j.data.duplicate ? '已存在，保留原有编辑：' : '导入成功：') + j.data.name;
+        musicUploadCompleted++;
+        musicUploads = musicUploads.filter(x => x !== item);
       } catch (e) { item.failed = true; item.status = '失败：' + e.message; }
       renderMusicUploads();
     }
     await refreshMusicLibrary();
   } catch (e) { toast('刷新音乐库失败：' + e.message, 'err'); }
-  finally { musicUploading = false; form.querySelectorAll('input,button').forEach(el => el.disabled = false); renderMusicUploads(); }
+  finally { musicUploading = false; form.querySelectorAll('input,button').forEach(el => el.disabled = false); form.querySelector('input[type="file"]').value = ''; renderMusicUploads(); }
 }
 document.querySelector('#music-upload input[type="file"]')?.addEventListener('change', e => {
-  musicUploads = Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false })); renderMusicUploads();
+  musicUploads.push(...Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false }))); renderMusicUploads();
 });
 document.getElementById('music-upload')?.addEventListener('submit', e => { e.preventDefault(); uploadMusicBatch(musicUploads.filter(x => x.status === '等待上传' || x.failed)); });
 window.addEventListener('beforeunload', e => { if (musicUploading) { e.preventDefault(); e.returnValue = ''; } });

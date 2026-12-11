@@ -29,6 +29,20 @@ test('重复上传命中原文件哈希且不会覆盖手动编辑', async () =>
     vm.runInContext('(function(){' + source.slice(start, end) + '})()', sandbox);
     assert.equal(response.duplicate, true); assert.equal(response.name, '手动修正'); assert.equal(response.album, '人工专辑');
 });
+test('批量选择只影响筛选结果，隐藏项已选状态保留', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
+    const snippet = source.slice(source.indexOf('function bindMusicBulkPicker('), source.indexOf('async function editMusicPlaylist('));
+    const element = () => ({ value: '', children: [], style: {}, appendChild(e) { this.children.push(e); }, addEventListener() {} });
+    const rows = ['晴天 周杰伦', '海阔天空 Beyond'].map(textContent => { const input = element(); input.checked = false; return { textContent, style: {}, querySelector: () => input }; });
+    let toolbar, dirty = 0;
+    const sandbox = { document: { createElement: element } }; vm.createContext(sandbox); vm.runInContext(snippet, sandbox);
+    sandbox.bindMusicBulkPicker({ prepend(el) { toolbar = el; } }, rows, () => dirty++);
+    toolbar.children[1].onclick(); assert.equal(rows.every(r => r.querySelector().checked), true);
+    toolbar.children[0].value = '周杰伦'; toolbar.children[0].oninput();
+    toolbar.children[2].onclick();
+    assert.equal(rows[0].querySelector().checked, false); assert.equal(rows[1].querySelector().checked, true);
+    assert.equal(rows[1].hidden, true); assert.equal(dirty, 2);
+});
 test('缺失标签使用文件名且不虚构专辑', async () => {
     const result = await identifyMusic(Buffer.from('invalid audio'), '歌手 - 歌曲.mp3');
     assert.equal(result.name, '歌曲'); assert.equal(result.artist, '歌手'); assert.equal(result.album, '');
