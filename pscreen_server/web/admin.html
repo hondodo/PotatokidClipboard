@@ -930,17 +930,50 @@
       </div>
       <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">语音指令白名单</h3>
-        <p class="hint">按设备授权：只有勾选的手动控制会被执行，只有填写的实体/属性会被读取。模型返回的 id 不在白名单内会被直接拒绝，不会报错也不会执行。普通话和粤语都支持：确认语跟随提问语言，执行结果播报也会自动切换。可读状态每行一个，格式「实体 id 名称 [属性]」，例如 sensor.living_temperature 客厅温度，或 climate.living_room 客厅空调 current_temperature。</p>
+        <p class="hint">按语音来源主机授权：手动控制、具体设备能力、状态读取分别配置。新增同类设备或新动作不会自动获得权限；动作封装仍在「设备判定规则」维护，语音只执行已配置的固定参数。</p>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-          <span class="hint">设备</span>
+          <span class="hint">语音来源主机</span>
           <select id="ai-cmd-dev"><option value="">选择 ESP 主机</option></select>
-          <button class="btn small" id="ai-cmd-save" type="button">保存该设备白名单</button>
+          <button class="btn small primary" id="ai-cmd-save" type="button">保存该设备白名单</button>
           <span class="hint" id="ai-cmd-status">—</span>
         </div>
-        <div id="ai-cmd-scenes" class="hint" style="margin-bottom:10px">选择设备后加载可执行的手动控制</div>
-        <label style="display:block">可读取的状态（每行一个）
+        <div id="ai-cmd-tabs" style="display:flex;gap:8px;margin:12px 0" role="tablist">
+          <button type="button" class="btn small primary" data-ai-tab="scenes" role="tab" aria-selected="true">手动控制</button>
+          <button type="button" class="btn small" data-ai-tab="wrappers" role="tab" aria-selected="false">设备能力</button>
+          <button type="button" class="btn small" data-ai-tab="reads" role="tab" aria-selected="false">高级读取（兜底）</button>
+        </div>
+        <div id="ai-cmd-panel-scenes" role="tabpanel"><div id="ai-cmd-scenes" class="hint" style="margin-bottom:10px">选择设备后加载可执行的手动控制</div></div>
+        <div id="ai-cmd-panel-wrappers" role="tabpanel" hidden>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+            <select id="ai-wa-home" aria-label="筛选家"><option value="">全部家</option></select>
+            <select id="ai-wa-room" aria-label="筛选房间"><option value="">全部房间</option></select>
+            <select id="ai-wa-type" aria-label="筛选设备类型"><option value="">全部类型</option></select>
+            <input id="ai-wa-search" placeholder="搜索设备 / 动作名称" aria-label="搜索设备能力">
+            <label style="display:inline-flex;align-items:center;justify-content:flex-start;gap:8px;white-space:nowrap;cursor:pointer"><input id="ai-wa-only" type="checkbox" style="flex:0 0 16px;width:16px;height:16px;margin:0"><span>仅看已授权</span></label>
+          </div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap">
+            <div id="ai-wa-devices" style="flex:1;min-width:180px;max-height:400px;overflow:auto"></div>
+            <div id="ai-wa-actions" style="flex:2;min-width:260px;max-height:400px;overflow:auto"></div>
+          </div>
+          <div id="ai-wa-invalid" style="margin-top:12px"></div>
+          <p class="hint">按具体设备分别授权动作、状态和属性。动作允许控制；状态与属性只允许查询，不授予控制权限。新增设备或封装不自动授权。定义变更后需重新确认；不可用能力会显示原因。</p>
+        </div>
+        <details style="margin:16px 0;padding:12px;border:1px solid var(--border);border-radius:8px">
+          <summary style="cursor:pointer;font-weight:600">文字指令测试</summary>
+          <p class="hint">使用顶部主机已保存的授权；默认仅解析，不操作设备、不合成语音、不下发 ESP。真实执行需再次确认，测试结果 5 分钟有效且只能执行一次。</p>
+          <textarea id="ai-text-test-input" rows="3" maxlength="500" placeholder="例如：查询客厅大灯是否开启" style="width:100%;box-sizing:border-box" aria-label="测试文字"></textarea>
+          <div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">
+            <button id="ai-text-test-parse" type="button" class="btn primary">仅解析测试</button>
+            <button id="ai-text-test-execute" type="button" class="btn" disabled>真实执行 / 读取</button>
+            <span id="ai-text-test-status" class="hint" role="status"></span>
+          </div>
+          <div id="ai-text-test-result" style="overflow-wrap:anywhere"></div>
+        </details>
+        <div id="ai-cmd-panel-reads" role="tabpanel" hidden>
+        <label style="display:block">可读取的状态（每行一个，格式：实体 id 名称 [属性]）
           <textarea id="ai-cmd-reads" rows="3" placeholder="sensor.living_temperature 客厅温度&#10;climate.living_room 客厅空调 current_temperature" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
         </label>
+        </div>
       </div>
       <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">应答历史</h3>
@@ -952,9 +985,9 @@
           <span class="hint" id="ai-history-count">—</span>
         </div>
         <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px">
-          <button class="btn small primary" id="ai-test-btn" type="button">远程测试应答（约 5 秒）</button>
+          <button class="btn small primary" id="ai-test-btn" type="button">远程录音提问（现场 5 秒）</button>
           <select id="ai-test-dev"><option value="">选择要测试的 ESP 主机</option></select>
-          <span class="hint">设备不在身边时，用固定问句跑一遍完整链路，刷新后查看新记录与波形</span>
+          <span class="hint">经确认后让主机录制现场声音 5 秒并提问；忙碌拒绝，90 秒未领取取消。需 oled-7.94 或更新固件</span>
           <span class="hint" id="ai-test-status"></span>
         </div>
         <div id="ai-history-list"></div>

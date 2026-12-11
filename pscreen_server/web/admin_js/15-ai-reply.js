@@ -101,11 +101,57 @@
     });
   }
 
+  let aiWaItems = [], aiWaGrants = new Map(), aiWaDevice = '';
+  let aiCmdDirty = false, aiCmdLoadedId = '', aiCmdLoadSeq = 0;
+  function aiCmdMarkDirty() {
+    aiCmdDirty = true;
+    const status = $('ai-cmd-status');
+    if (status) {
+      status.textContent = '有未保存的授权变更，请点击保存';
+      status.style.cssText = 'color:#ff7043;background:rgba(255,112,67,.14);border:1px solid rgba(255,112,67,.45);font-weight:700;font-size:14px;padding:6px 10px;border-radius:6px;line-height:1.5';
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+    }
+  }
+  function aiWaRender() {
+    const home = $('ai-wa-home')?.value || '', room = $('ai-wa-room')?.value || '';
+    const type = $('ai-wa-type')?.value || '', q = ($('ai-wa-search')?.value || '').trim().toLowerCase();
+    const only = $('ai-wa-only')?.checked;
+    const filtered = aiWaItems.filter((w) => (!home || w.home === home) && (!room || w.room === room)
+      && (!type || w.typeKey === type) && (!only || aiWaGrants.has(w.id))
+      && (!q || [w.deviceName, w.name, w.home, w.room].join(' ').toLowerCase().includes(q)));
+    const devices = [...new Map(filtered.map((w) => [w.deviceId, w])).values()];
+    if (!devices.some((w) => w.deviceId === aiWaDevice)) aiWaDevice = devices[0]?.deviceId || '';
+    $('ai-wa-devices').innerHTML = devices.map((w) => {
+      const count = aiWaItems.filter((x) => x.deviceId === w.deviceId && aiWaGrants.has(x.id)).length;
+      return `<button type="button" class="btn ${w.deviceId === aiWaDevice ? 'primary' : ''}" data-wa-device="${esc(w.deviceId)}" style="display:block;width:100%;text-align:left;margin-bottom:6px">${esc(w.deviceName)}<br><small>${esc([w.home, w.room, w.typeName].filter(Boolean).join(' / '))} · 已选 ${count}</small></button>`;
+    }).join('') || '<p class="hint">没有符合筛选的设备能力。</p>';
+    $('ai-wa-actions').innerHTML = filtered.filter((w) => w.deviceId === aiWaDevice).map((w) => {
+      const grant = aiWaGrants.get(w.id);
+      const changed = grant && grant.fingerprint !== w.fingerprint;
+      const status = !w.available ? w.reason : changed ? '定义已变更，待重新确认' : '可用';
+      return `<div style="padding:10px 0;border-bottom:1px solid var(--border)"><label style="display:flex;align-items:flex-start;justify-content:flex-start;gap:8px;color:var(--text);cursor:pointer"><input style="flex:0 0 16px;width:16px;height:16px;margin:2px 0 0" type="checkbox" data-wa-id="${esc(w.id)}" ${grant ? 'checked' : ''} ${!w.available && !grant ? 'disabled' : ''}><span style="min-width:0;overflow-wrap:anywhere">${esc(w.name)} <small class="hint">[${w.class === 'state' ? '状态·只读' : w.class === 'attr' ? '属性·只读' : '动作·控制'}]</small></span></label>
+        <div style="margin-left:24px"><div class="hint">${esc(status)}</div>
+        ${changed && w.available ? `<button type="button" class="btn small" data-wa-reconfirm="${esc(w.id)}">确认新定义</button>` : ''}
+        <details><summary class="hint">${w.class === 'action' ? '执行详情' : '读取详情'}</summary><div class="hint">${esc(w.entityId || '无唯一匹配')}<br>${w.class === 'action' ? esc(w.op) + ' · 固定参数：' + esc(w.param || '无') : w.class === 'attr' ? '读取属性：' + esc(w.attr) : '读取实体状态 state'}</div></details></div></div>`;
+    }).join('') || '<p class="hint">选择左侧设备查看动作。</p>';
+    const ids = new Set(aiWaItems.map((w) => w.id));
+    $('ai-wa-invalid').innerHTML = [...aiWaGrants.values()].filter((g) => !ids.has(g.id)).map((g) =>
+      `<div class="hint">已失效授权：${esc(g.deviceId)} / ${esc(g.typeKey)} / ${esc(g.wrapperId)} <button type="button" class="btn small" data-wa-remove="${esc(g.id)}">移除</button></div>`).join('');
+  }
+  function aiWaInitFilters() {
+    for (const [id, field, label] of [['ai-wa-home', 'home', '全部家'], ['ai-wa-room', 'room', '全部房间'], ['ai-wa-type', 'typeKey', '全部类型']]) {
+      const values = [...new Set(aiWaItems.map((w) => w[field]).filter(Boolean))];
+      $(id).innerHTML = `<option value="">${label}</option>` + values.map((v) => `<option value="${esc(v)}">${esc(field === 'typeKey' ? aiWaItems.find((w) => w.typeKey === v).typeName : v)}</option>`).join('');
+    }
+  }
+
   // ---------- 语音指令白名单 ----------
   // 只允许勾选「手动控制」：自动场景有触发条件，不适合被一句话直接执行。
   async function loadAiCommandEditor(overview) {
     const sel = $('ai-cmd-dev');
     if (!sel) return;
+    if (aiCmdDirty) return;
     const hosts = aiEspHosts(overview);
     const cur = sel.value;
     sel.innerHTML = '<option value="">选择 ESP 主机</option>' + hosts.map((m) => {
@@ -144,12 +190,26 @@
       if (status) status.textContent = '先选择设备';
       return;
     }
+    const seq = ++aiCmdLoadSeq;
+    if ($('ai-cmd-save')) $('ai-cmd-save').disabled = true;
+    for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = true;
     if (status) status.textContent = '加载中…';
     try {
-      const [allow, sceneData] = await Promise.all([
+      const [allow, sceneData, wrapperData] = await Promise.all([
         api('/api/admin/ai-reply/commands/' + encodeURIComponent(id)),
         aiCmdScenes ? Promise.resolve(aiCmdScenes) : api('/api/admin/scenes'),
+        api('/api/admin/ai-reply/wrapper-actions'),
       ]);
+      if (seq !== aiCmdLoadSeq || sel.value !== id) return;
+      aiWaItems = wrapperData.items || [];
+      aiWaGrants = new Map((allow.wrapperActions || []).map((g) => [g.id, g]));
+      aiCmdLoadedId = id;
+      aiCmdDirty = false;
+      if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
+      aiWaInitFilters();
+      aiWaRender();
+      $('ai-cmd-save').disabled = false;
+      for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = false;
       if (!aiCmdScenes) aiCmdScenes = (sceneData && sceneData.scenes) || [];
       const manual = aiCmdScenes.filter((s) => s && s.kind === 'manual');
       const allowed = new Set((allow && allow.scenes) || []);
@@ -160,10 +220,12 @@
           .map((r) => [r.entityId, r.name, r.attr].filter(Boolean).join(' ')).join('\n');
       }
       if (status) {
-        status.textContent = `已授权 ${allowed.size} 个控制 · ${((allow && allow.reads) || []).length} 个状态`;
+        status.textContent = `已授权 ${allowed.size} 个手动控制 · ${aiWaGrants.size} 个设备能力 · ${((allow && allow.reads) || []).length} 个状态`;
       }
     } catch (error) {
-      if (status) status.textContent = '加载失败：' + error.message;
+      if (seq !== aiCmdLoadSeq) return;
+      if (status) status.textContent = '加载失败，禁止保存以免覆盖授权：' + error.message;
+      $('ai-wa-actions').textContent = '动作目录加载失败，请刷新后重试。';
     }
   }
 
@@ -190,7 +252,7 @@
   async function saveAiDeviceCommands() {
     const sel = $('ai-cmd-dev');
     const id = sel ? sel.value : '';
-    if (!id) { toast('先选择设备', 'err'); return; }
+    if (!id || id !== aiCmdLoadedId) { toast('请等待当前主机授权加载完成', 'err'); return; }
     const scenes = Array.from(document.querySelectorAll('[data-ai-cmd-scene]:checked'))
       .map((el) => el.dataset.aiCmdScene);
     const reads = [];
@@ -200,20 +262,30 @@
       if (!s) continue;
       // 格式：实体 id 名称 [属性]；名称只取一个词，属性可省略
       const m = s.match(/^([a-z_]+\.[a-z0-9_]+)\s+(\S+)(?:\s+(\S+))?$/i);
-      if (!m) continue;
+      if (!m) { toast('状态读取格式错误：' + s, 'err'); return; }
       reads.push({ entityId: m[1], name: m[2], attr: m[3] || '' });
     }
+    const saveButton = $('ai-cmd-save'), hostSelect = $('ai-cmd-dev');
+    saveButton.disabled = true; hostSelect.disabled = true;
+    for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = true;
     try {
       const saved = await api('/api/admin/ai-reply/commands/' + encodeURIComponent(id), {
-        method: 'POST', body: JSON.stringify({ scenes, reads }),
+        method: 'POST', body: JSON.stringify({ scenes, reads, wrapperActions: [...aiWaGrants.values()] }),
       });
+      aiCmdDirty = false;
+      if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
+      aiWaGrants = new Map((saved.wrapperActions || []).map((g) => [g.id, g]));
+      aiWaRender();
       toast('语音指令白名单已保存', 'ok');
       const status = $('ai-cmd-status');
       if (status) {
-        status.textContent = `已授权 ${((saved && saved.scenes) || []).length} 个控制 · ${((saved && saved.reads) || []).length} 个状态`;
+        status.textContent = `已授权 ${((saved && saved.scenes) || []).length} 个手动控制 · ${aiWaGrants.size} 个设备能力 · ${((saved && saved.reads) || []).length} 个状态`;
       }
     } catch (error) {
       toast('保存失败：' + error.message, 'err');
+    } finally {
+      saveButton.disabled = false; hostSelect.disabled = false;
+      for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = false;
     }
   }
 
@@ -383,6 +455,7 @@
         </div>` : ''}
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
+        ${h.timing ? `<div class="hint" style="margin:8px 0">链路 sid=${esc(String(h.sid))} · 服务端耗时（毫秒，含并行阶段，不可直接相加）：<pre style="white-space:pre-wrap">${esc(JSON.stringify(h.timing, null, 2))}</pre>设备上传、轮询、开播耗时请按同一 sid 查看设备日志。</div>` : ''}
         ${reqBlock}
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
@@ -450,8 +523,91 @@
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
     $('ai-reload-btn')?.addEventListener('click', loadAiReply);
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);
-    $('ai-cmd-dev')?.addEventListener('change', loadAiDeviceCommands);
+    $('ai-cmd-dev')?.addEventListener('change', () => {
+      if (aiCmdDirty && !confirm('当前授权尚未保存，确定放弃变更并切换主机？')) {
+        $('ai-cmd-dev').value = aiCmdLoadedId; return;
+      }
+      aiCmdDirty = false;
+      if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
+      loadAiDeviceCommands();
+    });
+    window.addEventListener('beforeunload', (event) => { if (aiCmdDirty) { event.preventDefault(); event.returnValue = ''; } });
+    $('ai-cmd-tabs')?.addEventListener('click', (event) => {
+      const tab = event.target.closest('[data-ai-tab]');
+      if (!tab) return;
+      for (const button of $('ai-cmd-tabs').querySelectorAll('[data-ai-tab]')) {
+        const active = button === tab;
+        button.classList.toggle('primary', active);
+        button.setAttribute('aria-selected', String(active));
+        $('ai-cmd-panel-' + button.dataset.aiTab).hidden = !active;
+      }
+    });
+    for (const id of ['ai-wa-home', 'ai-wa-room', 'ai-wa-type', 'ai-wa-only']) $(id)?.addEventListener('change', aiWaRender);
+    $('ai-wa-search')?.addEventListener('input', aiWaRender);
+    $('ai-cmd-scenes')?.addEventListener('change', aiCmdMarkDirty);
+    $('ai-cmd-reads')?.addEventListener('input', aiCmdMarkDirty);
+    $('ai-wa-devices')?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-wa-device]');
+      if (button) { aiWaDevice = button.dataset.waDevice; aiWaRender(); }
+    });
+    $('ai-wa-actions')?.addEventListener('change', (event) => {
+      const id = event.target.dataset.waId;
+      if (!id) return;
+      const w = aiWaItems.find((item) => item.id === id);
+      if (event.target.checked && w?.available) aiWaGrants.set(id, w);
+      else aiWaGrants.delete(id);
+      aiCmdMarkDirty(); aiWaRender();
+    });
+    $('ai-wa-actions')?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-wa-reconfirm]');
+      if (!button) return;
+      const w = aiWaItems.find((item) => item.id === button.dataset.waReconfirm);
+      if (w?.available && confirm(`确认授权新定义：${w.deviceName} / ${w.name}，${w.op}(${w.param || ''})，目标 ${w.entityId}？`)) {
+        aiWaGrants.set(w.id, w); aiCmdMarkDirty(); aiWaRender();
+      }
+    });
+    $('ai-wa-invalid')?.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-wa-remove]');
+      if (button) { aiWaGrants.delete(button.dataset.waRemove); aiCmdMarkDirty(); aiWaRender(); }
+    });
     $('ai-cmd-save')?.addEventListener('click', saveAiDeviceCommands);
+    let textTest = null;
+    const invalidateTextTest = () => { textTest = null; $('ai-text-test-execute').disabled = true; };
+    $('ai-text-test-input')?.addEventListener('input', invalidateTextTest);
+    $('ai-cmd-dev')?.addEventListener('change', invalidateTextTest);
+    const testSection = (title, value) => `<details open><summary>${esc(title)}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(typeof value === 'string' ? value : JSON.stringify(value, null, 2))}</pre></details>`;
+    $('ai-text-test-parse')?.addEventListener('click', async () => {
+      if (aiCmdDirty) { toast('请先保存授权再测试', 'err'); return; }
+      const id = $('ai-cmd-dev').value, text = $('ai-text-test-input').value.trim();
+      if (!id || id !== aiCmdLoadedId || !text) { toast('请选择已加载的主机并输入测试文字', 'err'); return; }
+      invalidateTextTest();
+      const button = $('ai-text-test-parse'); button.disabled = true;
+      $('ai-text-test-status').textContent = '正在调用 DeepSeek，仅解析，不操作设备…';
+      $('ai-text-test-result').textContent = '';
+      try {
+        const result = await api('/api/admin/ai-reply/text-test', { method: 'POST', body: JSON.stringify({ deviceId: id, text }) });
+        if ($('ai-cmd-dev').value !== id || $('ai-text-test-input').value.trim() !== text || aiCmdDirty) throw new Error('输入或授权已变化，请重新测试');
+        textTest = { ...result, deviceId: id };
+        $('ai-text-test-status').textContent = `${result.plan.message} · ${result.elapsedMs}ms`;
+        $('ai-text-test-result').innerHTML = testSection('模型原始返回', result.raw) + testSection('解析结果', result.parsed) + testSection('授权与实际目标（尚未执行）', result.plan);
+        $('ai-text-test-execute').disabled = !result.plan.valid || result.plan.intent === 'chat';
+      } catch (e) { $('ai-text-test-status').textContent = '测试失败：' + e.message; }
+      finally { button.disabled = false; }
+    });
+    $('ai-text-test-execute')?.addEventListener('click', async () => {
+      if (!textTest || aiCmdDirty || $('ai-cmd-dev').value !== textTest.deviceId) { toast('输入或授权已变化，请保存后重新解析', 'err'); return; }
+      const current = textTest;
+      const description = current.plan.intent === 'action' ? JSON.stringify(current.plan.targets, null, 2) : JSON.stringify(current.plan.reads, null, 2);
+      if (!confirm((current.plan.intent === 'action' ? '即将真实控制设备，请核对目标与参数：\n' : '即将读取真实状态或属性：\n') + description)) return;
+      invalidateTextTest(); $('ai-text-test-parse').disabled = true;
+      $('ai-text-test-status').textContent = '正在执行本次已确认结果；查询完成后将由 DeepSeek 整理回答，不会重新决定操作…';
+      try {
+        const result = await api('/api/admin/ai-reply/text-test/execute', { method: 'POST', body: JSON.stringify({ token: current.token, confirmed: true }) });
+        $('ai-text-test-result').insertAdjacentHTML('beforeend', testSection('真实执行 / 读取结果', result));
+        $('ai-text-test-status').textContent = result.answer + '；' + result.verification;
+      } catch (e) { $('ai-text-test-status').textContent = '执行未完成：' + e.message + '。请先核对设备，勿盲目重复执行。'; }
+      finally { $('ai-text-test-parse').disabled = false; }
+    });
     $('ai-history-reload')?.addEventListener('click', () => { aiRefreshHistory(); });
     $('ai-history-dev')?.addEventListener('change', () => { aiRefreshHistory(); });
     $('ai-history-clear')?.addEventListener('click', async () => {
@@ -508,16 +664,17 @@
       const device = sel ? sel.value : '';
       const status = $('ai-test-status');
       if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      if (!confirm('将让所选 ESP 主机录制现场声音 5 秒，上传进行识别和智能应答。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
       const btn = $('ai-test-btn');
       if (btn) btn.disabled = true;
       if (status) status.textContent = '提交中…';
       try {
         const res = await api('/api/admin/ai-reply/test', {
           method: 'POST',
-          body: JSON.stringify({ deviceId: device }),
+          body: JSON.stringify({ deviceId: device, confirmed: true }),
         });
-        if (status) status.textContent = `已提交（约 ${res && res.durationMs ? Math.round(res.durationMs / 1000) : 5} 秒音频），刷新后看历史`;
-        toast('测试提问已提交', 'ok');
+        if (status) status.textContent = '录音请求已排队，等待主机领取（90 秒过期）；领取不等于录音成功，请查设备日志和提问历史';
+        toast('现场录音请求已排队', 'ok');
         setTimeout(() => { aiRefreshHistory(); }, 6000);
       } catch (error) {
         if (status) status.textContent = '提交失败：' + error.message;

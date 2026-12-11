@@ -294,7 +294,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.93";
+static const char *APP_VER             = "oled-7.94";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -461,6 +461,11 @@ uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
 // 内存铁律：只加标量 + 复用 voiceList/recCapBuf，不新增任务/栈/大缓冲。
 bool     recIsAi = false;     // 本次采集是 AI 提问（区别于留言录音 / KWS 采集）
 uint32_t aiSid = 0;           // 当前提问会话号（递增，随上传带给服务端）
+bool aiRemoteCapture = false;
+uint32_t aiTraceUploadAt = 0;
+uint32_t aiTraceReplyAt = 0;
+String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任务 String
+String aiRemoteSeen;          // 领取前标记；服务端领取一次即消费，重启也不重录
 uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，防重启重播）
 uint32_t aiBatchPos = 0;      // 逐句连播位置
 uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
@@ -2964,6 +2969,13 @@ void handleServerVars() {
 
   // 智能应答：心跳响应里 aiReply="sid|seq|text^url~..."。必须在 latestFw 的
   // 多处 return 之前解析，否则没有 OTA 版本时应答永远取不到。
+  int rt = lastPostResp.indexOf("\"aiRemoteTest\"");
+  if (rt >= 0) {
+    int rc = lastPostResp.indexOf(':', rt);
+    int rs = rc >= 0 ? lastPostResp.indexOf('"', rc + 1) : -1;
+    int re = rs >= 0 ? lastPostResp.indexOf('"', rs + 1) : -1;
+    if (rs >= 0 && re - rs == 49) aiRemoteToken = lastPostResp.substring(rs + 1, re);
+  }
   int ar = lastPostResp.indexOf("\"aiReply\"");
   if (ar >= 0) {
     int ac = lastPostResp.indexOf(':', ar);
@@ -4281,7 +4293,7 @@ void kwsStartCapture(bool isKws) {
   }
   espEvent("[kws] pass start-mic");
   kwsCloseMic();   // 常驻监听先让出麦克风，采集路径自己 begin
-  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
+  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
     // oled-7.64：定位 pass 后闪退——PSRAM 分配失败会直接弹 toast 退回主屏。
@@ -4383,12 +4395,13 @@ static void drawRecCapture() {
   } else {
     snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
-  if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
+  if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / 5s 自动提交", elapsed / 1000.0f);
+  else if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
   else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
   // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
   // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
   if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
-  oledShow(recIsAi ? "提问中…" : (recIsKws ? "采集中" : "录音中"),
+  oledShow(aiRemoteCapture ? "远程现场录音" : (recIsAi ? "提问中…" : (recIsKws ? "采集中" : "录音中")),
            String(mainBuf), String(subBuf),
            recIsKws && kwsTips ? String(kwsTips) : String(""));
 }
@@ -4400,12 +4413,13 @@ void kwsStepCapture() {
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
-  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)recMaxSec;
+  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
   // 好几秒，recCapLen 只攒到 1~2 秒，断点再被 64 倍归一化放大就是杂音。
   // 现在按墙钟应得的字节数补齐，单轮最多 8 块（32ms）以免按键失去响应。
   uint32_t elapsed = millis() - recCapStartAt;
+  if (aiRemoteCapture) dataCap = (size_t)REC_RATE * 2 * 5;
   size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
   // oled-7.72：16bit stereo，同上。
@@ -4425,7 +4439,8 @@ void kwsStepCapture() {
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
   // 到上限自动收尾；停止请求由按键/433 设置。
   elapsed = millis() - recCapStartAt;
-  if (recCapLen >= dataCap || elapsed >= (uint32_t)recMaxSec * 1000) recStopReq = true;
+  if (aiRemoteCapture && elapsed >= 5000) recStopReq = true;
+  if (recCapLen >= dataCap || (!aiRemoteCapture && elapsed >= (uint32_t)recMaxSec * 1000)) recStopReq = true;
   if (recStopReq) kwsFinishCapture();
 }
 
@@ -4435,6 +4450,10 @@ void kwsFinishCapture() {
   recCapMicOpen = false;
   i2sMic.end();
   bool isKws = recIsKws;   // 保留启动时的通道选择
+  if (recIsAi) espEvent("[ai-trace] sid=%u record-end wallMs=%u audioMs=%u remote=%d",
+      (unsigned)aiSid, (unsigned)(millis() - recCapStartAt),
+      (unsigned)(recCapLen * 1000ULL / (REC_RATE * 2)), aiRemoteCapture ? 1 : 0);
+  aiRemoteCapture = false;
   recStopReq = false;
   bool discard = kwsDiscardPending;
   kwsDiscardPending = false;
@@ -4529,6 +4548,9 @@ void aiTalkToggle() {
   prefs.begin("cfg", false);
   prefs.putUInt("aisid", aiSid);
   prefs.end();
+  aiRemoteCapture = false;
+  aiTraceUploadAt = 0;
+  aiTraceReplyAt = 0;
   recIsAi = true;
   kwsStartCapture(false);   // 复用留言采集通道；kwsFinishCapture 见 recIsAi 分支
   // 采集屏文案改为「提问中」系（drawRecCapture 内按 recIsAi 选择，见该函数）。
@@ -4602,6 +4624,8 @@ void aiUploadCapture() {
   String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
              + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
   bool ok = false;
+  aiTraceUploadAt = millis();
+  espEvent("[ai-trace] sid=%u upload-start audioMs=%u", (unsigned)aiSid, (unsigned)audioMs);
   if (WiFi.status() == WL_CONNECTED) {
     WiFiClient client;
     HTTPClient http;
@@ -4611,8 +4635,8 @@ void aiUploadCapture() {
       int code = http.POST((uint8_t *)recCapBuf, recCapLen + 44);
       http.end();
       ok = (code == 200);
-      espEvent("[ai] upload sid=%u bytes=%u HTTP=%d", (unsigned)aiSid,
-               (unsigned)(recCapLen + 44), code);
+      espEvent("[ai-trace] sid=%u upload-end bytes=%u HTTP=%d elapsedMs=%u", (unsigned)aiSid,
+               (unsigned)(recCapLen + 44), code, (unsigned)(millis() - aiTraceUploadAt));
     }
   }
   free(recCapBuf);
@@ -4671,6 +4695,9 @@ void aiParseReply(const String &raw) {
     n++;
   }
   if (!n) return;
+  aiTraceReplyAt = millis();
+  espEvent("[ai-trace] sid=%u reply-received uploadToReplyMs=%u", (unsigned)sid,
+      (unsigned)(aiTraceUploadAt ? aiTraceReplyAt - aiTraceUploadAt : 0));
   aiPendingUntil = 0;          // 应答到了，撤掉「思考中」占屏
   aiLastSeq = seq;
   prefs.begin("cfg", false);
@@ -4710,6 +4737,8 @@ void aiPlayNext() {
   strncpy(req.url, it.url.c_str(), sizeof(req.url) - 1);
   String aiId = "ai" + String(aiLastSeq);   // 先落具名 String，避免 StringSumHelper 不能转 const char*
   strncpy(req.id, aiId.c_str(), sizeof(req.id) - 1);
+  espEvent("[ai-trace] sid=%u audio-request sentence=%u replyToRequestMs=%u",
+      (unsigned)aiSid, (unsigned)aiBatchPos, (unsigned)(millis() - aiTraceReplyAt));
   ampReqPush(req);
 }
 
@@ -5080,6 +5109,9 @@ static bool ampStartStream(const AmpJob &j) {
   if (ampI2sTaskH && ampI2sGo) {
     ampPlayDone = false;
     ampI2sRun = true;
+    if (voiceListMode == 3) espEvent("[ai-trace] sid=%u i2s-start sentence=%u replyToPlayMs=%u uploadToPlayMs=%u",
+        (unsigned)aiSid, (unsigned)aiBatchPos, (unsigned)(millis() - aiTraceReplyAt),
+        (unsigned)(aiTraceUploadAt ? millis() - aiTraceUploadAt : 0));
     xSemaphoreGive(ampI2sGo);
   } else {
     // 任务创建失败降级：保留 ampI2sRun=false，由主循环 serviceAmpPlayback 写（兜底）
@@ -7287,12 +7319,20 @@ void netTask(void *) {
     // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
     if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
         && !otaInProgress && millis() - lastAiPoll >= 1200) {
+      static uint32_t tracePollSid = 0;
+      uint32_t pollGap = tracePollSid == aiSid ? millis() - lastAiPoll : 0;
+      tracePollSid = aiSid;
       lastAiPoll = millis();
+      uint32_t pollSid = aiSid;
       String body;
-      if (getText("/api/device/esp/ai-reply/pending?deviceId=" + deviceId
-                  + "&sid=" + String(aiSid), body)) {
-        body.trim();
-        if (body.length() && !aiPollHit) { aiPollRaw = body; aiPollHit = true; }
+      bool pollOk = getText("/api/device/esp/ai-reply/pending?deviceId=" + deviceId
+                           + "&sid=" + String(pollSid), body);
+      body.trim();
+      espEvent("[ai-trace] sid=%u poll gapMs=%u httpMs=%u ok=%d hit=%d",
+          (unsigned)pollSid, (unsigned)pollGap, (unsigned)(millis() - lastAiPoll),
+          pollOk ? 1 : 0, body.length() ? 1 : 0);
+      if (pollOk && aiPendingUntil && pollSid == aiSid && body.length() && !aiPollHit) {
+        aiPollRaw = body; aiPollHit = true;
       }
     }
     // 到点刷新：翻页是立即，按键动作后延迟 ~0.7 秒等 HA 状态机更新。
@@ -8478,6 +8518,34 @@ void loop() {
   }
   // 应用后台任务刚拉到的配置（非阻塞；没有新数据时立刻返回）。
   applyNetSnapshot();
+  if (aiRemoteToken.length() && aiRemoteToken != aiRemoteSeen) {
+    aiRemoteSeen = aiRemoteToken;
+    aiRemoteToken = "";
+    String claim;
+    uint32_t claimAt = millis();
+    bool claimed = getText("/api/device/esp/ai-reply/remote-claim?deviceId=" + deviceId
+                           + "&token=" + aiRemoteSeen, claim);
+    if (claimed && claim.startsWith("record5|") && millis() - claimAt < 10000) {
+      if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
+          || voiceListMode || ampUiState || streamActive || otaInProgress
+          || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
+        espEvent("[ai-remote] rejected busy-or-no-mic sid=%u", (unsigned)aiSid);
+      } else {
+        uint32_t floorSid = (uint32_t)strtoul(claim.substring(8).c_str(), nullptr, 10);
+        if (floorSid > aiSid) aiSid = floorSid;
+        aiTalkToggle();
+        if (recBusy && recCapMicOpen && recIsAi) {
+          aiRemoteCapture = true;
+          espEvent("[ai-trace] sid=%u remote-record-start durationMs=5000", (unsigned)aiSid);
+          drawRecCapture();
+        } else {
+          aiRemoteCapture = false;
+          recIsAi = false;
+          espEvent("[ai-remote] rejected mic-start-failed sid=%u", (unsigned)aiSid);
+        }
+      }
+    } else espEvent("[ai-remote] cancelled expired-consumed-or-network");
+  }
   // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。
   if (inboxNotifyPending && recPhase == REC_IDLE) {
     inboxNotifyPending = false;

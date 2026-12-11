@@ -1843,7 +1843,7 @@ function attachAdmin(app, options = {}) {
      * S5：param 是带参动作的值（如 "0.5" / "+0.5" / "制冷"）。相对值先读当前
      * 状态属性再相加；所有计算在服务端完成，令牌和数值运算都不进设备。
      */
-    async function callHaService(entityId, action, param) {
+    async function callHaService(entityId, action, param, authorizeBeforeSend) {
         const { baseUrl, token } = readHaConfig();
         if (!baseUrl || !token) throw new Error('服务端未配置 HA 地址或令牌');
         const base = /^https?:\/\//i.test(baseUrl) ? baseUrl : `http://${baseUrl}`;
@@ -1881,6 +1881,7 @@ function attachAdmin(app, options = {}) {
             body[paramKey] = value;
         }
 
+        if (authorizeBeforeSend && !authorizeBeforeSend()) throw new Error('授权已撤销或动作定义已变化');
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 6000);
         try {
@@ -2304,8 +2305,20 @@ function attachAdmin(app, options = {}) {
         // 用惰性函数包一层：sceneEngine 在本函数稍后才初始化，注册时不能直接调用。
         listManualScenes: () => sceneEngine.list()
             .filter((s) => s && s.kind === 'manual' && !s.deletedAt)
-            .map((s) => ({ id: s.id, name: s.name, actionTexts: s.actionTexts || [] })),
+            .map((s) => ({ id: s.id, name: s.name, actionTexts: s.actionTexts || [], definition: s.actions || [] })),
         runManualScene: (sceneId) => sceneEngine.run(sceneId, { reason: 'voice', force: true }),
+        listWrapperActions: async () => require('./voice_wrappers').buildCatalog(
+            await haCatalogService.getCatalog(), deviceTypeService.list()),
+        runWrapperAction: async (grant, isStillAllowed) => {
+            const wrappers = require('./voice_wrappers');
+            const rawCatalog = await haCatalogService.getCatalog();
+            const catalog = wrappers.buildCatalog(rawCatalog, deviceTypeService.list());
+            const item = wrappers.authorized([grant], catalog)[0];
+            if (!item || item.class !== 'action' || !isStillAllowed()) return { ok: false, reason: '授权已撤销、非动作能力或定义已变化' };
+            await callHaService(item.entityId, item.op, item.param, () => isStillAllowed()
+                && wrappers.authorized([grant], wrappers.buildCatalog(rawCatalog, deviceTypeService.list())).length === 1);
+            return { ok: true };
+        },
         getStates: (ids) => haCatalogService.getStates(ids),
         machineOf: (id) => readMachines()[id] || null,
     });
@@ -4567,6 +4580,7 @@ function attachAdmin(app, options = {}) {
                 // AI 智能应答：设备听到 seq 变化就取新清单逐句播放（字符串 "sid|seq|text^url~..."）。
                 // 只有开启智能应答且该设备有应答时才有值，否则空串。
                 aiReply: aiReply.replyFor(machine.id),
+                aiRemoteTest: aiReply.remoteTestFor(machine.id),
             },
         };
     }
