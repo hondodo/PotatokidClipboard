@@ -59,6 +59,13 @@
 - 显隐条件只由 JSON `visibleWhen` 决定；`_isVisible()` 在 `_spaced`/`wrap` 生成 children 前过滤，隐藏节点不占位，`SizedBox.shrink()` 兜底保留；禁止 Dart 硬编码判断具体实体/卡片。
 - 配色（多巴胺）：禁灰字灰描边；青绿 `#2DD4BF`(关)、薄荷 `#34D399`/`#4ADE80`、天蓝 `#38BDF8`、琥珀 `#FBBF24`、亮紫 `#A78BFA`、红橙 `#FF7043`(开)、玫瑰 `#FB7185`。状态用 `bg`/`bgMap`+`bgRadius`，按钮用 `color`/`colorMap`，`style:"active"` 填 28% 透明底；电源开关大圆按钮 `{"type":"chip","round":true,"value":"power_settings_new","size":56}`。
 
+## 语音指令授权（2026-12-11 用户确认）
+- 按具体设备授权，不自动覆盖未来同类设备；类型只复用封装定义。授权=语音主机→目标 deviceId/typeKey/wrapperId+定义指纹，新增设备/封装不自动继承；操作/参数/匹配目标变化需重确认，名称变化不影响。
+- 实现在 server/voice_wrappers.js + ai_reply.js/admin.js。用户要求动作/状态/属性统一勾选，后台三页签为「手动控制 / 设备能力 / 高级读取（兜底）」。设备能力含三类封装，状态与属性严格只读，旧手填读取作兜底。动作固定参数，仅支持现有 HA 通道可执行操作，不支持项明确标注。
+
+## 我的音乐（用户要求）
+- 全局音乐库管理必须为顶级独立「我的音乐」页面，与「智能应答」并列，不放在设备页面下。歌曲/列表全局共享，按具体主机授权留在语音白名单，按钮绑定独立；动态列表、本机播放禁止跨设备。
+
 ## 智能应答（ESP 语音提问 → STT → DeepSeek → TTS）
 - 链路：ESP 录音 POST `/api/device/esp/audio?purpose=ai&sid=`（需设备已注册）→ 服务端 `pscreen_server/server/ai_reply.js` 异步处理 → 存 `datas/admin/ai_reply/replies.json`（设备取走即清）+ `history.json`（留 200 条，后台可试听）。
 - **Azure REST TTS 在该 F0/eastasia 资源恒 400，必须走官方 SDK**（`microsoft-cognitiveservices-speech-sdk`，增量装进生产 `server/node_modules`，别跑 npm install）。
