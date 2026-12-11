@@ -22,8 +22,29 @@
     ['run', '执行'],
     ['set_temperature(+0.5)', '温度 +'],
     ['set_temperature(-0.5)', '温度 −'],
+    ['set_hvac_mode', '空调模式'],
     ['set_percentage(+25)', '数值 +'],
     ['set_percentage(-25)', '数值 −'],
+    ['brightness(+10)', '亮度 +'],
+    ['brightness(-10)', '亮度 −'],
+    ['color_temp(+500)', '色温 +'],
+    ['color_temp(-500)', '色温 −'],
+    ['fan_percentage(+25)', '风扇档位 +'],
+    ['fan_percentage(-25)', '风扇档位 −'],
+    ['light_brightness(+10)', '灯亮度 +'],
+    ['light_brightness(-10)', '灯亮度 −'],
+    ['fan_oscillate(true)', '开启摇头'],
+    ['fan_oscillate(false)', '关闭摇头'],
+    ['set_position(+25)', '开合 +'],
+    ['set_position(-25)', '开合 −'],
+    ['volume_up', '音量 +'],
+    ['volume_down', '音量 −'],
+    ['volume_mute', '静音'],
+    ['media_play_pause', '播放/暂停'],
+    ['media_next_track', '下一集'],
+    ['media_previous_track', '上一集'],
+    ['select_source', '切换信源'],
+    ['notify', '打开应用'],
     ['next_effect', '下个效果'],
     ['press', '触发'],
   ];
@@ -32,6 +53,7 @@
   const ESP_HA_PARAM_ACTIONS = new Set([
     'set_temperature', 'set_operation_mode', 'set_hvac_mode', 'set_percentage',
     'select_option', 'number_set', 'brightness', 'next_effect', 'next_option',
+    'color_temp', 'set_position', 'volume_set', 'select_source', 'notify', 'fan_mode',
   ]);
 
   // 录音键细分模式：与服务端 ESP_REC_MODES 一一对应。

@@ -262,11 +262,16 @@
     { v: 'state', d: '状态' },
     { v: 'attr', d: '属性' },
   ];
-  // 与 server/deviceTypes.js 的 WRAPPER_ACTIONS 保持一致。
+  // 与 server/deviceTypes.js 的 WRAPPER_ACTIONS 保持一致（顺序便于查找）。
   const RW_ACTIONS = [
     'turn_on', 'turn_off', 'toggle', 'press', 'run',
-    'set_temperature', 'set_percentage', 'select_option', 'fan_mode', 'media_play',
+    'set_temperature', 'set_hvac_mode', 'set_operation_mode', 'set_percentage',
+    'fan_mode', 'media_play',
     'fan_oscillate', 'fan_percentage', 'light_brightness', 'notify',
+    'brightness', 'color_temp', 'set_position',
+    'volume_up', 'volume_down', 'volume_set', 'volume_mute',
+    'media_pause', 'media_play_pause', 'media_previous_track', 'media_next_track',
+    'select_source', 'select_option', 'number_set', 'next_effect', 'next_option',
   ];
 
   function reWrappersOf(t) { return Array.isArray(t && t.wrappers) ? t.wrappers : []; }

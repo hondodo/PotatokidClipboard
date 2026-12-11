@@ -578,7 +578,7 @@ function attachAiReply(app, opts) {
             }).join('\n')
             : '（无，当前设备没有授权读取任何状态）';
         return `\n\n【语音指令模式，必须遵守】
-你可以控制家庭设备，也可以读取状态。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
+你可以控制家庭设备、读取状态，也可以调整本机音量。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
 当前提问设备：${machineName}（${deviceId}）。
 
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
@@ -601,7 +601,16 @@ ${readLines}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 下一首/上一首/停止使用 music:{"op":"next或previous或stop"}，不携带其他字段。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
 
-输出格式（另可使用上述music格式）：
+本机系统动作（只对当前提问主机生效，禁止指向其它设备）：
+vol_up｜音量 +
+vol_down｜音量 -
+mute_on｜静音
+mute_off｜取消静音
+本机格式：{"intent":"device","say":"简短确认","calls":[{"kind":"self","id":"vol_up"}]}
+用户说「大声一点/小声一点/静音/取消静音/把声音关掉」时用 device，不要说做不到。一次最多 1 个本机动作。
+注意：调其它设备的音量必须使用上面已授权且名称明确指向该设备的动作封装；目标不明确时用 chat 追问，绝不能把本机音量动作当成其它设备的音量控制。
+
+输出格式（另可使用上述music/device格式）：
 1) 执行动作：{"intent":"action","say":"给用户的一句确认语","calls":[{"kind":"scene","id":"上面列出的 id"}]}
 2) 查询状态：{"intent":"query","say":"一句简短回应，不要编造具体数值","reads":["上面列出的实体 id"]}
 3) 普通聊天或做不到：{"intent":"chat","say":"口语化回答"}
@@ -666,8 +675,43 @@ ${readLines}
         return out;
     }
 
-    async function pickReads(obj, deviceId) {
-        // 模型只返回实体 id；同一实体配了几个属性就一起读，避免它去猜属性名。
+    // 本机系统动作：只作用于提问的这台 ESP，不需要也不允许做跨设备授权。
+    const SELF_ACTIONS = new Set(['vol_up', 'vol_down', 'mute_on', 'mute_off']);
+
+    function pickSelfActions(obj) {
+        const out = [];
+        for (const raw of (Array.isArray(obj.calls) ? obj.calls : [])) {
+            let id = '';
+            if (typeof raw === 'string') id = raw.trim();
+            else if (raw && typeof raw === 'object') {
+                if (raw.kind && String(raw.kind) !== 'self') continue;
+                id = String(raw.id || '').trim();
+            }
+            if (!SELF_ACTIONS.has(id) || out.includes(id)) continue;
+            out.push(id);
+            break;   // 一次只允许一个本机动作，避免音量被连加减
+        }
+        return out;
+    }
+
+    // 确认语用服务端模板，避免模型编造无法核实的说法；设备会在播报前先执行动作。
+    function selfActionText(action, lang) {
+        const cn = {
+            vol_up: '好的，音量调大一点',
+            vol_down: '好的，音量调小一点',
+            mute_on: '好的，已静音',
+            mute_off: '好的，已取消静音',
+        };
+        const hk = {
+            vol_up: '好，校大聲啲',
+            vol_down: '好，校細聲啲',
+            mute_on: '好，已靜音',
+            mute_off: '好，已取消靜音',
+        };
+        return lang === 'zh-HK' ? (hk[action] || '好') : (cn[action] || '好的');
+    }
+
+    async function pickReads(obj, deviceId) {        // 模型只返回实体 id；同一实体配了几个属性就一起读，避免它去猜属性名。
         const byId = new Map();
         for (const item of commandsOf(deviceId).reads) {
             if (!byId.has(item.entityId)) byId.set(item.entityId, []);
@@ -1095,6 +1139,93 @@ ${readLines}
         return { rate, channels, bits, pcmOffset, samples, durationMs: Math.round(samples * 1000 / rate) };
     }
 
+    // 送 Azure 前裁掉静音：设备按下即录、说完才松手，实测开头 0~1 秒、
+    // 结尾 0~0.5 秒是底噪（RMS 约 500~1300），Azure 按音频时长计费且会拖慢上传。
+    // 首尾整段裁掉；句间超过 500ms 的静默压到 250ms（前后各留 125ms），
+    // 只为省计费时长——语音本体一个采样都不动，识别不受影响。
+    // 阈值取「底噪 p20 的 2 倍」，并要求连续 160ms 有能量才算说话开始，
+    // 避免把开头一声按键/风噪当成语音、导致裁剪失效。
+    const TRIM_FRAME_MS = 20;
+    const TRIM_PAD_MS = 150;
+    const TRIM_MIN_RMS = 600;
+    const TRIM_SUSTAIN_FRAMES = 8;
+    const TRIM_GAP_MS = 500;
+    const TRIM_GAP_KEEP_MS = 250;
+
+    function trimWavSilence(buf) {
+        const w = parsePcm16Wav(buf);
+        if (!w) return buf;
+        const frame = Math.max(1, Math.round(w.rate * TRIM_FRAME_MS / 1000));
+        const stride = w.channels * 2;
+        const frames = Math.floor(w.samples / frame);
+        if (frames < TRIM_SUSTAIN_FRAMES * 2) return buf;
+        const rms = new Array(frames);
+        for (let f = 0; f < frames; f++) {
+            let sum = 0;
+            const base = w.pcmOffset + f * frame * stride;
+            for (let i = 0; i < frame; i++) {
+                const v = buf.readInt16LE(base + i * stride);
+                sum += v * v;
+            }
+            rms[f] = Math.sqrt(sum / frame);
+        }
+        const sorted = rms.slice().sort((a, b) => a - b);
+        const noise = sorted[Math.floor(sorted.length * 0.2)] || 0;
+        const threshold = Math.max(TRIM_MIN_RMS, noise * 2);
+        let first = -1;
+        let run = 0;
+        for (let f = 0; f < frames; f++) {
+            if (rms[f] >= threshold) {
+                run++;
+                if (run >= TRIM_SUSTAIN_FRAMES) { first = f - TRIM_SUSTAIN_FRAMES + 1; break; }
+            } else run = 0;
+        }
+        let last = -1;
+        for (let f = frames - 1; f >= 0; f--) {
+            if (rms[f] >= threshold) { last = f; break; }
+        }
+        if (first < 0 || last < first) return buf;
+        const pad = Math.round(TRIM_PAD_MS / TRIM_FRAME_MS);
+        const startFrame = Math.max(0, first - pad);
+        const endFrame = Math.min(frames, last + 1 + pad);
+        const gapMin = Math.round(TRIM_GAP_MS / TRIM_FRAME_MS);
+        const gapKeep = Math.round(TRIM_GAP_KEEP_MS / TRIM_FRAME_MS);
+        const keepHead = Math.floor(gapKeep / 2);
+        const keepTail = gapKeep - keepHead;
+        // 收集要保留的帧区间：首尾之外，把每个够长的静默段中间部分丢掉。
+        const ranges = [];
+        let cursor = startFrame;
+        let f = first;
+        while (f <= last) {
+            if (rms[f] >= threshold) { f++; continue; }
+            let g = f;
+            while (g <= last && rms[g] < threshold) g++;
+            if (g - f >= gapMin) {
+                ranges.push([cursor, f + keepHead]);
+                cursor = g - keepTail;
+            }
+            f = g;
+        }
+        ranges.push([cursor, endFrame]);
+        const parts = [];
+        let keptFrames = 0;
+        for (const [a, b] of ranges) {
+            const s = Math.max(0, a);
+            const e = Math.min(frames, b);
+            if (e <= s) continue;
+            parts.push(buf.subarray(w.pcmOffset + s * frame * stride, w.pcmOffset + e * frame * stride));
+            keptFrames += e - s;
+        }
+        if (!parts.length) return buf;
+        if (keptFrames * frame / w.rate < 0.3) return buf; // 裁完不足 0.3 秒：多半只有噪声，保持原样
+        const bytes = keptFrames * frame * stride;
+        if (bytes >= w.samples * stride) return buf;
+        const header = Buffer.from(buf.subarray(0, w.pcmOffset));
+        header.writeUInt32LE(bytes, w.pcmOffset - 4);            // data chunk size
+        header.writeUInt32LE(bytes + w.pcmOffset - 8, 4);        // RIFF size
+        return Buffer.concat([header].concat(parts));
+    }
+
     // 由 WAV 生成波形 SVG 字符串（纯文本，不依赖图像库）。
     // 把 PCM 按横轴像素列压成「每列峰值 + 每列 RMS」双层包络，直观看出首尾静音、
     // 尖峰（按键声）和说话能量分布——比试听更容易定位「开头峰值/尾部按键声」。
@@ -1175,8 +1306,10 @@ ${readLines}
         if (!h || !h.id) return;
         const name = String(h.id).replace(/[^A-Za-z0-9_-]/g, '');
         if (!name) return;
-        for (const ext of ['.wav', '.svg']) {
-            try { fs.unlinkSync(path.join(questionDir, name + ext)); } catch (_) {}
+        for (const base of [name, name + '-trim']) {
+            for (const ext of ['.wav', '.svg']) {
+                try { fs.unlinkSync(path.join(questionDir, base + ext)); } catch (_) {}
+            }
         }
     }
 
@@ -1326,6 +1459,8 @@ ${readLines}
         // 无论后续 STT/LLM/TTS 是否成功，都先把原始提问存下来并生成波形图，
         // 这样「问了没反应」的失败样本也能看波形排查（按键声/静音/削波）。
         const qMedia = saveQuestionMedia(qid, wav);
+        // 裁剪后（实际送 STT）的音频与波形单独存一份，后台可对照原声核对裁剪是否伤到字音。
+        const qTrim = { qTrimAudio: '', qTrimWave: '', trimBeforeMs: 0, trimAfterMs: 0, trimSavedMs: 0 };
         if (!cfg.enabled) {
             const fb = fallbackReply(cfg);
             commitReply(deviceId, Object.assign({ sid }, fb));
@@ -1333,12 +1468,28 @@ ${readLines}
                 id: qid, ts: begunAt,
                 deviceId, sid, question: '', answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: '功能未开启',
-            }, qMedia));
+            }, qMedia, qTrim));
             log('[ai] ' + deviceId + ' 功能未开启');
             return;
         }
         try {
-            const sttRes = await timed('stt', () => stt(wav, cfg));
+            // 原始 WAV 已存进历史（听原声/看波形都用它），送 STT 的用裁掉静音的副本。
+            const sttWav = trimWavSilence(wav);
+            const beforeWav = parsePcm16Wav(wav);
+            const afterWav = parsePcm16Wav(sttWav);
+            if (beforeWav) qTrim.trimBeforeMs = Math.round(beforeWav.durationMs);
+            if (afterWav) qTrim.trimAfterMs = Math.round(afterWav.durationMs);
+            if (qTrim.trimBeforeMs && qTrim.trimAfterMs) {
+                qTrim.trimSavedMs = Math.max(0, qTrim.trimBeforeMs - qTrim.trimAfterMs);
+            }
+            if (sttWav !== wav) {
+                const tm = saveQuestionMedia(qid + '-trim', sttWav);
+                qTrim.qTrimAudio = tm.qAudio;
+                qTrim.qTrimWave = tm.qWave;
+                log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' trim '
+                    + qTrim.trimBeforeMs + 'ms -> ' + qTrim.trimAfterMs + 'ms');
+            }
+            const sttRes = await timed('stt', () => stt(sttWav, cfg));
             question = sttRes.text;
             // 语种在「提问侧」就定下来（STT 声学检测最可信），后面直接把语言指令
             // 交给 DeepSeek，而不是等模型自己猜、再拿回答去反推音色。
@@ -1357,7 +1508,7 @@ ${readLines}
             let intent = 'chat';
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
-                if (wanted === 'action' || wanted === 'query' || wanted === 'music') intent = wanted;
+                if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device') intent = wanted;
             }
             let mark = { lang: '', text: '', marked: false };
             let answer = '';
@@ -1366,6 +1517,7 @@ ${readLines}
             let cmdReads = [];
             let cmdResults = [];
             let cmdStatus = '';
+            let selfActions = [];
             let echo = '';
             let langWarn = '';
 
@@ -1438,6 +1590,29 @@ ${readLines}
                     cmdResults = rows;
                     echo = commandEcho('query', say, { reads: cmdReads });
                 }
+            } else if (cmdObj && intent === 'device') {
+                // 本机音量/静音：动作随应答一起下发（reply.sys），设备在播报前先执行，
+                // 所以确认语本身就用新音量。只影响当前提问的这台设备。
+                const acts = pickSelfActions(cmdObj);
+                if (!acts.length) {
+                    const denied = cmdPhrase(lang, '这个本机动作我不认识，没有执行', '呢個本機動作我唔識，冇執行');
+                    intent = 'chat';
+                    answer = denied;
+                    cmdStatus = denied;
+                    echo = commandEcho('chat', denied, null);
+                    log('[ai] ' + deviceId + ' 未执行本机动作，原始 calls：' + JSON.stringify(cmdObj.calls).slice(0, 200));
+                } else {
+                    selfActions = acts;
+                    const say = selfActionText(acts[0], lang);
+                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice));
+                    sentences = [sayPart];
+                    answer = say;
+                    cmdStatus = say;
+                    cmdCalls = acts;
+                    // 设备取到应答后才执行，服务端此刻还无法确认，故标 pending。
+                    cmdResults = acts.map((id) => ({ id, ok: true, pending: true }));
+                    echo = JSON.stringify({ intent: 'device', say, calls: acts.map((id) => ({ kind: 'self', id })) }).slice(0, 300);
+                }
             }
 
             if (!sentences) {
@@ -1471,7 +1646,7 @@ ${readLines}
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
-            commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
+            commitReply(deviceId, { sid, sentences, fallback: false, ts: now, sys: selfActions });
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -1487,10 +1662,12 @@ ${readLines}
                 langWarn,
                 // 指令控制的执行证据：意图、选中的动作/读取项、结果、播报状态句
                 cmdMode: !!cfg.cmdEnabled, intent,
-                cmdCalls, cmdReads, cmdResults, cmdStatus, timing,
+                cmdCalls, cmdReads, cmdResults, cmdStatus,
+                // 本机系统动作（音量/静音）：随应答下发，设备播报前执行
+                sys: selfActions, timing,
                 // 实际发给模型的请求摘要（system 尾部 + 上下文），后台可展开核对
                 llmReq: ctx.debug,
-            }, qMedia));
+            }, qMedia, qTrim));
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
             timing.total = totalMs();
@@ -1502,7 +1679,7 @@ ${readLines}
                 id: qid, ts: begunAt,
                 deviceId, sid, question, answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: e.message, timing,
-            }, qMedia));
+            }, qMedia, qTrim));
         }
     }
 
@@ -1573,6 +1750,13 @@ ${readLines}
                 return { intent: 'music', valid: true, targets: [], reads: [], music: plan, message: '本机音乐授权校验通过；尚未播放' };
             } catch (e) { return { intent: 'music', valid: false, targets: [], reads: [], message: e.message }; }
         }
+        if (obj.intent === 'device') {
+            const acts = pickSelfActions(obj);
+            return {
+                intent: 'device', valid: acts.length > 0, targets: [], reads: [], selfActions: acts,
+                message: acts.length ? '本机系统动作校验通过；仅真实提问时随应答下发' : '不是有效的本机系统动作，禁止执行',
+            };
+        }
         const catalog = await commandWrapperList();
         const allowed = wrapperAuth.authorized(commandsOf(id).wrapperActions, catalog);
         const calls = pickSceneCalls(obj, id, cfg);
@@ -1631,6 +1815,13 @@ ${readLines}
             if (fresh.intent === 'music') {
                 const result = music.execute(test.id, test.parsed.music, 'voice');
                 return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: '本机音乐指令已提交', verification: '会在所选主机真实播放；请查看设备播放日志。' });
+            }
+            if (fresh.intent === 'device') {
+                return jsonOk(res, {
+                    source: '后台文字测试', intent: 'device', results: [],
+                    answer: selfActionText(fresh.selfActions[0], 'zh-CN'),
+                    verification: '本机音量动作只在真实提问时随应答下发，由设备自行执行；后台测试不会远程改音量。',
+                });
             }
             const results = fresh.intent === 'action' ? await executeSceneCalls(fresh.targets.map((t) => t.id), test.id)
                 : fresh.intent === 'query' ? await readStatesOf(fresh.reads, test.id) : [];
@@ -1720,6 +1911,22 @@ ${readLines}
         return res.end(raw);
     });
 
+    // 应答附带的本机系统动作（音量/静音）：固件拿到应答后、开播前来取一次。
+    // 单独一个接口而不是拼进 aiReply，老固件才不会把动作当成一句话播出来。
+    app.get('/api/device/esp/ai-reply/sys', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('text/plain');
+        const rawId = req.query.deviceId || '';
+        const id = safeDeviceId ? safeDeviceId(rawId) : String(rawId).replace(/[^A-Za-z0-9_-]/g, '');
+        if (!id) return res.end('');
+        const r = readReplies()[id];
+        if (!r || !Array.isArray(r.sys) || !r.sys.length) return res.end('');
+        const wantSid = String(req.query.sid || '').replace(/[^0-9]/g, '');
+        const gotSid = String(r.sid || '').replace(/[^0-9]/g, '');
+        if (wantSid && wantSid !== gotSid) return res.end('');
+        return res.end(r.sys.filter((a) => SELF_ACTIONS.has(a)).join(','));
+    });
+
     // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。
     // 暴露给 admin.js 的 processQuestion 引用；路由本体仍在 esp/audio。
     function handleAiUpload(reqBuf, deviceId, sid) {
@@ -1762,6 +1969,11 @@ ${readLines}
                 id: h.id, ts: h.ts, deviceId: h.deviceId, sid: h.sid, timing: h.timing || null,
                 question: h.question || '', answer: h.answer || '',
                 qAudio: h.qAudio || '', qWave: h.qWave || '',
+                // 裁剪后（实际送 STT）的音频/波形与前后时长，后台核对裁剪收益
+                qTrimAudio: h.qTrimAudio || '', qTrimWave: h.qTrimWave || '',
+                trimBeforeMs: Number(h.trimBeforeMs) || 0,
+                trimAfterMs: Number(h.trimAfterMs) || 0,
+                trimSavedMs: Number(h.trimSavedMs) || 0,
                 sentences: Array.isArray(h.sentences) ? h.sentences : [],
                 fallback: !!h.fallback, error: h.error || '',
                 // 语种信息必须显式带出：这个 map 是白名单，漏一个字段前端就永远拿不到

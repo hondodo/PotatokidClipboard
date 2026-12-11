@@ -2,10 +2,11 @@
 
 const crypto = require('crypto');
 const deviceTypes = require('./deviceTypes');
+const haCatalog = require('./ha_catalog');
 const hash = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const keyOf = (item) => 'wa_' + hash([item.deviceId, item.typeKey, item.wrapperId]).slice(0, 32);
-const SUPPORTED = new Set(['turn_on', 'turn_off', 'toggle', 'press', 'run', 'set_temperature', 'set_percentage', 'select_option']);
-const PARAM_REQUIRED = new Set(['set_temperature', 'set_percentage', 'select_option']);
+// 语音执行通道能跑的动作、参数是否必填、参数类型，统一由 ha_catalog.ACTION_SPECS
+// 提供（含 fan_percentage / light_brightness 别名），不再维护第二份白名单。
 
 // 权限存具体设备引用与定义指纹，绝不存「某类型全部设备」规则。
 function normalizeGrants(value) {
@@ -39,11 +40,16 @@ function buildCatalog(catalog, types) {
             const exact = feature ? scoped.filter((e) => e.id.toLowerCase().endsWith(feature)) : [];
             const matches = exact.length ? exact : (feature ? scoped.filter((e) => e.id.toLowerCase().includes(feature)) : []);
             const entity = matches.length === 1 ? matches[0] : null;
-            const param = String(w.param == null ? '' : w.param);
-            let reason = w.enabled === false ? '封装已停用' : w.class === 'action' && !SUPPORTED.has(w.op) ? '当前语音执行通道暂不支持此操作'
-                : !matches.length ? '未匹配实体' : matches.length > 1 ? '匹配到多个实体，请收紧封装规则'
-                    : PARAM_REQUIRED.has(w.op) && !param.trim() ? '封装缺少固定参数' : '';
-            if (!reason && ['set_temperature', 'set_percentage'].includes(w.op) && !/^[+-]?\d+(?:\.\d+)?$/.test(param)) reason = '数值参数无效';
+            const param = String(w.param == null ? '' : w.param).trim();
+            const spec = w.class === 'action' ? haCatalog.actionSpec(w.op) : null;
+            const needsParam = Boolean(spec && haCatalog.paramKeyFor(w.op, ''));
+            let reason = w.enabled === false ? '封装已停用'
+                : w.class === 'action' && !spec ? '当前语音执行通道暂不支持此操作'
+                    : !matches.length ? '未匹配实体' : matches.length > 1 ? '匹配到多个实体，请收紧封装规则'
+                        : Boolean(spec && spec.required && !param) ? '封装缺少固定参数' : '';
+            // 数值参数允许绝对值或 +10 / -10 相对写法；文本参数（模式/信源/包名）不做格式限制。
+            if (!reason && spec && needsParam && param && spec.type === 'number'
+                && !/^[+-]?\d+(?:\.\d+)?$/.test(param)) reason = '数值参数无效';
             const attr = w.class === 'attr' ? String(w.op || '').replace(/^attr:/, '') : '';
             if (!reason && w.class === 'attr' && (!/^attr:[a-zA-Z0-9_.]+$/.test(w.op) || !Object.prototype.hasOwnProperty.call(entity.attributes || {}, attr))) reason = '实体缺少指定属性';
             const area = String(dev.areaName || '');

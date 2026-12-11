@@ -7,11 +7,14 @@
     ['run', '执行（script/scene）'],
   ];
 
-  // 系统动作：不调用 HA，服务端只回执给设备做本地切换（分页）。
+  // 系统动作：不调用 HA，设备本地执行（翻页/回首页/音量）。
   const ESP_SYS_ACTION_LABELS = [
     ['next_page', '下一页'],
     ['prev_page', '上一页'],
     ['home_page', '回首页'],
+    ['vol_up', '音量 +'],
+    ['vol_down', '音量 -'],
+    ['mute', '静音（再按恢复）'],
   ];
   const ESP_SYS_VALUES = new Set(ESP_SYS_ACTION_LABELS.map(([value]) => value));
 

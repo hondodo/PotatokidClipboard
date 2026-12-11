@@ -373,7 +373,7 @@
       const warnTag = h.langWarn
         ? `<span style="color:#FF7043"> · ${esc(h.langWarn)}</span>` : '';
       // 语音指令：把意图和执行结果贴在标题行，排查「说了没反应」时先看这里
-      const intentLabel = { action: '动作', query: '查状态', music: '音乐' }[h.intent] || '聊天';
+      const intentLabel = { action: '动作', query: '查状态', music: '音乐', device: '本机音量' }[h.intent] || '聊天';
       const cmdTag = h.cmdMode
         ? `<span class="hint"> · ${intentLabel}`
           + (h.cmdCalls && h.cmdCalls.length ? ` · ${h.cmdCalls.length} 个控制` : '')
@@ -438,6 +438,27 @@
       const wholeDisp = String(h.display || '').trim();
       const wholeDiff = wholeDisp && wholeDisp !== String(h.answer || '').trim()
         ? `<div class="hint" style="margin:0 0 6px">屏显：${esc(wholeDisp)}</div>` : '';
+      // 提问音频：原始一份、送 STT 的裁剪版一份，各自带波形，直接对照裁剪收益。
+      const qDur = (ms) => (ms ? (ms / 1000).toFixed(2) + 's' : '');
+      const qSaved = Number(h.trimSavedMs) || 0;
+      const qPct = (h.trimBeforeMs && qSaved) ? Math.round(qSaved / h.trimBeforeMs * 100) : 0;
+      const qLabel = `${when} ${nameOf(h.deviceId)}`;
+      const qMediaRow = (!h.qAudio && !h.qWave && !h.qTrimAudio)
+        ? ''
+        : `<div style="display:flex;gap:8px;align-items:center;margin:8px 0 4px;flex-wrap:wrap">
+            <span class="hint">原始提问：</span>
+            ${h.qAudio ? `<button class="btn small" type="button" data-q-play="${esc(h.qAudio)}">▶ 听原声</button>` : ''}
+            ${h.qWave ? `<button class="btn small" type="button" data-q-wave="${esc(h.qWave)}" data-q-label="${esc(qLabel)}">看波形</button>` : ''}
+            ${h.trimBeforeMs ? `<span class="hint">${qDur(h.trimBeforeMs)}</span>` : ''}
+            ${!h.qAudio && !h.qWave ? '<span class="hint">（旧记录未保存，功能上线前的提问）</span>' : ''}
+          </div>
+          ${h.qTrimAudio ? `<div style="display:flex;gap:8px;align-items:center;margin:0 0 4px;flex-wrap:wrap">
+            <span class="hint">送 STT：</span>
+            <button class="btn small" type="button" data-q-play="${esc(h.qTrimAudio)}">▶ 听裁剪后</button>
+            ${h.qTrimWave ? `<button class="btn small" type="button" data-q-wave="${esc(h.qTrimWave)}" data-q-title="裁剪后" data-q-label="${esc(qLabel)}">看波形</button>` : ''}
+            ${h.trimAfterMs ? `<span class="hint">${qDur(h.trimAfterMs)}</span>` : ''}
+            <span class="hint">· 省 ${qDur(qSaved)}${qPct ? `（${qPct}%）` : ''}</span>
+          </div>` : (h.trimBeforeMs ? `<div class="hint" style="margin:0 0 4px">送 STT：未裁剪（没有可裁的静音）</div>` : '')}`;
       return `<details style="border:1px solid rgba(128,128,128,.28);border-radius:8px;padding:8px 10px;margin-bottom:8px">
         <summary style="cursor:pointer;display:flex;gap:10px;flex-wrap:wrap;align-items:baseline">
           <span class="hint">${esc(when)}</span>
@@ -447,12 +468,7 @@
           ${warnTag}
           ${cmdTag}
         </summary>
-        ${(h.qAudio || h.qWave) ? `<div style="display:flex;gap:8px;align-items:center;margin:8px 0 4px;flex-wrap:wrap">
-          <span class="hint">原始提问：</span>
-          ${h.qAudio ? `<button class="btn small" type="button" data-q-play="${esc(h.qAudio)}">▶ 听原声</button>` : ''}
-          ${h.qWave ? `<button class="btn small" type="button" data-q-wave="${esc(h.qWave)}" data-q-label="${esc(when)} ${esc(nameOf(h.deviceId))}">看波形</button>` : ''}
-          ${!h.qAudio && !h.qWave ? '<span class="hint">（旧记录未保存，功能上线前的提问）</span>' : ''}
-        </div>` : ''}
+        ${qMediaRow}
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
         ${h.timing ? `<div class="hint" style="margin:8px 0">链路 sid=${esc(String(h.sid))} · 服务端耗时（毫秒，含并行阶段，不可直接相加）：<pre style="white-space:pre-wrap">${esc(JSON.stringify(h.timing, null, 2))}</pre>设备上传、轮询、开播耗时请按同一 sid 查看设备日志。</div>` : ''}
@@ -592,7 +608,8 @@
         textTest = { ...result, deviceId: id };
         $('ai-text-test-status').textContent = `${result.plan.message} · ${result.elapsedMs}ms`;
         $('ai-text-test-result').innerHTML = testSection('模型原始返回', result.raw) + testSection('解析结果', result.parsed) + testSection('授权与实际目标（尚未执行）', result.plan);
-        $('ai-text-test-execute').disabled = !result.plan.valid || result.plan.intent === 'chat';
+        // 本机音量动作只能由设备在收到应答后自己执行，后台无法远程代执行，禁用按钮避免误解。
+        $('ai-text-test-execute').disabled = !result.plan.valid || result.plan.intent === 'chat' || result.plan.intent === 'device';
       } catch (e) { $('ai-text-test-status').textContent = '测试失败：' + e.message; }
       finally { button.disabled = false; }
     });
@@ -643,16 +660,17 @@
       if (waveBtn) {
         const url = waveBtn.dataset.qWave;
         if (!url) return;
+        const qTitle = waveBtn.dataset.qTitle || '原始提问';
         const root = $('dialog-root');
         if (!root) return;
         root.innerHTML = `<div class="overlay">
           <div class="card dialog" role="dialog" aria-modal="true" style="max-width:960px">
             <div class="dialog-head">
-              <h3>原始提问波形 · ${esc(waveBtn.dataset.qLabel || '')}</h3>
+              <h3>${esc(qTitle)}波形 · ${esc(waveBtn.dataset.qLabel || '')}</h3>
               <button class="icon-btn" type="button" data-wave-close>×</button>
             </div>
             <div class="dialog-body">
-              <img src="${esc(url)}" alt="原始提问波形图" style="width:100%;display:block;border-radius:8px">
+              <img src="${esc(url)}" alt="${esc(qTitle)}波形图" style="width:100%;display:block;border-radius:8px">
               <p class="hint" style="margin:8px 0 0">浅色为峰值包络、深色为 RMS 能量。开头的大尖峰通常是按键/撞击声；首尾的长平线是静音；中间密集起伏是说话。</p>
             </div>
           </div>

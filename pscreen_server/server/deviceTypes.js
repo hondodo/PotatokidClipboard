@@ -1018,8 +1018,14 @@ function normalizeDictEntry(key, value) {
 const WRAPPER_CLASSES = new Set(['action', 'state', 'attr']);
 const WRAPPER_ACTIONS = new Set([
     'turn_on', 'turn_off', 'toggle', 'press', 'run',
-    'set_temperature', 'set_percentage', 'select_option', 'fan_mode', 'media_play',
+    'set_temperature', 'set_hvac_mode', 'set_operation_mode', 'set_percentage',
+    'fan_mode', 'media_play',
     'fan_oscillate', 'fan_percentage', 'light_brightness', 'notify',
+    // 统一动作表补齐的带参/媒体动作（与 server/ha_catalog.js 的 ACTION_SPECS 对齐）。
+    'brightness', 'color_temp', 'set_position',
+    'volume_up', 'volume_down', 'volume_set', 'volume_mute',
+    'media_pause', 'media_play_pause', 'media_previous_track', 'media_next_track',
+    'select_source', 'select_option', 'number_set', 'next_effect', 'next_option',
 ]);
 
 /**

@@ -23,26 +23,90 @@ const WebSocket = require('ws');
 const DEFAULT_TIMEOUT_MS = 12000;
 const DEFAULT_CACHE_TTL_MS = 60 * 1000;
 
-// UI 动作 → HA 服务名的候选。同一动作在不同域可能对应不同服务，
-// 例如「开」在 light 是 turn_on，在 cover 是 open_cover，在 lock 是 lock。
-// 顺序即优先级：取该域实际支持的第一个。
-const ACTION_SERVICE_CANDIDATES = {
-    toggle: ['toggle'],
-    turn_on: ['turn_on', 'open_cover', 'open_valve', 'lock', 'press', 'start'],
-    turn_off: ['turn_off', 'close_cover', 'close_valve', 'unlock', 'stop', 'return_to_base'],
-    run: ['turn_on', 'run', 'press', 'start'],
-    // S5/S6：带参动作。候选按域实际支持的服务取第一个；参数由 callHaService 组装。
-    set_temperature: ['set_temperature'],
-    set_operation_mode: ['set_operation_mode', 'set_preset_mode'],
-    set_hvac_mode: ['set_hvac_mode'],
-    set_percentage: ['set_percentage', 'set_speed'],
-    select_option: ['select_option'],
-    number_set: ['set_value'],
-    brightness: ['turn_on'],
-    press: ['press'],
-    next_effect: ['turn_on'],
-    next_option: ['select_option'],
+// 统一动作表：一个动作 = 一组可落地的 HA 服务 + 参数约定。
+//
+// - services：候选服务名，顺序即优先级，取该域实际支持的第一个。同一动作在不同
+//   域可能对应不同服务（「开」在 light 是 turn_on，在 cover 是 open_cover）。
+// - paramKey / paramKeyByService：写进 HA 服务请求体的字段名；带参动作按解析出的
+//   服务切换键名（如 set_percentage 可能是 percentage 或 speed）。
+// - type：参数类型。number 支持 "+10/-10" 相对写法；bool 接受 开/关/true/false；
+//   其余按文本原样下发。
+// - baseAttr：相对调节时读取当前值的属性；baseScale 把属性值换算成参数口径
+//   （亮度 0-255 → 0-100，音量 0-1 → 0-100）。
+// - valueScale：参数发回 HA 前的换算（音量百分比 → 0-1）；min/max 用于限幅。
+// - required：封装配置必须填参数，缺参直接报可读错误。
+// - label：后台下拉里的中文名（参数动作的语义比服务名更具体）。
+const ACTION_SPECS = {
+    toggle: { services: ['toggle'] },
+    turn_on: { services: ['turn_on', 'open_cover', 'open_valve', 'lock', 'press', 'start'] },
+    turn_off: { services: ['turn_off', 'close_cover', 'close_valve', 'unlock', 'stop', 'return_to_base'] },
+    run: { services: ['turn_on', 'run', 'press', 'start'] },
+    press: { services: ['press'] },
+    // S5/S6：带参动作。
+    set_temperature: { services: ['set_temperature'], paramKey: 'temperature', baseAttr: 'temperature', type: 'number', required: true, label: '设温度' },
+    set_hvac_mode: { services: ['set_hvac_mode'], paramKey: 'hvac_mode', type: 'text', required: true, label: '设空调模式' },
+    set_operation_mode: {
+        services: ['set_operation_mode', 'set_preset_mode'],
+        paramKeyByService: { set_preset_mode: 'preset_mode', default: 'operation_mode' },
+        type: 'text', required: true, label: '设运行模式',
+    },
+    set_percentage: {
+        services: ['set_percentage', 'set_speed'],
+        paramKeyByService: { set_speed: 'speed', default: 'percentage' },
+        baseAttr: 'percentage', type: 'number', min: 0, max: 100, required: true, label: '设百分比',
+    },
+    // 灯：亮度按百分比进出，相对值读 brightness(0-255) 后换算成百分比，避免顶到 100%。
+    brightness: {
+        services: ['turn_on'], paramKey: 'brightness_pct',
+        baseAttr: 'brightness', baseScale: 100 / 255,
+        type: 'number', min: 0, max: 100, required: true, label: '设亮度',
+    },
+    color_temp: {
+        services: ['turn_on'], paramKey: 'color_temp_kelvin',
+        baseAttr: 'color_temp_kelvin', type: 'number', min: 2000, max: 6500, required: true, label: '设色温',
+    },
+    // 风扇：摇头是布尔量，参数填 true/开 或 false/关（留空会报缺参，避免「定向」被当成「摇头」）。
+    fan_oscillate: { services: ['oscillate'], paramKey: 'oscillating', type: 'bool', required: true, label: '摇头' },
+    fan_mode: { services: ['set_preset_mode'], paramKey: 'preset_mode', type: 'text', required: true, label: '设风扇模式' },
+    // 窗帘：开合百分比。
+    set_position: {
+        services: ['set_cover_position'], paramKey: 'position',
+        baseAttr: 'current_position', type: 'number', min: 0, max: 100, required: true, label: '开合度',
+    },
+    // 播放器：音量按百分比配置，下发前换算成 0-1；静音是布尔量。
+    volume_up: { services: ['volume_up'], label: '音量 +' },
+    volume_down: { services: ['volume_down'], label: '音量 −' },
+    volume_set: {
+        services: ['volume_set'], paramKey: 'volume_level',
+        baseAttr: 'volume_level', baseScale: 100, valueScale: 0.01,
+        type: 'number', min: 0, max: 100, required: true, label: '设音量',
+    },
+    volume_mute: { services: ['volume_mute'], paramKey: 'is_volume_muted', type: 'bool', required: true, label: '静音' },
+    media_play: { services: ['media_play'], label: '播放' },
+    media_play_pause: { services: ['media_play_pause'], label: '播放/暂停' },
+    media_pause: { services: ['media_pause'], label: '暂停' },
+    media_previous_track: { services: ['media_previous_track'], label: '上一曲' },
+    media_next_track: { services: ['media_next_track'], label: '下一曲' },
+    select_source: { services: ['select_source'], paramKey: 'source', type: 'text', required: true, label: '切换信源' },
+    // 电视/投影打开应用：底层是 notify.send_message，message 填 app 包名。
+    notify: { services: ['send_message'], paramKey: 'message', type: 'text', required: true, label: '打开应用' },
+    select_option: { services: ['select_option'], paramKey: 'option', type: 'text', required: true, label: '选择选项' },
+    next_option: { services: ['select_option'], paramKey: 'option', type: 'text', required: true, label: '下个选项' },
+    number_set: { services: ['set_value'], paramKey: 'value', baseAttr: 'value', type: 'number', required: true, label: '设数值' },
+    next_effect: { services: ['turn_on'], paramKey: 'effect', type: 'text', required: true, label: '下个效果' },
 };
+
+// 存量别名：老封装里的写法保持可用，老配置不用改。
+const ACTION_ALIASES = {
+    fan_percentage: 'set_percentage',
+    light_brightness: 'brightness',
+};
+
+// UI 动作 → HA 服务名的候选（由 ACTION_SPECS 派生，保留旧导出）。
+const ACTION_SERVICE_CANDIDATES = {};
+for (const [action, spec] of Object.entries(ACTION_SPECS)) {
+    ACTION_SERVICE_CANDIDATES[action] = spec.services;
+}
 
 // 动作的中文标签：按解析出来的服务名给，比固定文案准（cover 的「开」其实是开盖）。
 const SERVICE_LABELS = {
@@ -61,12 +125,91 @@ const SERVICE_LABELS = {
     return_to_base: '回充',
 };
 
-/** 归一化的动作名（与服务端存储口径一致，含 S5 带参动作）。 */
-const ACTION_KINDS = [
-    'toggle', 'turn_on', 'turn_off', 'run',
-    'set_temperature', 'set_operation_mode', 'set_hvac_mode', 'set_percentage',
-    'select_option', 'number_set', 'brightness', 'press', 'next_effect', 'next_option',
-];
+/** 归一化的动作名（与服务端存储口径一致，含别名）。 */
+const ACTION_KINDS = Object.keys(ACTION_SPECS);
+
+/** 别名归一：fan_percentage / light_brightness 映射到新动作名。 */
+function normalizeAction(action) {
+    const key = String(action == null ? '' : action).trim();
+    return Object.prototype.hasOwnProperty.call(ACTION_ALIASES, key) ? ACTION_ALIASES[key] : key;
+}
+
+/** 查动作定义；未知动作返回 null。 */
+function actionSpec(action) {
+    const key = normalizeAction(action);
+    return Object.prototype.hasOwnProperty.call(ACTION_SPECS, key) ? ACTION_SPECS[key] : null;
+}
+
+/** 该动作在当前服务下写进请求体的参数键；无参动作返回空串。 */
+function paramKeyFor(action, service) {
+    const spec = actionSpec(action);
+    if (!spec) return '';
+    if (typeof spec.paramKey === 'string') return spec.paramKey;
+    if (spec.paramKeyByService) {
+        return spec.paramKeyByService[service] || spec.paramKeyByService.default || '';
+    }
+    return '';
+}
+
+// 布尔参数的「真」写法；其余一律按 false（关/关闭/false/0/off）。
+const TRUE_WORDS = new Set(['1', 'true', 'on', 'yes', '开', '开启', '打开', '是']);
+// 空调模式中文 → HA 枚举（HA 只认英文枚举，后台填中文时不至于直接 400）。
+const HVAC_MODE_ALIASES = {
+    制冷: 'cool', 制热: 'heat', 自动: 'auto', 除湿: 'dry', 送风: 'fan_only', 关: 'off', 关闭: 'off',
+};
+
+/**
+ * 把界面里的参数换算成真正发给 HA 的值。
+ *
+ * @param {string} action 动作名（可含别名）
+ * @param {string} service 已解析出的 HA 服务名
+ * @param {string} param 界面参数（绝对值 / +10 / -10 / 制冷 / 开）
+ * @param {object} [attributes] 实体当前属性（相对调节要读当前值）
+ * @param {string} [entityId] 仅用于报错文案
+ * @returns {{value?: any, paramKey?: string, error?: string}}
+ */
+function resolveActionValue(action, service, param, attributes, entityId) {
+    const key = normalizeAction(action);
+    const spec = actionSpec(key);
+    if (!spec) return { error: `不支持的动作「${action}」` };
+    const paramKey = paramKeyFor(key, service);
+    if (!paramKey) return { value: undefined, paramKey: '' };
+
+    const raw = String(param == null ? '' : param).trim();
+    if (!raw) {
+        const hint = spec.type === 'bool' ? 'true/开 或 false/关'
+            : spec.type === 'number' ? '例如 30 / +10 / -10' : '例如 制冷 / cool';
+        return { error: `「${key}」需要参数（${hint}），请在后台的「参数」里填写` };
+    }
+    if (spec.type === 'bool') return { value: TRUE_WORDS.has(raw.toLowerCase()), paramKey };
+    if (spec.type !== 'number') {
+        if (key === 'set_hvac_mode' && HVAC_MODE_ALIASES[raw]) {
+            return { value: HVAC_MODE_ALIASES[raw], paramKey };
+        }
+        return { value: raw, paramKey };
+    }
+
+    const relMatch = raw.match(/^([+-])(\d+(?:\.\d+)?)$/);
+    let numeric;
+    if (relMatch) {
+        const attrs = attributes || {};
+        const baseRaw = spec.baseAttr ? Number(attrs[spec.baseAttr]) : NaN;
+        if (!Number.isFinite(baseRaw)) {
+            return { error: `无法读取 ${entityId || '该实体'} 的当前值（${spec.baseAttr}），相对调节失败` };
+        }
+        const baseVal = baseRaw * (spec.baseScale == null ? 1 : spec.baseScale);
+        const delta = Number(relMatch[2]);
+        numeric = relMatch[1] === '-' ? baseVal - delta : baseVal + delta;
+    } else if (/^\d+(?:\.\d+)?$/.test(raw)) {
+        numeric = Number(raw);
+    } else {
+        return { error: `「${key}」的参数必须是数字或相对值（例如 25 / +10 / -10），当前为「${raw}」` };
+    }
+    if (typeof spec.min === 'number') numeric = Math.max(spec.min, numeric);
+    if (typeof spec.max === 'number') numeric = Math.min(spec.max, numeric);
+    const scale = spec.valueScale == null ? 1 : spec.valueScale;
+    return { value: Math.round(numeric * scale * 1000) / 1000, paramKey };
+}
 
 /** 域的中文标签，用于筛选条。 */
 const DOMAIN_LABELS = {
@@ -100,8 +243,9 @@ function domainLabel(domain) {
 function resolveService(domain, action, domainServices) {
     const available = domainServices[domain];
     if (!available) return null;
-    const candidates = ACTION_SERVICE_CANDIDATES[action] || [];
-    for (const service of candidates) {
+    const spec = actionSpec(action);
+    if (!spec) return null;
+    for (const service of spec.services) {
         if (available.has(service)) return service;
     }
     return null;
@@ -110,18 +254,22 @@ function resolveService(domain, action, domainServices) {
 /**
  * 某域可用的动作列表 [{action, service, label}]，供前端下拉按实体域收窄。
  *
- * 去重规则：多个 action 解析到同一个服务时只保留第一个（按 ACTION_KINDS 顺序）。
- * 例：button 域只有 press，turn_on 与 run 都落到 press，只留「按下」一条，
- * 避免下拉里出现两个同名项。
+ * 去重规则：同一个「服务 + 参数键」只保留第一个（按 ACTION_SPECS 顺序）。
+ * 例：button 域只有 press，turn_on 与 run 都落到 press 且无参数，只留一条；
+ * 而 light 的 turn_on（开关）与 brightness（turn_on + brightness_pct）参数键不同，
+ * 两条都要保留。
  */
 function actionsForDomain(domain, domainServices) {
     const list = [];
     const used = new Set();
     for (const action of ACTION_KINDS) {
         const service = resolveService(domain, action, domainServices);
-        if (!service || used.has(service)) continue;
-        used.add(service);
-        list.push({ action, service, label: SERVICE_LABELS[service] || action });
+        if (!service) continue;
+        const key = `${service}|${paramKeyFor(action, service)}`;
+        if (used.has(key)) continue;
+        used.add(key);
+        const spec = ACTION_SPECS[action];
+        list.push({ action, service, label: spec.label || SERVICE_LABELS[service] || action });
     }
     return list;
 }
@@ -517,15 +665,21 @@ function createHaCatalog({ readHaConfig, ttlMs = DEFAULT_CACHE_TTL_MS } = {}) {
 }
 
 module.exports = {
+    ACTION_ALIASES,
     ACTION_KINDS,
     ACTION_SERVICE_CANDIDATES,
+    ACTION_SPECS,
     DOMAIN_LABELS,
     SERVICE_LABELS,
+    actionSpec,
     actionsForDomain,
     buildCatalog,
     createHaCatalog,
     domainLabel,
     fetchHaRaw,
+    normalizeAction,
+    paramKeyFor,
+    resolveActionValue,
     resolveService,
     splitAreaName,
     wsRequest,

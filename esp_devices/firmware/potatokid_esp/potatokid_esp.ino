@@ -294,7 +294,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.95";
+// oled-7.96：语音控制本机音量。应答到达后、开播前取 /ai-reply/sys，
+//           在本地执行 vol_up/vol_down/mute_on/mute_off，只影响提问的这台设备，
+//           于是「大声一点」的确认语本身就用上了新音量。动作走独立接口，
+//           不拼进 aiReply，老固件不会把动作当成一句话播出来。
+static const char *APP_VER             = "oled-7.96";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -2782,10 +2786,16 @@ void handleServerVars() {
   }
 
   // 语音音量（0~100）：跟心跳下发，改完最迟 60 秒生效，不需要重启。
+  // 只认后台改过的新值：每轮心跳都带同一个 vol，若无条件覆盖，本地音量键
+  // 调完 20 秒就会被心跳打回原值。
   int vp = lastPostResp.indexOf("\"vol\"");
   if (vp >= 0) {
     int vc = lastPostResp.indexOf(':', vp);
-    if (vc >= 0) ampVolume = constrain(lastPostResp.substring(vc + 1).toInt(), 0, 100);
+    if (vc >= 0) {
+      static int lastServerVol = -1;
+      int v = constrain(lastPostResp.substring(vc + 1).toInt(), 0, 100);
+      if (v != lastServerVol) { lastServerVol = v; ampVolume = v; }
+    }
   }
 
   // 单条录音上限（秒）：10 / 20 / 30。
@@ -3233,9 +3243,28 @@ void checkRemoteConfig() {
   PTK_RESTART(__LINE__);
 }
 
-// 本地执行系统动作（翻页/回首页），返回 true 表示已处理。
+// 本地执行系统动作（翻页/回首页/音量），返回 true 表示已处理。
 // 物理按键和 433 遥控共用这一套规则，避免两处各写一遍。
 bool applySysActionLocal(const String &act) {
+  // 音量键：直接调本机软件音量，按下即生效，不用等心跳下发。
+  // 静音记住静音前的值，再按一次恢复；音量键会解除静音。
+  // oled-7.96：语音用 mute_on / mute_off 明确开/关静音，避免「取消静音」被当成切换。
+  static int mutePrev = 0;
+  if (act == "vol_up" || act == "vol_down" || act == "mute" || act == "mute_on" || act == "mute_off") {
+    if (act == "mute" || act == "mute_on") {
+      if (ampVolume > 0) { mutePrev = ampVolume; ampVolume = 0; }
+      else if (act == "mute") { ampVolume = mutePrev > 0 ? mutePrev : 30; mutePrev = 0; }
+    } else if (act == "mute_off") {
+      if (ampVolume == 0) ampVolume = mutePrev > 0 ? mutePrev : 30;
+      mutePrev = 0;
+    } else {
+      ampVolume = constrain(ampVolume + (act == "vol_up" ? 10 : -10), 0, 100);
+      mutePrev = 0;
+    }
+    Serial.printf("[sys] %s: vol=%d\n", act.c_str(), ampVolume);
+    oledToast("音量", String(ampVolume), (act == "mute" && ampVolume == 0) ? "静音" : "");
+    return true;
+  }
   if (act != "next_page" && act != "prev_page" && act != "home_page") return false;
   int target = currentPage;
   if (act == "next_page") {
@@ -4664,6 +4693,23 @@ void aiUploadCapture() {
   drawMain();
 }
 
+// 取回本机系统动作（音量/静音）并立即执行。服务端把它与应答分开下发：
+// 老固件不认识这个接口，动作不会被当成一句话播出来。
+// 只在应答判重之后取一次，心跳重复下发同一条应答不会重复加音量。
+static void aiApplyReplySys(uint32_t sid) {
+  if (deviceId.length() == 0) return;
+  String body;
+  if (!getText("/api/device/esp/ai-reply/sys?deviceId=" + deviceId + "&sid=" + String(sid), body)) return;
+  body.trim();
+  for (int i = 0; i < 4 && body.length(); i++) {
+    int comma = body.indexOf(',');
+    String act = comma >= 0 ? body.substring(0, comma) : body;
+    body = comma >= 0 ? body.substring(comma + 1) : String();
+    act.trim();
+    if (act.length() && applySysActionLocal(act)) espEvent("[ai] self-action %s", act.c_str());
+  }
+}
+
 // 解析心跳下发的应答清单：sid|seq|text^url~text^url~...
 // 只接受更新的 seq（防重启/乱序重播）；填入 voiceList(mode=3)，逐句连播。
 void aiParseReply(const String &raw) {
@@ -4710,6 +4756,9 @@ void aiParseReply(const String &raw) {
   prefs.begin("cfg", false);
   prefs.putUInt("aiseq", aiLastSeq);
   prefs.end();
+  // oled-7.96：先执行本条应答附带的本机动作（音量/静音），再开播，
+  // 这样「大声一点」的确认语本身就用上了新音量。
+  aiApplyReplySys(sid);
   voiceListCount = n;
   voiceListMode = 3;
   aiBatchCount = n;

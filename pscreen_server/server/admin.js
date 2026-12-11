@@ -97,12 +97,14 @@ const ESP_ENTITY_RE = /^[a-z][a-z0-9_]*\.[a-z0-9_]+$/i;
 const ESP_VALUE_TARGET_RE = /^(?:[a-z][a-z0-9_]*\.[a-z0-9_]+|remote\.[a-z0-9_]+\.[a-z]+)$/i;
 // S5：带参动作与系统动作一并纳入白名单，配合字典里 set_temperature(+0.5) 这类带值写法。
 // 解析时按「动作名(参数)」拆开，动作名必须落在白名单里才放行。
+// 白名单直接派生自 ha_catalog 的统一动作表（含 fan_percentage / light_brightness 别名），
+// 新增动作只改一处，ESP 按键、语音封装、智能手动控制同步生效。
 const ESP_ACTION_KINDS = new Set([
-    'toggle', 'turn_on', 'turn_off', 'run',
-    'set_temperature', 'set_operation_mode', 'set_hvac_mode', 'set_percentage',
-    'select_option', 'number_set', 'brightness', 'press', 'next_effect', 'next_option',
+    ...haCatalog.ACTION_KINDS,
+    ...Object.keys(haCatalog.ACTION_ALIASES),
 ]);
-const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page']);
+// 系统动作由固件本地执行：翻页/回首页，以及本机软件音量。服务端只回 `sys|<action>`。
+const ESP_SYS_ACTIONS = new Set(['next_page', 'prev_page', 'home_page', 'vol_up', 'vol_down', 'mute']);
 // 录音键的细分模式：record=录完试听+按发送确认；quick=录完立即发送；
 // send/delete=对当前录音发送/丢弃；replay=重听当前未发送录音（oled-7.58）；
 // inbox/inbox_prev/inbox_next/inbox_play=新留言列表（打开即播 / 上一条 / 下一条 / 重播）；
@@ -1820,25 +1822,8 @@ function attachAdmin(app, options = {}) {
      * button 是 press。写死会让「选了就 404」。这里按该域实际支持的服务
      * 动态解析（见 ha_catalog.resolveActionService），解析不出直接报错。
      */
-    // 带参动作 → HA 服务请求体的字段名（Home Assistant 各服务的数据键不同）。
-    const HA_PARAM_KEYS = {
-        set_temperature: 'temperature',
-        set_operation_mode: 'operation_mode',
-        set_hvac_mode: 'hvac_mode',
-        set_percentage: 'percentage',
-        select_option: 'option',
-        number_set: 'value',
-        brightness: 'brightness_pct',
-        next_effect: 'effect',
-        next_option: 'option',
-    };
-    // 相对参数（如 +0.5 / -25）需要读取当前值再相加，各动作取当前值的属性不同。
-    const HA_PARAM_ATTRS = {
-        set_temperature: 'temperature',
-        set_percentage: 'percentage',
-        brightness: 'brightness',
-        number_set: 'value',
-    };
+    // 带参动作 → HA 服务请求体的字段名。统一由 ha_catalog.ACTION_SPECS 提供，
+    // 这里不再维护第二份映射（含 set_percentage→set_speed、亮度/音量换算等差异）。
 
     /**
      * 调一次 HA REST 服务。抛错由调用方转成业务失败。
@@ -1849,44 +1834,41 @@ function attachAdmin(app, options = {}) {
      * 动态解析（见 ha_catalog.resolveActionService），解析不出直接报错。
      *
      * S5：param 是带参动作的值（如 "0.5" / "+0.5" / "制冷"）。相对值先读当前
-     * 状态属性再相加；所有计算在服务端完成，令牌和数值运算都不进设备。
+     * 状态属性再相加；亮度和音量的单位换算、范围限幅都在
+     * ha_catalog.resolveActionValue 里完成，令牌和数值运算都不进设备。
      */
     async function callHaService(entityId, action, param, authorizeBeforeSend) {
         const { baseUrl, token } = readHaConfig();
         if (!baseUrl || !token) throw new Error('服务端未配置 HA 地址或令牌');
         const base = /^https?:\/\//i.test(baseUrl) ? baseUrl : `http://${baseUrl}`;
         const domain = entityId.split('.')[0].toLowerCase();
+        // 兼容 `set_temperature(+0.5)` 这类整串写法（智能手动控制的存量数据），
+        // 以及 ESP 按键已经拆好的 action + param。
+        let actionKey = haCatalog.normalizeAction(action);
+        let actionParam = param;
+        const inline = actionKey.match(/^([a-z_]+)\(([^)]*)\)$/i);
+        if (inline && haCatalog.actionSpec(inline[1])) {
+            actionKey = haCatalog.normalizeAction(inline[1]);
+            if (!String(actionParam == null ? '' : actionParam).trim()) actionParam = inline[2];
+        }
         // HA REST 的服务路径是 /api/services/<domain>/<service>（斜杠，不是点号）
-        const service = await haCatalogService.resolveActionService(entityId, action);
+        const service = await haCatalogService.resolveActionService(entityId, actionKey);
         const url = `${base.replace(/\/+$/, '')}/api/services/${domain}/${service}`;
 
         const body = { entity_id: entityId };
-        const paramKey = HA_PARAM_KEYS[action];
-        // 带参动作必须有参数：缺了直接报可读错误，别把半截请求丢给 HA 换 400。
-        if (paramKey && !param) {
-            throw new Error(`「${action}」需要参数（例如 +0.5 / 制冷），请在后台该按键的「参数」里填写`);
-        }
-        if (paramKey && param) {
-            let value = param;
-            // 相对值：+0.5 / -25 —— 读当前属性算好绝对值，服务端 clamp 交给 HA 域自身。
-            const relMatch = String(param).match(/^([+-])(\d+(?:\.\d+)?)$/);
-            if (relMatch) {
-                const attr = HA_PARAM_ATTRS[action];
+        const paramKey = haCatalog.paramKeyFor(actionKey, service);
+        if (paramKey) {
+            const rawParam = String(actionParam == null ? '' : actionParam).trim();
+            let attributes = {};
+            // 只有数值型的相对调节需要读当前状态；绝对值和文本参数直接下发。
+            if (/^[+-]\d/.test(rawParam)) {
                 const current = await haCatalogService.getStates([entityId]);
                 const stateObj = current[entityId];
-                const attrs = (stateObj && stateObj.attributes) || {};
-                const baseVal = Number(attr ? attrs[attr] : stateObj && stateObj.state);
-                if (!Number.isFinite(baseVal)) throw new Error(`无法读取 ${entityId} 当前值，相对调节失败`);
-                const delta = Number(relMatch[2]);
-                value = relMatch[1] === '-' ? baseVal - delta : baseVal + delta;
-                // 浮点误差收敛到 2 位小数（温度 step 常见 0.5）
-                value = Math.round(value * 100) / 100;
+                attributes = (stateObj && stateObj.attributes) || {};
             }
-            // brightness 服务要 0-255，界面用的是百分比；做一次换算。
-            if (action === 'brightness' && /^\d+(?:\.\d+)?$/.test(String(value))) {
-                value = Math.max(0, Math.min(255, Math.round(Number(value) * 255 / 100)));
-            }
-            body[paramKey] = value;
+            const resolved = haCatalog.resolveActionValue(actionKey, service, rawParam, attributes, entityId);
+            if (resolved.error) throw new Error(resolved.error);
+            body[paramKey] = resolved.value;
         }
 
         if (authorizeBeforeSend && !authorizeBeforeSend()) throw new Error('授权已撤销或动作定义已变化');

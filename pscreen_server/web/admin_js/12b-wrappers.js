@@ -86,10 +86,13 @@
     return `{@w:${deviceId}.${wrapperId}}`;
   }
 
+  // 存量别名 → 统一动作名（与 server/ha_catalog.js 的 ACTION_ALIASES 一致）。
+  const WRAPPER_OP_ALIASES = { fan_percentage: 'set_percentage', light_brightness: 'brightness' };
+
   /**
    * 动作类封装 → 智能手动控制可直接存的 {entityId, action, param}。
-   * 手动控制执行链路不认 {@w:} 令牌，所以点选时在这里翻译成现有白名单动作；
-   * 翻译不了（如 select_option/fan_mode）返回 null，由调用方提示不支持。
+   * 手动控制执行链路不认 {@w:} 令牌，所以点选时在这里翻译成真实动作；
+   * 服务端 callHaService 已支持统一动作表里的全部动作（含信源/音量/摇头等）。
    */
   function wrapperActionOf(entity) {
     if (!entity || !entity.__wrapper || entity.__wrapper.class !== 'action') return null;
@@ -105,17 +108,14 @@
     }
     const hit = wrapperMatchEntity(entities, w)[0];
     if (!hit) return null;
-    let action = w.op;
+    let action = WRAPPER_OP_ALIASES[w.op] || w.op;
     let param = String(w.param || '');
-    if (w.op === 'set_temperature' || w.op === 'set_percentage') {
-      const p = param || (w.op === 'set_temperature' ? '+0.5' : '+25');
-      action = `${w.op}(${p})`;
+    if (action === 'set_temperature' || action === 'set_percentage') {
+      const p = param || (action === 'set_temperature' ? '+0.5' : '+25');
+      action = `${action}(${p})`;
       param = '';
-    } else if (w.op === 'press') {
+    } else if (action === 'press') {
       action = 'run';
-    } else if (['select_option', 'notify', 'fan_mode', 'media_play', 'fan_oscillate', 'fan_percentage', 'light_brightness'].indexOf(w.op) >= 0) {
-      // 智能手动控制没有对应动作通道（摆风/风扇档位/灯亮度只有卡片 JSON 通道），宁可提示不支持也不猜。
-      return null;
     }
     return {
       entityId: hit.id,
