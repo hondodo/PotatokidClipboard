@@ -59,6 +59,13 @@
 - 显隐条件只由 JSON `visibleWhen` 决定；`_isVisible()` 在 `_spaced`/`wrap` 生成 children 前过滤，隐藏节点不占位，`SizedBox.shrink()` 兜底保留；禁止 Dart 硬编码判断具体实体/卡片。
 - 配色（多巴胺）：禁灰字灰描边；青绿 `#2DD4BF`(关)、薄荷 `#34D399`/`#4ADE80`、天蓝 `#38BDF8`、琥珀 `#FBBF24`、亮紫 `#A78BFA`、红橙 `#FF7043`(开)、玫瑰 `#FB7185`。状态用 `bg`/`bgMap`+`bgRadius`，按钮用 `color`/`colorMap`，`style:"active"` 填 28% 透明底；电源开关大圆按钮 `{"type":"chip","round":true,"value":"power_settings_new","size":56}`。
 
+## 智能应答（ESP 语音提问 → STT → DeepSeek → TTS）
+- 链路：ESP 录音 POST `/api/device/esp/audio?purpose=ai&sid=`（需设备已注册）→ 服务端 `pscreen_server/server/ai_reply.js` 异步处理 → 存 `datas/admin/ai_reply/replies.json`（设备取走即清）+ `history.json`（留 200 条，后台可试听）。
+- **Azure REST TTS 在该 F0/eastasia 资源恒 400，必须走官方 SDK**（`microsoft-cognitiveservices-speech-sdk`，增量装进生产 `server/node_modules`，别跑 npm install）。
+- **TTS 铁律：绝不读 `AudioConfig.fromAudioFileOutput` 的临时文件**——异步落盘，`speakTextAsync` 回调时只写了一半（22 字 20880/最终 27936B），读出来就是「半句」。正确做法：不传 AudioConfig，`new SpeechSynthesizer(speechConfig)`，用 `Buffer.from(result.audioData)`（完整、与最终文件等长，24k48kbps mono mp3）。
+- 分句 TTS 并行（F0 实测 3 句 1.14s 无 429）；整链 4s 左右。应答下发：心跳 20s 才带 `aiReply`，故固件思考中每 1.2s 轮询 `GET /api/device/esp/ai-reply/pending?deviceId=&sid=`（sid 不匹配返空）。
+- **固件屏幕铁律**：状态屏（思考中/播放当前句）必须在 `drawMain()` 内部最先判断并 return，不能只在各调用点加条件——5s 定时、`applyNetSnapshot`、切页、跑马灯、wifi 恢复都会绕过局部条件把屏幕冲回主界面。`aiPendingUntil`（75s 兜底）有效即画思考屏。
+
 ## 客户端直连 / Tailscale
 - 三端直连 `http://8.163.140.176:3000`（必须带 :3000）；`tool.potatokid.cn` 未备案按 Host 403，换端口无用。免登录 `GET /api/apks/:filename` 从 `datas/screen/apks/` 读，白名单 tailscale `{release,debug}.apk`，必须 `res.sendFile`（Range）。
 - Tailscale Android 7：tag `1.104.7-tfb3b9b296-g226f029a3`，改动在 `3rd/tailscale-src/android7-compat.patch`；降 minSdk 需 SDK_INT 守卫 + core library desugaring `desugar-jdk-libs 2.1.5`。中转 `8.163.140.176:40000`，用 `tailscale set --relay-server-port=40000 ...`。只分发已签名 release，绝不传 `android-release-aligned.apk`。设备 `192.168.31.5` 须在 MacBook 用 adb。

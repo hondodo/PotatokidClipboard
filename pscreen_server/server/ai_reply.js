@@ -24,6 +24,7 @@ const os = require('os');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 
 // Azure TTS：该 F0+eastasia 资源上 REST POST /cognitiveservices/v1 恒 400（网关拒绝），
 // 但官方 SDK 的 WebSocket 通道可用。因此优先走 SDK，失败再回退 REST（兼容其他区域/资源）。
@@ -84,6 +85,9 @@ const MAX_CONFIG_TEXT = 500;
 const MAX_REPLY_SENTENCES = 12;
 const AUDIO_KEEP = 200;                 // 最多保留 200 段分句音频
 const HISTORY_KEEP = 200;               // 后台历史记录最多保留条数
+const TEST_QUESTION = '你好，请简单介绍一下你自己。';  // 远程测试用固定问句（TTS 合成后喂给 STT，走完整链路）
+const FFMPEG_BIN = process.env.PK_ES_FFMPEG
+  || (fs.existsSync('/opt/pk-audio-tools/bin/ffmpeg') ? '/opt/pk-audio-tools/bin/ffmpeg' : 'ffmpeg');
 const STT_TIMEOUT_MS = 30000;
 const TTS_TIMEOUT_MS = 30000;
 const LLM_TIMEOUT_MS = 40000;
@@ -379,6 +383,7 @@ function attachAiReply(app, opts) {
 
     const dir = path.join(adminDir, 'ai_reply');
     const audioDir = path.join(dir, 'audio');
+    const questionDir = path.join(dir, 'question');   // 原始提问 WAV + 波形图 SVG（与 history 一一对应）
     const configFile = path.join(dir, 'config.json');
     const sessionsFile = path.join(dir, 'sessions.json');
     const repliesFile = path.join(dir, 'replies.json');
@@ -388,6 +393,7 @@ function attachAiReply(app, opts) {
     // 单独一份文件，避免和密钥配置混在一起，也方便手工备份/回滚。
     const commandsFile = path.join(dir, 'commands.json');
     fs.mkdirSync(audioDir, { recursive: true });
+    fs.mkdirSync(questionDir, { recursive: true });
 
     const commandSceneList = typeof listManualScenes === 'function' ? listManualScenes : () => [];
     const commandSceneRun = typeof runManualScene === 'function' ? runManualScene : null;
@@ -464,7 +470,11 @@ function attachAiReply(app, opts) {
         try {
             const all = readHistory();
             all.unshift(entry);
-            if (all.length > HISTORY_KEEP) all.length = HISTORY_KEEP;
+            // 被挤出 200 条的旧记录：连带删掉它的原始提问 WAV + 波形图，避免孤儿文件。
+            if (all.length > HISTORY_KEEP) {
+                all.slice(HISTORY_KEEP).forEach(removeQuestionMedia);
+                all.length = HISTORY_KEEP;
+            }
             writeJson(historyFile, all);
         } catch (e) { log('[ai] 历史写入失败: ' + e.message); }
     }
@@ -972,6 +982,123 @@ ${readLines}
         return `/api/device/esp/ai-reply/audio/${name}`;
     }
 
+    // ---------- 原始提问 WAV + 波形图 ----------
+    // 解析 PCM16 WAV，返回 { rate, channels, bits, pcmOffset, samples, durationMs }。
+    // 固件上传的是 16k 单声道 16bit；测试音频经 ffmpeg 转码后同格式。容错到 8k~48k/1~2 声道。
+    function parsePcm16Wav(buf) {
+        if (!Buffer.isBuffer(buf) || buf.length < 44) return null;
+        if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+        let format = 0, rate = 0, bits = 0, channels = 0, pcmOffset = 0, pcmLen = 0;
+        let pos = 12;
+        while (pos + 8 <= buf.length) {
+            const tag = buf.toString('ascii', pos, pos + 4);
+            const size = buf.readUInt32LE(pos + 4);
+            if (tag === 'fmt ' && pos + 24 <= buf.length) {
+                format = buf.readUInt16LE(pos + 8);
+                channels = buf.readUInt16LE(pos + 10);
+                rate = buf.readUInt32LE(pos + 12);
+                bits = buf.readUInt16LE(pos + 22);
+            } else if (tag === 'data') {
+                pcmOffset = pos + 8;
+                pcmLen = Math.min(size, buf.length - pcmOffset);
+                break;
+            }
+            const step = 8 + size + (size & 1);
+            if (step <= 0) break;
+            pos += step;
+        }
+        if (format !== 1 || bits !== 16 || !rate || !channels || !pcmOffset || pcmLen <= 0) return null;
+        const bytesPerSample = channels * 2;
+        const samples = Math.floor(pcmLen / bytesPerSample);
+        if (!samples) return null;
+        return { rate, channels, bits, pcmOffset, samples, durationMs: Math.round(samples * 1000 / rate) };
+    }
+
+    // 由 WAV 生成波形 SVG 字符串（纯文本，不依赖图像库）。
+    // 把 PCM 按横轴像素列压成「每列峰值 + 每列 RMS」双层包络，直观看出首尾静音、
+    // 尖峰（按键声）和说话能量分布——比试听更容易定位「开头峰值/尾部按键声」。
+    function wavWaveSvg(buf) {
+        const w = parsePcm16Wav(buf);
+        if (!w) return '';
+        // 垂直分区（避免时间刻度与图例挤在同一行）：标题 20 / 波形 34~174 / 刻度 192 / 图例 216
+        const W = 900, H = 228, LEFT = 44, RIGHT = 16, TOP = 34, BOTTOM = 174, MID = (TOP + BOTTOM) / 2;
+        const plotW = W - LEFT - RIGHT;
+        const cols = Math.max(120, Math.min(360, Math.floor(plotW / 2)));
+        const step = Math.max(1, Math.floor(w.samples / cols));
+        const peaks = [], rms = [];
+        const buf16 = Buffer.allocUnsafe(w.samples * 2);
+        // 取第一声道（固件写的是单声道；双声道时取左），转成本地 int16 数组。
+        for (let i = 0; i < w.samples; i++) {
+            buf16.writeInt16LE(buf.readInt16LE(w.pcmOffset + i * w.channels * 2), i * 2);
+        }
+        for (let c = 0; c < cols; c++) {
+            const start = c * step;
+            const end = Math.min(w.samples, start + step);
+            let peak = 0, sum = 0, cnt = 0;
+            for (let i = start; i < end; i++) {
+                const v = buf16.readInt16LE(i * 2);
+                const a = v < 0 ? -v : v;
+                if (a > peak) peak = a;
+                sum += v * v; cnt++;
+            }
+            peaks.push(peak / 32768);
+            rms.push(cnt ? Math.sqrt(sum / cnt) / 32768 : 0);
+        }
+        const amp = (BOTTOM - TOP) / 2;
+        const colW = plotW / cols;
+        const bars = peaks.map((p, i) => {
+            const x = (LEFT + i * colW).toFixed(1);
+            const ph = Math.max(0.6, p * amp);
+            const r = Math.max(0.6, rms[i] * amp);
+            return `<rect x="${x}" y="${(MID - ph).toFixed(1)}" width="${(colW * 0.9).toFixed(1)}" height="${(ph * 2).toFixed(1)}" fill="#2dd4bf" opacity="0.55"/>`
+                + `<rect x="${x}" y="${(MID - r).toFixed(1)}" width="${(colW * 0.9).toFixed(1)}" height="${(r * 2).toFixed(1)}" fill="#34d399"/>`;
+        }).join('');
+        const secs = (w.durationMs / 1000).toFixed(2);
+        const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+            const x = (LEFT + f * plotW).toFixed(1);
+            const t = (f * w.durationMs / 1000).toFixed(1);
+            return `<line x1="${x}" y1="${TOP}" x2="${x}" y2="${BOTTOM}" stroke="rgba(128,128,128,.25)" stroke-width="0.5"/>`
+                + `<text x="${x}" y="${BOTTOM + 18}" fill="#9aa7b4" font-size="11" text-anchor="middle">${t}s</text>`;
+        }).join('');
+        // data-v="2" 作为版本标记：旧缓存（刻度/图例重叠）会被 question 路由惰性重建。
+        return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="100%" data-v="2" style="background:#0b1220;border-radius:8px;font-family:sans-serif">`
+            + `<text x="${LEFT}" y="20" fill="#e7eef6" font-size="13">原始提问波形 · ${secs}s · ${w.rate}Hz ${w.channels === 1 ? '单声道' : w.channels + '声道'}</text>`
+            + `<line x1="${LEFT}" y1="${MID}" x2="${W - RIGHT}" y2="${MID}" stroke="rgba(128,128,128,.35)" stroke-width="0.5"/>`
+            + ticks + bars
+            + `<text x="${LEFT}" y="${H - 12}" fill="#9aa7b4" font-size="11">浅=峰值 · 深=RMS · 平线=静音 · 孤立尖峰=按键声</text>`
+            + `</svg>`;
+    }
+
+    // 保存原始提问 WAV 并生成波形 SVG；返回写入 history 的引用字段。
+    // 文件名用 history id（时间进制 + sid），天然一一对应，清理时按 id 删文件。
+    function saveQuestionMedia(qid, wav) {
+        const out = { qAudio: '', qWave: '' };
+        if (!Buffer.isBuffer(wav) || wav.length < 44) return out;
+        try {
+            const name = qid.replace(/[^A-Za-z0-9_-]/g, '') || crypto.createHash('sha1').update(wav).digest('hex').slice(0, 16);
+            const wavFile = path.join(questionDir, name + '.wav');
+            const svgFile = path.join(questionDir, name + '.svg');
+            if (!fs.existsSync(wavFile)) fs.writeFileSync(wavFile, wav);
+            out.qAudio = `/api/admin/ai-reply/question/${name}.wav`;
+            const svg = wavWaveSvg(wav);
+            if (svg) {
+                fs.writeFileSync(svgFile, svg);
+                out.qWave = `/api/admin/ai-reply/question/${name}.svg`;
+            }
+        } catch (e) { log('[ai] 原始提问落盘失败: ' + e.message); }
+        return out;
+    }
+
+    // 删除某条 history 对应的原始提问文件（被 200 条截断挤出 / 清空历史时调用）。
+    function removeQuestionMedia(h) {
+        if (!h || !h.id) return;
+        const name = String(h.id).replace(/[^A-Za-z0-9_-]/g, '');
+        if (!name) return;
+        for (const ext of ['.wav', '.svg']) {
+            try { fs.unlinkSync(path.join(questionDir, name + ext)); } catch (_) {}
+        }
+    }
+
     function pruneAudio() {
         try {
             const files = fs.readdirSync(audioDir)
@@ -1100,14 +1227,18 @@ ${readLines}
         const cfg = readConfig();
         let question = '';
         const begunAt = Date.now();
+        const qid = begunAt.toString(36) + '-' + (Number(sid) || 0);
+        // 无论后续 STT/LLM/TTS 是否成功，都先把原始提问存下来并生成波形图，
+        // 这样「问了没反应」的失败样本也能看波形排查（按键声/静音/削波）。
+        const qMedia = saveQuestionMedia(qid, wav);
         if (!cfg.enabled) {
             const fb = fallbackReply(cfg);
             commitReply(deviceId, Object.assign({ sid }, fb));
-            appendHistory({
-                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+            appendHistory(Object.assign({
+                id: qid, ts: begunAt,
                 deviceId, sid, question: '', answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: '功能未开启',
-            });
+            }, qMedia));
             log('[ai] ' + deviceId + ' 功能未开启');
             return;
         }
@@ -1236,8 +1367,8 @@ ${readLines}
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             commitReply(deviceId, { sid, sentences, fallback: false, ts: now });
             pruneAudio();
-            appendHistory({
-                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+            appendHistory(Object.assign({
+                id: qid, ts: begunAt,
                 deviceId, sid, question, answer, sentences, fallback: false, error: '',
                 lang, voice, marked: mark.marked,
                 // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
@@ -1253,17 +1384,17 @@ ${readLines}
                 cmdCalls, cmdReads, cmdResults, cmdStatus,
                 // 实际发给模型的请求摘要（system 尾部 + 上下文），后台可展开核对
                 llmReq: ctx.debug,
-            });
+            }, qMedia));
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
             log('[ai] ' + deviceId + ' 编排失败: ' + e.message);
             const fb = fallbackReply(cfg);
             commitReply(deviceId, Object.assign({ sid }, fb));
-            appendHistory({
-                id: begunAt.toString(36) + '-' + (Number(sid) || 0), ts: begunAt,
+            appendHistory(Object.assign({
+                id: qid, ts: begunAt,
                 deviceId, sid, question, answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: e.message,
-            });
+            }, qMedia));
         }
     }
 
@@ -1429,6 +1560,7 @@ ${readLines}
             items: list.slice(0, limit).map((h) => ({
                 id: h.id, ts: h.ts, deviceId: h.deviceId, sid: h.sid,
                 question: h.question || '', answer: h.answer || '',
+                qAudio: h.qAudio || '', qWave: h.qWave || '',
                 sentences: Array.isArray(h.sentences) ? h.sentences : [],
                 fallback: !!h.fallback, error: h.error || '',
                 // 语种信息必须显式带出：这个 map 是白名单，漏一个字段前端就永远拿不到
@@ -1453,12 +1585,114 @@ ${readLines}
     app.post('/api/admin/ai-reply/history/clear', requireAdmin, (req, res) => {
         const device = req.query.deviceId ? safeDeviceId(req.query.deviceId) : '';
         if (!device) {
+            readHistory().forEach(removeQuestionMedia);
             writeJson(historyFile, []);
             return jsonOk(res, null, '已清空全部历史');
         }
-        const rest = readHistory().filter((h) => h && h.deviceId !== device);
+        const all = readHistory();
+        all.filter((h) => h && h.deviceId === device).forEach(removeQuestionMedia);
+        const rest = all.filter((h) => h && h.deviceId !== device);
         writeJson(historyFile, rest);
         return jsonOk(res, null, '已清空该设备历史');
+    });
+
+    // 原始提问 WAV / 波形图 SVG：仅 admin 可读（文件名白名单，防目录穿越）。
+    app.get('/api/admin/ai-reply/question/:name', requireAdmin, (req, res) => {
+        const name = String(req.params.name || '');
+        if (!/^[A-Za-z0-9_-]+\.(wav|svg)$/i.test(name)) return res.status(404).end();
+        const file = path.join(questionDir, name);
+        if (!fs.existsSync(file)) return res.status(404).end();
+        // 旧版 SVG 惰性重建：v1 的时间刻度与图例只差 6px 会重叠。
+        // 首次访问旧文件时用同名 WAV 重生成并覆盖；本次响应禁缓存，避免浏览器继续留旧图。
+        let rebuilt = false;
+        if (/\.svg$/i.test(name)) {
+            try {
+                const oldSvg = fs.readFileSync(file, 'utf8');
+                if (!oldSvg.includes('data-v="2"')) {
+                    const wavFile = path.join(questionDir, name.replace(/\.svg$/i, '.wav'));
+                    if (fs.existsSync(wavFile)) {
+                        const fresh = wavWaveSvg(fs.readFileSync(wavFile));
+                        if (fresh) { fs.writeFileSync(file, fresh); rebuilt = true; }
+                    }
+                }
+            } catch (_) {}
+        }
+        res.type(name.toLowerCase().endsWith('.svg') ? 'image/svg+xml' : 'audio/wav');
+        res.set('Cache-Control', rebuilt ? 'no-store' : 'public, max-age=86400');
+        return res.sendFile(file);
+    });
+
+    // mp3 buffer → 16k mono PCM16 WAV buffer（供远程测试的 TTS 问句喂给 STT）。
+    function mp3ToWav16k(mp3) {
+        return new Promise((resolve, reject) => {
+            const tmpIn = path.join(os.tmpdir(), 'aiq-' + crypto.randomBytes(6).toString('hex') + '.mp3');
+            const tmpOut = path.join(os.tmpdir(), 'aiq-' + crypto.randomBytes(6).toString('hex') + '.wav');
+            const cleanup = () => {
+                try { fs.unlinkSync(tmpIn); } catch (_) {}
+                try { fs.unlinkSync(tmpOut); } catch (_) {}
+            };
+            const finish = (err, buf) => { cleanup(); if (err) reject(err); else resolve(buf); };
+            try {
+                fs.writeFileSync(tmpIn, mp3);
+            } catch (e) { return finish(e); }
+            let done = false;
+            const child = spawn(FFMPEG_BIN, [
+                '-y', '-i', tmpIn, '-ar', '16000', '-ac', '1',
+                '-c:a', 'pcm_s16le', '-f', 'wav', tmpOut,
+            ], {
+                stdio: ['ignore', 'ignore', 'pipe'],
+                // /opt 下的 ffmpeg 是自带动态库的封装版，必须带 LD_LIBRARY_PATH，
+                // 否则报 libavdevice.so.59 not found（exit 127）——与 esp_audio_transcode.js 一致。
+                env: Object.assign({}, process.env, {
+                    LD_LIBRARY_PATH: ['/opt/pk-audio-tools/lib', process.env.LD_LIBRARY_PATH].filter(Boolean).join(':'),
+                }),
+            });
+            let err = '';
+            const timer = setTimeout(() => {
+                if (done) return;
+                done = true;
+                try { child.kill('SIGKILL'); } catch (_) {}
+                finish(new Error('ffmpeg 转码超时'));
+            }, 15000);
+            child.stderr.on('data', (c) => { if (err.length < 4000) err += c.toString('utf8'); });
+            child.on('error', (e) => { if (done) return; done = true; clearTimeout(timer); finish(new Error('ffmpeg 启动失败: ' + e.message)); });
+            child.on('close', (code) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (code !== 0) return finish(new Error('ffmpeg 失败: ' + err.trim().slice(-300)));
+                try {
+                    const buf = fs.readFileSync(tmpOut);
+                    if (buf.length < 44) return finish(new Error('转码结果为空'));
+                    finish(null, buf);
+                } catch (e) { finish(e); }
+            });
+        });
+    }
+
+    // 远程测试：后台点按钮 → 合成固定问句 → 转 16k WAV → 走完整 processQuestion 链路。
+    // 产出一条与真实提问完全一样的历史（含原始音频 + 波形图），设备不在身边也能验证服务链路。
+    app.post('/api/admin/ai-reply/test', requireAdmin, async (req, res) => {
+        const cfg = readConfig();
+        if (!cfg.enabled) return jsonFail(res, '智能应答未开启，请先开启');
+        if (!cfg.azureKey || !cfg.azureRegion) return jsonFail(res, '未配置 Azure 密钥/区域');
+        const device = safeDeviceId(String((req.body && req.body.deviceId) || req.query.deviceId || ''));
+        if (!device) return jsonFail(res, '请指定要测试的设备');
+        try {
+            const mp3 = await tts(TEST_QUESTION, cfg, cfg.ttsVoice);
+            const wav = await mp3ToWav16k(mp3);
+            const sid = Date.now() % 4294967295;
+            const w = parsePcm16Wav(wav);
+            // 原始音频 + 波形图的落盘完全交给 processQuestion（它生成 history id 并写入引用），
+            // 这里不重复存，避免两套文件对不上。
+            processQuestion(device, sid, wav).catch((e) => log('[ai] 远程测试编排失败: ' + e.message));
+            return jsonOk(res, {
+                device, sid, question: TEST_QUESTION,
+                durationMs: w ? w.durationMs : 0,
+            }, '测试提问已提交，稍后刷新历史查看');
+        } catch (e) {
+            return jsonFail(res, '测试失败: ' + e.message);
+        }
     });
 
     return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory };

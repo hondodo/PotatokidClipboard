@@ -14,6 +14,17 @@
       --warn: #fbbf24;
       --ok: #34d399;
       --radius: 14px;
+      /* 字号 / 间距令牌：新增页面一律引用这里，不再手调字面值 */
+      --fs-xs: 11px;
+      --fs-sm: 12px;
+      --fs-base: 13px;
+      --fs-lg: 14px;
+      --fs-xl: 16px;
+      --fs-2xl: 19px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
       --select-arrow: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 1l5 4 5-4' fill='none' stroke='%2393a4b5' stroke-width='1.4'/%3E%3C/svg%3E");
     }
     * { box-sizing: border-box; }
@@ -21,6 +32,7 @@
     body {
       margin: 0;
       font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: var(--fs-base);
       color: var(--text);
       background:
         radial-gradient(900px 500px at 12% -10%, rgba(95, 211, 196, .14), transparent 60%),
@@ -28,7 +40,15 @@
         linear-gradient(180deg, #0a0f14, var(--bg));
       min-height: 100vh;
     }
-    button, input, select { font: inherit; }
+    button, input, select, textarea { font: inherit; }
+    /* 表单控件统一基准字号：textarea / button 之前漏在 13px 规则之外 */
+    input, select, textarea, button { font-size: var(--fs-base); }
+    /* 标题 reset：没有它，裸 h1-h4 会掉回浏览器默认 32/24/18.72/16px 且被加粗 */
+    h1, h2, h3, h4, h5, h6 { margin: 0; font-size: inherit; font-weight: 600; }
+    h1 { font-size: var(--fs-2xl); }
+    h2 { font-size: var(--fs-xl); }
+    h3 { font-size: var(--fs-lg); }
+    h4 { font-size: var(--fs-base); }
     button { cursor: pointer; }
     button:focus-visible, input:focus-visible, select:focus-visible,
     .tab:focus-visible, .icon-btn:focus-visible, .seg-btn:focus-visible,
@@ -92,7 +112,11 @@
     .card {
       background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
       box-shadow: 0 24px 60px rgba(0, 0, 0, .32); backdrop-filter: blur(10px);
+      /* 统一内边距：否则卡片内标题/label 会贴到边框上（全站历史问题） */
+      padding: var(--space-4);
     }
+    /* 弹窗内边距由 .dialog-head/-body/-foot 各自控制，不能继承 .card 的统一 padding */
+    .card.dialog { padding: 0; }
     .login-card { width: min(420px, 100%); padding: 22px; }
     .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 5px; background: rgba(0, 0, 0, .22); border-radius: 12px; margin-bottom: 18px; }
     .seg-btn {
@@ -104,9 +128,11 @@
     input, select {
       width: 100%; border: 1px solid var(--line); border-radius: 10px; background: rgba(4, 10, 15, .55);
       color: var(--text); padding: 9px 12px; outline: none; transition: .16s ease;
-      /* 与 .btn(13px)/th,td(12.5px) 保持同一密度；body 未设 font-size 时 input 会继承 16px 默认值 */
-      font-size: 13px; line-height: 1.45;
+      /* 与 .btn / th,td 保持同一密度，统一引用 --fs-base */
+      font-size: var(--fs-base); line-height: 1.45;
     }
+    /* 复选/单选不能继承上面的 width:100%，否则在 flex 里被撑满、把文字挤到最右 */
+    input[type="checkbox"], input[type="radio"] { width: auto; }
     input:focus, select:focus { border-color: rgba(95, 211, 196, .55); box-shadow: 0 0 0 3px rgba(95, 211, 196, .1); }
     input:hover, select:hover { border-color: rgba(148, 163, 184, .34); }
     input::placeholder { color: var(--muted-2); }

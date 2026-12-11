@@ -265,6 +265,17 @@
         }).join('');
       sel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : '';
     }
+    // 远程测试的设备下拉：与历史筛选共用同一批 ESP 主机，默认选中首个。
+    const testSel = $('ai-test-dev');
+    if (testSel) {
+      const cur = testSel.value;
+      testSel.innerHTML = '<option value="">选择要测试的 ESP 主机</option>'
+        + hosts.map((m) => {
+          const id = m.id || m.deviceId;
+          return `<option value="${esc(id)}">${esc(m.name || id)}</option>`;
+        }).join('');
+      testSel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : (hosts[0] ? String(hosts[0].id || hosts[0].deviceId) : '');
+    }
     const dev = sel ? sel.value : '';
     const q = dev ? '&deviceId=' + encodeURIComponent(dev) : '';
     let data = null;
@@ -344,10 +355,12 @@
         const disp = String(s.d || '');
         const diff = disp && disp !== raw
           ? `<div class="hint" style="margin-top:1px">屏显：${esc(disp)}</div>` : '';
+        // 文字区给到与播放按钮相同的 31px 最小高度并垂直居中：单句（无繁体屏显对照）
+        // 时不再贴顶留一大块空白；双句时内容自然撑开，排版与原来一致。
         return `<div style="display:flex;gap:8px;align-items:flex-start;padding:2px 0">
           <button class="btn small" type="button" data-ai-play="${esc(s.u || '')}" ${s.u ? '' : 'disabled'}>▶</button>
-          <span class="hint" style="min-width:20px">${i + 1}</span>
-          <span style="flex:1">${esc(raw)}${diff}</span></div>`;
+          <span class="hint" style="min-width:20px;line-height:31px">${i + 1}</span>
+          <div style="flex:1;min-height:31px;display:flex;flex-direction:column;justify-content:center">${esc(raw)}${diff}</div></div>`;
       }).join('');
       // 整段对照：答=原文，屏显=设备看到的简体；相同（普通话）就不重复显示
       const wholeDisp = String(h.display || '').trim();
@@ -362,6 +375,12 @@
           ${warnTag}
           ${cmdTag}
         </summary>
+        ${(h.qAudio || h.qWave) ? `<div style="display:flex;gap:8px;align-items:center;margin:8px 0 4px;flex-wrap:wrap">
+          <span class="hint">原始提问：</span>
+          ${h.qAudio ? `<button class="btn small" type="button" data-q-play="${esc(h.qAudio)}">▶ 听原声</button>` : ''}
+          ${h.qWave ? `<button class="btn small" type="button" data-q-wave="${esc(h.qWave)}" data-q-label="${esc(when)} ${esc(nameOf(h.deviceId))}">看波形</button>` : ''}
+          ${!h.qAudio && !h.qWave ? '<span class="hint">（旧记录未保存，功能上线前的提问）</span>' : ''}
+        </div>` : ''}
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
         ${reqBlock}
@@ -448,15 +467,64 @@
       }
     });
     $('ai-history-list')?.addEventListener('click', (e) => {
-      const btn = e.target.closest('[data-ai-play]');
-      if (!btn) return;
-      const url = btn.dataset.aiPlay;
-      if (!url) return;
-      const audio = $('ai-audio');
-      if (!audio) return;
-      audio.src = url;
-      const p = audio.play();
-      if (p && typeof p.catch === 'function') p.catch(() => toast('无法播放该音频', 'err'));
+      const playBtn = e.target.closest('[data-ai-play],[data-q-play]');
+      if (playBtn) {
+        const url = playBtn.dataset.aiPlay || playBtn.dataset.qPlay;
+        if (!url) return;
+        const audio = $('ai-audio');
+        if (!audio) return;
+        audio.src = url;
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => toast('无法播放该音频', 'err'));
+        return;
+      }
+      const waveBtn = e.target.closest('[data-q-wave]');
+      if (waveBtn) {
+        const url = waveBtn.dataset.qWave;
+        if (!url) return;
+        const root = $('dialog-root');
+        if (!root) return;
+        root.innerHTML = `<div class="overlay">
+          <div class="card dialog" role="dialog" aria-modal="true" style="max-width:960px">
+            <div class="dialog-head">
+              <h3>原始提问波形 · ${esc(waveBtn.dataset.qLabel || '')}</h3>
+              <button class="icon-btn" type="button" data-wave-close>×</button>
+            </div>
+            <div class="dialog-body">
+              <img src="${esc(url)}" alt="原始提问波形图" style="width:100%;display:block;border-radius:8px">
+              <p class="hint" style="margin:8px 0 0">浅色为峰值包络、深色为 RMS 能量。开头的大尖峰通常是按键/撞击声；首尾的长平线是静音；中间密集起伏是说话。</p>
+            </div>
+          </div>
+        </div>`;
+        const layer = root.querySelector('.overlay');
+        const close = () => { root.innerHTML = ''; };
+        layer.querySelectorAll('[data-wave-close]').forEach((b) => b.addEventListener('click', close));
+        layer.addEventListener('click', (ev) => { if (ev.target === layer) close(); });
+        return;
+      }
+    });
+    $('ai-test-btn')?.addEventListener('click', async () => {
+      const sel = $('ai-test-dev');
+      const device = sel ? sel.value : '';
+      const status = $('ai-test-status');
+      if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      const btn = $('ai-test-btn');
+      if (btn) btn.disabled = true;
+      if (status) status.textContent = '提交中…';
+      try {
+        const res = await api('/api/admin/ai-reply/test', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId: device }),
+        });
+        if (status) status.textContent = `已提交（约 ${res && res.durationMs ? Math.round(res.durationMs / 1000) : 5} 秒音频），刷新后看历史`;
+        toast('测试提问已提交', 'ok');
+        setTimeout(() => { aiRefreshHistory(); }, 6000);
+      } catch (error) {
+        if (status) status.textContent = '提交失败：' + error.message;
+        toast('测试失败：' + error.message, 'err');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     });
     $('ai-dev-body')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-ai-clear]');

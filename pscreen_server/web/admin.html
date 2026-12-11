@@ -951,6 +951,12 @@
           <button class="btn small" id="ai-history-clear" type="button">清空当前</button>
           <span class="hint" id="ai-history-count">—</span>
         </div>
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:10px;flex-wrap:wrap;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px">
+          <button class="btn small primary" id="ai-test-btn" type="button">远程测试应答（约 5 秒）</button>
+          <select id="ai-test-dev"><option value="">选择要测试的 ESP 主机</option></select>
+          <span class="hint">设备不在身边时，用固定问句跑一遍完整链路，刷新后查看新记录与波形</span>
+          <span class="hint" id="ai-test-status"></span>
+        </div>
         <div id="ai-history-list"></div>
         <audio id="ai-audio" style="display:none"></audio>
       </div>
