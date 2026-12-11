@@ -113,7 +113,16 @@ async function loadMusicGrants() {
     const [lib,g]=await Promise.all([api('/api/admin/music'),api('/api/admin/music/grants/'+encodeURIComponent(id))]);
     if(seq!==musicGrantsLoadSeq || document.getElementById('ai-cmd-dev')?.value!==id)return;
     box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<p data-dirty style="color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button>';
-    bindMusicBulkPicker(box, Array.from(box.querySelectorAll('[data-grant]')).map(el=>el.closest('label')), ()=>{musicGrantsDirty=true;box.querySelector('[data-dirty]').textContent='音乐授权有未保存变更，请保存';});
+    for (const [index, kind] of ['playlists', 'tracks'].entries()) {
+      const heading = box.querySelectorAll('h4')[index];
+      const group = document.createElement('div'); heading.after(group);
+      const rows = Array.from(box.querySelectorAll(`[data-grant="${kind}"]`)).map(el=>el.closest('label'));
+      rows.forEach(row=>group.appendChild(row));
+      bindMusicBulkPicker(group, rows, ()=>{musicGrantsDirty=true;box.querySelector('[data-dirty]').textContent='音乐授权有未保存变更，请保存';});
+      const search = group.querySelector('input:not([type="checkbox"])');
+      search.placeholder = kind === 'tracks' ? '筛选歌曲 / 歌手 / 专辑' : '筛选播放列表';
+      search.style.cssText = 'display:block;width:100%;min-width:0;flex:1 0 100%;box-sizing:border-box';
+    }
     box.querySelector('[data-save]').onclick=async()=>{if(document.getElementById('ai-cmd-dev')?.value!==id)return;try{const payload={tracks:[],playlists:[]};box.querySelectorAll('[data-grant]:checked').forEach(el=>payload[el.dataset.grant].push(el.value));await api('/api/admin/music/grants/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify(payload)});if(seq===musicGrantsLoadSeq && document.getElementById('ai-cmd-dev')?.value===id){musicGrantsDirty=false;box.querySelector('[data-dirty]').textContent='已保存';}}catch(e){toast(e.message,'err');}};
   }catch(e){box.textContent=e.message;}
 }

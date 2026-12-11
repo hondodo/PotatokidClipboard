@@ -598,6 +598,7 @@ ${readLines}
 
 音乐播放仅限当前提问主机，不允许指定其他设备或URL。可用目录：${JSON.stringify(music ? music.catalog(deviceId) : { tracks: [], playlists: [] })}
 音乐格式：{"intent":"music","say":"简短回应","music":{"op":"play","source":"track或playlist或all","id":"目录中的ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"}}
+数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 下一首/上一首/停止使用 music:{"op":"next或previous或stop"}，不携带其他字段。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
 
 输出格式（另可使用上述music格式）：
@@ -1568,7 +1569,7 @@ ${readLines}
         if (obj.intent === 'music') {
             try {
                 if (!music) throw new Error('音乐功能不可用');
-                const plan = music.plan(id, obj.music, 'voice');
+                const plan = music.preview(id, obj.music, 'voice');
                 return { intent: 'music', valid: true, targets: [], reads: [], music: plan, message: '本机音乐授权校验通过；尚未播放' };
             } catch (e) { return { intent: 'music', valid: false, targets: [], reads: [], message: e.message }; }
         }
@@ -1621,6 +1622,10 @@ ${readLines}
             textTests.delete(token); // 一次性消费，失败或超时也不自动重试。
             const cfg = readConfig();
             if (!cfg.cmdEnabled || !test.plan.valid) throw new Error('当前不允许执行该测试');
+            if (test.plan.intent === 'music') {
+                const result = music.execute(test.id, test.parsed.music, 'voice', test.plan.music);
+                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: `本机音乐指令已提交，队列共${result.count}首`, verification: '使用预览中的同一队列；执行前已重新校验授权与候选歌曲。' });
+            }
             const fresh = await textTestPlan(test.parsed, test.id, cfg);
             if (!fresh.valid || JSON.stringify(fresh) !== JSON.stringify(test.plan)) throw new Error('授权或目标定义已变化，请重新解析');
             if (fresh.intent === 'music') {

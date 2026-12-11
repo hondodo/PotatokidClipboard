@@ -73,6 +73,19 @@ test('音乐按钮服务端归一及前端手势保存保留完整参数', () =>
     vm.runInContext(payload.slice(0, payload.indexOf('\n  }') + 4), context);
     assert.equal(context.espGesturePayload({ ...normalized, on: true }).param, param);
 });
+test('数量限制先抽样且执行沿用预览队列，变更授权拒绝执行', () => {
+    const { s, d, cmd } = setup(); d.playlists[0].tracks.push(b);
+    const input = { ...cmd, order: 'shuffle', limit: 1 };
+    const preview = s.preview('esp1', input);
+    assert.equal(preview.candidateCount, 2); assert.equal(preview.playCount, 1); assert.equal(preview.songs.length, 1);
+    assert.equal(s.execute('esp1', input, 'voice', preview).count, 1);
+    assert.equal(s.current('esp1').trackId, preview.tracks[0]);
+    s.done('esp1', s.current('esp1').job, true); assert.equal(s.current('esp1').stopped, true);
+    assert.equal(s.preview('esp1', { ...cmd, limit: 3 }).playCount, 2);
+    for (const limit of [0, -1, 1.5, '3', 1001]) assert.throws(() => s.plan('esp1', { ...cmd, limit }), /数量/);
+    assert.throws(() => s.plan('esp1', { ...cmd, limit: 3, repeat: 'all' }), /循环/);
+    d.grants.esp1.playlists = []; assert.throws(() => s.execute('esp1', input, 'voice', preview), /授权/);
+});
 test('动态列表授权只属于具体主机', () => {
     const { s, d, cmd } = setup();
     assert.equal(s.catalog('esp1').tracks.length, 1);

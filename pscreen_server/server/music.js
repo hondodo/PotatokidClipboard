@@ -51,7 +51,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
     }
     function normalize(input) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
-        const keys = ['op', 'source', 'id', 'order', 'repeat'];
+        const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit'];
         if (Object.keys(input).some(k => !keys.includes(k))) throw new Error('音乐指令不允许目标设备或额外参数');
         const op = input.op;
         if (!['play', 'next', 'previous', 'stop'].includes(op)) throw new Error('不支持的音乐操作');
@@ -64,7 +64,10 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         if (!['sequential', 'shuffle'].includes(order) || !['none', 'one', 'all'].includes(repeat)) throw new Error('播放模式无效');
         if (source === 'track' && (order !== 'sequential' || repeat === 'all')) throw new Error('单曲不支持列表模式');
         if (source === 'all' && id) throw new Error('全部授权歌曲不能指定其他目标');
-        return { op, source, id, order, repeat };
+        if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000)) throw new Error('播放数量必须是1至1000的整数');
+        if (source === 'track' && input.limit !== undefined && input.limit !== 1) throw new Error('指定单曲只能播放一首');
+        if (input.limit !== undefined && repeat !== 'none') throw new Error('限定首数时不能同时循环播放');
+        return { op, source, id, order, repeat, ...(input.limit === undefined ? {} : { limit: input.limit }) };
     }
     function plan(deviceId, input, origin = 'voice') {
         host(deviceId);
@@ -124,14 +127,24 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         }
         s.stopped = true; s.job = uid();
     }
-    function execute(deviceId, input, origin = 'voice') {
+    function preview(deviceId, input, origin = 'voice') {
+        const p = plan(deviceId, input, origin), queue = p.tracks.slice();
+        if (p.cmd.order === 'shuffle') for (let i = queue.length - 1; i > 0; i--) {
+            const j = crypto.randomInt(i + 1); [queue[i], queue[j]] = [queue[j], queue[i]];
+        }
+        const selected = queue.slice(0, p.cmd.limit ?? queue.length);
+        const d = db();
+        return { ...p, tracks: selected, candidateTracks: p.tracks, candidateCount: p.tracks.length, playCount: selected.length,
+            songs: selected.map(id => { const t = d.tracks.find(t => t.id === id); return { id, name: t.name, artist: t.artist || '' }; }) };
+    }
+    function execute(deviceId, input, origin = 'voice', prepared = null) {
         const p = plan(deviceId, input, origin);
+        if (prepared && (JSON.stringify(prepared.cmd) !== JSON.stringify(p.cmd) || JSON.stringify(prepared.candidateTracks) !== JSON.stringify(p.tracks))) throw new Error('授权或候选歌曲已变化，请重新解析');
         let s = sessions.get(deviceId);
         if (p.cmd.op === 'play') {
-            const queue = p.tracks.slice();
-            if (p.cmd.order === 'shuffle') for (let i = queue.length - 1; i > 0; i--) {
-                const j = crypto.randomInt(i + 1); [queue[i], queue[j]] = [queue[j], queue[i]];
-            }
+            const selected = prepared || preview(deviceId, input, origin);
+            const queue = selected.tracks.slice();
+            if (!queue.length || new Set(queue).size !== queue.length || queue.some(id => !p.tracks.includes(id)) || queue.length !== Math.min(p.cmd.limit ?? p.tracks.length, p.tracks.length)) throw new Error('预览队列无效，请重新解析');
             s = { cmd: p.cmd, queue, origin, index: 0, job: uid(), stopped: false, name: p.name };
             sessions.set(deviceId, s); select(deviceId, s, 0);
         } else if (p.cmd.op === 'stop') { s.stopped = true; s.job = uid(); }
@@ -162,7 +175,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         }
         d.grants[deviceId] = value; write(d); return value;
     }
-    return { catalog, normalize, plan, execute, current, done, saveGrants };
+    return { catalog, normalize, plan, preview, execute, current, done, saveGrants };
 }
 
 function attachMusic(app, opts) {
