@@ -12,7 +12,9 @@ async function identifyMusic(buffer, filename) {
         const { parseBuffer } = await import('music-metadata');
         const result = await parseBuffer(buffer, { path: filename, size: buffer.length }, { skipCovers: true, duration: false });
         common = result.common || {};
-        if (result.quality?.warnings?.length) warnings.push('音频标签存在格式警告，请核对信息');
+        for (const warning of (result.quality?.warnings || []).slice(0, 10)) {
+            warnings.push('标签结构提示（不代表文字有误）：' + String(warning.message || '解析器未提供详情').slice(0, 300));
+        }
     } catch (_) { warnings.push('未能读取音频标签，已使用文件名'); }
     const clean = value => String(value || '').replace(/\u0000/g, '').trim().slice(0, 80);
     const stem = clean(path.basename(filename || '未命名').replace(/\.[^.]+$/, ''));

@@ -38,7 +38,7 @@ async function editMusicAction(spec, changed) {
 async function refreshMusicLibrary() {
   musicLibrary = await api('/api/admin/music');
   const box = document.getElementById('music-library-content'); if (!box) return;
-  box.innerHTML = `<h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).join('；'))}</span><span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
+  box.innerHTML = `<h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).some(w => w.includes('乱码')) ? '字段可能乱码，点编辑查看' : (t.metadataWarnings || []).length ? '有导入提示 · 点编辑查看' : '')}</span><span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
     <h4>播放列表</h4>${musicLibrary.playlists.map(p => `<div style="margin:8px 0"><b>${esc(p.name)}</b> · ${p.tracks.length}首 <button class="btn small" data-playlist-edit="${p.id}">编辑及排序</button> <button class="btn small" data-m-del="playlists/${p.id}">删除</button></div>`).join('') || '<p>尚无列表</p>'}`;
   box.querySelectorAll('[data-m-del]').forEach(el => el.onclick = async () => {
     if (!confirm('确定从音乐库删除？相关列表或授权引用会移除，按钮失效后不会自动替换目标。')) return;
@@ -47,12 +47,26 @@ async function refreshMusicLibrary() {
   box.querySelectorAll('[data-playlist-edit]').forEach(el => el.onclick = () => editMusicPlaylist(el.dataset.playlistEdit));
   box.querySelectorAll('[data-track-edit]').forEach(el => el.onclick = async () => {
     const t = musicLibrary.tracks.find(t => t.id === el.dataset.trackEdit);
-    const name = prompt('歌曲名称',t.name); if (!name) return;
-    const artist = prompt('歌手（可留空）',t.artist || ''); if (artist === null) return;
-    const album = prompt('专辑（可留空）',t.album || ''); if (album === null) return;
-    const aliases = prompt('语音别名（可留空）',t.aliases || ''); if (aliases === null) return;
-    try { await api('/api/admin/music/track/' + t.id,{method:'POST',body:JSON.stringify({name,artist,album,aliases})}); await refreshMusicLibrary(); } catch(e) { toast(e.message,'err'); }
+    editMusicTrack(t);
   });
+}
+function editMusicTrack(t) {
+  const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.style.cssText = 'z-index:10050;display:flex;align-items:center;justify-content:center';
+  const sourceName = s => ({tag:'来自音频标签',filename:'从文件名推测',manual:'手动编辑',empty:'未识别'}[s] || '未记录来源');
+  const warnings = (t.metadataWarnings || []).map(w => w === '音频标签存在格式警告，请核对信息' ? '旧版导入记录：解析器报告格式提示，但未保存具体原因。这不代表歌曲名、歌手或专辑错误；信息正确时无需修改。' : w);
+  overlay.innerHTML = `<div class="card dialog" role="dialog" aria-modal="true" aria-labelledby="music-edit-title" style="width:min(620px,92vw);max-height:85vh;overflow:auto;padding:24px"><h3 id="music-edit-title">编辑歌曲信息</h3><p class="hint">核对下面四项文字即可；修改不会改变音频文件或已有列表、授权及按钮引用。</p><form data-edit-form>${[['name','歌曲名称'],['artist','歌手'],['album','专辑'],['aliases','语音别名']].map(([key,label])=>`<div style="margin:14px 0"><label style="display:block" for="music-edit-${key}">${label} <span class="hint">${key==='aliases'?'用于语音点歌，可留空':esc(sourceName(t.metadataSources?.[key]))}</span></label><input id="music-edit-${key}" name="${key}" value="${esc(t[key] || '')}" maxlength="${key==='aliases'?200:80}" ${key==='name'?'required':''} style="width:100%;box-sizing:border-box"></div>`).join('')}<details ${warnings.some(w=>w.includes('乱码'))?'open':''}><summary>导入诊断（${warnings.length} 条）</summary>${warnings.length ? warnings.map(w=>`<p>${esc(w)}</p>`).join('') : '<p>没有记录到异常提示。</p>'}<p class="hint">格式提示是文件标签结构的解析信息，不等于文字错误，也不等于播放失败。</p></details><p data-error role="alert"></p><div style="display:flex;gap:12px;margin-top:20px"><button class="btn" type="button" data-close>取消</button><button class="btn primary" type="submit">保存歌曲信息</button></div></form></div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector('[data-close]').onclick = () => overlay.remove();
+  overlay.querySelector('[data-edit-form]').onsubmit = async e => {
+    e.preventDefault(); const form = e.target, button = form.querySelector('[type="submit"]');
+    const payload = Object.fromEntries(new FormData(form)); payload.name = payload.name.trim();
+    if (!payload.name) { overlay.querySelector('[data-error]').textContent = '歌曲名称不能为空'; return; }
+    button.disabled = true;
+    try { await api('/api/admin/music/track/' + t.id, {method:'POST',body:JSON.stringify(payload)}); overlay.remove(); await refreshMusicLibrary(); }
+    catch (err) { if (overlay.isConnected) overlay.querySelector('[data-error]').textContent = err.message; else toast(err.message,'err'); }
+    finally { button.disabled = false; }
+  };
+  overlay.querySelector('[name="name"]').focus();
 }
 function bindMusicBulkPicker(host, rows, changed) {
   const search = document.createElement('input'); search.placeholder = '搜索歌曲、歌手、专辑或列表';
