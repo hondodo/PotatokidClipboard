@@ -160,6 +160,7 @@
 
   /** 一句话描述某个手势会做什么，显示在按键行里。 */
   function espGestureSummary(spec) {
+    if (spec && spec.kind === 'music') return musicActionSummary(spec.param);
     if (!spec) return '未配置';
     if (spec.kind === 'rec') {
       const pair = ESP_REC_MODE_LABELS.find(([value]) => value === (spec.recMode || 'record'));
@@ -185,6 +186,7 @@
   /** 手势动作的保存格式：与服务端 normalizeEspGestures 对齐。 */
   function espGesturePayload(spec) {
     const s = spec || espEmptyGesture();
+    if (s.kind === 'music') return { on: s.on === true, kind: 'music', action: 'music', param: s.param || '{}', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
     return {
       on: s.on === true,
       kind: s.kind === 'sys' ? 'sys' : s.kind === 'remote' ? 'remote'
@@ -1100,6 +1102,7 @@
       const isScene = button.kind === 'scene';
       // 录音 / 语音键：短按开始录音、再按停止；长按按配置的手势动作执行。
       const isRec = button.kind === 'rec';
+      const isMusic = button.kind === 'music';
       const recLongLocked = espRecLongLocked(button);
       const sceneObj = isScene ? espSceneOf(button.sceneId) : null;
       const pin = pinOf(button.slot);
@@ -1167,14 +1170,15 @@
         <td><input data-f="name" maxlength="40" value="${esc(button.name || button.label || '')}" placeholder="屏幕显示名称"></td>
         <td><div class="esp-action-cell">
           <select data-f="kind">
-            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec ? 'selected' : ''}>HA 动作</option>
+            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec && !isMusic ? 'selected' : ''}>HA 动作</option>
             <option value="remote" ${isRemote ? 'selected' : ''}>设备遥控</option>
             <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
             <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
             <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
+            <option value="music" ${isMusic ? 'selected' : ''}>音乐播放</option>
           </select>
           ${isRemote ? `<select class="esp-remote-target" data-f="remoteTarget" title="${esc(remoteDev ? `本按键控制：${remoteDev.name}` : '本按键要控制的中控/电视')}"><option value="">选择目标设备…</option>${remoteDevOptsFor(btnTarget)}</select>` : ''}
-          ${isRec ? `<div class="esp-rec-cell"><select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
+          ${isMusic ? `<button class="btn small" type="button" data-music-edit="${esc(button.id)}">${esc(musicActionSummary(button.param))}</button>` : isRec ? `<div class="esp-rec-cell"><select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
             `<optgroup label="${esc(group)}">${values.map((value) => {
               const pair = ESP_REC_MODE_LABELS.find(([v]) => v === value) || [value, value];
               const rfOff = typeof button.slot === 'string' && ESP_REC_MODE_RF_DISABLED.has(value);
@@ -1202,7 +1206,7 @@
             <span class="esp-gest-sum" title="${esc(gestSummary)}">${esc(gestSummary)}</span>
           </div>
         </div></td>
-        <td><div class="esp-ent-cell">${isRemote ? paramCell : isScene ? espSceneCell(button, sceneObj) : isSys ? '<span class="hint">无需参数</span>' : isRec ? '<span class="hint">无需实体</span>' : `
+        <td><div class="esp-ent-cell">${isRemote ? paramCell : isScene ? espSceneCell(button, sceneObj) : isSys ? '<span class="hint">无需参数</span>' : isRec || isMusic ? '<span class="hint">无需实体</span>' : `
           <input data-f="entity" value="${esc(button.entityId || '')}" placeholder="entity_id" autocomplete="off">
           <button class="btn small" type="button" data-pickbtn="${esc(button.id)}">选择</button>`}
         </div></td>
@@ -1661,6 +1665,10 @@
         espDevDraft.voiceParents = [...set];
       });
     });
+    document.querySelectorAll('[data-music-edit]').forEach(el => el.addEventListener('click', () => {
+      const button = page.buttons.find(b => b.id === el.dataset.musicEdit);
+      if (button) editMusicAction(button, renderEspPageEditor);
+    }));
     $('esp-add-btn').addEventListener('click', () => {
       page.buttons.push({
         id: espUid('b'), name: '', label: '',
@@ -1735,11 +1743,14 @@
             }
           } else if (field === 'kind') {
             const kind = el.value === 'sys' ? 'sys' : el.value === 'remote' ? 'remote'
-              : el.value === 'scene' ? 'scene' : el.value === 'rec' ? 'rec' : 'ha';
+              : el.value === 'scene' ? 'scene' : el.value === 'rec' ? 'rec' : el.value === 'music' ? 'music' : 'ha';
             button.kind = kind;
             button.param = '';
             button.entityId = '';
-            if (kind === 'rec') {
+            if (kind === 'music') {
+              button.action = 'music'; button.param = JSON.stringify({ op: 'stop' });
+              if (!button.name) button.name = '音乐';
+            } else if (kind === 'rec') {
               // 语音键：不绑实体/参数，长按/松开/列表由固件本地处理。
               button.recMode = button.recMode || 'record';
               button.action = button.recMode;
@@ -2606,6 +2617,7 @@
       else if (kind === 'sys') { spec.action = 'next_page'; }
       else if (kind === 'scene') { spec.action = 'run'; spec.sceneId = (firstManualScene() || {}).id || ''; }
       else if (kind === 'rec') { spec.action = 'record'; spec.recMode = 'record'; }
+      else if (kind === 'music') { spec.action = 'music'; spec.param = JSON.stringify({ op: 'stop' }); }
       else if (kind === 'remote') {
         const dev = remoteDevices()[0];
         const cap = dev && (dev.capabilities || [])[0];
@@ -2662,7 +2674,9 @@
         <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
         <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
         <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
+        <option value="music" ${kind === 'music' ? 'selected' : ''}>音乐播放</option>
       </select>`;
+      if (kind === 'music') return `<div class="esp-gest-fields">${kindSel}<button class="btn small" type="button" data-g-music="${key}">${esc(musicActionSummary(spec.param))}</button></div>`;
       if (isRec) {
         return `<div class="esp-gest-fields">${kindSel}
           <select data-g-rec="${key}">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
@@ -2743,6 +2757,7 @@
         spec.on = el.checked;
         render();
       }));
+      layer.querySelectorAll('[data-g-music]').forEach(el => el.addEventListener('click', () => editMusicAction(draft[el.dataset.gMusic], render)));
       layer.querySelectorAll('[data-g-kind]').forEach((el) => el.addEventListener('change', () => {
         const key = el.dataset.gKind;
         const spec = draft[key];
@@ -2888,10 +2903,10 @@
           // label 仅保留给旧固件协议，值与完整名称一致，不再截短。
           label: button.name || button.label || '',
           kind: button.kind === 'sys' ? 'sys' : button.kind === 'remote' ? 'remote'
-            : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : 'ha',
+            : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : button.kind === 'music' ? 'music' : 'ha',
           sceneId: button.kind === 'scene' ? (button.sceneId || '') : '',
           remoteTarget: button.kind === 'remote' ? (button.remoteTarget || '') : '',
-          action: button.kind === 'rec' ? (button.recMode || 'record')
+          action: button.kind === 'music' ? 'music' : button.kind === 'rec' ? (button.recMode || 'record')
             : button.kind === 'remote' ? button.action
               : button.kind === 'sys' ? button.action
                 : button.kind === 'scene' ? 'run'

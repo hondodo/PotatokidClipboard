@@ -1,0 +1,225 @@
+'use strict';
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const ID = /^[a-f0-9]{24}$/;
+const uid = () => crypto.randomBytes(12).toString('hex');
+
+// Independent of transport: all playback targets are supplied by the trusted caller,
+// never by the model or an action's payload. Grants apply to live playlist membership.
+function createMusicService({ read, write, machineOf, fileExists = () => true }) {
+    const sessions = new Map();
+    const db = () => read() || { tracks: [], playlists: [], grants: {} };
+    function host(id) {
+        const m = machineOf(id);
+        if (!m || !/^esp/i.test(id) || (m.role || (m.espCfg || {}).role) === 'slave') throw new Error('仅支持本机 ESP 主机播放');
+    }
+    function catalog(deviceId) {
+        host(deviceId);
+        const d = db(), g = d.grants[deviceId] || { tracks: [], playlists: [] };
+        const playlists = d.playlists.filter(p => g.playlists.includes(p.id));
+        const allowed = new Set([...g.tracks, ...playlists.flatMap(p => p.tracks)]);
+        return { tracks: d.tracks.filter(t => allowed.has(t.id) && fileExists(t.id)).map(({ id, name, artist, aliases }) => ({ id, name, artist, aliases })),
+            playlists: playlists.map(({ id, name }) => ({ id, name })) };
+    }
+    function normalize(input) {
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
+        const keys = ['op', 'source', 'id', 'order', 'repeat'];
+        if (Object.keys(input).some(k => !keys.includes(k))) throw new Error('音乐指令不允许目标设备或额外参数');
+        const op = input.op;
+        if (!['play', 'next', 'previous', 'stop'].includes(op)) throw new Error('不支持的音乐操作');
+        if (op !== 'play') {
+            if (Object.keys(input).some(k => k !== 'op')) throw new Error('控制指令只允许 op 字段');
+            return { op };
+        }
+        const { source, id = '', order = 'sequential', repeat = 'none' } = input;
+        if (!['track', 'playlist', 'all'].includes(source) || (source !== 'all' && !ID.test(id))) throw new Error('请选择歌曲或列表');
+        if (!['sequential', 'shuffle'].includes(order) || !['none', 'one', 'all'].includes(repeat)) throw new Error('播放模式无效');
+        if (source === 'track' && (order !== 'sequential' || repeat === 'all')) throw new Error('单曲不支持列表模式');
+        if (source === 'all' && id) throw new Error('全部授权歌曲不能指定其他目标');
+        return { op, source, id, order, repeat };
+    }
+    function plan(deviceId, input, origin = 'voice') {
+        host(deviceId);
+        const cmd = normalize(input), d = db();
+        if (cmd.op !== 'play') {
+            const s = sessions.get(deviceId);
+            if (!s || s.stopped) throw new Error('本机没有音乐队列');
+            if (origin === 'voice') {
+                const c = catalog(deviceId);
+                if (!c.tracks.length) throw new Error('本机未授权音乐播放');
+                if (cmd.op !== 'stop') {
+                    // A button-created queue must not become a back door for voice playback.
+                    if (s.cmd.source === 'playlist' && !c.playlists.some(p => p.id === s.cmd.id)) throw new Error('当前列表未授权语音控制');
+                    if (s.cmd.source === 'track' && !c.tracks.some(t => t.id === s.cmd.id)) throw new Error('当前歌曲未授权语音控制');
+                }
+            }
+            return { cmd, tracks: [], name: '' };
+        }
+        const allowed = origin === 'voice' ? catalog(deviceId) : d;
+        let tracks, name;
+        if (cmd.source === 'track') {
+            const track = allowed.tracks.find(t => t.id === cmd.id);
+            if (!track) throw new Error('歌曲不存在或未授权');
+            tracks = [track.id]; name = track.name;
+        } else if (cmd.source === 'playlist') {
+            const playlist = allowed.playlists.find(p => p.id === cmd.id);
+            if (!playlist) throw new Error('列表不存在或未授权');
+            tracks = d.playlists.find(p => p.id === cmd.id).tracks.slice(); name = playlist.name;
+        } else {
+            if (origin !== 'voice') throw new Error('按钮必须明确绑定歌曲或列表');
+            tracks = allowed.tracks.map(t => t.id); name = '已授权音乐';
+        }
+        tracks = tracks.filter(id => d.tracks.some(t => t.id === id) && fileExists(id));
+        if (!tracks.length) throw new Error('没有可播放的歌曲');
+        return { cmd, tracks, name };
+    }
+    function eligible(deviceId, s, id) {
+        const d = db();
+        if (!d.tracks.some(t => t.id === id) || !fileExists(id)) return false;
+        if (s.cmd.source === 'playlist' && !d.playlists.some(p => p.id === s.cmd.id && p.tracks.includes(id))) return false;
+        if (s.origin === 'voice') {
+            const c = catalog(deviceId);
+            if (s.cmd.source === 'playlist' && !c.playlists.some(p => p.id === s.cmd.id)) return false;
+            return c.tracks.some(t => t.id === id);
+        }
+        return true;
+    }
+    function select(deviceId, s, step) {
+        for (let n = 0; n < s.queue.length; n++) {
+            s.index += step;
+            if (s.index < 0 || s.index >= s.queue.length) {
+                if (s.cmd.repeat !== 'all') { s.stopped = true; break; }
+                s.index = (s.index + s.queue.length) % s.queue.length;
+            }
+            if (eligible(deviceId, s, s.queue[s.index])) { s.job = uid(); return; }
+            if (step === 0) step = 1;
+        }
+        s.stopped = true; s.job = uid();
+    }
+    function execute(deviceId, input, origin = 'voice') {
+        const p = plan(deviceId, input, origin);
+        let s = sessions.get(deviceId);
+        if (p.cmd.op === 'play') {
+            const queue = p.tracks.slice();
+            if (p.cmd.order === 'shuffle') for (let i = queue.length - 1; i > 0; i--) {
+                const j = crypto.randomInt(i + 1); [queue[i], queue[j]] = [queue[j], queue[i]];
+            }
+            s = { cmd: p.cmd, queue, origin, index: 0, job: uid(), stopped: false, name: p.name };
+            sessions.set(deviceId, s); select(deviceId, s, 0);
+        } else if (p.cmd.op === 'stop') { s.stopped = true; s.job = uid(); }
+        else select(deviceId, s, p.cmd.op === 'next' ? 1 : -1);
+        return { ok: true, name: s.name, op: p.cmd.op, count: s.queue.length, stopped: s.stopped };
+    }
+    function current(deviceId) {
+        host(deviceId);
+        const s = sessions.get(deviceId);
+        if (!s) return null;
+        if (!s.stopped && !eligible(deviceId, s, s.queue[s.index])) select(deviceId, s, 1);
+        return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name };
+    }
+    function done(deviceId, job, ok) {
+        const s = sessions.get(deviceId);
+        if (!s || s.job !== job || s.stopped) return false;
+        // Playback failures stop the queue: never create an endless retry loop.
+        if (!ok) { s.stopped = true; s.job = uid(); return true; }
+        select(deviceId, s, s.cmd.repeat === 'one' ? 0 : 1); return true;
+    }
+    function saveGrants(deviceId, input) {
+        host(deviceId);
+        const d = db(), value = { tracks: [], playlists: [] };
+        for (const key of ['tracks', 'playlists']) {
+            if (!Array.isArray(input[key])) throw new Error('授权格式无效');
+            value[key] = [...new Set(input[key])];
+            if (value[key].some(id => !d[key].some(v => v.id === id))) throw new Error('授权目标已删除，请刷新');
+        }
+        d.grants[deviceId] = value; write(d); return value;
+    }
+    return { catalog, normalize, plan, execute, current, done, saveGrants };
+}
+
+function attachMusic(app, opts) {
+    const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail } = opts;
+    const root = path.join(adminDir, 'music'); fs.mkdirSync(root, { recursive: true });
+    const file = path.join(root, 'library.json');
+    const read = () => readJson(file, { tracks: [], playlists: [], grants: {} });
+    const write = d => writeJson(file, d);
+    const service = createMusicService({ read, write, machineOf, fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
+    const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
+    const upload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 1 } }).single('file');
+    let uploading = false;
+    app.get('/api/admin/music', requireAdmin, (req, res) => {
+        const d = read(); jsonOk(res, { tracks: d.tracks, playlists: d.playlists });
+    });
+    app.post('/api/admin/music/upload', requireAdmin, (req, res) => {
+        if (uploading) return jsonFail(res, '已有音频正在处理，请稍后再试');
+        uploading = true;
+        upload(req, res, async error => {
+            try {
+                if (error) throw error;
+                if (!req.file) throw new Error('请选择音频文件');
+                const name = String(req.body.name || req.file.originalname).trim().slice(0, 80);
+                if (!name) throw new Error('请填写歌曲名称');
+                const converted = await require('./esp_audio_transcode').prepareEspAudio(req.file.buffer, { name: req.file.originalname, maxDurationSec: 600 });
+                const id = uid(); fs.writeFileSync(path.join(root, id + '.mp3'), converted.buf);
+                const d = read();
+                const track = { id, name, artist: String(req.body.artist || '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), durationMs: converted.durationMs, size: converted.buf.length };
+                d.tracks.push(track); write(d); jsonOk(res, track);
+            } catch (e) { jsonFail(res, e.message); } finally { uploading = false; }
+        });
+    });
+    app.post('/api/admin/music/playlist', requireAdmin, wrap((req, res) => {
+        const d = read(), b = req.body || {}, id = b.id || uid();
+        if (!ID.test(id) || (b.id && !d.playlists.some(p => p.id === id))) throw new Error('列表不存在');
+        const name = String(b.name || '').trim().slice(0, 80);
+        if (!name || !Array.isArray(b.tracks) || b.tracks.length > 1000) throw new Error('列表名称或歌曲清单无效');
+        const tracks = [...new Set(b.tracks)];
+        if (tracks.some(t => !d.tracks.some(v => v.id === t))) throw new Error('列表包含已删除歌曲');
+        const p = { id, name, tracks }; d.playlists = d.playlists.filter(v => v.id !== id); d.playlists.push(p); write(d); jsonOk(res, p);
+    }));
+    app.post('/api/admin/music/track/:id', requireAdmin, wrap((req, res) => {
+        const d = read(), t = d.tracks.find(v => v.id === req.params.id);
+        if (!t) throw new Error('歌曲不存在');
+        const name = String(req.body.name || '').trim().slice(0, 80); if (!name) throw new Error('歌曲名不能为空');
+        Object.assign(t, { name, artist: String(req.body.artist || '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200) });
+        write(d); jsonOk(res, t);
+    }));
+    app.delete('/api/admin/music/:kind/:id', requireAdmin, wrap((req, res) => {
+        const { kind, id } = req.params;
+        if (!['tracks', 'playlists'].includes(kind) || !ID.test(id)) throw new Error('删除目标无效');
+        const d = read(); d[kind] = d[kind].filter(v => v.id !== id);
+        if (kind === 'tracks') d.playlists.forEach(p => p.tracks = p.tracks.filter(t => t !== id));
+        Object.values(d.grants).forEach(g => g[kind] = g[kind].filter(v => v !== id));
+        write(d); // Keep audio file for recovery; inaccessible once removed from the catalog.
+        jsonOk(res, null);
+    }));
+    app.get('/api/admin/music/grants/:deviceId', requireAdmin, wrap((req, res) => {
+        service.catalog(req.params.deviceId);
+        jsonOk(res, read().grants[req.params.deviceId] || { tracks: [], playlists: [] });
+    }));
+    app.post('/api/admin/music/grants/:deviceId', requireAdmin, wrap((req, res) => jsonOk(res, service.saveGrants(req.params.deviceId, req.body || {}))));
+    app.get('/api/admin/music/audio/:id', requireAdmin, (req, res) => {
+        if (!ID.test(req.params.id) || !read().tracks.some(t => t.id === req.params.id)) return res.status(404).end();
+        res.sendFile(path.join(root, req.params.id + '.mp3'));
+    });
+    app.get('/api/device/esp/music/pending', wrap((req, res) => {
+        const id = String(req.query.deviceId || ''), s = service.current(id);
+        res.setHeader('Cache-Control', 'no-store');
+        const clean = v => String(v).replace(/[|\r\n]/g, ' ');
+        res.type('text/plain').send(!s ? '' : s.stopped ? s.job + '|stop' : s.job + '|play|'
+            + '/api/device/esp/music/file?deviceId=' + encodeURIComponent(id) + '&job=' + s.job + '|' + clean(s.name));
+    }));
+    app.get('/api/device/esp/music/file', wrap((req, res) => {
+        const s = service.current(String(req.query.deviceId || ''));
+        if (!s || s.stopped || s.job !== req.query.job) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store'); res.sendFile(path.join(root, s.trackId + '.mp3'));
+    }));
+    app.post('/api/device/esp/music/done', wrap((req, res) => {
+        service.current(String(req.body.deviceId || ''));
+        jsonOk(res, { accepted: service.done(req.body.deviceId, String(req.body.job || req.body.id || '').replace(/^mu/, ''), req.body.ok === true) });
+    }));
+    return service;
+}
+
+const normalizeMusicCommand = input => createMusicService({ read: () => null, write: () => {}, machineOf: () => null }).normalize(input);
+module.exports = { createMusicService, attachMusic, normalizeMusicCommand };

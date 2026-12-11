@@ -377,6 +377,7 @@ function attachAiReply(app, opts) {
         runWrapperAction,
         getStates,
         machineOf,
+        music,
         log = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
@@ -595,7 +596,11 @@ ${wrapperReadLines}
 高级读取兜底（只能选这些；同一实体的多个属性会一起返回）：
 ${readLines}
 
-输出格式（三选一）：
+音乐播放仅限当前提问主机，不允许指定其他设备或URL。可用目录：${JSON.stringify(music ? music.catalog(deviceId) : { tracks: [], playlists: [] })}
+音乐格式：{"intent":"music","say":"简短回应","music":{"op":"play","source":"track或playlist或all","id":"目录中的ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"}}
+下一首/上一首/停止使用 music:{"op":"next或previous或stop"}，不携带其他字段。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
+
+输出格式（另可使用上述music格式）：
 1) 执行动作：{"intent":"action","say":"给用户的一句确认语","calls":[{"kind":"scene","id":"上面列出的 id"}]}
 2) 查询状态：{"intent":"query","say":"一句简短回应，不要编造具体数值","reads":["上面列出的实体 id"]}
 3) 普通聊天或做不到：{"intent":"chat","say":"口语化回答"}
@@ -1351,7 +1356,7 @@ ${readLines}
             let intent = 'chat';
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
-                if (wanted === 'action' || wanted === 'query') intent = wanted;
+                if (wanted === 'action' || wanted === 'query' || wanted === 'music') intent = wanted;
             }
             let mark = { lang: '', text: '', marked: false };
             let answer = '';
@@ -1373,7 +1378,16 @@ ${readLines}
                 return s;
             };
 
-            if (cmdObj && intent === 'action') {
+            if (cmdObj && intent === 'music') {
+                if (!music) throw new Error('音乐功能不可用');
+                const result = music.execute(deviceId, cmdObj.music, 'voice');
+                cmdResults = [result];
+                answer = result.op === 'play' ? '已提交播放：' + result.name : '音乐指令已提交';
+                cmdStatus = answer;
+                echo = JSON.stringify({ intent: 'music', say: answer, music: cmdObj.music });
+                // Music owns the playback channel; do not enqueue a competing TTS answer.
+                sentences = [{ t: answer, d: answer, u: '' }];
+            } else if (cmdObj && intent === 'action') {
                 const ids = pickSceneCalls(cmdObj, deviceId, cfg);
                 if (!ids.length) {
                     // 模型想执行但白名单里没有：绝不能沿用模型「已经打开」的确认语，
@@ -1551,6 +1565,13 @@ ${readLines}
     const textTests = new Map();
     const textTestBusy = new Set();
     async function textTestPlan(obj, id, cfg) {
+        if (obj.intent === 'music') {
+            try {
+                if (!music) throw new Error('音乐功能不可用');
+                const plan = music.plan(id, obj.music, 'voice');
+                return { intent: 'music', valid: true, targets: [], reads: [], music: plan, message: '本机音乐授权校验通过；尚未播放' };
+            } catch (e) { return { intent: 'music', valid: false, targets: [], reads: [], message: e.message }; }
+        }
         const catalog = await commandWrapperList();
         const allowed = wrapperAuth.authorized(commandsOf(id).wrapperActions, catalog);
         const calls = pickSceneCalls(obj, id, cfg);
@@ -1602,6 +1623,10 @@ ${readLines}
             if (!cfg.cmdEnabled || !test.plan.valid) throw new Error('当前不允许执行该测试');
             const fresh = await textTestPlan(test.parsed, test.id, cfg);
             if (!fresh.valid || JSON.stringify(fresh) !== JSON.stringify(test.plan)) throw new Error('授权或目标定义已变化，请重新解析');
+            if (fresh.intent === 'music') {
+                const result = music.execute(test.id, test.parsed.music, 'voice');
+                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: '本机音乐指令已提交', verification: '会在所选主机真实播放；请查看设备播放日志。' });
+            }
             const results = fresh.intent === 'action' ? await executeSceneCalls(fresh.targets.map((t) => t.id), test.id)
                 : fresh.intent === 'query' ? await readStatesOf(fresh.reads, test.id) : [];
             const narration = fresh.intent === 'query' ? await narrateReadResults(results, test.id, test.question, cfg, 'zh-CN') : null;

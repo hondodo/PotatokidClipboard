@@ -172,6 +172,8 @@ async function prepareEspAudio(input, opts) {
   const sourceWav = parseWav(input);
   const isMidi = input.toString('ascii', 0, 4) === 'MThd' || /\.(mid|midi)$/i.test(name);
   const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 180000;
+  const maxDurationSec = Number(options.maxDurationSec) > 0 ? Number(options.maxDurationSec) : 0;
+  if (maxDurationSec && isMidi) throw new Error('音乐库暂不支持 MIDI，请先转换为音频文件');
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-esp-audio-'));
   try {
@@ -200,6 +202,8 @@ async function prepareEspAudio(input, opts) {
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-i', decodeInput, '-vn', '-map', '0:a:0',
     ];
+    // Decode only one extra second to detect overlong music without unbounded PCM output.
+    if (maxDurationSec) pcmArgs.push('-t', String(maxDurationSec + 1));
     let gainDb = 0;
     if (isMidi) {
       const rendered = fs.readFileSync(midFile);
@@ -213,6 +217,9 @@ async function prepareEspAudio(input, opts) {
     );
     await runCommand(FFMPEG_BIN, pcmArgs, timeoutMs);
 
+    if (maxDurationSec && fs.statSync(pcmFile).size > (maxDurationSec + 2) * OUTPUT_RATE * OUTPUT_CH * 2 + 65536) {
+      throw new Error('音频解码结果超过音乐库限制');
+    }
     const pcmBuf = fs.readFileSync(pcmFile);
     const w = parseWav(pcmBuf);
     if (!w || w.format !== 1 || w.bits !== 16 || w.rate !== OUTPUT_RATE
@@ -220,6 +227,7 @@ async function prepareEspAudio(input, opts) {
       throw new Error('转码中间结果不是合法的 PCM16 WAV');
     }
     const durationMs = wavDurationMs(pcmBuf);
+    if (maxDurationSec && durationMs > maxDurationSec * 1000) throw new Error(`音乐时长不能超过 ${maxDurationSec / 60} 分钟`);
 
     // 第二步：编码成 MP3（96kbps/44.1k/mono），写 Xing 头便于播放器显示时长。
     await runCommand(FFMPEG_BIN, [

@@ -294,7 +294,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下次提问），于是重复心跳一到就把正在播的句子掐断（日志：只有一条
 //           [ai] reply，随后 [play] end eof=0 + [i2s] ampStopPlay）。改为先判
 //           seq 再停播，重复下发一律忽略。
-static const char *APP_VER             = "oled-7.94";
+static const char *APP_VER             = "oled-7.95";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -466,6 +466,13 @@ uint32_t aiTraceUploadAt = 0;
 uint32_t aiTraceReplyAt = 0;
 String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任务 String
 String aiRemoteSeen;          // 领取前标记；服务端领取一次即消费，重启也不重录
+String musicSeenJob;
+// Main-loop ownership covers queued/download-in-flight music before ampCur is set.
+bool musicOwnsAmp = false;
+uint32_t musicOwnEpoch = 0;
+volatile bool musicPendingHit = false;
+portMUX_TYPE musicMailboxMux = portMUX_INITIALIZER_UNLOCKED;
+char musicMailbox[512] = {0};
 uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，防重启重播）
 uint32_t aiBatchPos = 0;      // 逐句连播位置
 uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
@@ -5145,6 +5152,7 @@ static void ampI2sClose() {
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
+  if (String(j.id).startsWith("mu")) musicOwnsAmp = false;
   // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
   // 避免它永远卡在 pending（后续 releasePrefetchIfReady 不会再被调用）。
   if (ampPrefPendingOn) {
@@ -5227,6 +5235,7 @@ static void ampFinishPlay(bool ok) {
 static void ampStopPlay() {
   espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
            ampBusy() ? 1 : 0);
+  musicOwnsAmp = false;
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
   // oled-7.61：流代次自增——旧 streamTask 每轮自检到此值变化即静默退出，
   // 不再用旧 URL 把尾巴写进新 ring（第二次接着播零点几秒的根因）。
@@ -5976,7 +5985,7 @@ static void serviceAmpRequests() {
           + "\",\"ok\":" + (req.jobOk ? "true" : "false") + "}";
       WiFiClient client;
       HTTPClient http;
-      if (http.begin(client, serverBase + "/api/device/esp/speech/done")) {
+      if (http.begin(client, serverBase + (String(req.id).startsWith("mu") ? "/api/device/esp/music/done" : "/api/device/esp/speech/done"))) {
         http.setTimeout(6000);
         http.addHeader("Content-Type", "application/json");
         http.POST((uint8_t *)body.c_str(), body.length());
@@ -7335,6 +7344,20 @@ void netTask(void *) {
         aiPollRaw = body; aiPollHit = true;
       }
     }
+    // Music control is polled even during music playback, so stop/next can interrupt.
+    static uint32_t lastMusicPoll = 0;
+    if (netEnabled && !otaInProgress && !recBusy && !aiPendingUntil && !deviceId.isEmpty()
+        && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
+      lastMusicPoll = millis();
+      String musicBody;
+      if (getText("/api/device/esp/music/pending?deviceId=" + deviceId, musicBody)
+          && musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
+        portENTER_CRITICAL(&musicMailboxMux);
+        musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
+        musicPendingHit = true;
+        portEXIT_CRITICAL(&musicMailboxMux);
+      }
+    }
     // 到点刷新：翻页是立即，按键动作后延迟 ~0.7 秒等 HA 状态机更新。
     // 用有符号差值比较，millis() 回绕也不会漏触发。
     bool refresh = netRefreshAt != 0 && (int32_t)(millis() - netRefreshAt) >= 0;
@@ -8515,6 +8538,40 @@ void loop() {
     String raw = aiPollRaw;
     aiPollRaw = "";
     if (raw.length()) aiParseReply(raw);
+  }
+  if (musicPendingHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
+    char musicRaw[512];
+    portENTER_CRITICAL(&musicMailboxMux);
+    memcpy(musicRaw, musicMailbox, sizeof(musicRaw));
+    musicPendingHit = false;
+    portEXIT_CRITICAL(&musicMailboxMux);
+    String raw(musicRaw);
+    int p = raw.indexOf('|');
+    String job = p == 24 ? raw.substring(0, p) : String();
+    if (job.length() && job != musicSeenJob) {
+      bool ownMusic = (musicOwnsAmp && musicOwnEpoch == ampEpoch)
+          || String(ampCur.id).startsWith("mu");
+      bool stop = raw.substring(p + 1) == "stop";
+      if (stop) {
+        if (ownMusic) ampStopPlay();
+        musicSeenJob = job;
+      } else if ((!ampBusy() && !streamActive && !voiceListMode) || ownMusic) {
+        int q = raw.indexOf('|', p + 1), r = q >= 0 ? raw.indexOf('|', q + 1) : -1;
+        if (q > p && r > q && raw.substring(p + 1, q) == "play") {
+          if (ownMusic) ampStopPlay();
+          AmpJob request;
+          request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
+          strncpy(request.id, ("mu" + job).c_str(), sizeof(request.id) - 1);
+          strncpy(request.url, raw.substring(q + 1, r).c_str(), sizeof(request.url) - 1);
+          if (ampReqPush(request)) {
+            musicSeenJob = job;
+            musicOwnsAmp = true;
+            musicOwnEpoch = ampEpoch;
+            espEvent("[music] start job=%s", job.c_str());
+          }
+        }
+      }
+    }
   }
   // 应用后台任务刚拉到的配置（非阻塞；没有新数据时立刻返回）。
   applyNetSnapshot();

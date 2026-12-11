@@ -623,6 +623,14 @@ function normalizeEspEntityValueMap(value) {
  */
 function normalizeEspActionPart(raw, fallbackAction) {
     if (!raw || typeof raw !== 'object') return null;
+    if (raw.kind === 'music') {
+        try {
+            const spec = JSON.parse(String(raw.param || '{}'));
+            const normalized = require('./music').normalizeMusicCommand(spec);
+            if (normalized.source === 'all') return null;
+            return { kind: 'music', action: 'music', param: JSON.stringify(normalized), entityId: '', sceneId: '', recMode: '', remoteTarget: '' };
+        } catch (_) { return null; }
+    }
     const rawActionText = String(raw.action || fallbackAction || '').trim();
     if (!rawActionText) return null;
     // 动作别名：原型里「回首页」写成 home，统一归一到 home_page。
@@ -2289,8 +2297,13 @@ function attachAdmin(app, options = {}) {
 
     // AI 智能应答：ESP 上传提问音频 → Azure STT → DeepSeek → Azure TTS 分句 → 心跳下发。
     // 密钥/参数全局一份，落 datas/admin/ai_reply/；上传音频路由在 esp/audio 里按 purpose=ai 分流。
+    const music = require('./music').attachMusic(app, {
+        adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
+        machineOf: id => readMachines()[id] || null,
+    });
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
+        music,
         adminDir,
         requireAdmin,
         readJson,
@@ -6647,6 +6660,13 @@ function attachAdmin(app, options = {}) {
             } catch (error) {
                 console.error('[scenes] 按键联动失败:', error.message);
             }
+        }
+
+        if (action.kind === 'music') {
+            try {
+                const result = music.execute(id, JSON.parse(action.param || '{}'), 'button');
+                return { ok: true, msg: '音乐指令已提交', data: result };
+            } catch (e) { return { ok: false, msg: e.message }; }
         }
 
         // 手动控制（场景）：按下即执行「智能」页里那条场景的动作组。

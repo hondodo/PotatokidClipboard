@@ -929,6 +929,11 @@
         </div>
       </div>
       <div class="card" style="margin-bottom:12px">
+        <h3>我的音乐</h3><p class="hint">上传有权使用的音频，统一转为设备可播放格式。列表授权动态生效；只在发起提问或按键的主机播放。</p>
+        <form id="music-upload" style="display:flex;gap:8px;flex-wrap:wrap"><input name="file" type="file" accept="audio/*" required><input name="name" placeholder="歌曲名称（可留空）"><input name="artist" placeholder="歌手"><input name="aliases" placeholder="语音别名"><button class="btn primary" type="submit">上传音乐（最大30MB／10分钟，不支持MIDI）</button></form>
+        <div style="margin:12px 0"><button class="btn" id="music-refresh" type="button">加载 / 刷新音乐库</button> <button class="btn" id="music-new-list" type="button">新建播放列表</button></div><div id="music-library-content"></div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">语音指令白名单</h3>
         <p class="hint">按语音来源主机授权：手动控制、具体设备能力、状态读取分别配置。新增同类设备或新动作不会自动获得权限；动作封装仍在「设备判定规则」维护，语音只执行已配置的固定参数。</p>
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
@@ -940,8 +945,10 @@
         <div id="ai-cmd-tabs" style="display:flex;gap:8px;margin:12px 0" role="tablist">
           <button type="button" class="btn small primary" data-ai-tab="scenes" role="tab" aria-selected="true">手动控制</button>
           <button type="button" class="btn small" data-ai-tab="wrappers" role="tab" aria-selected="false">设备能力</button>
+          <button type="button" class="btn small" data-ai-tab="music" role="tab" aria-selected="false">音乐播放</button>
           <button type="button" class="btn small" data-ai-tab="reads" role="tab" aria-selected="false">高级读取（兜底）</button>
         </div>
+        <div id="ai-cmd-panel-music" role="tabpanel" hidden><p class="hint">音乐权限独立保存。授权列表后，后续加歌自动可播；按钮绑定不会自动授予语音权限。</p><button id="music-grants-load" class="btn" type="button">加载所选主机音乐授权</button><div id="music-grants"></div></div>
         <div id="ai-cmd-panel-scenes" role="tabpanel"><div id="ai-cmd-scenes" class="hint" style="margin-bottom:10px">选择设备后加载可执行的手动控制</div></div>
         <div id="ai-cmd-panel-wrappers" role="tabpanel" hidden>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
@@ -1018,12 +1025,13 @@
   <script src="admin_js/08-traffic.js?v=20261211d"></script>
   <script src="admin_js/09-programs.js?v=20261211d"></script>
   <script src="admin_js/10-device-types.js?v=20261211d"></script>
-  <script src="admin_js/11-esp.js?v=20261211d"></script>
+  <script src="admin_js/11-esp.js?v=20261211music1"></script>
   <script src="admin_js/12-smart.js?v=20261211d"></script>
   <script src="admin_js/12b-wrappers.js?v=20261211d"></script>
   <script src="admin_js/13-device-placements.js?v=20261211d"></script>
   <script src="admin_js/14-kws.js?v=20261211d"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261211d"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261211music1"></script>
+  <script src="admin_js/16-music.js?v=20261211music"></script>
   <script src="admin_js/99-boot.js?v=20261211d"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>

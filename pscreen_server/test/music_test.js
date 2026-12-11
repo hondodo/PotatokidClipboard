@@ -1,0 +1,87 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createMusicService, normalizeMusicCommand } = require('../server/music');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const a = 'a'.repeat(24), b = 'b'.repeat(24), p = 'c'.repeat(24);
+function setup() {
+    const d = { tracks: [{ id: a, name: 'A' }, { id: b, name: 'B' }], playlists: [{ id: p, name: 'List', tracks: [a] }], grants: { esp1: { tracks: [], playlists: [p] } } };
+    const s = createMusicService({ read: () => d, write: () => {}, machineOf: id => ['esp1', 'esp2'].includes(id) ? { role: 'master' } : null });
+    return { s, d, cmd: { op: 'play', source: 'playlist', id: p, repeat: 'none' } };
+}
+test('音乐按钮服务端归一及前端手势保存保留完整参数', () => {
+    const server = fs.readFileSync(path.join(__dirname, '../server/admin.js'), 'utf8');
+    const start = server.indexOf('function normalizeEspActionPart(');
+    const end = server.indexOf('\nfunction ', start + 1);
+    const context = { require: name => { assert.equal(name, './music'); return { normalizeMusicCommand }; } };
+    vm.createContext(context);
+    vm.runInContext(server.slice(start, end), context);
+    const param = JSON.stringify({ op: 'play', source: 'playlist', id: p, order: 'shuffle', repeat: 'all' });
+    const normalized = context.normalizeEspActionPart({ kind: 'music', param });
+    assert.equal(normalized.param, param);
+    assert.equal(context.normalizeEspActionPart({ kind: 'music', param: JSON.stringify({ op: 'next', id: p }) }), null);
+    const web = fs.readFileSync(path.join(__dirname, '../web/admin_js/11-esp.js'), 'utf8');
+    const payload = web.slice(web.indexOf('  function espGesturePayload('));
+    vm.runInContext(payload.slice(0, payload.indexOf('\n  }') + 4), context);
+    assert.equal(context.espGesturePayload({ ...normalized, on: true }).param, param);
+});
+test('动态列表授权只属于具体主机', () => {
+    const { s, d, cmd } = setup();
+    assert.equal(s.catalog('esp1').tracks.length, 1);
+    d.playlists[0].tracks.push(b);
+    assert.equal(s.catalog('esp1').tracks.length, 2);
+    assert.throws(() => s.execute('esp2', cmd), /未授权/);
+    assert.throws(() => s.execute('esp1', { ...cmd, deviceId: 'esp2' }), /额外参数/);
+});
+test('按钮绑定不隐式授权语音，删除列表后不能续播', () => {
+    const { s, d, cmd } = setup();
+    s.execute('esp2', cmd, 'button');
+    assert.equal(s.catalog('esp2').tracks.length, 0);
+    assert.equal(s.current('esp2').trackId, a);
+    d.playlists = [];
+    assert.equal(s.current('esp2').stopped, true);
+});
+test('播放队列快照，重复完成回执幂等，播完停止', () => {
+    const { s, d, cmd } = setup();
+    s.execute('esp1', cmd); const job = s.current('esp1').job;
+    d.playlists[0].tracks.push(b);
+    assert.equal(s.done('esp1', job, true), true);
+    assert.equal(s.current('esp1').stopped, true);
+    assert.equal(s.done('esp1', job, true), false);
+});
+test('撤权后不再下发，失败不无限循环，替换队列使旧回执无效', () => {
+    const { s, d, cmd } = setup();
+    s.execute('esp1', { ...cmd, repeat: 'one' }); const old = s.current('esp1').job;
+    s.execute('esp1', cmd); assert.equal(s.done('esp1', old, true), false);
+    d.grants.esp1.playlists = []; assert.equal(s.current('esp1').stopped, true);
+    s.execute('esp1', { ...cmd, repeat: 'all' }, 'button');
+    s.done('esp1', s.current('esp1').job, false); assert.equal(s.current('esp1').stopped, true);
+});
+test('语音下一首不能借按钮队列播放未授权列表', () => {
+    const { s, d, cmd } = setup();
+    d.grants.esp2 = { tracks: [b], playlists: [] };
+    s.execute('esp2', cmd, 'button');
+    assert.throws(() => s.execute('esp2', { op: 'next' }), /未授权语音控制/);
+    s.execute('esp2', { op: 'stop' });
+    assert.equal(s.current('esp2').stopped, true);
+});
+test('随机队列不丢歌不重复，非循环播完停止', () => {
+    const { s, d, cmd } = setup(); d.playlists[0].tracks.push(b);
+    s.execute('esp1', { ...cmd, order: 'shuffle' });
+    const heard = [];
+    for (let i = 0; i < 2; i++) {
+        const now = s.current('esp1'); heard.push(now.trackId); s.done('esp1', now.job, true);
+    }
+    assert.deepEqual(heard.sort(), [a, b]);
+    assert.equal(s.current('esp1').stopped, true);
+});
+test('单曲循环、列表循环与上一首下一首', () => {
+    const { s, d, cmd } = setup(); d.playlists[0].tracks.push(b);
+    s.execute('esp1', { ...cmd, repeat: 'all' });
+    s.execute('esp1', { op: 'previous' }); assert.equal(s.current('esp1').trackId, b);
+    s.execute('esp1', { op: 'next' }); assert.equal(s.current('esp1').trackId, a);
+    s.execute('esp1', { ...cmd, repeat: 'one' });
+    s.done('esp1', s.current('esp1').job, true); assert.equal(s.current('esp1').trackId, a);
+});

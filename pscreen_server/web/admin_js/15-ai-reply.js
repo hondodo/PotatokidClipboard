@@ -373,7 +373,7 @@
       const warnTag = h.langWarn
         ? `<span style="color:#FF7043"> · ${esc(h.langWarn)}</span>` : '';
       // 语音指令：把意图和执行结果贴在标题行，排查「说了没反应」时先看这里
-      const intentLabel = { action: '动作', query: '查状态' }[h.intent] || '聊天';
+      const intentLabel = { action: '动作', query: '查状态', music: '音乐' }[h.intent] || '聊天';
       const cmdTag = h.cmdMode
         ? `<span class="hint"> · ${intentLabel}`
           + (h.cmdCalls && h.cmdCalls.length ? ` · ${h.cmdCalls.length} 个控制` : '')
@@ -524,14 +524,16 @@
     $('ai-reload-btn')?.addEventListener('click', loadAiReply);
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);
     $('ai-cmd-dev')?.addEventListener('change', () => {
-      if (aiCmdDirty && !confirm('当前授权尚未保存，确定放弃变更并切换主机？')) {
+      if ((aiCmdDirty || musicGrantsDirty) && !confirm('当前授权（含音乐授权）尚未保存，确定放弃变更并切换主机？')) {
         $('ai-cmd-dev').value = aiCmdLoadedId; return;
       }
+      musicGrantsDirty = false;
+      loadMusicGrants();
       aiCmdDirty = false;
       if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
       loadAiDeviceCommands();
     });
-    window.addEventListener('beforeunload', (event) => { if (aiCmdDirty) { event.preventDefault(); event.returnValue = ''; } });
+    window.addEventListener('beforeunload', (event) => { if (aiCmdDirty || musicGrantsDirty) { event.preventDefault(); event.returnValue = ''; } });
     $('ai-cmd-tabs')?.addEventListener('click', (event) => {
       const tab = event.target.closest('[data-ai-tab]');
       if (!tab) return;
@@ -597,8 +599,11 @@
     $('ai-text-test-execute')?.addEventListener('click', async () => {
       if (!textTest || aiCmdDirty || $('ai-cmd-dev').value !== textTest.deviceId) { toast('输入或授权已变化，请保存后重新解析', 'err'); return; }
       const current = textTest;
+      if (current.plan.intent === 'music') {
+        if (!confirm('将在所选主机真实播放或控制音乐：\n' + JSON.stringify(current.plan.music, null, 2))) return;
+      }
       const description = current.plan.intent === 'action' ? JSON.stringify(current.plan.targets, null, 2) : JSON.stringify(current.plan.reads, null, 2);
-      if (!confirm((current.plan.intent === 'action' ? '即将真实控制设备，请核对目标与参数：\n' : '即将读取真实状态或属性：\n') + description)) return;
+      if (current.plan.intent !== 'music' && !confirm((current.plan.intent === 'action' ? '即将真实控制设备，请核对目标与参数：\n' : '即将读取真实状态或属性：\n') + description)) return;
       invalidateTextTest(); $('ai-text-test-parse').disabled = true;
       $('ai-text-test-status').textContent = '正在执行本次已确认结果；查询完成后将由 DeepSeek 整理回答，不会重新决定操作…';
       try {
