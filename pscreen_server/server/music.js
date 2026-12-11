@@ -5,6 +5,31 @@ const path = require('path');
 const ID = /^[a-f0-9]{24}$/;
 const uid = () => crypto.randomBytes(12).toString('hex');
 
+async function identifyMusic(buffer, filename) {
+    const warnings = [];
+    let common = {};
+    try {
+        const { parseBuffer } = await import('music-metadata');
+        const result = await parseBuffer(buffer, { path: filename, size: buffer.length }, { skipCovers: true, duration: false });
+        common = result.common || {};
+        if (result.quality?.warnings?.length) warnings.push('音频标签存在格式警告，请核对信息');
+    } catch (_) { warnings.push('未能读取音频标签，已使用文件名'); }
+    const clean = value => String(value || '').replace(/\u0000/g, '').trim().slice(0, 80);
+    const stem = clean(path.basename(filename || '未命名').replace(/\.[^.]+$/, ''));
+    const parts = stem.split(/\s+-\s+/);
+    const fallback = { name: parts.length === 2 ? parts[1] : stem, artist: parts.length === 2 ? parts[0] : '', album: '' };
+    const fields = { name: common.title, artist: common.artist || common.artists?.join(' / '), album: common.album };
+    const sources = {}, value = {};
+    for (const key of ['name', 'artist', 'album']) {
+        const text = clean(fields[key]);
+        const suspicious = /[\uFFFD\u0001-\u0008\u000B\u000C\u000E-\u001F]/.test(text);
+        if (suspicious) warnings.push(`${key === 'name' ? '歌曲名' : key === 'artist' ? '歌手' : '专辑'}标签可能乱码，请手动核对`);
+        value[key] = text && !suspicious ? text : fallback[key];
+        sources[key] = text && !suspicious ? 'tag' : fallback[key] ? 'filename' : 'empty';
+    }
+    return { ...value, metadataSources: sources, metadataWarnings: warnings };
+}
+
 // Independent of transport: all playback targets are supplied by the trusted caller,
 // never by the model or an action's payload. Grants apply to live playlist membership.
 function createMusicService({ read, write, machineOf, fileExists = () => true }) {
@@ -158,12 +183,17 @@ function attachMusic(app, opts) {
             try {
                 if (error) throw error;
                 if (!req.file) throw new Error('请选择音频文件');
-                const name = String(req.body.name || req.file.originalname).trim().slice(0, 80);
+                const sourceHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
+                const duplicate = read().tracks.find(t => t.sourceHash === sourceHash);
+                if (duplicate) return jsonOk(res, { ...duplicate, duplicate: true });
+                const filename = String(req.body.filename || req.file.originalname);
+                const detected = await identifyMusic(req.file.buffer, filename);
+                const name = String(req.body.name || detected.name).trim().slice(0, 80);
                 if (!name) throw new Error('请填写歌曲名称');
                 const converted = await require('./esp_audio_transcode').prepareEspAudio(req.file.buffer, { name: req.file.originalname, maxDurationSec: 600 });
                 const id = uid(); fs.writeFileSync(path.join(root, id + '.mp3'), converted.buf);
                 const d = read();
-                const track = { id, name, artist: String(req.body.artist || '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), durationMs: converted.durationMs, size: converted.buf.length };
+                const track = { ...detected, id, name, sourceHash, artist: String(req.body.artist || detected.artist).trim().slice(0, 80), album: String(req.body.album || detected.album).trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), durationMs: converted.durationMs, size: converted.buf.length };
                 d.tracks.push(track); write(d); jsonOk(res, track);
             } catch (e) { jsonFail(res, e.message); } finally { uploading = false; }
         });
@@ -181,7 +211,7 @@ function attachMusic(app, opts) {
         const d = read(), t = d.tracks.find(v => v.id === req.params.id);
         if (!t) throw new Error('歌曲不存在');
         const name = String(req.body.name || '').trim().slice(0, 80); if (!name) throw new Error('歌曲名不能为空');
-        Object.assign(t, { name, artist: String(req.body.artist || '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200) });
+        Object.assign(t, { name, artist: String(req.body.artist || '').trim().slice(0, 80), album: String(req.body.album ?? t.album ?? '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), metadataSources: { name: 'manual', artist: 'manual', album: 'manual' }, metadataWarnings: [] });
         write(d); jsonOk(res, t);
     }));
     app.delete('/api/admin/music/:kind/:id', requireAdmin, wrap((req, res) => {
@@ -222,4 +252,4 @@ function attachMusic(app, opts) {
 }
 
 const normalizeMusicCommand = input => createMusicService({ read: () => null, write: () => {}, machineOf: () => null }).normalize(input);
-module.exports = { createMusicService, attachMusic, normalizeMusicCommand };
+module.exports = { createMusicService, attachMusic, normalizeMusicCommand, identifyMusic };

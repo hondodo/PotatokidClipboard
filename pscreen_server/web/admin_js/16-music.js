@@ -38,7 +38,7 @@ async function editMusicAction(spec, changed) {
 async function refreshMusicLibrary() {
   musicLibrary = await api('/api/admin/music');
   const box = document.getElementById('music-library-content'); if (!box) return;
-  box.innerHTML = `<h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
+  box.innerHTML = `<h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).join('；'))}</span><span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
     <h4>播放列表</h4>${musicLibrary.playlists.map(p => `<div style="margin:8px 0"><b>${esc(p.name)}</b> · ${p.tracks.length}首 <button class="btn small" data-playlist-edit="${p.id}">编辑及排序</button> <button class="btn small" data-m-del="playlists/${p.id}">删除</button></div>`).join('') || '<p>尚无列表</p>'}`;
   box.querySelectorAll('[data-m-del]').forEach(el => el.onclick = async () => {
     if (!confirm('确定从音乐库删除？相关列表或授权引用会移除，按钮失效后不会自动替换目标。')) return;
@@ -49,8 +49,9 @@ async function refreshMusicLibrary() {
     const t = musicLibrary.tracks.find(t => t.id === el.dataset.trackEdit);
     const name = prompt('歌曲名称',t.name); if (!name) return;
     const artist = prompt('歌手（可留空）',t.artist || ''); if (artist === null) return;
+    const album = prompt('专辑（可留空）',t.album || ''); if (album === null) return;
     const aliases = prompt('语音别名（可留空）',t.aliases || ''); if (aliases === null) return;
-    try { await api('/api/admin/music/track/' + t.id,{method:'POST',body:JSON.stringify({name,artist,aliases})}); await refreshMusicLibrary(); } catch(e) { toast(e.message,'err'); }
+    try { await api('/api/admin/music/track/' + t.id,{method:'POST',body:JSON.stringify({name,artist,album,aliases})}); await refreshMusicLibrary(); } catch(e) { toast(e.message,'err'); }
   });
 }
 async function editMusicPlaylist(id) {
@@ -84,7 +85,36 @@ async function loadMusicGrants() {
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));
 document.getElementById('music-new-list')?.addEventListener('click',()=>editMusicPlaylist());
 document.getElementById('music-grants-load')?.addEventListener('click',loadMusicGrants);
-document.getElementById('music-upload')?.addEventListener('submit',async e=>{
-  e.preventDefault();const form=e.target,btn=form.querySelector('button');btn.disabled=true;
-  try{const data=new FormData(form);const r=await fetch('/api/admin/music/upload',{method:'POST',body:data,credentials:'same-origin'});const j=await r.json();if(!r.ok||j.code!==0)throw new Error(j.msg||j.message||'上传失败');form.reset();await refreshMusicLibrary();toast('音乐已上传','ok');}catch(err){toast(err.message,'err');}finally{btn.disabled=false;}
+let musicUploads = [], musicUploading = false;
+function renderMusicUploads() {
+  const box = document.getElementById('music-upload-queue');
+  if (!box) return;
+  box.innerHTML = musicUploads.map((x, i) => `<div style="margin:8px 0"><b>${esc(x.file.name)}</b> — ${esc(x.status)} ${x.failed ? `<button class="btn small" type="button" data-retry="${i}" ${musicUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`).join('');
+  box.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => uploadMusicBatch([musicUploads[Number(b.dataset.retry)]]));
+}
+async function uploadMusicBatch(items) {
+  if (musicUploading) return;
+  musicUploading = true;
+  const form = document.getElementById('music-upload');
+  form.querySelectorAll('input,button').forEach(el => el.disabled = true);
+  try {
+    for (const item of items) {
+      item.failed = false; item.status = '上传并识别 / 转码中'; renderMusicUploads();
+      try {
+        if (item.file.size > 30 * 1024 * 1024) throw new Error('超过单首30MB限制');
+        const data = new FormData(); data.append('file', item.file); data.append('filename', item.file.name);
+        const r = await fetch('/api/admin/music/upload', { method: 'POST', body: data, credentials: 'same-origin' });
+        const j = await r.json(); if (!r.ok || j.code !== 0) throw new Error(j.msg || j.message || '上传失败');
+        item.status = (j.data.duplicate ? '已存在，保留原有编辑：' : '导入成功：') + j.data.name;
+      } catch (e) { item.failed = true; item.status = '失败：' + e.message; }
+      renderMusicUploads();
+    }
+    await refreshMusicLibrary();
+  } catch (e) { toast('刷新音乐库失败：' + e.message, 'err'); }
+  finally { musicUploading = false; form.querySelectorAll('input,button').forEach(el => el.disabled = false); renderMusicUploads(); }
+}
+document.querySelector('#music-upload input[type="file"]')?.addEventListener('change', e => {
+  musicUploads = Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false })); renderMusicUploads();
 });
+document.getElementById('music-upload')?.addEventListener('submit', e => { e.preventDefault(); uploadMusicBatch(musicUploads.filter(x => x.status === '等待上传' || x.failed)); });
+window.addEventListener('beforeunload', e => { if (musicUploading) { e.preventDefault(); e.returnValue = ''; } });

@@ -60,6 +60,7 @@
       <button class="tab" type="button" data-tab="smart">智能</button>
       <button class="tab" type="button" data-tab="kws">语音训练集</button>
       <button class="tab" type="button" data-tab="ai-reply">智能应答</button>
+      <button class="tab" type="button" data-tab="music">我的音乐</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -851,6 +852,23 @@
       </div>
     </section>
 
+    <section id="tab-music" class="panel" hidden>
+      <div class="panel-head">
+        <div><h2>我的音乐</h2><p>统一管理所有可用歌曲和播放列表，不属于任何一台设备，无需选择设备即可管理。</p>
+        <p class="hint">在「智能应答 → 语音指令白名单 → 音乐」中按主机授权；在 ESP 按钮配置中绑定歌曲或列表。两种权限相互独立。</p></div>
+      </div>
+      <div class="card" style="margin-bottom:12px">
+        <h3>上传歌曲</h3><p class="hint">请上传有权使用的音频，统一转为设备可播放格式。授权整个列表后，新增歌曲在下次启动播放时自动可用。</p>
+        <p class="hint">支持多选，逐首上传。优先读取 ID3 等标签中的歌曲名、歌手和专辑，缺失时从文件名推测；导入后可点「编辑」修正，手动信息不会被重复上传覆盖。每首最多30MB／10分钟，不支持MIDI。</p>
+        <form id="music-upload" style="display:flex;gap:8px;flex-wrap:wrap"><input name="file" type="file" accept="audio/*" multiple required><button class="btn primary" type="submit">开始批量上传</button></form>
+        <div id="music-upload-queue" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <div style="margin:12px 0"><button class="btn" id="music-refresh" type="button">刷新音乐库</button> <button class="btn primary" id="music-new-list" type="button">新建播放列表</button></div>
+        <div id="music-library-content"></div>
+      </div>
+    </section>
+
     <section id="tab-ai-reply" class="panel" hidden>
       <div class="panel-head">
         <div>
@@ -927,11 +945,6 @@
           <button class="btn small" id="ai-fallback-upload" type="button">上传兜底语音</button>
           <span class="hint">密钥输入框留空即保留原值；带 * 的是已保存密钥的打码显示。</span>
         </div>
-      </div>
-      <div class="card" style="margin-bottom:12px">
-        <h3>我的音乐</h3><p class="hint">上传有权使用的音频，统一转为设备可播放格式。列表授权动态生效；只在发起提问或按键的主机播放。</p>
-        <form id="music-upload" style="display:flex;gap:8px;flex-wrap:wrap"><input name="file" type="file" accept="audio/*" required><input name="name" placeholder="歌曲名称（可留空）"><input name="artist" placeholder="歌手"><input name="aliases" placeholder="语音别名"><button class="btn primary" type="submit">上传音乐（最大30MB／10分钟，不支持MIDI）</button></form>
-        <div style="margin:12px 0"><button class="btn" id="music-refresh" type="button">加载 / 刷新音乐库</button> <button class="btn" id="music-new-list" type="button">新建播放列表</button></div><div id="music-library-content"></div>
       </div>
       <div class="card" style="margin-bottom:12px">
         <h3 style="margin:0 0 8px;font-size:13px">语音指令白名单</h3>
@@ -1031,8 +1044,8 @@
   <script src="admin_js/13-device-placements.js?v=20261211d"></script>
   <script src="admin_js/14-kws.js?v=20261211d"></script>
   <script src="admin_js/15-ai-reply.js?v=20261211music1"></script>
-  <script src="admin_js/16-music.js?v=20261211music"></script>
-  <script src="admin_js/99-boot.js?v=20261211d"></script>
+  <script src="admin_js/16-music.js?v=20261211batch"></script>
+  <script src="admin_js/99-boot.js?v=20261211music-page"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

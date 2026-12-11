@@ -6,6 +6,7 @@
     "express": "^5.1.0",
     "microsoft-cognitiveservices-speech-sdk": "^1.53.0",
     "multer": "^2.0.2",
+    "music-metadata": "11.16.0",
     "ws": "^8.18.0"
   }
 }

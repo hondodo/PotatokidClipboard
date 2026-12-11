@@ -1,7 +1,39 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createMusicService, normalizeMusicCommand } = require('../server/music');
+const { createMusicService, normalizeMusicCommand, identifyMusic } = require('../server/music');
+
+test('ID3v2 UTF16中文标题歌手专辑优先于文件名', async () => {
+    const frame = (id, text) => {
+        const body = Buffer.concat([Buffer.from([1, 255, 254]), Buffer.from(text, 'utf16le')]);
+        const header = Buffer.alloc(10); header.write(id); header.writeUInt32BE(body.length, 4);
+        return Buffer.concat([header, body]);
+    };
+    const body = Buffer.concat([frame('TIT2', '晴天'), frame('TPE1', '周杰伦'), frame('TALB', '叶惠美')]);
+    const header = Buffer.from([73, 68, 51, 3, 0, 0, 0, 0, 0, 0]);
+    let size = body.length; for (let i = 9; i >= 6; i--) { header[i] = size & 127; size >>>= 7; }
+    const result = await identifyMusic(Buffer.concat([header, body]), '错误歌手 - 错误歌名.mp3');
+    assert.equal(result.name, '晴天'); assert.equal(result.artist, '周杰伦'); assert.equal(result.album, '叶惠美');
+    assert.equal(result.metadataSources.name, 'tag');
+});
+test('重复上传命中原文件哈希且不会覆盖手动编辑', async () => {
+    const source = fs.readFileSync(path.join(__dirname, '../server/music.js'), 'utf8');
+    const start = source.indexOf('                const sourceHash =');
+    const end = source.indexOf('                const filename =', start);
+    const buffer = Buffer.from('same original file');
+    const crypto = require('node:crypto');
+    const edited = { id: 'existing', name: '手动修正', artist: '人工歌手', album: '人工专辑', sourceHash: crypto.createHash('sha256').update(buffer).digest('hex') };
+    let response;
+    const sandbox = { crypto, req: { file: { buffer } }, res: {}, read: () => ({ tracks: [edited] }), jsonOk: (_res, data) => { response = data; } };
+    vm.createContext(sandbox);
+    vm.runInContext('(function(){' + source.slice(start, end) + '})()', sandbox);
+    assert.equal(response.duplicate, true); assert.equal(response.name, '手动修正'); assert.equal(response.album, '人工专辑');
+});
+test('缺失标签使用文件名且不虚构专辑', async () => {
+    const result = await identifyMusic(Buffer.from('invalid audio'), '歌手 - 歌曲.mp3');
+    assert.equal(result.name, '歌曲'); assert.equal(result.artist, '歌手'); assert.equal(result.album, '');
+    assert.equal(result.metadataSources.name, 'filename');
+});
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');

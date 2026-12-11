@@ -6,7 +6,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'kws', 'ai-reply'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'kws', 'ai-reply', 'music'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -63,6 +63,9 @@
     if (tab === 'kws') {
       bindKwsOnce();
       loadKws();
+    }
+    if (tab === 'music') {
+      refreshMusicLibrary().catch(e => toast(e.message, 'err'));
     }
     // 智能应答：首次进入拉配置与各设备状态，事件委托只绑一次。
     if (tab === 'ai-reply') {
