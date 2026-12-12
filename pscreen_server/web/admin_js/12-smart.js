@@ -174,7 +174,21 @@
   }
 
   function smartManualCard(scene, refCount = 0) {
-    const actions = (scene.actionTexts || []).join(' · ') || '（没有动作）';
+    const mainActions = scene.actionTexts || [];
+    const branchTexts = Array.isArray(scene.branchTexts) ? scene.branchTexts : [];
+    const branchCount = branchTexts.length;
+    const mainCount = mainActions.length;
+    // 正文第一行直接给统计，配了分支却只显示「（没有动作）」太误导。
+    const stat = `${branchCount} 个条件分支 · ${mainCount} 个分支外动作`;
+    // 完整描述（hover title）把各分支条件、分支动作、兜底动作都列出来。
+    const detail = [];
+    branchTexts.forEach((branch, i) => {
+      const when = branch.when || '—';
+      const acts = (branch.actions || []).join('、') || '空动作';
+      detail.push(`分支${i + 1}${branch.name ? `「${branch.name}」` : ''}：当 ${when} → ${acts}`);
+    });
+    if (mainCount) detail.push(`分支外动作：${mainActions.join('、')}`);
+    if (!detail.length) detail.push('（没有动作）');
     const failed = scene.lastResult && scene.lastResult !== 'ok' && scene.lastRunAt;
     return `<div class="smart-card" data-id="${esc(scene.id)}">
       <div class="smart-card-head">
@@ -185,7 +199,10 @@
           <button class="icon-btn danger" type="button" data-act="del" title="删除">×</button>
         </span>
       </div>
-      <div class="smart-card-desc" title="${esc(actions)}">${esc(actions)}</div>
+      <div class="smart-card-desc" title="${esc(detail.join('\n'))}">
+        <span class="smart-branch-stat">${esc(stat)}</span>
+        <span class="smart-card-summary">${esc(detail.join('；'))}</span>
+      </div>
       ${refCount ? `<div class="smart-ref">被 ${refCount} 处动作引用</div>` : ''}
       <div class="smart-card-foot">
         <button class="btn small primary" type="button" data-act="run">执行</button>
