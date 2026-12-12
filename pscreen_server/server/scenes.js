@@ -56,7 +56,11 @@ const TIME_TICK_MS = 30 * 1000;
 const TRIGGER_TYPES = new Set(['presence', 'button', 'time', 'ha_state', 'window']);
 const ACTION_TYPES = new Set(['ha', 'remote', 'delay', 'scene']);
 // HA 实体状态比较：等于 / 不等于 / 包含 / 大于 / 小于 / 存在
+// 大于/小于既比数字（温度、音量），也比 ISO 时间戳（开机/关机事件谁更新）。
 const HA_STATE_OPS = new Set(['eq', 'neq', 'contains', 'gt', 'lt', 'exists']);
+// ISO 日期时间：2026-12-06T01:46:53.707+00:00 / 2026-12-06 01:46:53
+// 只在两侧都像时间戳时才走时间比较，避免把 '20' 当日期解析。
+const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})/;
 // 场景 id 允许的字符集（与 ESP 按键里 sceneId 的校验保持一致）。
 const SCENE_ID_RE = /^[A-Za-z0-9_-]{1,40}$/;
 // 动作调动作最多套几层：再深就不是「复用」而是把编排写乱了。
@@ -190,8 +194,13 @@ function describeCondition(cond, ctx) {
     if (cond.type === 'ha_state') {
         const opText = { eq: '=', neq: '≠', contains: '含', gt: '>', lt: '<', exists: '存在' }[cond.op] || '=';
         const field = cond.attr ? `.${cond.attr}` : '';
-        const valueText = cond.op === 'exists' ? '' : ` ${opText} ${cond.value}`;
-        return `HA ${cond.entityId || '实体'}${field}${valueText}`;
+        const left = `HA ${cond.entityId || '实体'}${field}`;
+        if (cond.op === 'exists') return `${left} 存在`;
+        // 比较值来自另一个实体：描述里也写清是「实体对实体」，方便排障。
+        const right = cond.valueFrom
+            ? `HA ${cond.valueFrom.entityId || '实体'}${cond.valueFrom.attr ? `.${cond.valueFrom.attr}` : ''}`
+            : cond.value;
+        return `${left} ${opText} ${right}`;
     }
     if (cond.type === 'window') {
         const dayText = (cond.days && cond.days.length)
@@ -289,8 +298,18 @@ function normalizeCondition(raw, index) {
         const op = String(c.op || 'eq').trim();
         if (!HA_STATE_OPS.has(op)) throw new Error(`第 ${index + 1} 条（实体状态）的比较方式不支持`);
         cond.op = op;
+        // 比较值可以来自另一个 HA 实体（如开机事件时间 vs 关机事件时间），
+        // 也可以是手填字面量；两者都留空才报错。
+        const from = c.valueFrom && typeof c.valueFrom === 'object' ? c.valueFrom : null;
+        const fromId = from ? safeString(from.entityId, 128) : '';
+        if (fromId && !/^[a-z_]+\.[a-z0-9_]+(\.[a-z0-9_]+)?$/i.test(fromId)) {
+            throw new Error(`第 ${index + 1} 条（实体状态）的比较实体 ID 格式不对`);
+        }
+        cond.valueFrom = fromId ? { entityId: fromId, attr: safeString(from.attr, 40) } : null;
         cond.value = safeString(c.value, 80);
-        if (op !== 'exists' && !cond.value) throw new Error(`第 ${index + 1} 条（实体状态）需要填写比较值`);
+        if (op !== 'exists' && !cond.value && !cond.valueFrom) {
+            throw new Error(`第 ${index + 1} 条（实体状态）需要填写比较值或选择比较实体`);
+        }
     } else if (type === 'window') {
         const days = Array.isArray(c.days)
             ? c.days.map((d) => Number(d)).filter((d) => WEEKDAYS.has(d)).slice(0, 7)
@@ -864,13 +883,32 @@ function attachScenes(options = {}) {
         return current >= win.start || current <= win.end;
     }
 
-    /** 状态文本与条件的比较：触发缓存与执行分支实时读取共用同一口径。 */
-    function stateTextMatches(text, cond) {
+    /**
+     * 状态文本与条件的比较：触发缓存与执行分支实时读取共用同一口径。
+     * otherText 是「比较实体」的实时/缓存值，仅当 cond.valueFrom 存在时使用。
+     */
+    function stateTextMatches(text, cond, otherText) {
         if (cond.op === 'exists') return text !== '' && text !== undefined && text !== null;
-        const value = String(cond.value == null ? '' : cond.value);
+        let value;
+        if (cond.valueFrom) {
+            // 右侧实体读不到（不存在 / 属性缺失 / 空值）就判不命中，绝不拿空串乱比。
+            if (otherText === undefined || otherText === null || otherText === '') return false;
+            value = String(otherText);
+        } else {
+            value = String(cond.value == null ? '' : cond.value);
+        }
         if (cond.op === 'eq') return text === value;
         if (cond.op === 'neq') return text !== value;
         if (cond.op === 'contains') return String(text).indexOf(value) >= 0;
+        // 两侧都是 ISO 时间戳时按时间先后比较（开机事件 > 关机事件 = 当前已开机）。
+        if (ISO_TIME_RE.test(String(text)) && ISO_TIME_RE.test(value)) {
+            const ta = Date.parse(String(text));
+            const tb = Date.parse(value);
+            if (!Number.isFinite(ta) || !Number.isFinite(tb)) return false;
+            if (cond.op === 'gt') return ta > tb;
+            if (cond.op === 'lt') return ta < tb;
+            return false;
+        }
         const a = parseFloat(text);
         const b = parseFloat(value);
         if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
@@ -910,6 +948,12 @@ function attachScenes(options = {}) {
             // 缓存 key 带属性：同一实体可同时比 state 和某个 attribute，互不干扰。
             const cacheKey = cond.attr ? `${cond.entityId}|${cond.attr}` : cond.entityId;
             const text = haStateText.has(cacheKey) ? haStateText.get(cacheKey) : '';
+            if (cond.valueFrom) {
+                const fromKey = cond.valueFrom.attr
+                    ? `${cond.valueFrom.entityId}|${cond.valueFrom.attr}` : cond.valueFrom.entityId;
+                if (!haStateText.has(fromKey)) return false; // 比较实体没读到就不猜
+                return stateTextMatches(text, cond, haStateText.get(fromKey));
+            }
             return stateTextMatches(text, cond);
         }
         return false;
@@ -933,8 +977,11 @@ function attachScenes(options = {}) {
         for (const branch of branches) {
             for (const rule of ruleListOf(branch.when)) {
                 for (const cond of rule.conditions) {
-                    if (cond.type === 'ha_state' && cond.entityId && !cond.entityId.startsWith('remote.')) {
-                        ids.add(cond.entityId);
+                    if (cond.type !== 'ha_state') continue;
+                    if (cond.entityId && !cond.entityId.startsWith('remote.')) ids.add(cond.entityId);
+                    // 比较实体同样要进这一批读取，否则实体对实体的条件永远不命中。
+                    if (cond.valueFrom && !cond.valueFrom.entityId.startsWith('remote.')) {
+                        ids.add(cond.valueFrom.entityId);
                     }
                 }
             }
@@ -949,18 +996,30 @@ function attachScenes(options = {}) {
         }
     }
 
+    /** 从一次批量读取结果里取实体文本；remote.* 走注入的读取器。 */
+    function textFromStates(entityId, attr, states) {
+        if (!entityId) return undefined;
+        if (String(entityId).startsWith('remote.')) {
+            const text = readRemoteState(entityId);
+            return text == null ? undefined : String(text);
+        }
+        const entity = states[entityId];
+        if (!entity) return undefined;
+        const value = attr ? (entity.attributes || {})[attr] : entity.state;
+        return value == null ? undefined : String(value);
+    }
+
     function freshConditionMet(cond, states) {
         if (cond.type === 'window') return inWindow(cond);
         if (cond.type !== 'ha_state') return false;
-        let text;
-        if (String(cond.entityId || '').startsWith('remote.')) {
-            text = readRemoteState(cond.entityId);
-        } else {
-            const entity = states[cond.entityId];
-            if (!entity) return false;
-            text = cond.attr ? (entity.attributes || {})[cond.attr] : entity.state;
+        const text = textFromStates(cond.entityId, cond.attr, states);
+        if (text === undefined) return false;
+        if (cond.valueFrom) {
+            const other = textFromStates(cond.valueFrom.entityId, cond.valueFrom.attr, states);
+            if (other === undefined) return false; // 比较实体没读到就不猜
+            return stateTextMatches(text, cond, other);
         }
-        return stateTextMatches(text == null ? '' : String(text), cond);
+        return stateTextMatches(text, cond);
     }
 
     function branchMatches(branch, states) {
@@ -991,8 +1050,10 @@ function attachScenes(options = {}) {
         const haIds = new Set();
         for (const scene of scenes) {
             for (const cond of conditionsOf(scene.trigger)) {
-                if (cond.type === 'ha_state' && cond.entityId && !cond.entityId.startsWith('remote.')) {
-                    haIds.add(cond.entityId);
+                if (cond.type !== 'ha_state') continue;
+                if (cond.entityId && !cond.entityId.startsWith('remote.')) haIds.add(cond.entityId);
+                if (cond.valueFrom && !cond.valueFrom.entityId.startsWith('remote.')) {
+                    haIds.add(cond.valueFrom.entityId);
                 }
             }
         }
@@ -1010,13 +1071,18 @@ function attachScenes(options = {}) {
         for (const scene of scenes) {
             for (const cond of conditionsOf(scene.trigger)) {
                 if (cond.type !== 'ha_state' || !cond.entityId) continue;
-                if (cond.entityId.startsWith('remote.')) {
-                    const text = readRemoteState(cond.entityId);
-                    haStateText.set(cond.attr ? `${cond.entityId}|${cond.attr}` : cond.entityId,
-                        text == null ? '' : String(text));
-                } else if (cond.attr) {
-                    if (!attrById.has(cond.entityId)) attrById.set(cond.entityId, new Set());
-                    attrById.get(cond.entityId).add(cond.attr);
+                const targets = [{ id: cond.entityId, attr: cond.attr }];
+                if (cond.valueFrom) targets.push({ id: cond.valueFrom.entityId, attr: cond.valueFrom.attr });
+                for (const target of targets) {
+                    if (!target.id) continue;
+                    if (target.id.startsWith('remote.')) {
+                        const text = readRemoteState(target.id);
+                        haStateText.set(target.attr ? `${target.id}|${target.attr}` : target.id,
+                            text == null ? '' : String(text));
+                    } else if (target.attr) {
+                        if (!attrById.has(target.id)) attrById.set(target.id, new Set());
+                        attrById.get(target.id).add(target.attr);
+                    }
                 }
             }
         }

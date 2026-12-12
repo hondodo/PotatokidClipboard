@@ -217,6 +217,67 @@ ok('normalizeScene: 分支动作可为空（命中即空操作），循环引用
     assert.deepStrictEqual(actionsSeen, []);
   });
 
+  await aok('实体对实体：开机时间晚于关机时间命中「已开机」分支', async () => {
+    reset();
+    write([sceneOf('投影仪开关机', [
+      { name: '已开机', when: { rules: [{ conditions: [
+        { type: 'ha_state', entityId: 'event.start', op: 'gt', valueFrom: { entityId: 'event.stop', attr: '' } },
+      ] }] }, actions: [action('A-已开机')] },
+      { name: '已关机', when: { rules: [{ conditions: [
+        { type: 'ha_state', entityId: 'event.start', op: 'lt', valueFrom: { entityId: 'event.stop', attr: '' } },
+      ] }] }, actions: [action('B-已关机')] },
+    ], [action('默认')])]);
+    // 开机事件比关机事件新 → 当前开着。
+    states['event.start'] = { entity_id: 'event.start', state: '2026-12-06T01:46:53.707+00:00', attributes: {} };
+    states['event.stop'] = { entity_id: 'event.stop', state: '2026-12-05T09:12:00.000+00:00', attributes: {} };
+    let result = await engine.run('m1');
+    assert.strictEqual(result.branchName, '已开机');
+    assert.deepStrictEqual(actionsSeen, ['A-已开机']);
+
+    // 反过来越新的是关机事件 → 当前关着。
+    actionsSeen.length = 0;
+    states['event.stop'].state = '2026-12-07T09:12:00.000+00:00';
+    result = await engine.run('m1');
+    assert.strictEqual(result.branchName, '已关机');
+    assert.deepStrictEqual(actionsSeen, ['B-已关机']);
+    assert.strictEqual(stateReads, 2, '比较实体应与主实体同批读取');
+  });
+
+  await aok('实体对实体：比较实体读不到时不猜、不命中', async () => {
+    reset();
+    write([sceneOf('缺比较实体', [
+      { name: '已开机', when: { rules: [{ conditions: [
+        { type: 'ha_state', entityId: 'event.start', op: 'gt', valueFrom: { entityId: 'event.stop', attr: '' } },
+      ] }] }, actions: [action('A')] },
+    ], [action('默认')])]);
+    states['event.start'] = { entity_id: 'event.start', state: '2026-12-06T01:46:53.707+00:00', attributes: {} };
+    // event.stop 不存在（或属性缺失）→ 两条都不命中，走默认动作。
+    const result = await engine.run('m1');
+    assert.strictEqual(result.branchName, '');
+    assert.deepStrictEqual(actionsSeen, ['默认']);
+  });
+
+  ok('normalizeScene: 比较实体格式非法/两值都空都被拒', () => {
+    const base = { type: 'ha_state', entityId: 'event.start', op: 'gt' };
+    assert.throws(() => normalizeScene({
+      name: '坏比较实体', kind: 'manual', actions: [action('A')],
+      branches: [{ name: 'B', when: { rules: [{ conditions: [
+        { ...base, valueFrom: { entityId: 'bad id!' } },
+      ] }] }, actions: [action('A')] }],
+    }), /比较实体 ID 格式不对/);
+    assert.throws(() => normalizeScene({
+      name: '两值都空', kind: 'manual', actions: [action('A')],
+      branches: [{ name: 'B', when: { rules: [{ conditions: [base] }] }, actions: [action('A')] }],
+    }), /需要填写比较值或选择比较实体/);
+    const okScene = normalizeScene({
+      name: '合法', kind: 'manual', actions: [action('A')],
+      branches: [{ name: 'B', when: { rules: [{ conditions: [
+        { ...base, valueFrom: { entityId: 'event.stop' } },
+      ] }] }, actions: [action('A')] }],
+    });
+    assert.strictEqual(okScene.branches[0].when.rules[0].conditions[0].valueFrom.entityId, 'event.stop');
+  });
+
   await aok('执行分支：状态读取失败时整条失败，不带旧值猜分支', async () => {
     reset();
     const failFile = path.join(tmpDir, 'fail.json');

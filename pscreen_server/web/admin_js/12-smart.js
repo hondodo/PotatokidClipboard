@@ -618,18 +618,88 @@
             <label class="smart-field"><span>比较</span>
               <select data-c="op">
                 <option value="eq">等于</option><option value="neq">不等于</option>
-                <option value="contains">包含</option><option value="gt">大于</option>
-                <option value="lt">小于</option><option value="exists">有值</option>
+                <option value="contains">包含</option><option value="gt">大于（数字或时间）</option>
+                <option value="lt">小于（数字或时间）</option><option value="exists">有值</option>
               </select></label>
-            <label class="smart-field"><span>比较值</span>
-              <input data-c="value" placeholder="如 on / 26 / 打开" value="${esc(cond.value || '')}"></label>
+            <label class="smart-field"><span>比较值来源</span>
+              <select data-c="valueMode">
+                <option value="fixed">固定值</option>
+                <option value="entity">另一个实体（动态）</option>
+              </select></label>
           </div>
+          <div data-c="compareValue"></div>
           <p class="smart-note" data-c="ha-note">${pollNote}</p>`;
         box.querySelector('[data-c="op"]').value = cond.op || 'eq';
         box.querySelector('[data-c="entityId"]').addEventListener('input', (e) => { cond.entityId = e.target.value.trim(); });
         box.querySelector('[data-c="attr"]').addEventListener('input', (e) => { cond.attr = e.target.value.trim(); });
         box.querySelector('[data-c="op"]').addEventListener('change', (e) => { cond.op = e.target.value; });
-        box.querySelector('[data-c="value"]').addEventListener('input', (e) => { cond.value = e.target.value; });
+
+        // 比较值两种来源：固定字面量 / 另一个实体的当前值（实体对实体）。
+        // 后者用来做「开机事件时间 > 关机事件时间」这类动态判断——手填时间戳
+        // 是死值，设备每次开关机后都不再成立。
+        const valueBox = box.querySelector('[data-c="compareValue"]');
+        const noteEl = box.querySelector('[data-c="ha-note"]');
+        const modeSel = box.querySelector('[data-c="valueMode"]');
+        modeSel.value = cond.valueFrom ? 'entity' : 'fixed';
+
+        function renderCompareValue() {
+          noteEl.textContent = pollNote;
+          if (modeSel.value === 'entity') {
+            if (!cond.valueFrom) cond.valueFrom = { entityId: '', attr: '' };
+            valueBox.innerHTML = `
+              <div class="smart-field-row">
+                <label class="smart-field"><span>比较实体（右侧值）</span>
+                  <span class="smart-ent-pick"><input data-c="fromId" placeholder="点选择或输入 entity_id" value="${esc(cond.valueFrom.entityId || '')}">
+                    <button class="btn small" type="button" data-c="fromPick">选择</button></span></label>
+                <label class="smart-field"><span>属性（可空=状态本身）</span>
+                  <input data-c="fromAttr" placeholder="如 temperature" value="${esc(cond.valueFrom.attr || '')}"></label>
+              </div>
+              <p class="smart-note">两侧都是 ISO 时间戳时，「大于/小于」按时间先后比较：开机时间 > 关机时间 = 当前已开机。右侧读不到则本条不命中。</p>`;
+            valueBox.querySelector('[data-c="fromId"]').addEventListener('input', (e) => { cond.valueFrom.entityId = e.target.value.trim(); });
+            valueBox.querySelector('[data-c="fromAttr"]').addEventListener('input', (e) => { cond.valueFrom.attr = e.target.value.trim(); });
+            valueBox.querySelector('[data-c="fromPick"]').addEventListener('click', async () => {
+              const fromInput = valueBox.querySelector('[data-c="fromId"]');
+              const fromAttr = valueBox.querySelector('[data-c="fromAttr"]');
+              const wrappers = typeof buildWrapperPickerEntities === 'function'
+                ? await buildWrapperPickerEntities(['state', 'attr']) : [];
+              openEntityPicker({
+                title: opts.branch ? '选择比较实体 · 执行分支条件' : '选择比较实体 · 触发条件',
+                value: cond.valueFrom.entityId || '',
+                extraEntities: typeof espRemoteStatusEntities === 'function' ? espRemoteStatusEntities() : null,
+                wrappers,
+                withAttributes: true,
+                onPick: (entity) => {
+                  let pickedId = entity.id;
+                  let pickedAttr = entity.attr || '';
+                  if (entity.__wrapper && typeof wrapperStateOf === 'function') {
+                    const wrapped = wrapperStateOf(entity);
+                    if (!wrapped) {
+                      noteEl.textContent = '该封装的状态读不到（实体未命中或已停用），请改用原始实体';
+                      return;
+                    }
+                    pickedId = wrapped.entityId;
+                    pickedAttr = wrapped.attr;
+                  }
+                  cond.valueFrom.entityId = pickedId;
+                  cond.valueFrom.attr = pickedAttr;
+                  fromInput.value = pickedId;
+                  fromAttr.value = pickedAttr;
+                  noteEl.textContent = `${entity.name || entity.id}｜当前值：${entity.state || '—'}${pickedAttr ? ` · 属性 ${pickedAttr}` : ''}（作为比较值）`;
+                },
+              });
+            });
+          } else {
+            valueBox.innerHTML = `<label class="smart-field"><span>比较值</span>
+              <input data-c="value" placeholder="如 on / 26 / 打开" value="${esc(cond.value || '')}"></label>`;
+            valueBox.querySelector('[data-c="value"]').addEventListener('input', (e) => { cond.value = e.target.value; });
+          }
+        }
+        modeSel.addEventListener('change', (e) => {
+          if (e.target.value === 'entity') cond.valueFrom = cond.valueFrom || { entityId: '', attr: '' };
+          else cond.valueFrom = null;
+          renderValueBox();
+        });
+        renderValueBox();
         box.querySelector('[data-c="pick"]').addEventListener('click', async () => {
           const entityInput = box.querySelector('[data-c="entityId"]');
           const attrInput = box.querySelector('[data-c="attr"]');
@@ -1309,7 +1379,11 @@
           }
           if (cond.type === 'time') return { type: 'time', at: cond.at || '' };
           if (cond.type === 'ha_state') {
-            return { type: 'ha_state', entityId: (cond.entityId || '').trim(), attr: (cond.attr || '').trim(), op: cond.op || 'eq', value: (cond.value || '').trim() };
+            const out = { type: 'ha_state', entityId: (cond.entityId || '').trim(), attr: (cond.attr || '').trim(), op: cond.op || 'eq', value: (cond.value || '').trim() };
+            if (cond.valueFrom) {
+              out.valueFrom = { entityId: (cond.valueFrom.entityId || '').trim(), attr: (cond.valueFrom.attr || '').trim() };
+            }
+            return out;
           }
           return { type: 'window', days: (cond.days || []).map(Number), start: cond.start || '', end: cond.end || '' };
         };
