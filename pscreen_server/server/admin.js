@@ -1721,6 +1721,9 @@ function attachAdmin(app, options = {}) {
             espSlotNames: normalizeEspSlotNames(machine.espSlotNames),
             // 熄屏（人体感应）：设备级，SCREEN 行下发给固件。
             espScreen: normalizeEspScreen(machine.espScreen),
+            // 智能应答「当地天气城市」：设备级，城市表里的 id；与屏显模板 {sys.weather.*} 解耦。
+            localWeatherCity: typeof machine.localWeatherCity === 'string'
+                ? machine.localWeatherCity.slice(0, 24) : '',
             // 语音播放音量（0~100）：心跳时按 vol= 下发。
             espVolume: normalizeEspVolume(machine.espVolume),
             // 单条录音上限（秒）：10/20/30，随心跳 recSec= 下发。
@@ -2319,6 +2322,14 @@ function attachAdmin(app, options = {}) {
         },
         getStates: (ids) => haCatalogService.getStates(ids),
         machineOf: (id) => readMachines()[id] || null,
+        // 智能应答里注入「当前环境」用：日期/农历 + 天气（与屏显共用 espSys 缓存）
+        weather: {
+            lunarText: (date) => espSys.lunarText(date),
+            resolveCityFromQuestion: (text) => espSys.resolveCityFromQuestion(text),
+            weatherNowFor: (city) => espSys.weatherNowFor(city),
+            cityById: (id) => espSys.cityById(id),
+            readCities: () => espSys.readCities(),
+        },
     });
 
     // 节目编辑：全局一份，仅 admin 可读写。数据目录沿用线上 screen/datas。
@@ -7114,6 +7125,9 @@ function attachAdmin(app, options = {}) {
             recSec: normalizeEspRecSec(machine.espRecSec),
             // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
             voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
+            // 智能应答「当地天气城市」：问题里没点名城市时按这台设备的当地城市答。
+            localWeatherCity: String(machine.localWeatherCity || ''),
+            weatherCities: espSys.readCities(),
             types: deviceTypeService.list(),
         });
     });
@@ -7163,6 +7177,13 @@ function attachAdmin(app, options = {}) {
             }
             machines[id].espVoiceParents = requested;
         }
+        // 智能应答「当地天气城市」：只接受城市表内 id（auto 或空也可）。
+        if (body.localWeatherCity !== undefined) {
+            const cityId = String(body.localWeatherCity || '').trim().slice(0, 24);
+            const valid = !cityId || cityId === 'auto' || espSys.readCities().some((c) => c.id === cityId);
+            if (!valid) return jsonFail(res, '当地天气城市不在城市表里，请先在「天气城市表」新增');
+            machines[id].localWeatherCity = cityId;
+        }
         // 迁移落盘：旧字段不再保留，避免下次读取又走迁移分支。
         delete machines[id].espActions;
         delete machines[id].espDisplay;
@@ -7170,6 +7191,90 @@ function attachAdmin(app, options = {}) {
         const buttonCount = pages.reduce((sum, page) => sum + page.buttons.length, 0);
         console.log(`[esp] ${id} 页面已更新：${pages.length} 页 / ${buttonCount} 个按键`);
         return jsonOk(res, { pages }, '已保存');
+    });
+
+    /* ---- 「配置」页：把原本要登机器改的天气 key / 转发令牌收编到后台 ---- */
+
+    const forwardConfigFile = path.join(datasDir, 'forward_config.json');
+
+    function maskSecret(value) {
+        const s = String(value || '');
+        return !s ? '' : (s.length <= 8 ? '******' : s.slice(0, 3) + '****' + s.slice(-4));
+    }
+
+    /**
+     * GET /api/admin/settings：天气服务（心知 V3）+ 文件转发（yuntu）。
+     * 密钥一律打码返回；前端 value 恒空，只有真改才提交新值，空串=不修改。
+     */
+    app.get('/api/admin/settings', requireAdmin, (req, res) => {
+        try {
+            const weather = espSys.publicWeatherCfg();
+            const fwd = readJson(forwardConfigFile, {}) || {};
+            return jsonOk(res, {
+                weather,
+                forward: {
+                    enabled: fwd.enabled !== false,
+                    espAudioEnabled: fwd.espAudioEnabled !== false,
+                    baseUrl: String(fwd.baseUrl || ''),
+                    serviceToken: maskSecret(fwd.serviceToken),
+                    hasServiceToken: !!String(fwd.serviceToken || ''),
+                    timeoutMs: Number(fwd.timeoutMs) || 30000,
+                    retries: Number(fwd.retries) || 2,
+                    originServer: String(fwd.originServer || ''),
+                },
+            });
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
+    });
+
+    /** PUT /api/admin/settings：只改提交的分区，保留配置里其它字段（excludePatterns 等）。 */
+    app.put('/api/admin/settings', requireAdmin, (req, res) => {
+        try {
+            const body = req.body || {};
+            const w = body.weather && typeof body.weather === 'object' ? body.weather : null;
+            const f = body.forward && typeof body.forward === 'object' ? body.forward : null;
+            if (!w && !f) return jsonFail(res, '没有可保存的分区（weather / forward）');
+
+            if (w) {
+                const patch = {};
+                for (const k of ['key', 'host', 'defaultCity', 'ipGeoHost', 'ipGeoHostB']) {
+                    if (w[k] !== undefined) patch[k] = String(w[k]).trim();
+                }
+                espSys.saveWeatherCfg(patch);
+            }
+            if (f) {
+                const cfg = readJson(forwardConfigFile, {}) || {};
+                if (f.enabled !== undefined) cfg.enabled = !!f.enabled;
+                if (f.espAudioEnabled !== undefined) cfg.espAudioEnabled = !!f.espAudioEnabled;
+                if (typeof f.baseUrl === 'string' && f.baseUrl.trim()) {
+                    cfg.baseUrl = f.baseUrl.trim().replace(/\/+$/, '');
+                }
+                if (typeof f.serviceToken === 'string' && f.serviceToken.trim()) {
+                    cfg.serviceToken = f.serviceToken.trim(); // 空串=不修改，打码串前端不会原样提交
+                }
+                if (f.timeoutMs !== undefined) cfg.timeoutMs = Math.max(1000, Math.min(120000, Number(f.timeoutMs) || 30000));
+                if (f.retries !== undefined) cfg.retries = Math.max(0, Math.min(5, Number(f.retries) || 0));
+                writeJson(forwardConfigFile, cfg);
+            }
+            console.log('[admin] 配置已保存' + (w ? ' [天气]' : '') + (f ? ' [转发]' : ''));
+            return jsonOk(res, null, '已保存');
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
+    });
+
+    /** POST /api/admin/settings/weather/test：用当前配置取一次默认城市实况，验证 key 是否可用。 */
+    app.post('/api/admin/settings/weather/test', requireAdmin, async (req, res) => {
+        try {
+            const cfg = espSys.readWeatherCfg();
+            if (!cfg.key) return jsonFail(res, '尚未配置心知天气 key');
+            const hit = await espSys.weatherNowFor({ id: '_test', name: cfg.defaultCity, location: cfg.defaultCity });
+            if (!hit) return jsonFail(res, '取数失败，请检查 key / host 是否正确');
+            return jsonOk(res, { city: cfg.defaultCity, value: hit }, '取数成功：' + cfg.defaultCity + ' ' + hit);
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
     });
 
     /* ---- ESP 天气城市映射表（sys.weather.<id> 的唯一真源，仅 admin 一处维护）---- */

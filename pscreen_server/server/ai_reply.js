@@ -378,6 +378,8 @@ function attachAiReply(app, opts) {
         getStates,
         machineOf,
         music,
+        // 当前环境注入（日期/农历/天气），由 admin.js 注入 espSys 能力；缺省时静默降级。
+        weather: weatherProvider = null,
         log = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
@@ -1325,6 +1327,86 @@ mute_off｜取消静音
         } catch (e) { log('[ai] 音频清理失败: ' + e.message); }
     }
 
+    // 「当前环境」注入：让 DeepSeek 能答日期/时间/农历/天气。它本身不联网、读不到缓存，
+    // 所以在这里提前拼成一段文字塞进 system。设计要点：
+    // - 城市解析（方案 A）：问题里点到城市表内的城市→用该城市；否则用这台设备的
+    //   localWeatherCity；都没有就不给天气那句，避免模型乱答表外地名。
+    // - 天气取数带 2500ms 超时且失败不抛：绝不因为心知慢/挂而卡住提问链路。
+    // - 与屏显共用 espSys 那份 30 分钟缓存，同一城市不会重复请求心知。
+    const WEEK_CN = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+    function fmtClock(date) {
+        const h = date.getHours();
+        const period = h < 6 ? '凌晨' : h < 12 ? '上午' : h < 13 ? '中午' : h < 18 ? '下午' : '晚上';
+        return `${period}${h}:${String(date.getMinutes()).padStart(2, '0')}`;
+    }
+    async function buildEnvContext(deviceId, question, now) {
+        if (!weatherProvider || typeof weatherProvider.lunarText !== 'function') {
+            return { text: '', debug: null };
+        }
+        const d = new Date(now);
+        const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 `
+            + `${WEEK_CN[d.getDay()]} ${fmtClock(d)}`;
+        let lunarPart = '';
+        try { lunarPart = String(weatherProvider.lunarText(d) || ''); } catch (_) {}
+        const lunarText = lunarPart ? `，农历${lunarPart}` : '';
+
+        // 城市：问题里点名（表内）优先 → 设备当地城市 → 不注入天气。
+        let city = null;
+        let citySource = '';
+        try {
+            if (typeof weatherProvider.resolveCityFromQuestion === 'function') {
+                city = weatherProvider.resolveCityFromQuestion(question) || null;
+                if (city) citySource = '问题指定';
+            }
+            if (!city && typeof weatherProvider.cityById === 'function' && typeof commandMachineOf === 'function') {
+                const machine = commandMachineOf(deviceId);
+                const localId = machine && machine.localWeatherCity ? String(machine.localWeatherCity) : '';
+                if (localId && localId !== 'auto') {
+                    city = weatherProvider.cityById(localId) || null;
+                    if (city) citySource = '设备当地';
+                } else if (localId === 'auto' && typeof weatherProvider.cityById === 'function') {
+                    city = weatherProvider.cityById('auto') || null;
+                    if (city) citySource = '设备当地(自动定位)';
+                }
+            }
+        } catch (_) {}
+
+        let weatherText = '';
+        let weatherSource = '';
+        if (city && typeof weatherProvider.weatherNowFor === 'function') {
+            try {
+                const val = await Promise.race([
+                    Promise.resolve(weatherProvider.weatherNowFor(city)),
+                    new Promise((r) => setTimeout(() => r(''), 2500)),
+                ]);
+                if (val) {
+                    // 设备当地（问题没点名城市）与问题指定城市，措辞分开，避免模型把当地天气
+                    // 张冠李戴到用户问的别的城市上。
+                    weatherText = citySource === '问题指定'
+                        ? `${city.name}当前天气：${val}。用户问的就是这个城市，按此回答。`
+                        : `设备所在地${city.name}当前天气：${val}。用户没指定城市时按这条回答。`;
+                    weatherSource = city.id;
+                }
+            } catch (_) {}
+        }
+
+        const dateLine = `现在是${datePart}${lunarText}。`;
+        let text = `\n\n【当前环境】${dateLine}`;
+        if (weatherText) text += weatherText;
+        // 给模型的边界约束：日期/时间/农历照此回答；天气只认城市表里的城市，
+        // 表外城市明确说不知道，绝不编造。粤语/普通话用语跟随【本次语言】。
+        text += '日期、时间、星期、农历按上面给出的信息回答，不要说不知道。'
+            + '天气只回答上面给出的城市；用户问了别的城市而上面没有该城市天气的，'
+            + '明确说暂时查不到那里的天气，绝不能把上面那条天气当成用户问的城市来回答。';
+        return {
+            text,
+            debug: {
+                date: datePart, lunar: lunarPart,
+                city: city ? `${city.name}(${city.id})` : '', citySource, weatherSource,
+            },
+        };
+    }
+
     // 会话：按空闲超时决定是否开启新会话；返回裁剪后的上下文 messages。
     async function buildMessages(deviceId, question, cfg, now, hintLang, cmdMode) {
         const sessions = readSessions();
@@ -1368,7 +1450,9 @@ mute_off｜取消静音
             : '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
                 + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
                 + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
-        const systemContent = String(cfg.systemPrompt || '') + langRule + formatRule;
+        // 当前环境（日期/农历/天气）：放在用户提示词之后、语言/格式规则之前。
+        const envCtx = await buildEnvContext(deviceId, question, now);
+        const systemContent = String(cfg.systemPrompt || '') + envCtx.text + langRule + formatRule;
         const messages = [{ role: 'system', content: systemContent }]
             .concat(history)
             .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
@@ -1384,6 +1468,7 @@ mute_off｜取消静音
             messages, session: s, sessions,
             debug: {
                 systemTail: systemContent.slice(-380),
+                env: envCtx.debug,
                 cmdMode: !!cmdMode,
                 ctx: history.slice(-6).map((m) => ({
                     role: m.role, content: String(m.content || '').slice(0, 90),

@@ -6,7 +6,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'kws', 'ai-reply', 'music'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'kws', 'ai-reply', 'music', 'config'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -71,6 +71,10 @@
     if (tab === 'ai-reply') {
       bindAiReplyOnce();
       loadAiReply();
+    }
+    // 配置：天气/转发服务，首次进入拉一次。
+    if (tab === 'config') {
+      loadSettings();
     }
   }
 

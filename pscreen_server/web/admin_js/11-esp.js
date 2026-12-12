@@ -1091,6 +1091,14 @@
     // 单条录音上限（设备级）：10/20/30 秒。
     const recSecVal = [10, 20, 30].includes(Number(espDevDraft && espDevDraft.recSec))
       ? Number(espDevDraft.recSec) : 30;
+    // 智能应答「当地天气城市」下拉（来自天气城市表，与屏显模板解耦）。
+    const weatherCityOptions = (espDevDraft.weatherCities || []).map((c) =>
+      `<option value="${esc(c.id)}" ${c.id === espDevDraft.localWeatherCity ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    const localCitySelect = `<div class="esp-field-row"><label>当地天气城市</label>
+      <select id="esp-local-weather-city">
+        <option value="" ${!espDevDraft.localWeatherCity ? 'selected' : ''}>未设置（不提供当地天气）</option>
+        ${weatherCityOptions}
+      </select></div>`;
     // 语音家长（设备级）：admin 与 parent 账号都可被勾选。
     const voiceParentSet = new Set(Array.isArray(espDevDraft && espDevDraft.voiceParents)
       ? espDevDraft.voiceParents : []);
@@ -1442,7 +1450,9 @@
         <div class="esp-field-row"><label>语音家长</label>
           <div class="esp-voice-parents">${voiceParentFields}</div>
         </div>
+        ${localCitySelect}
         <p class="hint">语音家长：勾选后，家长端「语音留言」会列出本设备，可按住说话发过来，也能试听本机录音。未勾选则互不可见。录音时长只影响新录音，已有录音不受影响。</p>
+        <p class="hint">当地天气城市：智能应答时用户没点名城市（如「今天热不热」），就按这里的城市回答天气；点名了城市表里其它城市则以问题里的为准。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
         <p class="hint">翻页不需要额外硬件：把任意槽位的行为设为「下一页」即可。<br>
         熄屏需要设备本机设置页填「人体感应 OUT GPIO」：有人时亮屏，人持续在就一直亮，人离开后按这里选的秒数熄屏；熄屏期间只保心跳、不拉页面，唤醒时立刻刷新。</p>
       </div>
@@ -1679,6 +1689,12 @@
     if (recSecInput) {
       recSecInput.addEventListener('change', (event) => {
         espDevDraft.recSec = Number(event.target.value) || 30;
+      });
+    }
+    const localCityInput = $('esp-local-weather-city');
+    if (localCityInput) {
+      localCityInput.addEventListener('change', (event) => {
+        espDevDraft.localWeatherCity = String(event.target.value || '');
       });
     }
     host.querySelectorAll('[data-voice-parent]').forEach((el) => {
@@ -2549,6 +2565,9 @@
       recSec: [10, 20, 30].includes(Number(cfg.recSec)) ? Number(cfg.recSec) : 30,
       // 语音家长（设备级）：家长端语音留言的可见范围。
       voiceParents: Array.isArray(cfg.voiceParents) ? cfg.voiceParents.slice() : [],
+      // 智能应答「当地天气城市」：问题里没点名城市时的默认城市。
+      localWeatherCity: String(cfg.localWeatherCity || ''),
+      weatherCities: Array.isArray(cfg.weatherCities) ? cfg.weatherCities : [],
     };
 
     // 从「HA 实体库 → 绑定到 ESP」跳过来：预填成当前页的一个按键。
@@ -2898,6 +2917,8 @@
       recSec: [10, 20, 30].includes(Number(espDevDraft.recSec)) ? Number(espDevDraft.recSec) : 30,
       // 语音家长（设备级）：家长端「语音留言」只显示勾选了当前账号的设备。
       voiceParents: Array.isArray(espDevDraft.voiceParents) ? espDevDraft.voiceParents.slice() : [],
+      // 智能应答当地天气城市（设备级）。
+      localWeatherCity: String(espDevDraft.localWeatherCity || ''),
       pages: espDevDraft.pages.map((page) => ({
         id: page.id,
         name: page.name,

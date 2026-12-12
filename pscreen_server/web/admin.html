@@ -61,6 +61,7 @@
       <button class="tab" type="button" data-tab="kws">语音训练集</button>
       <button class="tab" type="button" data-tab="ai-reply">智能应答</button>
       <button class="tab" type="button" data-tab="music">我的音乐</button>
+      <button class="tab" type="button" data-tab="config">配置</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -1022,30 +1023,92 @@
         </table>
       </div>
     </section>
+
+    <section id="tab-config" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>配置</h2>
+          <p>集中维护原本需要登录服务器手改的服务配置：天气服务密钥、文件转发令牌。保存后立即生效，无需重启服务。</p>
+          <p class="hint">密钥类字段始终打码显示；留空表示不修改。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="cfg-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <h3>天气服务（心知天气 V3）</h3>
+        <p class="hint">给 ESP 屏显 {sys.weather.*} 和智能应答提供天气数据。没有 key 时天气自动降级为空，不影响其它功能。</p>
+        <div class="esp-field-row"><label>API Key</label>
+          <input id="cfg-weather-key" type="text" autocomplete="off" placeholder="未设置">
+        </div>
+        <div class="esp-field-row"><label>接口地址</label>
+          <input id="cfg-weather-host" type="text" placeholder="https://api.seniverse.com/v3">
+        </div>
+        <div class="esp-field-row"><label>默认城市</label>
+          <input id="cfg-weather-city" type="text" placeholder="湛江">
+        </div>
+        <div class="esp-field-row"><label>定位服务 1</label>
+          <input id="cfg-weather-geo1" type="text" placeholder="https://ipwho.is/">
+        </div>
+        <div class="esp-field-row"><label>定位服务 2</label>
+          <input id="cfg-weather-geo2" type="text" placeholder="https://ipapi.co/json/">
+        </div>
+        <p class="hint" id="cfg-weather-status">—</p>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn small" id="cfg-weather-save" type="button">保存天气配置</button>
+          <button class="btn small" id="cfg-weather-test" type="button">测试取数</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>文件转发（yuntu 镜像）</h3>
+        <p class="hint">普通上传镜像 / 图标转发用的目标地址与令牌。改完立即生效（每次转发重新读配置）。espAudioEnabled 只控制设备录音/语音是否存 yuntu，与总开关解耦。</p>
+        <label class="inline-check"><input id="cfg-fwd-enabled" type="checkbox"> 启用上传镜像转发（enabled）</label>
+        <label class="inline-check"><input id="cfg-fwd-audio" type="checkbox"> 设备录音/语音存 yuntu（espAudioEnabled）</label>
+        <div class="esp-field-row"><label>服务地址</label>
+          <input id="cfg-fwd-base" type="text" placeholder="http://143.203.52.132:47292">
+        </div>
+        <div class="esp-field-row"><label>Service Token</label>
+          <input id="cfg-fwd-token" type="text" autocomplete="off" placeholder="未设置">
+        </div>
+        <div class="esp-field-row"><label>超时（毫秒）</label>
+          <input id="cfg-fwd-timeout" type="number" min="1000" max="120000" placeholder="30000">
+        </div>
+        <div class="esp-field-row"><label>重试次数</label>
+          <input id="cfg-fwd-retries" type="number" min="0" max="5" placeholder="2">
+        </div>
+        <p class="hint" id="cfg-fwd-status">—</p>
+        <div style="margin-top:10px">
+          <button class="btn small primary" id="cfg-fwd-save" type="button">保存转发配置</button>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261211d"></script>
-  <script src="admin_js/02-machines.js?v=20261211d"></script>
-  <script src="admin_js/03-dialogs.js?v=20261211d"></script>
-  <script src="admin_js/04-ha.js?v=20261211d"></script>
-  <script src="admin_js/04b-ha-devices.js?v=20261211d"></script>
-  <script src="admin_js/05-config.js?v=20261211vol1"></script>
-  <script src="admin_js/06-parental.js?v=20261211d"></script>
-  <script src="admin_js/07-layouts.js?v=20261211d"></script>
-  <script src="admin_js/08-traffic.js?v=20261211d"></script>
-  <script src="admin_js/09-programs.js?v=20261211d"></script>
-  <script src="admin_js/10-device-types.js?v=20261211act1"></script>
-  <script src="admin_js/11-esp.js?v=20261212vad3"></script>
-  <script src="admin_js/12-smart.js?v=20261211act1"></script>
-  <script src="admin_js/12b-wrappers.js?v=20261211act1"></script>
-  <script src="admin_js/13-device-placements.js?v=20261211d"></script>
-  <script src="admin_js/14-kws.js?v=20261211d"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261212vad"></script>
-  <script src="admin_js/16-music.js?v=20261212padding"></script>
-  <script src="admin_js/99-boot.js?v=20261211music-page"></script>
+  <script src="admin_js/01-core.js?v=20261212cfg"></script>
+  <script src="admin_js/02-machines.js?v=20261212cfg"></script>
+  <script src="admin_js/03-dialogs.js?v=20261212cfg"></script>
+  <script src="admin_js/04-ha.js?v=20261212cfg"></script>
+  <script src="admin_js/04b-ha-devices.js?v=20261212cfg"></script>
+  <script src="admin_js/05-config.js?v=20261212cfg"></script>
+  <script src="admin_js/06-parental.js?v=20261212cfg"></script>
+  <script src="admin_js/07-layouts.js?v=20261212cfg"></script>
+  <script src="admin_js/08-traffic.js?v=20261212cfg"></script>
+  <script src="admin_js/09-programs.js?v=20261212cfg"></script>
+  <script src="admin_js/10-device-types.js?v=20261212cfg"></script>
+  <script src="admin_js/11-esp.js?v=20261212cfg"></script>
+  <script src="admin_js/12-smart.js?v=20261212cfg"></script>
+  <script src="admin_js/12b-wrappers.js?v=20261212cfg"></script>
+  <script src="admin_js/13-device-placements.js?v=20261212cfg"></script>
+  <script src="admin_js/14-kws.js?v=20261212cfg"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261212cfg"></script>
+  <script src="admin_js/16-music.js?v=20261212cfg"></script>
+  <script src="admin_js/17-config.js?v=20261212cfg"></script>
+  <script src="admin_js/99-boot.js?v=20261212cfg"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

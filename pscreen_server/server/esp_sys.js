@@ -116,20 +116,67 @@ function createEspSys(opts) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const citiesFile = require('path').join(adminDir, 'weatherCities.json');
 
-  // key / host / 默认城市：环境变量优先（与客户端 .env 同名），无 key 时天气变量降级为空。
-  const WEATHER_KEY = (process.env.SENIVERSE_V3_KEY || process.env.SENIVERSE_SECRET_KEY || '').trim();
-  const WEATHER_HOST = (process.env.SENIVERSE_WEATHER_HOST_V3 || 'https://api.seniverse.com/v3').trim();
-  const DEFAULT_CITY = (process.env.SENIVERSE_DEFAULT_LOCATION || '湛江').trim();
-  const IP_GEO_HOSTS = [
-    (process.env.SENIVERSE_IP_GEO_HOST || 'https://ipwho.is/').trim(),
-    (process.env.SENIVERSE_IP_GEO_HOST_B || 'https://ipapi.co/json/').trim(),
-  ];
+  const weatherConfigFile = require('path').join(adminDir, 'weatherConfig.json');
   const TTL_MS = 30 * 60 * 1000;      // 天气缓存 30 分钟（每 id 独立）
   const IP_TTL_MS = 24 * 60 * 60 * 1000; // IP 反查缓存 24 小时
 
   // 进程内缓存：id -> { value, source, at }；geo -> { lat, lon, at }
   const weatherCache = new Map();
   let geoCache = null;
+
+  // ---------- 天气服务配置（后台「配置」页维护，动态读，改完免重启）----------
+  // env 只作首次兜底；一旦后台存过 weatherConfig.json 就以文件为准。这样天气 key /
+  // host / 默认城市 / 定位源都收编进后台，不再需要登机器改环境变量再 pm2 restart。
+  function defaultWeatherCfg() {
+    return {
+      key: (process.env.SENIVERSE_V3_KEY || process.env.SENIVERSE_SECRET_KEY || '').trim(),
+      host: (process.env.SENIVERSE_WEATHER_HOST_V3 || 'https://api.seniverse.com/v3').trim(),
+      defaultCity: (process.env.SENIVERSE_DEFAULT_LOCATION || '湛江').trim(),
+      ipGeoHost: (process.env.SENIVERSE_IP_GEO_HOST || 'https://ipwho.is/').trim(),
+      ipGeoHostB: (process.env.SENIVERSE_IP_GEO_HOST_B || 'https://ipapi.co/json/').trim(),
+    };
+  }
+  function readWeatherCfg() {
+    const base = defaultWeatherCfg();
+    const saved = readJson(weatherConfigFile, null);
+    if (!saved || typeof saved !== 'object') return base;
+    const str = (v) => String(v == null ? '' : v).trim();
+    return {
+      key: str(saved.key) || base.key,
+      host: str(saved.host) || base.host,
+      defaultCity: str(saved.defaultCity) || base.defaultCity,
+      ipGeoHost: str(saved.ipGeoHost) || base.ipGeoHost,
+      ipGeoHostB: str(saved.ipGeoHostB) || base.ipGeoHostB,
+    };
+  }
+  /** 后台保存配置；空 key 表示「不修改」（前端 value 恒空，只把打码放 placeholder）。 */
+  function saveWeatherCfg(input) {
+    const prev = readWeatherCfg();
+    const body = input && typeof input === 'object' ? input : {};
+    const str = (v) => String(v == null ? '' : v).trim();
+    const next = {
+      key: str(body.key) || prev.key,
+      host: str(body.host) || prev.host,
+      defaultCity: str(body.defaultCity) || prev.defaultCity,
+      ipGeoHost: str(body.ipGeoHost) || prev.ipGeoHost,
+      ipGeoHostB: str(body.ipGeoHostB) || prev.ipGeoHostB,
+    };
+    if (next.key !== prev.key || next.host !== prev.host) weatherCache.clear(); // 换 key/host 清缓存，避免新旧数据串
+    writeJson(weatherConfigFile, next);
+    log('[esp-sys] 天气配置已保存（key ' + (next.key ? '已设置' : '未设置') + '，默认城市 ' + next.defaultCity + '）');
+    return next;
+  }
+  /** 后台展示：key 打码，其余明文。 */
+  function publicWeatherCfg() {
+    const cfg = readWeatherCfg();
+    const s = String(cfg.key || '');
+    const masked = !s ? '' : (s.length <= 8 ? '******' : s.slice(0, 3) + '****' + s.slice(-4));
+    return {
+      hasKey: !!s, key: masked,
+      host: cfg.host, defaultCity: cfg.defaultCity,
+      ipGeoHost: cfg.ipGeoHost, ipGeoHostB: cfg.ipGeoHostB,
+    };
+  }
 
   // ---------- 城市映射表 ----------
 
@@ -243,6 +290,8 @@ function createEspSys(opts) {
   /** 服务端出口 IP 反查经纬度（城市级足够），缓存 24h。 */
   async function resolveGeo() {
     if (geoCache && Date.now() - geoCache.at < IP_TTL_MS) return geoCache;
+    const cfg = readWeatherCfg();
+    const IP_GEO_HOSTS = [cfg.ipGeoHost, cfg.ipGeoHostB].filter(Boolean);
     for (const host of IP_GEO_HOSTS) {
       try {
         const sep = host.includes('?') ? '&' : '?';
@@ -270,7 +319,8 @@ function createEspSys(opts) {
 
   /** 单个 id 取天气，带缓存与四级降级。返回 {value, source} 或 null。 */
   async function fetchWeatherFor(city) {
-    if (!WEATHER_KEY) return null; // 无 key：静默降级，屏上不显示
+    const cfg = readWeatherCfg();
+    if (!cfg.key) return null; // 无 key：静默降级，屏上不显示
     const id = city.id;
     const cached = weatherCache.get(id);
     if (cached && Date.now() - cached.at < TTL_MS) return cached;
@@ -279,12 +329,12 @@ function createEspSys(opts) {
     if (id === 'auto') {
       const geo = await resolveGeo();
       if (geo) location = `${geo.lat.toFixed(4)}:${geo.lon.toFixed(4)}`;
-      else location = DEFAULT_CITY; // 无定位时 auto 回退默认城市
+      else location = cfg.defaultCity; // 无定位时 auto 回退默认城市
     }
     if (!location) return null;
 
     try {
-      const url = `${WEATHER_HOST.replace(/\/+$/, '')}/weather/now.json?key=${encodeURIComponent(WEATHER_KEY)}`
+      const url = `${cfg.host.replace(/\/+$/, '')}/weather/now.json?key=${encodeURIComponent(cfg.key)}`
         + `&language=zh-Hans&unit=c&location=${encodeURIComponent(location)}`;
       const { status, text, body } = await fetchJson(url);
       if (status === 200 && body && Array.isArray(body.results) && body.results[0] && body.results[0].now) {
@@ -303,8 +353,8 @@ function createEspSys(opts) {
     // 降级 2：上次成功缓存（即便过期）
     if (cached && cached.value) return { value: cached.value, source: 'stale', at: cached.at };
     // 降级 3：仅 auto 回退默认城市（指定城市绝不跨城回退）
-    if (id === 'auto' && location !== DEFAULT_CITY) {
-      const fallback = Object.assign({}, city, { location: DEFAULT_CITY });
+    if (id === 'auto' && location !== cfg.defaultCity) {
+      const fallback = Object.assign({}, city, { location: cfg.defaultCity });
       const retried = await fetchWeatherByIdOnly(fallback);
       if (retried) return { value: retried.value, source: 'fallback', at: retried.at };
     }
@@ -314,7 +364,8 @@ function createEspSys(opts) {
   /** 默认城市兜底专用（不再递归回退）。 */
   async function fetchWeatherByIdOnly(city) {
     try {
-      const url = `${WEATHER_HOST.replace(/\/+$/, '')}/weather/now.json?key=${encodeURIComponent(WEATHER_KEY)}`
+      const cfg = readWeatherCfg();
+      const url = `${cfg.host.replace(/\/+$/, '')}/weather/now.json?key=${encodeURIComponent(cfg.key)}`
         + `&language=zh-Hans&unit=c&location=${encodeURIComponent(city.location || city.name)}`;
       const { status, body } = await fetchJson(url);
       if (status === 200 && body && body.results && body.results[0] && body.results[0].now) {
@@ -339,7 +390,8 @@ function createEspSys(opts) {
     const wanted = [...new Set((ids || []).filter((x) => x === 'auto' || byId.has(x)))];
     const dict = {};
     const meta = {};
-    if (!wanted.length || !WEATHER_KEY) return { dict, meta, hasKey: !!WEATHER_KEY };
+    const cfg = readWeatherCfg();
+    if (!wanted.length || !cfg.key) return { dict, meta, hasKey: !!cfg.key };
     const settled = await Promise.all(wanted.map(async (id) => {
       try {
         const hit = await fetchWeatherFor(byId.get(id));
@@ -367,7 +419,36 @@ function createEspSys(opts) {
         nextRefreshAt: hit.at + TTL_MS,
       });
     }
-    return { hasKey: !!WEATHER_KEY, defaultCity: DEFAULT_CITY, items: out };
+    const cfg = readWeatherCfg();
+    return { hasKey: !!cfg.key, defaultCity: cfg.defaultCity, items: out };
+  }
+
+  /**
+   * 智能应答用：从提问文本里解析城市（方案 A——只认城市表内的城市，绝不乱答表外地名）。
+   * 匹配优先级：完整城市名 > location（避免「广州」误命中「广州市」的 location 前缀）；
+   * 命中多个时取名字最长的那个（如「南京」优先于「京」）。未命中返回 null。
+   */
+  function resolveCityFromQuestion(text) {
+    const q = String(text || '').trim();
+    if (!q) return null;
+    const cities = readCities().filter((c) => c.id !== 'auto' && c.name);
+    // 长名优先，避免短名抢先命中。
+    const sorted = cities.slice().sort((a, b) => String(b.name).length - String(a.name).length);
+    for (const c of sorted) {
+      if (q.includes(c.name)) return c;
+    }
+    for (const c of sorted) {
+      const loc = String(c.location || '').trim();
+      if (loc && loc !== c.name && q.includes(loc)) return c;
+    }
+    return null;
+  }
+
+  /** 智能应答用：取单个城市的天气实况（复用缓存与降级，返回 '晴 26°' 或空串）。 */
+  async function weatherNowFor(city) {
+    if (!city) return '';
+    const hit = await fetchWeatherFor(city);
+    return hit && hit.value ? hit.value : '';
   }
 
   return {
@@ -380,6 +461,13 @@ function createEspSys(opts) {
     buildWeatherDict,
     cacheStatus,
     cityById: (id) => readCities().find((c) => c.id === id) || null,
+    // 配置页（动态读/存，key 打码）
+    readWeatherCfg,
+    saveWeatherCfg,
+    publicWeatherCfg,
+    // 智能应答（日期/天气注入）
+    resolveCityFromQuestion,
+    weatherNowFor,
   };
 }
 
