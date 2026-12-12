@@ -48,8 +48,12 @@ function buildCatalog(catalog, types) {
                     : !matches.length ? '未匹配实体' : matches.length > 1 ? '匹配到多个实体，请收紧封装规则'
                         : Boolean(spec && spec.required && !param) ? '封装缺少固定参数' : '';
             // 数值参数允许绝对值或 +10 / -10 相对写法；文本参数（模式/信源/包名）不做格式限制。
+            // {N} 是"运行时数值占位符"：授权时固定为占位符（进指纹），执行时由模型给出的
+            // value 替换成具体数值，数值范围仍由 ha_catalog 的 spec.min/max 强校验。
+            // 这样授权的是"这个封装的这个动作"，不是写死的某个数字，符合按封装授权原则。
+            const isDynamicParam = String(param).includes('{N}');
             if (!reason && spec && needsParam && param && spec.type === 'number'
-                && !/^[+-]?\d+(?:\.\d+)?$/.test(param)) reason = '数值参数无效';
+                && !isDynamicParam && !/^[+-]?\d+(?:\.\d+)?$/.test(param)) reason = '数值参数无效';
             const attr = w.class === 'attr' ? String(w.op || '').replace(/^attr:/, '') : '';
             if (!reason && w.class === 'attr' && (!/^attr:[a-zA-Z0-9_.]+$/.test(w.op) || !Object.prototype.hasOwnProperty.call(entity.attributes || {}, attr))) reason = '实体缺少指定属性';
             const area = String(dev.areaName || '');

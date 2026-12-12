@@ -566,7 +566,11 @@ function attachAiReply(app, opts) {
         const wrappers = wrapperAuth.authorized(commandsOf(deviceId).wrapperActions, wrapperCatalog);
         for (const w of wrappers) wrapperNames.set(w.id, [w.home, w.room, w.deviceName, w.name].filter(Boolean).join(' / '));
         const wrapperReadLines = wrappers.filter((w) => w.class !== 'action').map((w) => `id=${w.id}｜名称=${wrapperNames.get(w.id)}｜读取=${w.class === 'state' ? '状态' : '属性 ' + w.attr}`).join('\n') || '（无）';
-        const wrapperLines = wrappers.filter((w) => w.class === 'action').map((w) => `id=${w.id}｜名称=${wrapperNames.get(w.id)}｜固定操作=${w.op}｜固定参数=${w.param || '无'}`).join('\n') || '（无已授权且可用的设备动作）';
+        const wrapperLines = wrappers.filter((w) => w.class === 'action').map((w) => {
+            const dyn = String(w.param).includes('{N}');
+            const paramText = dyn ? '动态数值(由你说的数字决定，call 里带 value)' : (w.param || '无');
+            return `id=${w.id}｜名称=${wrapperNames.get(w.id)}｜固定操作=${w.op}｜${dyn ? '参数' : '固定参数'}=${paramText}`;
+        }).join('\n') || '（无已授权且可用的设备动作）';
         const machine = commandMachineOf(deviceId);
         const machineName = machine && machine.name ? machine.name : deviceId;
         const catalog = commandCatalog(deviceId);
@@ -586,9 +590,10 @@ function attachAiReply(app, opts) {
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
 ${sceneLines}
 
-可执行的设备动作封装（kind 必须为 wrapper，只能执行下列具体设备的固定动作，不得修改参数）：
+可执行的设备动作封装（kind 必须为 wrapper，只能执行下列具体设备的动作）：
 ${wrapperLines}
 设备动作格式：{"intent":"action","say":"准备执行","calls":[{"kind":"wrapper","id":"上面列出的 wa_ 开头 id"}]}
+动态数值封装（仅当上面某动作的参数显示为「动态数值」）：用户给出具体数字（如「调到50%」「设到30」）时，在该 call 里额外带 value，值取用户说的那个数字（如 50、30），id 仍用原样 wa_ id。例：{"intent":"action","say":"准备调到50%","calls":[{"kind":"wrapper","id":"wa_xxx","value":50}]}。这类动作用户没给数字时必须用 chat 追问，不得自己编数字；value 必须是纯数字，不带 % 号；没显示「动态数值」的动作一律不得带 value。
 同名设备或目标不明确时必须用 chat 追问；手动控制与设备动作实现同一件事时只选一种，不得重复执行。
 
 可读取的设备能力（只读，禁止放进 action/calls；查询时 reads 使用下面的 wa_ id，不得自行指定实体或属性）：
@@ -661,10 +666,27 @@ mute_off｜取消静音
         if (!raw || typeof raw !== 'object') return '';
         const id = String(raw.id || raw.sceneId || '').trim();
         if (raw.kind && String(raw.kind) !== callKind(id)) return '';
-        if (Object.keys(raw).some((key) => !['kind', 'id', 'sceneId'].includes(key))) return '';
+        // value 仅用于声明了 {N} 占位符的动态封装，具体是否采用由执行层按封装定义决定。
+        if (Object.keys(raw).some((key) => !['kind', 'id', 'sceneId', 'value'].includes(key))) return '';
         return id;
     }
 
+    // 运行时数值：模型在动态封装的 call 里带 value。只接受普通数字串，范围由
+    // ha_catalog 的 spec.min/max 在执行时强校验（如亮度 0-100），这里只挡脏数据。
+    function callValueOf(raw) {
+        if (!raw || typeof raw !== 'object' || !Object.prototype.hasOwnProperty.call(raw, 'value')) return null;
+        const v = raw.value;
+        if (typeof v !== 'number' && typeof v !== 'string') return null;
+        const s = String(v).trim();
+        // 只接受非负值：动态封装当前用于亮度/百分比类（0-100），负值会被 HA 当成
+        // 相对调节（-5=减5），与"调到 N"的绝对语义冲突，一律当无效数字丢弃。
+        if (!/^\d+(?:\.\d+)?$/.test(s)) return null;
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+    }
+
+    // 返回 [{ id, value }]：value 只对声明了 {N} 占位符的封装有意义，其余为 null。
+    // 注意 id 仍是字符串（sceneIdOfCall 的结果），调用方按对象解构取值即可。
     function pickSceneCalls(obj, deviceId, cfg) {
         const grants = commandsOf(deviceId);
         const allow = new Set([...grants.scenes, ...grants.wrapperActions.map((item) => item.id)]);
@@ -674,7 +696,7 @@ mute_off｜取消静音
             const id = sceneIdOfCall(raw);
             if (!id || !allow.has(id) || seen.has(id)) continue;
             seen.add(id);
-            out.push(id);
+            out.push({ id, value: (typeof raw === 'object' && raw) ? callValueOf(raw) : null });
             if (out.length >= cfg.cmdMaxActions) break;
         }
         return out;
@@ -784,15 +806,18 @@ mute_off｜取消静音
     }
 
     // 并行执行多个手动控制。超时不等于失败：场景可能还在后台跑，播报要说「已开始执行」。
-    async function executeSceneCalls(ids, deviceId) {
-        return Promise.all(ids.map(async (id) => {
+    // calls 元素为 { id, value }；value 只对 {N} 动态封装生效，由执行层按封装定义校验。
+    async function executeSceneCalls(calls, deviceId) {
+        return Promise.all(calls.map(async (call) => {
+            const id = call.id;
+            const value = call.value;
             try {
                 const current = commandsOf(deviceId);
                 let execution;
                 if (callKind(id) === 'wrapper') {
                     const grant = current.wrapperActions.find((g) => g.id === id);
                     if (!grant || typeof runWrapperAction !== 'function') return { id, ok: false, reason: '设备动作未授权或执行器未就绪' };
-                    execution = runWrapperAction(grant, () => commandsOf(deviceId).wrapperActions.some((g) => g.id === id && g.fingerprint === grant.fingerprint));
+                    execution = runWrapperAction(grant, () => commandsOf(deviceId).wrapperActions.some((g) => g.id === id && g.fingerprint === grant.fingerprint), value);
                 } else {
                     if (!current.scenes.includes(id) || !commandSceneRun) return { id, ok: false, reason: '手动控制未授权或执行器未就绪' };
                     execution = commandSceneRun(id);
@@ -1675,8 +1700,9 @@ mute_off｜取消静音
                 // Music owns the playback channel; do not enqueue a competing TTS answer.
                 sentences = [{ t: answer, d: answer, u: '' }];
             } else if (cmdObj && intent === 'action') {
-                const ids = pickSceneCalls(cmdObj, deviceId, cfg);
-                if (!ids.length) {
+                const calls = pickSceneCalls(cmdObj, deviceId, cfg);
+                const ids = calls.map((c) => c.id);
+                if (!calls.length) {
                     // 模型想执行但白名单里没有：绝不能沿用模型「已经打开」的确认语，
                     // 否则用户会以为执行成功，实际什么都没发生。
                     const denied = cmdPhrase(lang, '这个动作不在授权范围内，我没有执行', '呢個動作未獲授權，我冇執行');
@@ -1688,7 +1714,7 @@ mute_off｜取消静音
                 } else {
                     const say = cmdPhrase(lang, '好的，我尝试执行', '好，我試下執行');
                     // 执行与「确认语」合成并行：总延迟约 max(执行, 合成)，不是相加。
-                    const execP = timed('execute', () => executeSceneCalls(ids, deviceId));
+                    const execP = timed('execute', () => executeSceneCalls(calls, deviceId));
                     const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice));
                     const results = await execP;
                     cmdStatus = actionStatusText(results, deviceId, lang);
@@ -1894,10 +1920,12 @@ mute_off｜取消静音
         const catalog = await commandWrapperList();
         const allowed = wrapperAuth.authorized(commandsOf(id).wrapperActions, catalog);
         const calls = pickSceneCalls(obj, id, cfg);
-        const targets = calls.map((key) => {
+        const targets = calls.map((call) => {
+            const key = call.id;
             if (callKind(key) === 'wrapper') {
                 const w = allowed.find((w) => w.id === key && w.class === 'action');
-                return w ? { id: key, name: w.deviceName + ' / ' + w.name, entityId: w.entityId, op: w.op, param: w.param, fingerprint: w.fingerprint } : null;
+                return w ? { id: key, name: w.deviceName + ' / ' + w.name, entityId: w.entityId, op: w.op, param: w.param,
+                    fingerprint: w.fingerprint, dynamic: String(w.param).includes('{N}'), value: call.value } : null;
             }
             const s = commandSceneList().find((s) => s.id === key);
             return s ? { id: key, name: s.name, actions: s.actionTexts || [], definition: s.definition || [] } : null;
@@ -1970,7 +1998,7 @@ mute_off｜取消静音
                     verification: '本机音量动作只在真实提问时随应答下发，由设备自行执行；后台测试不会远程改音量。',
                 });
             }
-            const results = fresh.intent === 'action' ? await executeSceneCalls(fresh.targets.map((t) => t.id), test.id)
+            const results = fresh.intent === 'action' ? await executeSceneCalls(fresh.targets.map((t) => ({ id: t.id, value: t.value })), test.id)
                 : fresh.intent === 'query' ? await readStatesOf(fresh.reads, test.id) : [];
             const narration = fresh.intent === 'query' ? await narrateReadResults(results, test.id, test.question, cfg, 'zh-CN') : null;
             return jsonOk(res, { source: '后台文字测试', intent: fresh.intent, results, narration,

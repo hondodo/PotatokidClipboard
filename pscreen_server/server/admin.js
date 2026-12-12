@@ -2314,13 +2314,24 @@ function attachAdmin(app, options = {}) {
         runManualScene: (sceneId) => sceneEngine.run(sceneId, { reason: 'voice', force: true }),
         listWrapperActions: async () => require('./voice_wrappers').buildCatalog(
             await haCatalogService.getCatalog(), deviceTypeService.list()),
-        runWrapperAction: async (grant, isStillAllowed) => {
+        runWrapperAction: async (grant, isStillAllowed, runtimeValue) => {
             const wrappers = require('./voice_wrappers');
             const rawCatalog = await haCatalogService.getCatalog();
             const catalog = wrappers.buildCatalog(rawCatalog, deviceTypeService.list());
             const item = wrappers.authorized([grant], catalog)[0];
             if (!item || item.class !== 'action' || !isStillAllowed()) return { ok: false, reason: '授权已撤销、非动作能力或定义已变化' };
-            await callHaService(item.entityId, item.op, item.param, () => isStillAllowed()
+            // 动态数值封装：只有 param 明确含 {N} 占位符时才用运行时 value 替换。
+            // 占位符本身写死在封装里、进授权指纹；模型给的 value 只替换数字，改不了动作/实体/授权。
+            // 固定参数封装即使收到 value 也忽略，防止越权改参数。数值范围由 callHaService 内
+            // resolveActionValue 按动作 spec.min/max 强校验（亮度即 0-100）。
+            let param = item.param;
+            if (String(param).includes('{N}')) {
+                if (runtimeValue === null || runtimeValue === undefined || !Number.isFinite(Number(runtimeValue))) {
+                    return { ok: false, reason: '该动作需要明确的数值，未取到有效数字' };
+                }
+                param = String(param).replace(/\{N\}/g, String(runtimeValue));
+            }
+            await callHaService(item.entityId, item.op, param, () => isStillAllowed()
                 && wrappers.authorized([grant], wrappers.buildCatalog(rawCatalog, deviceTypeService.list())).length === 1);
             return { ok: true };
         },
