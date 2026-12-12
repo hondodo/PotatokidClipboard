@@ -76,6 +76,36 @@ function saved() {
 
 console.log('=== 手动控制执行分支测试 ===');
 
+ok('normalizeScene: 有分支时编辑器自带的空白 HA 动作被忽略，不再报实体 ID 格式错', () => {
+  const placeholder = { type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' };
+  const s = normalizeScene({
+    name: '空白默认动作', kind: 'manual', actions: [placeholder],
+    branches: [{ name: '灯开', when: { rules: [{ conditions: [
+      { type: 'ha_state', entityId: 'light.living', op: 'eq', value: 'on' },
+    ] }] }, actions: [action('分支动作')] }],
+  });
+  assert.strictEqual(s.actions.length, 0, '空白默认动作应被过滤');
+  assert.strictEqual(s.branches[0].actions.length, 1, '真实分支动作应保留');
+});
+ok('normalizeScene: 无分支时空白 HA 动作仍报错（保持原有校验）', () => {
+  assert.throws(() => normalizeScene({
+    name: '无分支空动作', kind: 'manual', actions: [
+      { type: 'ha', entityId: '', action: 'turn_on', param: '' },
+    ], branches: [],
+  }), /实体 ID 格式不对/);
+});
+ok('normalizeScene: 分支动作里的空白 HA 动作被忽略', () => {
+  const placeholder = { type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' };
+  const s = normalizeScene({
+    name: '空白分支动作', kind: 'manual', actions: [],
+    branches: [{ name: '灯开', when: { rules: [{ conditions: [
+      { type: 'ha_state', entityId: 'light.living', op: 'eq', value: 'on' },
+    ] }] }, actions: [placeholder, action('真动作')] }],
+  });
+  assert.strictEqual(s.branches[0].actions.length, 1);
+  assert.strictEqual(s.branches[0].actions[0].label, '真动作');
+});
+
 ok('normalizeScene: 有分支时默认动作可为空，完全没有动作仍报错', () => {
   const s = normalizeScene({
     name: '允许空默认', kind: 'manual', actions: [],

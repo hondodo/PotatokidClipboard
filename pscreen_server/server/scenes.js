@@ -334,12 +334,34 @@ function normalizeBranchCondition(raw, index, branchName) {
     return normalizeCondition(raw, index);
 }
 
+/**
+ * 编辑器自带的空白占位动作：不算真实动作。
+ * 手动控制加了分支后，默认动作可留空（都不命中=空操作），此时编辑器初始化的那条
+ * {type:'ha', entityId:'', action:'turn_on'} 必须被忽略，否则会在下面被当成
+ * 「实体 ID 格式不对」，导致整条场景保存不了。
+ */
+function isBlankAction(item) {
+    if (!item || typeof item !== 'object') return false;
+    const type = String(item.type || '').trim();
+    if (type === 'ha') {
+        return !safeString(item.entityId, 128) && !safeString(item.param, 32)
+            && !safeString(item.label, 60) && (!item.action || item.action === 'turn_on');
+    }
+    if (type === 'remote') {
+        return !safeString(item.target, 64) && !safeString(item.action, 40)
+            && !safeString(item.param, 32) && !safeString(item.label, 60);
+    }
+    if (type === 'scene') return !safeString(item.sceneId, 40);
+    return false; // delay 等有默认秒数，不能算空
+}
+
 /** 动作列表归一化：场景主动作与分支动作共用，避免两处校验口径漂移。 */
 function normalizeActions(rawActions, ctx, options = {}) {
     const prefix = options.prefix || '';
     const allowEmpty = options.allowEmpty === true;
     const limitLabel = options.limitLabel || '单个场景';
-    const list = Array.isArray(rawActions) ? rawActions : [];
+    let list = Array.isArray(rawActions) ? rawActions : [];
+    if (allowEmpty) list = list.filter((item) => !isBlankAction(item));
     if (!list.length && !allowEmpty) throw new Error(`${prefix}至少要有一个动作`);
     if (list.length > MAX_ACTIONS) throw new Error(`${prefix}${limitLabel}最多 ${MAX_ACTIONS} 个动作`);
     return list.map((item, index) => {

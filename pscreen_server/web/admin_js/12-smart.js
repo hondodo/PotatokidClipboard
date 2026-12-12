@@ -1392,6 +1392,20 @@
             conditions: (rule.conditions || []).map(serializeCondition),
           })),
         });
+        // 新建手动控制自带一条空白 HA 动作；加分支后默认动作可留空，
+        // 这条占位动作不该被当真实动作提交（否则服务端报「实体 ID 格式不对」）。
+        const isBlankAction = (action) => {
+          if (!action) return true;
+          if (action.type === 'ha') {
+            return !(action.entityId || '').trim() && !(action.param || '').trim()
+              && !(action.label || '').trim() && (!action.action || action.action === 'turn_on');
+          }
+          if (action.type === 'remote') {
+            return !(action.target || '') && !(action.action || '') && !(action.param || '').trim();
+          }
+          if (action.type === 'scene') return !(action.sceneId || '').trim();
+          return false;
+        };
 
         const payload = {
           name: (draft.name || '').trim(),
@@ -1399,7 +1413,10 @@
           enabled: draft.enabled !== false,
           cooldownSec: Number(draft.cooldownSec) || 0,
           window: draft.window,
-          actions: draft.actions.map(serializeAction),
+          // 有分支时丢掉编辑器自带的空白默认动作；无分支时保留原逻辑（至少要一个动作）。
+          actions: (draft.kind === 'manual' && draft.branches.length
+            ? draft.actions.filter((action) => !isBlankAction(action))
+            : draft.actions).map(serializeAction),
         };
         if (draft.kind === 'manual') {
           // 执行分支与后台 trigger 完全分离；手动控制不会被后台自动触发。
@@ -1407,7 +1424,7 @@
             id: branch.id || '',
             name: (branch.name || '').trim(),
             when: serializeRules(branch.when && branch.when.rules),
-            actions: branch.actions.map(serializeAction),
+            actions: branch.actions.filter((action) => !isBlankAction(action)).map(serializeAction),
           }));
         } else {
           // 规则内 AND、规则间 OR；服务端只认 rules 结构，旧结构在读入时已迁移。
