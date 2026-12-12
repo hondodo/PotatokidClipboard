@@ -1170,6 +1170,9 @@
       width: 21px; height: 21px; border-radius: 50%; font-size: 11px; font-weight: 600;
       background: rgba(95, 211, 196, .16); color: var(--text); flex: 0 0 auto; }
     .smart-condition-body .smart-field-row { margin-top: 6px; }
+    .smart-wait-cond { display: flex; flex-direction: column; gap: 6px; }
+    .smart-wait-cond > .smart-field-row { margin-top: 4px; }
+    .smart-scene-desc.warn { color: #ff8a80; }
     .smart-ent-pick { display: flex; gap: 6px; align-items: center; min-width: 0; }
     .smart-ent-pick input { flex: 1 1 150px; min-width: 0; }
     .smart-weekdays { display: flex; flex-wrap: wrap; gap: 6px 10px; margin: 4px 0 8px; }

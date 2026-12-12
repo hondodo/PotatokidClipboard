@@ -1015,6 +1015,7 @@
               <option value="remote">中控 / 电视</option>
               <option value="scene">手动控制</option>
               <option value="delay">等待</option>
+              <option value="wait_condition">等待条件</option>
             </select>
             <label class="smart-onerror" title="勾上后这条失败也继续执行后面的动作">
               <input type="checkbox" data-a="onError"> 失败也继续
@@ -1036,14 +1037,19 @@
           // 换类型时清掉另一类字段，避免残留脏值被提交。
           if (action.type === 'delay') {
             action.seconds = action.seconds || 5;
-            delete action.entityId; delete action.target; delete action.sceneId;
+            delete action.entityId; delete action.target; delete action.sceneId; delete action.cond;
+          } else if (action.type === 'wait_condition') {
+            action.cond = action.cond || { type: 'ha_state', entityId: '', attr: '', op: 'eq', value: '' };
+            action.intervalSec = action.intervalSec || 3;
+            action.maxTries = action.maxTries || 10;
+            delete action.seconds; delete action.entityId; delete action.target; delete action.sceneId;
           } else if (action.type === 'ha') {
             action.entityId = action.entityId || '';
             action.action = 'turn_on';
             action.custom = false;
-            delete action.seconds; delete action.target; delete action.sceneId;
+            delete action.seconds; delete action.target; delete action.sceneId; delete action.cond;
           } else if (action.type === 'scene') {
-            delete action.seconds; delete action.entityId; delete action.target;
+            delete action.seconds; delete action.entityId; delete action.target; delete action.cond;
             // 默认指向第一条可用的手动控制，省一次点击；没有就留空提示去建。
             if (!action.sceneId) {
               const first = (state.scenes || []).find((item) => item.kind === 'manual' && item.id !== draft.id);
@@ -1055,7 +1061,7 @@
             action.target = action.target || '';
             action.action = action.action || '';
             action.param = action.param || '';
-            delete action.seconds; delete action.entityId; delete action.sceneId;
+            delete action.seconds; delete action.entityId; delete action.sceneId; delete action.cond;
           }
           renderActionBody(row.querySelector('.smart-action-body'), action);
         });
@@ -1103,6 +1109,30 @@
           action.seconds = Number(event.target.value) || 1;
         });
         box.appendChild(label);
+        return;
+      }
+      if (action.type === 'wait_condition') {
+        action.cond = action.cond || { type: 'ha_state', entityId: '', attr: '', op: 'eq', value: '' };
+        const wrap = document.createElement('div');
+        wrap.className = 'smart-wait-cond';
+        wrap.innerHTML = `
+          <p class="smart-note">实时轮询下面的条件：满足就立刻往下走；每次间隔一段时间再读，读不到或超时按「失败也继续」处理。不使用后台轮询缓存。</p>
+          <div class="smart-condition-body" data-role="wait-cond"></div>
+          <div class="smart-field-row">
+            <label class="smart-field"><span>每隔（秒）</span>
+              <input type="number" data-role="interval" min="1" max="60" value="${Number(action.intervalSec) || 3}"></label>
+            <label class="smart-field"><span>最多检查（次）</span>
+              <input type="number" data-role="tries" min="1" max="30" value="${Number(action.maxTries) || 10}"></label>
+          </div>
+          <p class="smart-note">间隔×次数最多 600 秒。例如每 3 秒查 10 次 = 最多等 30 秒。</p>`;
+        renderConditionBody(wrap.querySelector('[data-role="wait-cond"]'), action.cond, { branch: true });
+        wrap.querySelector('[data-role="interval"]').addEventListener('input', (event) => {
+          action.intervalSec = Number(event.target.value) || 3;
+        });
+        wrap.querySelector('[data-role="tries"]').addEventListener('input', (event) => {
+          action.maxTries = Number(event.target.value) || 10;
+        });
+        box.appendChild(wrap);
         return;
       }
 
@@ -1342,7 +1372,17 @@
           return;
         }
         desc.classList.remove('warn');
-        const texts = (target.actionTexts || []).join(' · ') || '（这个手动控制还没有动作）';
+        // 有分支的手动控制主动作常为空（都不命中=空操作），真正干活的在分支里。
+        // 只列 actionTexts 会误显示「还没有动作」——把分支动作也并进来。
+        let texts = (target.actionTexts || []).join(' · ');
+        const branchTexts = Array.isArray(target.branchTexts) ? target.branchTexts : [];
+        for (const branch of branchTexts) {
+          const branchActions = (branch.actions || []).join(' · ');
+          if (branchActions) {
+            texts += `${texts ? '｜' : ''}分支「${branch.name || ''}」：${branchActions}`;
+          }
+        }
+        if (!texts) texts = '（这个手动控制还没有动作）';
         const cool = Number(target.cooldownSec) || 0;
         desc.textContent = `${texts}${cool ? `｜冷却 ${cool} 秒（被动作调用时忽略冷却）` : ''}`;
       };
@@ -1380,6 +1420,15 @@
 
         const serializeAction = (action) => {
           if (action.type === 'delay') return { type: 'delay', seconds: Number(action.seconds) || 1, onError: action.onError };
+          if (action.type === 'wait_condition') {
+            return {
+              type: 'wait_condition',
+              cond: serializeCondition(action.cond || { type: 'ha_state' }),
+              intervalSec: Number(action.intervalSec) || 3,
+              maxTries: Number(action.maxTries) || 10,
+              onError: action.onError,
+            };
+          }
           if (action.type === 'remote') {
             return { type: 'remote', target: action.target || '', action: action.action || '', param: (action.param || '').trim(), onError: action.onError };
           }

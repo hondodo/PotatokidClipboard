@@ -23,6 +23,13 @@ const path = require('path');
 const MAX_ACTIONS = 20;
 const MAX_NAME_LEN = 40;
 const MAX_DELAY_SEC = 600;
+// 等待条件动作：每 intervalSec 秒读一次状态，最多 maxTries 次；
+// 总时长硬上限与 delay 对齐（10 分钟），避免误配把整条场景卡死。
+const MAX_WAIT_INTERVAL_SEC = 60;
+const MAX_WAIT_TRIES = 30;
+const MAX_WAIT_TOTAL_SEC = 600;
+const WAIT_DEFAULT_INTERVAL_SEC = 3;
+const WAIT_DEFAULT_TRIES = 10;
 const MAX_COOLDOWN_SEC = 3600;
 const MAX_HOLD_SEC = 3600;
 const ACTION_TIMEOUT_MS = 10 * 1000;
@@ -54,7 +61,7 @@ const SOFT_DELETE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const TIME_TICK_MS = 30 * 1000;
 
 const TRIGGER_TYPES = new Set(['presence', 'button', 'time', 'ha_state', 'window']);
-const ACTION_TYPES = new Set(['ha', 'remote', 'delay', 'scene']);
+const ACTION_TYPES = new Set(['ha', 'remote', 'delay', 'scene', 'wait_condition']);
 // HA 实体状态比较：等于 / 不等于 / 包含 / 大于 / 小于 / 存在
 // 大于/小于既比数字（温度、音量），也比 ISO 时间戳（开机/关机事件谁更新）。
 const HA_STATE_OPS = new Set(['eq', 'neq', 'contains', 'gt', 'lt', 'exists']);
@@ -255,6 +262,10 @@ function describeAction(action, ctx) {
     const label = (ctx && ctx.labelOf) ? ctx.labelOf(action) : '';
     if (label) return label;
     if (action.type === 'delay') return `等待 ${action.seconds} 秒`;
+    if (action.type === 'wait_condition') {
+        const condText = describeCondition(action.cond, ctx);
+        return `等到（每 ${action.intervalSec}s，最多 ${action.maxTries} 次）：${condText}`;
+    }
     if (action.type === 'scene') {
         const name = (ctx && ctx.sceneName) ? ctx.sceneName(action.sceneId) : '';
         return name ? `手动控制「${name}」` : `手动控制（${action.sceneId || '未选'}）`;
@@ -355,6 +366,19 @@ function isBlankAction(item) {
     return false; // delay 等有默认秒数，不能算空
 }
 
+/**
+ * 等待条件的子条件归一化：只开放能即时读取的实体状态。
+ * 复用 normalizeCondition 的字段与比较口径（含 valueFrom 实体对实体），
+ * 但不接受 presence/button/time/window 这些触发层语义。
+ */
+function normalizeWaitCondition(raw, index, prefix) {
+    const type = String(raw && raw.type || '').trim();
+    if (type !== 'ha_state') {
+        throw new Error(`${prefix}第 ${index + 1} 个动作（等待条件）只能用实体状态条件`);
+    }
+    return normalizeCondition(raw, index);
+}
+
 /** 动作列表归一化：场景主动作与分支动作共用，避免两处校验口径漂移。 */
 function normalizeActions(rawActions, ctx, options = {}) {
     const prefix = options.prefix || '';
@@ -373,6 +397,17 @@ function normalizeActions(rawActions, ctx, options = {}) {
             const seconds = clampInt(a.seconds, 1, MAX_DELAY_SEC, 0);
             if (!seconds) throw new Error(`${prefix}第 ${index + 1} 个动作（等待）需要 1–${MAX_DELAY_SEC} 秒`);
             return { type, seconds, onError };
+        }
+        if (type === 'wait_condition') {
+            // 只接受 ha_state：等待条件是执行期反复实时读取，window 类没有意义，
+            // presence/button/time 属于触发层语义，放进动作里只会永远不满足。
+            const cond = normalizeWaitCondition(a.cond, index, prefix);
+            const intervalSec = clampInt(a.intervalSec, 1, MAX_WAIT_INTERVAL_SEC, WAIT_DEFAULT_INTERVAL_SEC);
+            const maxTries = clampInt(a.maxTries, 1, MAX_WAIT_TRIES, WAIT_DEFAULT_TRIES);
+            if (intervalSec * maxTries > MAX_WAIT_TOTAL_SEC) {
+                throw new Error(`${prefix}第 ${index + 1} 个动作（等待条件）间隔×次数最多 ${MAX_WAIT_TOTAL_SEC} 秒`);
+            }
+            return { type, cond, intervalSec, maxTries, onError };
         }
         if (type === 'scene') {
             const sceneId = safeString(a.sceneId, 40);
@@ -818,6 +853,48 @@ function attachScenes(options = {}) {
                     steps.push({ i: i + 1, type: 'delay', label, status: 'ok', ms: Date.now() - t0 });
                     continue;
                 }
+                if (action.type === 'wait_condition') {
+                    // 实时轮询：第一轮立即读，之后每 intervalSec 读一次；
+                    // 条件命中即往下走，用完 maxTries 仍未命中按 onError 处理。
+                    // 每轮之间分片 sleep，期间场景被停用/删除就中断。
+                    const intervalMs = Math.min(MAX_WAIT_INTERVAL_SEC, Math.max(1, Number(action.intervalSec) || WAIT_DEFAULT_INTERVAL_SEC)) * 1000;
+                    const tries = Math.min(MAX_WAIT_TRIES, Math.max(1, Number(action.maxTries) || WAIT_DEFAULT_TRIES));
+                    let matched = false;
+                    let readError = '';
+                    for (let attempt = 1; attempt <= tries; attempt += 1) {
+                        const fresh = findScene(id);
+                        if (!fresh || (!force && !fresh.enabled)) { interrupted = true; break; }
+                        try {
+                            const states = await freshStatesForCondition(action.cond);
+                            if (freshConditionMet(action.cond, states)) { matched = true; break; }
+                        } catch (error) {
+                            readError = error.message; // 读失败不猜，整步失败
+                            break;
+                        }
+                        if (attempt < tries) {
+                            const until = Date.now() + intervalMs;
+                            while (Date.now() < until) {
+                                await sleep(Math.min(500, until - Date.now()));
+                                const alive = findScene(id);
+                                if (!alive || (!force && !alive.enabled)) { interrupted = true; break; }
+                            }
+                            if (interrupted) break;
+                        }
+                    }
+                    if (interrupted) {
+                        steps.push({ i: i + 1, type: 'wait_condition', label, status: 'cancelled', ms: Date.now() - t0 });
+                        break;
+                    }
+                    if (readError || !matched) {
+                        const reason = readError || `等待 ${tries} 次仍未满足条件`;
+                        if (!firstError) firstError = `${label}：${reason}`;
+                        steps.push({ i: i + 1, type: 'wait_condition', label, status: 'failed', error: reason, ms: Date.now() - t0 });
+                        if (action.onError !== 'continue') break;
+                    } else {
+                        steps.push({ i: i + 1, type: 'wait_condition', label, status: 'ok', ms: Date.now() - t0 });
+                    }
+                    continue;
+                }
                 if (action.type === 'scene') {
                     // 嵌套执行：不走 runAction（那是单一 HA/遥控动作的执行器），
                     // 直接调自身 run，让它自己的冷却记录、执行结果、日志都照常更新。
@@ -988,6 +1065,29 @@ function attachScenes(options = {}) {
         const rules = ruleListOf(scene.trigger);
         if (!rules.length) return false;
         return rules.some((rule) => rule.conditions.every((cond) => evalCondition(cond, now, ctx)));
+    }
+
+    /**
+     * 等待条件动作：每轮实时读一次条件引用到的实体（含比较实体），
+     * 与执行分支同一口径，不使用自动化轮询缓存。读失败直接抛错（不猜、不拿旧值）。
+     */
+    async function freshStatesForCondition(cond) {
+        const ids = new Set();
+        if (cond.entityId && !cond.entityId.startsWith('remote.')) ids.add(cond.entityId);
+        if (cond.valueFrom && !cond.valueFrom.entityId.startsWith('remote.')) {
+            ids.add(cond.valueFrom.entityId);
+        }
+        let states = {};
+        if (ids.size) {
+            if (!getStates) throw new Error('HA 状态读取器未就绪，无法等待条件');
+            try {
+                const got = await getStates([...ids]);
+                states = got && typeof got === 'object' ? got : {};
+            } catch (error) {
+                throw new Error(`读取等待条件状态失败：${error.message}`);
+            }
+        }
+        return states;
     }
 
     /**
