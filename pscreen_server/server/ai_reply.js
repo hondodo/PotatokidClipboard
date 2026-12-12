@@ -2100,9 +2100,10 @@ mute_off｜取消静音
         const machine = commandMachineOf(device);
         if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
             return jsonFail(res, '请选择有效的 ESP 主机');
+        // oled-8.00 起远程触发才认识 recordvad（静音自动收尾）；旧固件只有 record5。
         const version = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
-        if (!version || Number(version[1]) < 7 || (Number(version[1]) === 7 && Number(version[2]) < 94))
-            return jsonFail(res, '请先等待设备升级至 oled-7.94 或更新版本');
+        if (!version || Number(version[1]) < 8)
+            return jsonFail(res, '请先等待设备升级至 oled-8.00 或更新版本');
         if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
             return jsonFail(res, '设备近期未上报，请确认在线后再测试');
         const previous = remoteTests.get(device);
@@ -2112,8 +2113,8 @@ mute_off｜取消静音
         const now = Date.now();
         remoteTests.set(device, { token: require('crypto').randomBytes(24).toString('hex'),
             state: 'queued', createdAt: now, expiresAt: now + 90000 });
-        log('[ai-remote] device=' + device + ' queued durationMs=5000 ttlMs=90000');
-        return jsonOk(res, { device, durationMs: 5000 }, '等待设备领取；90 秒未领取自动取消');
+        log('[ai-remote] device=' + device + ' queued mode=vad ttlMs=90000');
+        return jsonOk(res, { device, mode: 'vad' }, '等待设备领取；90 秒未领取自动取消');
     });
     app.get('/api/device/esp/ai-reply/remote-claim', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
@@ -2126,7 +2127,7 @@ mute_off｜取消静音
         job.claimedAt = Date.now();
         const floor = Number((readReplies()[id] || {}).sid) || 0;
         log('[ai-remote] device=' + id + ' claimed queueMs=' + (job.claimedAt - job.createdAt));
-        return res.end('record5|' + floor);
+        return res.end('recordvad|' + floor);
     });
     app.get('/api/admin/ai-reply/remote-status/:deviceId', requireAdmin, (req, res) => {
         const job = remoteTests.get(safeDeviceId(req.params.deviceId));

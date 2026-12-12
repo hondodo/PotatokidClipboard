@@ -687,7 +687,7 @@
       const device = sel ? sel.value : '';
       const status = $('ai-test-status');
       if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
-      if (!confirm('将让所选 ESP 主机录制现场声音 5 秒，上传进行识别和智能应答。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
+      if (!confirm('将让所选 ESP 主机开麦录音，检测到说完即自动上传进行识别和智能应答（一直不说话约 8 秒后自动取消）。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
       const btn = $('ai-test-btn');
       if (btn) btn.disabled = true;
       if (status) status.textContent = '提交中…';

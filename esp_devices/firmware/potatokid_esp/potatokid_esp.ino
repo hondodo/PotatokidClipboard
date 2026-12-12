@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-7.99";
+static const char *APP_VER             = "oled-8.00";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -483,6 +483,9 @@ uint32_t voiceListAt = 0;     // 打开时间，30 秒无操作自动退出
 bool     recIsAi = false;     // 本次采集是 AI 提问（区别于留言录音 / KWS 采集）
 uint32_t aiSid = 0;           // 当前提问会话号（递增，随上传带给服务端）
 bool aiRemoteCapture = false;
+// oled-8.00：远程触发改为「静音自动收尾」。true=本次远程采集由本地 VAD 判结束，
+// 复用物理按键的 aiTalkToggle(true) 同一条路径；false 仅兼容旧服务端 record5。
+bool aiRemoteVad = false;
 uint32_t aiTraceUploadAt = 0;
 uint32_t aiTraceReplyAt = 0;
 String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任务 String
@@ -4577,7 +4580,8 @@ static void drawRecCapture() {
   } else {
     snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
-  if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / 5s 自动提交", elapsed / 1000.0f);
+  if (aiRemoteCapture && aiRemoteVad) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
+  else if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / 5s 自动提交", elapsed / 1000.0f);
   else if (recIsAi && aiVadAuto) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
   else if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
   else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
@@ -4603,7 +4607,9 @@ void kwsStepCapture() {
   // 好几秒，recCapLen 只攒到 1~2 秒，断点再被 64 倍归一化放大就是杂音。
   // 现在按墙钟应得的字节数补齐，单轮最多 8 块（32ms）以免按键失去响应。
   uint32_t elapsed = millis() - recCapStartAt;
-  if (aiRemoteCapture) dataCap = (size_t)REC_RATE * 2 * 5;
+  // oled-8.00：VAD 模式不再按 5 秒封顶，沿用 recMaxSec（30s）作硬上限，
+  // 由 aiVadFeed 判静音自动收尾；只有旧 record5 分支还锁 5 秒。
+  if (aiRemoteCapture && !aiRemoteVad) dataCap = (size_t)REC_RATE * 2 * 5;
   size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
   // oled-7.72：16bit stereo，同上。
@@ -4633,7 +4639,7 @@ void kwsStepCapture() {
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
   // 到上限自动收尾；停止请求由按键/433 设置。
   elapsed = millis() - recCapStartAt;
-  if (aiRemoteCapture && elapsed >= 5000) recStopReq = true;
+  if (aiRemoteCapture && !aiRemoteVad && elapsed >= 5000) recStopReq = true;
   if (recCapLen >= dataCap || (!aiRemoteCapture && elapsed >= (uint32_t)recMaxSec * 1000)) recStopReq = true;
   if (recStopReq) kwsFinishCapture();
 }
@@ -4646,8 +4652,10 @@ void kwsFinishCapture() {
   bool isKws = recIsKws;   // 保留启动时的通道选择
   if (recIsAi) espEvent("[ai-trace] sid=%u record-end wallMs=%u audioMs=%u remote=%d",
       (unsigned)aiSid, (unsigned)(millis() - recCapStartAt),
-      (unsigned)(recCapLen * 1000ULL / (REC_RATE * 2)), aiRemoteCapture ? 1 : 0);
+      (unsigned)(recCapLen * 1000ULL / (REC_RATE * 2)),
+      aiRemoteCapture ? (aiRemoteVad ? 2 : 1) : 0);  // 2=远程VAD自动收尾
   aiRemoteCapture = false;
+  aiRemoteVad = false;
   recStopReq = false;
   bool discard = kwsDiscardPending;
   kwsDiscardPending = false;
@@ -4751,6 +4759,7 @@ void aiTalkToggle(bool autoSilence) {
   prefs.putUInt("aisid", aiSid);
   prefs.end();
   aiRemoteCapture = false;
+  aiRemoteVad = false;
   aiTraceUploadAt = 0;
   aiTraceReplyAt = 0;
   recIsAi = true;
@@ -8801,21 +8810,27 @@ void loop() {
     uint32_t claimAt = millis();
     bool claimed = getText("/api/device/esp/ai-reply/remote-claim?deviceId=" + deviceId
                            + "&token=" + aiRemoteSeen, claim);
-    if (claimed && claim.startsWith("record5|") && millis() - claimAt < 10000) {
+    // oled-8.00：新服务端下发 recordvad|sid（VAD 自动收尾），仍兼容旧 record5|sid。
+    bool vadClaim = claim.startsWith("recordvad|");
+    bool fixedClaim = claim.startsWith("record5|");
+    if (claimed && (vadClaim || fixedClaim) && millis() - claimAt < 10000) {
       if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
           || voiceListMode || ampUiState || streamActive || otaInProgress
           || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
         espEvent("[ai-remote] rejected busy-or-no-mic sid=%u", (unsigned)aiSid);
       } else {
-        uint32_t floorSid = (uint32_t)strtoul(claim.substring(8).c_str(), nullptr, 10);
+        uint32_t floorSid = (uint32_t)strtoul(claim.substring(vadClaim ? 10 : 8).c_str(), nullptr, 10);
         if (floorSid > aiSid) aiSid = floorSid;
-        aiTalkToggle();
+        aiTalkToggle(vadClaim);   // 与物理「说完自动提交」同一个入口，静音检测必定武装
         if (recBusy && recCapMicOpen && recIsAi) {
           aiRemoteCapture = true;
-          espEvent("[ai-trace] sid=%u remote-record-start durationMs=5000", (unsigned)aiSid);
+          aiRemoteVad = vadClaim;
+          espEvent("[ai-trace] sid=%u remote-record-start mode=%s", (unsigned)aiSid,
+                   vadClaim ? "vad" : "fixed5");
           drawRecCapture();
         } else {
           aiRemoteCapture = false;
+          aiRemoteVad = false;
           recIsAi = false;
           espEvent("[ai-remote] rejected mic-start-failed sid=%u", (unsigned)aiSid);
         }
