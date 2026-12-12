@@ -44,6 +44,11 @@ const MAX_HA_POLL_SEC = 60;
 const MAX_RULES = 8;
 const MAX_CONDITIONS_PER_RULE = 8;
 const MAX_CONDITIONS_TOTAL = 16;
+// 手动控制的执行分支：只用于「执行时选哪条动作」，不是后台触发条件。
+// 分支条件只开放能即时求值的实体状态/时间窗；presence/button/time 属于触发层，
+// 放到执行分支里会永远是 false 或语义混乱（2026-12-12 用户确认）。
+const MAX_BRANCHES = 8;
+const BRANCH_CONDITION_TYPES = new Set(['ha_state', 'window']);
 const SOFT_DELETE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 // 定时触发的最小判定间隔：一分钟内的多次 tick 只认一次。
 const TIME_TICK_MS = 30 * 1000;
@@ -298,6 +303,100 @@ function normalizeCondition(raw, index) {
 }
 
 /**
+ * 执行分支条件：复用 trigger 的字段格式与比较规则，但只允许能即时求值的类型。
+ * presence 需要心跳窗口、button 是事件、time 是后台 tick 语义，都不能在
+ * 「点一下执行」时用缓存或事件残留来判断，所以明确拦在保存期。
+ */
+function normalizeBranchCondition(raw, index, branchName) {
+    const type = String(raw && raw.type || '').trim();
+    if (!BRANCH_CONDITION_TYPES.has(type)) {
+        throw new Error(`分支「${branchName}」第 ${index + 1} 条条件类型不支持，只能用实体状态或允许触发时间`);
+    }
+    return normalizeCondition(raw, index);
+}
+
+/** 动作列表归一化：场景主动作与分支动作共用，避免两处校验口径漂移。 */
+function normalizeActions(rawActions, ctx, options = {}) {
+    const prefix = options.prefix || '';
+    const allowEmpty = options.allowEmpty === true;
+    const limitLabel = options.limitLabel || '单个场景';
+    const list = Array.isArray(rawActions) ? rawActions : [];
+    if (!list.length && !allowEmpty) throw new Error(`${prefix}至少要有一个动作`);
+    if (list.length > MAX_ACTIONS) throw new Error(`${prefix}${limitLabel}最多 ${MAX_ACTIONS} 个动作`);
+    return list.map((item, index) => {
+        const a = item && typeof item === 'object' ? item : {};
+        const type = String(a.type || '').trim();
+        if (!ACTION_TYPES.has(type)) throw new Error(`${prefix}第 ${index + 1} 个动作类型不支持`);
+        const onError = a.onError === 'continue' ? 'continue' : 'stop';
+        if (type === 'delay') {
+            const seconds = clampInt(a.seconds, 1, MAX_DELAY_SEC, 0);
+            if (!seconds) throw new Error(`${prefix}第 ${index + 1} 个动作（等待）需要 1–${MAX_DELAY_SEC} 秒`);
+            return { type, seconds, onError };
+        }
+        if (type === 'scene') {
+            const sceneId = safeString(a.sceneId, 40);
+            if (!SCENE_ID_RE.test(sceneId)) throw new Error(`${prefix}第 ${index + 1} 个动作没选手动控制`);
+            if (ctx.existing && sceneId === ctx.existing.id) throw new Error(`${prefix}第 ${index + 1} 个动作不能引用自己`);
+            if (typeof ctx.checkScene === 'function') ctx.checkScene(sceneId, index + 1);
+            return { type, sceneId, onError };
+        }
+        if (type === 'ha') {
+            const entityId = safeString(a.entityId, 128);
+            const action = safeString(a.action, 40);
+            if (!/^[a-z_]+\.[a-z0-9_]+$/i.test(entityId)) throw new Error(`${prefix}第 ${index + 1} 个动作的实体 ID 格式不对`);
+            if (!action) throw new Error(`${prefix}第 ${index + 1} 个动作没选 HA 动作`);
+            return { type, entityId, action, param: safeString(a.param, 32), label: safeString(a.label, 60), onError };
+        }
+        const target = safeString(a.target, 64);
+        const action = safeString(a.action, 40);
+        if (!target) throw new Error(`${prefix}第 ${index + 1} 个动作没选中控或电视`);
+        if (!action) throw new Error(`${prefix}第 ${index + 1} 个动作没选遥控命令`);
+        if (typeof ctx.checkRemote === 'function') ctx.checkRemote(target, action, index + 1);
+        return { type, target, action, param: safeString(a.param, 32), label: safeString(a.label, 60), onError };
+    });
+}
+
+/** 执行分支：按顺序判断，条件结构同样内 AND / 间 OR；动作可为空（命中即空操作）。 */
+function normalizeBranches(raw, ctx) {
+    const list = Array.isArray(raw) ? raw : [];
+    if (list.length > MAX_BRANCHES) throw new Error(`最多 ${MAX_BRANCHES} 条执行分支`);
+    return list.map((item, index) => {
+        const src = item && typeof item === 'object' ? item : {};
+        const name = safeString(src.name, 40) || `分支 ${index + 1}`;
+        const rawWhen = src.when && typeof src.when === 'object' ? src.when : {};
+        // rawRules 的元素必须是「条件数组」，不是规则对象本身。
+        const rawRules = Array.isArray(rawWhen.rules)
+            ? rawWhen.rules.map((rule) => (rule && Array.isArray(rule.conditions) ? rule.conditions : []))
+            : ruleListOf(rawWhen).map((rule) => rule.conditions);
+        if (!rawRules.length) throw new Error(`分支「${name}」至少需要一条条件`);
+        if (rawRules.length > MAX_RULES) throw new Error(`分支「${name}」最多 ${MAX_RULES} 条规则`);
+        const rules = [];
+        let total = 0;
+        rawRules.forEach((conds, ruleIndex) => {
+            if (!Array.isArray(conds) || !conds.length) throw new Error(`分支「${name}」第 ${ruleIndex + 1} 条规则至少需要一条条件`);
+            if (conds.length > MAX_CONDITIONS_PER_RULE) {
+                throw new Error(`分支「${name}」第 ${ruleIndex + 1} 条规则最多 ${MAX_CONDITIONS_PER_RULE} 条条件`);
+            }
+            total += conds.length;
+            if (total > MAX_CONDITIONS_TOTAL) throw new Error(`分支「${name}」条件总数不能超过 ${MAX_CONDITIONS_TOTAL} 条`);
+            rules.push({
+                conditions: conds.map((cond, i) => normalizeBranchCondition(cond, total - conds.length + i, name)),
+            });
+        });
+        return {
+            id: safeString(src.id, 40) || `b_${index + 1}`,
+            name,
+            when: { rules },
+            actions: normalizeActions(src.actions, ctx, {
+                prefix: `分支「${name}」：`,
+                allowEmpty: true,
+                limitLabel: '单个分支',
+            }),
+        };
+    });
+}
+
+/**
  * 触发条件组归一化：新版 rules 结构落库；旧的单 trigger / 单条件组按
  * ruleListOf 的口径迁移（AND 组一条规则，OR 组一条条件一条规则）。
  */
@@ -362,42 +461,11 @@ function normalizeScene(input, ctx = {}) {
         end: HHMM_RE.test(String(rawWindow.end || '')) ? String(rawWindow.end) : '',
     };
 
-    const rawActions = Array.isArray(src.actions) ? src.actions : [];
-    if (!rawActions.length) throw new Error('至少要有一个动作');
-    if (rawActions.length > MAX_ACTIONS) throw new Error(`单个场景最多 ${MAX_ACTIONS} 个动作`);
-    const actions = rawActions.map((item, index) => {
-        const a = item && typeof item === 'object' ? item : {};
-        const type = String(a.type || '').trim();
-        if (!ACTION_TYPES.has(type)) throw new Error(`第 ${index + 1} 个动作类型不支持`);
-        const onError = a.onError === 'continue' ? 'continue' : 'stop';
-        if (type === 'delay') {
-            const seconds = clampInt(a.seconds, 1, MAX_DELAY_SEC, 0);
-            if (!seconds) throw new Error(`第 ${index + 1} 个动作（等待）需要 1–${MAX_DELAY_SEC} 秒`);
-            return { type, seconds, onError };
-        }
-        if (type === 'scene') {
-            const sceneId = safeString(a.sceneId, 40);
-            if (!SCENE_ID_RE.test(sceneId)) throw new Error(`第 ${index + 1} 个动作没选手动控制`);
-            if (existing && sceneId === existing.id) throw new Error(`第 ${index + 1} 个动作不能引用自己`);
-            // 只校验「引用的不是自动化」；目标被删了不阻断保存 —— 否则别的字段也改不动了，
-            // 运行时由执行器报错（与 ESP 按键的取舍一致）。
-            if (typeof ctx.checkScene === 'function') ctx.checkScene(sceneId, index + 1);
-            return { type, sceneId, onError };
-        }
-        if (type === 'ha') {
-            const entityId = safeString(a.entityId, 128);
-            const action = safeString(a.action, 40);
-            if (!/^[a-z_]+\.[a-z0-9_]+$/i.test(entityId)) throw new Error(`第 ${index + 1} 个动作的实体 ID 格式不对`);
-            if (!action) throw new Error(`第 ${index + 1} 个动作没选 HA 动作`);
-            return { type, entityId, action, param: safeString(a.param, 32), label: safeString(a.label, 60), onError };
-        }
-        const target = safeString(a.target, 64);
-        const action = safeString(a.action, 40);
-        if (!target) throw new Error(`第 ${index + 1} 个动作没选中控或电视`);
-        if (!action) throw new Error(`第 ${index + 1} 个动作没选遥控命令`);
-        if (typeof ctx.checkRemote === 'function') ctx.checkRemote(target, action, index + 1);
-        return { type, target, action, param: safeString(a.param, 32), label: safeString(a.label, 60), onError };
-    });
+    // 执行分支只在手动控制里有意义；自动化的 trigger 是后台触发层，不能混用。
+    const branches = kind === 'manual' ? normalizeBranches(src.branches, ctx) : [];
+    // 有分支时主动作可留空（作为「都不命中」的兜底）；分支动作也可为空（命中即空操作）。
+    // 没有分支时 normalizeActions 仍按原来的规则要求至少一个动作。
+    const actions = normalizeActions(src.actions, ctx, { allowEmpty: branches.length > 0 });
 
     const now = Date.now();
     return {
@@ -408,6 +476,7 @@ function normalizeScene(input, ctx = {}) {
         trigger,
         window,
         actions,
+        branches,
         cooldownSec: clampInt(src.cooldownSec, 0, MAX_COOLDOWN_SEC, DEFAULT_COOLDOWN_SEC),
         lastRunAt: existing ? existing.lastRunAt || 0 : 0,
         lastResult: existing ? existing.lastResult || '' : '',
@@ -551,13 +620,17 @@ function attachScenes(options = {}) {
         const walk = (id, path) => {
             const node = byId.get(id);
             if (!node) return null;
-            for (const action of node.actions) {
-                if (!action || action.type !== 'scene') continue;
-                if (action.sceneId === scene.id) return [...path, id, scene.id];
-                if (seen.has(action.sceneId)) continue;
-                seen.add(action.sceneId);
-                const hit = walk(action.sceneId, [...path, id]);
-                if (hit) return hit;
+            // 分支里的动作同样可能引用别的手动控制，拦环时不能漏掉。
+            const actionSets = [node.actions, ...(node.branches || []).map((branch) => branch.actions)];
+            for (const actions of actionSets) {
+                for (const action of actions) {
+                    if (!action || action.type !== 'scene') continue;
+                    if (action.sceneId === scene.id) return [...path, id, scene.id];
+                    if (seen.has(action.sceneId)) continue;
+                    seen.add(action.sceneId);
+                    const hit = walk(action.sceneId, [...path, id]);
+                    if (hit) return hit;
+                }
             }
             return null;
         };
@@ -660,10 +733,32 @@ function attachScenes(options = {}) {
         const steps = [];
         let firstError = '';
         let interrupted = false;
+        let chosenBranch = null;
+        let actions = scene.actions;
         const startedAt = Date.now();
         try {
-            for (let i = 0; i < scene.actions.length; i += 1) {
-                const action = scene.actions[i];
+            // 执行分支只在手动控制上生效：点按钮/语音/被自动化引用时都走这里。
+            // 后台 tick 永远只调 auto 场景的 trigger()，不会进入这条路径。
+            if (scene.kind === 'manual' && scene.branches && scene.branches.length) {
+                try {
+                    chosenBranch = await chooseBranch(scene);
+                    actions = chosenBranch ? chosenBranch.actions : scene.actions;
+                    steps.push({
+                        i: 0,
+                        type: 'branch',
+                        label: chosenBranch ? `执行分支「${chosenBranch.name}」` : '执行默认动作',
+                        status: 'ok',
+                        ms: 0,
+                    });
+                } catch (error) {
+                    // 读不到状态就整条失败，绝不带着旧缓存猜一个分支往下做。
+                    firstError = error.message;
+                    actions = [];
+                    steps.push({ i: 0, type: 'branch', label: '判断执行分支', status: 'failed', error: firstError, ms: 0 });
+                }
+            }
+            for (let i = 0; i < actions.length; i += 1) {
+                const action = actions[i];
                 const label = describeAction(action, { labelOf });
                 const t0 = Date.now();
                 if (action.type === 'delay') {
@@ -728,7 +823,7 @@ function attachScenes(options = {}) {
             : (okCount > 0 ? 'partial' : 'failed');
         if (failCount) stats.failed += 1;
         writeResult(id, { result, error: firstError });
-        log(`执行「${scene.name}」${result}${failCount ? `（${firstError}）` : ''} 用时 ${Date.now() - startedAt}ms`);
+        log(`执行「${scene.name}」${chosenBranch ? `· 分支「${chosenBranch.name}」` : ''}${result}${failCount ? `（${firstError}）` : ''} 用时 ${Date.now() - startedAt}ms`);
         return {
             ok: failCount === 0,
             sceneId: id,
@@ -736,6 +831,8 @@ function attachScenes(options = {}) {
             result,
             steps,
             error: firstError,
+            branchId: chosenBranch ? chosenBranch.id : '',
+            branchName: chosenBranch ? chosenBranch.name : '',
         };
     }
 
@@ -765,6 +862,21 @@ function attachScenes(options = {}) {
         if (win.start <= win.end) return current >= win.start && current <= win.end;
         // 跨零点：22:00-02:00
         return current >= win.start || current <= win.end;
+    }
+
+    /** 状态文本与条件的比较：触发缓存与执行分支实时读取共用同一口径。 */
+    function stateTextMatches(text, cond) {
+        if (cond.op === 'exists') return text !== '' && text !== undefined && text !== null;
+        const value = String(cond.value == null ? '' : cond.value);
+        if (cond.op === 'eq') return text === value;
+        if (cond.op === 'neq') return text !== value;
+        if (cond.op === 'contains') return String(text).indexOf(value) >= 0;
+        const a = parseFloat(text);
+        const b = parseFloat(value);
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+        if (cond.op === 'gt') return a > b;
+        if (cond.op === 'lt') return a < b;
+        return false;
     }
 
     /**
@@ -798,17 +910,7 @@ function attachScenes(options = {}) {
             // 缓存 key 带属性：同一实体可同时比 state 和某个 attribute，互不干扰。
             const cacheKey = cond.attr ? `${cond.entityId}|${cond.attr}` : cond.entityId;
             const text = haStateText.has(cacheKey) ? haStateText.get(cacheKey) : '';
-            if (cond.op === 'exists') return text !== '' && text !== undefined && text !== null;
-            const value = String(cond.value == null ? '' : cond.value);
-            if (cond.op === 'eq') return text === value;
-            if (cond.op === 'neq') return text !== value;
-            if (cond.op === 'contains') return String(text).indexOf(value) >= 0;
-            const a = parseFloat(text);
-            const b = parseFloat(value);
-            if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
-            if (cond.op === 'gt') return a > b;
-            if (cond.op === 'lt') return a < b;
-            return false;
+            return stateTextMatches(text, cond);
         }
         return false;
     }
@@ -820,6 +922,60 @@ function attachScenes(options = {}) {
         const rules = ruleListOf(scene.trigger);
         if (!rules.length) return false;
         return rules.some((rule) => rule.conditions.every((cond) => evalCondition(cond, now, ctx)));
+    }
+
+    /**
+     * 手动控制的执行分支：执行时实时读一次状态，不使用自动化 5–60 秒的轮询缓存。
+     * 一次执行只读一遍所有分支引用到的实体，避免每条分支各拉一次 HA。
+     */
+    async function freshStatesForBranches(branches) {
+        const ids = new Set();
+        for (const branch of branches) {
+            for (const rule of ruleListOf(branch.when)) {
+                for (const cond of rule.conditions) {
+                    if (cond.type === 'ha_state' && cond.entityId && !cond.entityId.startsWith('remote.')) {
+                        ids.add(cond.entityId);
+                    }
+                }
+            }
+        }
+        if (!ids.size) return {};
+        if (!getStates) throw new Error('HA 状态读取器未就绪，无法判断执行分支');
+        try {
+            const states = await getStates([...ids]);
+            return states && typeof states === 'object' ? states : {};
+        } catch (error) {
+            throw new Error(`读取执行分支状态失败：${error.message}`);
+        }
+    }
+
+    function freshConditionMet(cond, states) {
+        if (cond.type === 'window') return inWindow(cond);
+        if (cond.type !== 'ha_state') return false;
+        let text;
+        if (String(cond.entityId || '').startsWith('remote.')) {
+            text = readRemoteState(cond.entityId);
+        } else {
+            const entity = states[cond.entityId];
+            if (!entity) return false;
+            text = cond.attr ? (entity.attributes || {})[cond.attr] : entity.state;
+        }
+        return stateTextMatches(text == null ? '' : String(text), cond);
+    }
+
+    function branchMatches(branch, states) {
+        const rules = ruleListOf(branch.when);
+        return rules.some((rule) => rule.conditions.every((cond) => freshConditionMet(cond, states)));
+    }
+
+    /** 按顺序返回第一条命中的分支；都不命中返回 null，由调用方执行场景主动作。 */
+    async function chooseBranch(scene) {
+        if (!scene.branches || !scene.branches.length) return null;
+        const states = await freshStatesForBranches(scene.branches);
+        for (const branch of scene.branches) {
+            if (branchMatches(branch, states)) return branch;
+        }
+        return null;
     }
 
     /** 满足条件就触发。重复触发由 run() 里的冷却时间拦，不在求值层做边沿判断。 */
@@ -1008,12 +1164,20 @@ function attachScenes(options = {}) {
             const target = findScene(sceneId);
             return target ? target.name : '';
         };
+        const branches = Array.isArray(scene.branches) ? scene.branches : [];
         return {
             ...scene,
+            branches,
             triggerText: scene.kind === 'manual'
-                ? '点一下执行'
+                ? (branches.length ? '按执行分支判断' : '点一下执行')
                 : describeTrigger(scene.trigger, { deviceName: machineName }),
             actionTexts: scene.actions.map((action) => describeAction(action, { labelOf, sceneName })),
+            branchTexts: branches.map((branch) => ({
+                id: branch.id,
+                name: branch.name,
+                when: describeTrigger(branch.when, { deviceName: machineName }),
+                actions: branch.actions.map((action) => describeAction(action, { labelOf, sceneName })),
+            })),
         };
     }
 

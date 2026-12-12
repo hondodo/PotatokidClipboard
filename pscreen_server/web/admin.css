@@ -1136,6 +1136,32 @@
     .smart-rule-or { color: #f0b86e; background: rgba(240, 184, 110, .12); }
     .smart-rule-and { color: var(--accent); background: rgba(76, 159, 254, .12); }
     .smart-rule-add { align-self: flex-start; margin-top: 8px; }
+
+    /* 手动控制「执行分支」：条件复用规则卡片，动作复用动作行 */
+    .smart-branch-block {
+      margin: 10px 0; padding: 11px 12px; border: 1px solid var(--line);
+      border-radius: 10px; background: rgba(95, 211, 196, .035);
+    }
+    .smart-branch-block .smart-actions-head { align-items: center; flex-direction: row; flex-wrap: wrap; gap: 10px; }
+    .smart-branch-block .smart-actions-head > span { font-size: 13px; font-weight: 600; color: var(--text); }
+    .smart-branch-block .smart-actions-head > .btn { margin-left: auto; }
+    .smart-branches { display: flex; flex-direction: column; gap: 10px; margin-top: 9px; }
+    .smart-branch {
+      padding: 11px 12px; border: 1px solid var(--line);
+      border-radius: 10px; background: var(--panel-2);
+    }
+    .smart-branch-head { display: flex; align-items: center; gap: 8px; }
+    .smart-branch-head input { flex: 1 1 auto; min-width: 0; }
+    .smart-branch-head > .icon-btn { margin-left: auto; }
+    .smart-branch-no {
+      flex: 0 0 auto; padding: 2px 8px; border-radius: 10px;
+      font-size: 12px; font-weight: 600; color: var(--text);
+      background: rgba(240, 184, 110, .14); white-space: nowrap;
+    }
+    .smart-branch-hint { margin: 7px 0 0; }
+    .smart-branch .smart-rules, .smart-branch .smart-actions { margin-top: 8px; }
+    .smart-branch > .btn { margin-top: 9px; }
+
     .smart-condition { padding: 10px 11px; border: 1px solid var(--line);
       border-radius: 8px; background: var(--panel); }
     .smart-condition-head { display: flex; align-items: center; gap: 8px; margin-bottom: 9px; }

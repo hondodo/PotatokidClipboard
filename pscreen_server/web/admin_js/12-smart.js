@@ -12,6 +12,11 @@
   const SMART_MAX_RULES = 8;
   const SMART_MAX_CONDITIONS_PER_RULE = 8;
   const SMART_MAX_CONDITIONS_TOTAL = 16;
+  // 手动控制的执行分支：与后台触发条件共用 UI 组件，但只允许即时可读的条件。
+  const SMART_MAX_BRANCHES = 8;
+  const SMART_BRANCH_COND_LABEL = {
+    ha_state: '实体状态', window: '允许触发时间',
+  };
 
   state.scenes = null;
   state.sceneSettings = null;
@@ -405,6 +410,12 @@
     return { ...base, days: [], start: '', end: '' }; // window
   }
 
+  /** 执行分支的默认条件：实体状态。分支只支持实体状态/时间窗。 */
+  function smartBranchCondition(type = 'ha_state') {
+    if (type === 'window') return { type: 'window', days: [], start: '', end: '' };
+    return { type: 'ha_state', entityId: '', attr: '', op: 'eq', value: '' };
+  }
+
   /**
    * 把历史 trigger 迁移成规则卡片结构（与服务端 scenes.js 的 ruleListOf 同口径）：
    * - 旧 AND 组 → 一条规则放全部条件；旧 OR 组 → 一条条件一条规则（规则间本来就是 OR）
@@ -445,16 +456,32 @@
       cooldownSec: 30,
       trigger: { rules: [{ conditions: [smartNewCondition()] }] },
       window: { days: [], start: '', end: '' },
+      branches: [],
       actions: [{ type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' }],
     } : JSON.parse(JSON.stringify(scene));
     if (draft.kind === 'manual') {
       draft.trigger = null;
+      // 老手动控制没有 branches；编辑时统一成规则卡片结构。
+      const rawBranches = Array.isArray(draft.branches) ? draft.branches : [];
+      draft.branches = rawBranches.map((branch, index) => {
+        const rules = smartTriggerGroup(branch && branch.when).rules;
+        rules.forEach((rule) => {
+          rule.conditions = (rule.conditions || []).map((cond) =>
+            (SMART_BRANCH_COND_LABEL[cond && cond.type] ? cond : smartBranchCondition()));
+        });
+        return {
+          id: (branch && branch.id) || `b_${index + 1}_${Date.now().toString(36)}`,
+          name: (branch && branch.name) || '',
+          when: { rules },
+          actions: Array.isArray(branch && branch.actions) ? branch.actions : [],
+        };
+      });
+      // 有分支时默认动作允许为空（都不命中 = 空操作）。
     } else {
       draft.trigger = smartTriggerGroup(draft.trigger);
+      draft.branches = [];
     }
-    if (!draft.actions || !draft.actions.length) {
-      draft.actions = [{ type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' }];
-    }
+    if (!draft.actions) draft.actions = [];
 
     const form = document.createElement('div');
     form.className = 'smart-form';
@@ -479,9 +506,17 @@
         <input type="number" data-f="cooldown" min="0" max="3600">
         <small>一次执行后多少秒内不再触发，防止传感器抖动连续执行。0 = 不限制。</small>
       </label>
+      <div class="smart-branch-block"${draft.kind === 'manual' ? '' : ' hidden'}>
+        <div class="smart-actions-head">
+          <span>执行分支（按顺序判断，第一条命中即执行）</span>
+          <button class="btn small" type="button" data-op="add-branch">+ 添加分支</button>
+        </div>
+        <p class="smart-note">分支只在手动点击、语音或被自动化引用这条手动控制时判断，<strong>不会被后台自动触发</strong>。分支只支持「实体状态 / 允许触发时间」，执行时实时读一次状态，不使用自动化的轮询缓存。都不命中时执行下面的默认动作。</p>
+        <div class="smart-branches"></div>
+      </div>
       <div class="smart-actions-head">
-        <span>动作（按顺序执行）</span>
-        <small>默认「失败即停」——前面失败就不做后面（例如灯没开就不该切台）</small>
+        <span data-role="actions-label">动作（按顺序执行）</span>
+        <small data-role="actions-hint">默认「失败即停」——前面失败就不做后面（例如灯没开就不该切台）</small>
       </div>
       <div class="smart-actions"></div>
       <button class="btn small" type="button" data-op="add-action">+ 添加动作</button>
@@ -497,6 +532,9 @@
 
     const rulesBox = form.querySelector('.smart-rules');
     const actionsBox = form.querySelector('.smart-actions');
+    const branchesBox = form.querySelector('.smart-branches');
+    const actionsLabel = form.querySelector('[data-role="actions-label"]');
+    const actionsHint = form.querySelector('[data-role="actions-hint"]');
 
     /** 触发源设备下拉：感应 / 按键都只列 ESP 小屏。 */
     function espDeviceOptions() {
@@ -518,7 +556,7 @@
     }
 
     /** 单个条件的参数区。ha_state 复用「插入实体」弹窗（含遥控伪实体）。 */
-    function renderConditionBody(box, cond) {
+    function renderConditionBody(box, cond, opts = {}) {
       const devOptions = espDeviceOptions();
       if (cond.type === 'presence') {
         box.innerHTML = `<div class="smart-field-row">
@@ -565,6 +603,9 @@
           <p class="smart-note">按服务器时间，每分钟最多触发一次。</p>`;
         box.querySelector('[data-c="at"]').addEventListener('input', (e) => { cond.at = e.target.value; });
       } else if (cond.type === 'ha_state') {
+        const pollNote = opts.branch
+          ? '执行分支在手动执行时实时读一次状态，不使用后台轮询缓存；数值比较用于温度、音量等。选「有值」时不用填比较值。'
+          : `服务端每 ${esc(String((state.sceneSettings || {}).haPollSec || 15))} 秒读一次状态；数值比较用于温度、音量等。选「有值」时不用填比较值。`;
         box.innerHTML = `
           <div class="smart-field-row">
             <label class="smart-field"><span>实体（含遥控状态）</span>
@@ -583,7 +624,7 @@
             <label class="smart-field"><span>比较值</span>
               <input data-c="value" placeholder="如 on / 26 / 打开" value="${esc(cond.value || '')}"></label>
           </div>
-          <p class="smart-note" data-c="ha-note">服务端每 ${esc(String((state.sceneSettings || {}).haPollSec || 15))} 秒读一次状态；数值比较用于温度、音量等。选「有值」时不用填比较值。</p>`;
+          <p class="smart-note" data-c="ha-note">${pollNote}</p>`;
         box.querySelector('[data-c="op"]').value = cond.op || 'eq';
         box.querySelector('[data-c="entityId"]').addEventListener('input', (e) => { cond.entityId = e.target.value.trim(); });
         box.querySelector('[data-c="attr"]').addEventListener('input', (e) => { cond.attr = e.target.value.trim(); });
@@ -599,7 +640,7 @@
           const wrappers = typeof buildWrapperPickerEntities === 'function'
             ? await buildWrapperPickerEntities(['state', 'attr']) : [];
           openEntityPicker({
-            title: '选择触发条件 · 实体状态',
+            title: opts.branch ? '选择执行分支条件 · 实体状态' : '选择触发条件 · 实体状态',
             value: cond.entityId || '',
             // 与 ESP「插入实体到主状态」同源：HA 实体 + 遥控状态伪实体混选。
             extraEntities: typeof espRemoteStatusEntities === 'function' ? espRemoteStatusEntities() : null,
@@ -648,52 +689,56 @@
       }
     }
 
+    function conditionsCount(rules) {
+      return (rules || []).reduce((sum, rule) => sum + ((rule && rule.conditions) || []).length, 0);
+    }
     function totalConditions() {
-      if (!draft.trigger) return 0;
-      return draft.trigger.rules.reduce((sum, rule) => sum + rule.conditions.length, 0);
+      return draft.trigger ? conditionsCount(draft.trigger.rules) : 0;
     }
 
     /**
      * 新增后重画整块，旧 DOM 会失效；用 rAF 再定位新卡片并滚过去。
-     * 不滚的话用户在长表单里看不到变化，会以为点了没加上反复点。
+     * box 限定作用域：触发规则和多个分支同时存在时 data-rule-index 会重复，
+     * 不能再用 form.querySelector 全局找。
      */
-    function scrollSmartInto(ruleIndex, condIndex) {
+    function scrollSmartInto(box, ruleIndex, condIndex) {
       requestAnimationFrame(() => {
         const selector = condIndex == null
           ? `.smart-rule[data-rule-index="${ruleIndex}"]`
           : `.smart-rule[data-rule-index="${ruleIndex}"] .smart-condition[data-cond-index="${condIndex}"]`;
-        const target = form.querySelector(selector);
+        const target = box.querySelector(selector);
         if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
     }
 
-    function addCondition(ruleIndex) {
-      if (!draft.trigger) return;
-      const rule = draft.trigger.rules[ruleIndex];
+    function addCondition(box, rules, opts, ruleIndex) {
+      const rule = rules[ruleIndex];
       if (!rule) return;
-      if (totalConditions() >= SMART_MAX_CONDITIONS_TOTAL) {
-        toast(`最多 ${SMART_MAX_CONDITIONS_TOTAL} 条触发条件`, 'error');
+      if (conditionsCount(rules) >= SMART_MAX_CONDITIONS_TOTAL) {
+        toast(`最多 ${SMART_MAX_CONDITIONS_TOTAL} 条条件`, 'error');
         return;
       }
       if (rule.conditions.length >= SMART_MAX_CONDITIONS_PER_RULE) {
         toast(`每条规则最多 ${SMART_MAX_CONDITIONS_PER_RULE} 条条件`, 'error');
         return;
       }
-      rule.conditions.push(smartNewCondition());
-      renderRules();
-      scrollSmartInto(ruleIndex, rule.conditions.length - 1);
+      rule.conditions.push(opts.branch ? smartBranchCondition() : smartNewCondition());
+      renderRulesInto(box, rules, opts);
+      scrollSmartInto(box, ruleIndex, rule.conditions.length - 1);
     }
 
-    function renderRules() {
-      if (!draft.trigger) return;
-      rulesBox.innerHTML = '';
-      draft.trigger.rules.forEach((rule, ruleIndex) => {
-        // 规则之间有显式的「或」分隔，避免用户把两张卡片误读成同时生效。
+    /** 触发规则与执行分支共用同一套「规则内 AND / 规则间 OR」卡片。 */
+    function renderRulesInto(box, rules, opts = {}) {
+      const branch = opts.branch === true;
+      const labelMap = branch ? SMART_BRANCH_COND_LABEL : SMART_COND_LABEL;
+      const hint = branch ? '本规则全部满足即命中分支' : '本规则的条件全部满足即触发';
+      box.innerHTML = '';
+      rules.forEach((rule, ruleIndex) => {
         if (ruleIndex > 0) {
           const joiner = document.createElement('div');
           joiner.className = 'smart-rule-or';
           joiner.textContent = '或';
-          rulesBox.appendChild(joiner);
+          box.appendChild(joiner);
         }
         const card = document.createElement('div');
         card.className = 'smart-rule';
@@ -701,7 +746,7 @@
         card.innerHTML = `
           <div class="smart-rule-head">
             <span class="smart-rule-no">规则 ${ruleIndex + 1}</span>
-            <span class="smart-rule-hint">本规则的条件全部满足即触发</span>
+            <span class="smart-rule-hint">${hint}</span>
             <button class="icon-btn danger" type="button" data-r="del" title="删除这条规则">×</button>
           </div>
           <div class="smart-rule-conditions"></div>
@@ -709,6 +754,9 @@
 
         const list = card.querySelector('.smart-rule-conditions');
         rule.conditions.forEach((cond, index) => {
+          if (branch && !labelMap[cond.type]) {
+            rule.conditions[index] = cond = smartBranchCondition();
+          }
           if (index > 0) {
             const joiner = document.createElement('div');
             joiner.className = 'smart-rule-and';
@@ -722,7 +770,7 @@
             <div class="smart-condition-head">
               <span class="smart-condition-no">${index + 1}</span>
               <select data-c="type">
-                ${Object.entries(SMART_COND_LABEL).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}
+                ${Object.entries(labelMap).map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}
               </select>
               <button class="icon-btn" type="button" data-c="remove" title="删除这条条件">×</button>
             </div>
@@ -730,9 +778,11 @@
           const typeSel = item.querySelector('[data-c="type"]');
           typeSel.value = cond.type;
           typeSel.addEventListener('change', (event) => {
-            rule.conditions[index] = smartNewCondition(event.target.value);
-            renderRules();
-            scrollSmartInto(ruleIndex, index);
+            rule.conditions[index] = branch
+              ? smartBranchCondition(event.target.value)
+              : smartNewCondition(event.target.value);
+            renderRulesInto(box, rules, opts);
+            scrollSmartInto(box, ruleIndex, index);
           });
           item.querySelector('[data-c="remove"]').addEventListener('click', () => {
             if (rule.conditions.length <= 1) {
@@ -740,22 +790,31 @@
               return;
             }
             rule.conditions.splice(index, 1);
-            renderRules();
-            scrollSmartInto(ruleIndex, Math.min(index, rule.conditions.length - 1));
+            renderRulesInto(box, rules, opts);
+            scrollSmartInto(box, ruleIndex, Math.min(index, rule.conditions.length - 1));
           });
-          renderConditionBody(item.querySelector('.smart-condition-body'), cond);
+          renderConditionBody(item.querySelector('.smart-condition-body'), cond, opts);
           list.appendChild(item);
         });
 
         card.querySelector('[data-r="del"]').addEventListener('click', () => {
-          if (draft.trigger.rules.length <= 1) { toast('至少保留一条触发规则', 'error'); return; }
-          draft.trigger.rules.splice(ruleIndex, 1);
-          renderRules();
-          scrollSmartInto(Math.min(ruleIndex, draft.trigger.rules.length - 1), null);
+          if (branch) {
+            toast('分支至少保留一条规则；要删就删整条分支', 'error');
+            return;
+          }
+          if (rules.length <= 1) { toast('至少保留一条触发规则', 'error'); return; }
+          rules.splice(ruleIndex, 1);
+          renderRulesInto(box, rules, opts);
+          scrollSmartInto(box, Math.min(ruleIndex, rules.length - 1), null);
         });
-        card.querySelector('[data-r="add-condition"]').addEventListener('click', () => addCondition(ruleIndex));
-        rulesBox.appendChild(card);
+        card.querySelector('[data-r="add-condition"]').addEventListener('click', () => addCondition(box, rules, opts, ruleIndex));
+        box.appendChild(card);
       });
+    }
+
+    function renderRules() {
+      if (!draft.trigger) return;
+      renderRulesInto(rulesBox, draft.trigger.rules, { branch: false });
     }
 
     form.querySelector('[data-op="add-rule"]').addEventListener('click', () => {
@@ -770,7 +829,7 @@
       }
       draft.trigger.rules.push({ conditions: [smartNewCondition()] });
       renderRules();
-      scrollSmartInto(draft.trigger.rules.length - 1, null);
+      scrollSmartInto(rulesBox, draft.trigger.rules.length - 1, null);
     });
 
     form.querySelector('[data-op="add-condition"]').addEventListener('click', () => {
@@ -778,16 +837,90 @@
       // 顶部按钮加到「离用户最近」的一条规则：从后往前找还有空位的那条。
       for (let i = draft.trigger.rules.length - 1; i >= 0; i -= 1) {
         if (draft.trigger.rules[i].conditions.length < SMART_MAX_CONDITIONS_PER_RULE) {
-          addCondition(i);
+          addCondition(rulesBox, draft.trigger.rules, { branch: false }, i);
           return;
         }
       }
       toast(`每条规则最多 ${SMART_MAX_CONDITIONS_PER_RULE} 条条件`, 'error');
     });
 
-    function renderActions() {
-      actionsBox.innerHTML = '';
-      draft.actions.forEach((action, index) => {
+    function newBranch() {
+      return {
+        id: `b_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
+        name: '',
+        when: { rules: [{ conditions: [smartBranchCondition()] }] },
+        actions: [],
+      };
+    }
+
+    function renderBranches() {
+      if (draft.kind !== 'manual') return;
+      const hasBranches = draft.branches.length > 0;
+      actionsLabel.textContent = hasBranches ? '默认动作（分支都不命中时执行；可留空）' : '动作（按顺序执行）';
+      actionsHint.textContent = hasBranches
+        ? '命中分支时只跑该分支的动作；都不命中才跑这里的默认动作。'
+        : '默认「失败即停」——前面失败就不做后面（例如灯没开就不该切台）';
+      branchesBox.innerHTML = '';
+      if (!hasBranches) {
+        branchesBox.innerHTML = '<p class="smart-note">还没有执行分支。添加后，点一次这条手动控制会按分支实时判断当前状态。</p>';
+        return;
+      }
+      draft.branches.forEach((branch, index) => {
+        const card = document.createElement('div');
+        card.className = 'smart-branch';
+        card.dataset.branchIndex = String(index);
+        card.innerHTML = `
+          <div class="smart-branch-head">
+            <span class="smart-branch-no">分支 ${index + 1}</span>
+            <input data-b="name" maxlength="40" placeholder="例如：投影仪未开机" value="${esc(branch.name || '')}">
+            <button class="icon-btn danger" type="button" data-b="del" title="删除这条分支">×</button>
+          </div>
+          <p class="smart-note smart-branch-hint">满足下面条件 → 执行分支动作（按顺序）</p>
+          <div class="smart-rules"></div>
+          <div class="smart-actions"></div>
+          <button class="btn small" type="button" data-b="add-action">+ 添加分支动作</button>`;
+        const nameInput = card.querySelector('[data-b="name"]');
+        nameInput.addEventListener('input', (event) => { branch.name = event.target.value; });
+        card.querySelector('[data-b="del"]').addEventListener('click', () => {
+          draft.branches.splice(index, 1);
+          renderBranches();
+        });
+        renderRulesInto(card.querySelector('.smart-rules'), branch.when.rules, { branch: true });
+        renderActionList(card.querySelector('.smart-actions'), branch.actions, { allowEmpty: true, limitLabel: '单个分支' });
+        card.querySelector('[data-b="add-action"]').addEventListener('click', () => {
+          if (branch.actions.length >= 20) { toast('单个分支最多 20 个动作', 'error'); return; }
+          branch.actions.push({ type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' });
+          renderBranches();
+          requestAnimationFrame(() => {
+            const target = branchesBox.querySelector(`.smart-branch[data-branch-index="${index}"]`);
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        });
+        branchesBox.appendChild(card);
+      });
+    }
+
+    form.querySelector('[data-op="add-branch"]').addEventListener('click', () => {
+      if (draft.branches.length >= SMART_MAX_BRANCHES) {
+        toast(`最多 ${SMART_MAX_BRANCHES} 条执行分支`, 'error');
+        return;
+      }
+      draft.branches.push(newBranch());
+      renderBranches();
+      requestAnimationFrame(() => {
+        const target = branchesBox.querySelector(`.smart-branch[data-branch-index="${draft.branches.length - 1}"]`);
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
+
+    /** 主动作与分支动作共用同一套编辑行，避免两处行为漂移。 */
+    function renderActionList(box, actions, opts = {}) {
+      const allowEmpty = opts.allowEmpty === true;
+      box.innerHTML = '';
+      if (!actions.length) {
+        box.innerHTML = `<p class="smart-note">${allowEmpty ? '这里留空 = 什么都不做（命中该分支时）' : '还没有动作，点下面的按钮添加一个。'}</p>`;
+      }
+      actions.forEach((action, index) => {
         const row = document.createElement('div');
         row.className = 'smart-action';
         row.innerHTML = `
@@ -812,7 +945,7 @@
         row.querySelector('[data-a="type"]').value = action.type;
         row.querySelector('[data-a="onError"]').checked = action.onError === 'continue';
         renderActionBody(row.querySelector('.smart-action-body'), action);
-        actionsBox.appendChild(row);
+        box.appendChild(row);
 
         row.querySelector('[data-a="type"]').addEventListener('change', (event) => {
           action.type = event.target.value;
@@ -849,20 +982,26 @@
           btn.addEventListener('click', () => {
             const op = btn.dataset.op;
             if (op === 'del') {
-              if (draft.actions.length === 1) { toast('至少要留一个动作', 'error'); return; }
-              draft.actions.splice(index, 1);
+              if (actions.length === 1 && !allowEmpty) { toast('至少要留一个动作', 'error'); return; }
+              actions.splice(index, 1);
             } else if (op === 'up' && index > 0) {
-              const [item] = draft.actions.splice(index, 1);
-              draft.actions.splice(index - 1, 0, item);
-            } else if (op === 'down' && index < draft.actions.length - 1) {
-              const [item] = draft.actions.splice(index, 1);
-              draft.actions.splice(index + 1, 0, item);
+              const [item] = actions.splice(index, 1);
+              actions.splice(index - 1, 0, item);
+            } else if (op === 'down' && index < actions.length - 1) {
+              const [item] = actions.splice(index, 1);
+              actions.splice(index + 1, 0, item);
             } else {
               return;
             }
-            renderActions();
+            renderActionList(box, actions, opts);
           });
         });
+      });
+    }
+
+    function renderActions() {
+      renderActionList(actionsBox, draft.actions, {
+        allowEmpty: draft.kind === 'manual' && draft.branches.length > 0,
       });
     }
 
@@ -1131,6 +1270,7 @@
     });
 
     renderRules();
+    renderBranches();
     renderActions();
 
     openDialog({
@@ -1143,48 +1283,61 @@
       onSave: async () => {
         const errorEl = form.querySelector('[data-role="error"]');
         errorEl.hidden = true;
+
+        const serializeAction = (action) => {
+          if (action.type === 'delay') return { type: 'delay', seconds: Number(action.seconds) || 1, onError: action.onError };
+          if (action.type === 'remote') {
+            return { type: 'remote', target: action.target || '', action: action.action || '', param: (action.param || '').trim(), onError: action.onError };
+          }
+          if (action.type === 'scene') {
+            return { type: 'scene', sceneId: (action.sceneId || '').trim(), onError: action.onError };
+          }
+          return {
+            type: 'ha',
+            entityId: (action.entityId || '').trim(),
+            action: (action.action || '').trim(),
+            param: (action.param || '').trim(),
+            onError: action.onError,
+          };
+        };
+        const serializeCondition = (cond) => {
+          if (cond.type === 'presence') {
+            return { type: 'presence', deviceId: cond.deviceId || '', state: cond.state || 'present', holdSec: Number(cond.holdSec) || 0 };
+          }
+          if (cond.type === 'button') {
+            return { type: 'button', deviceId: cond.deviceId || '', slot: Number(cond.slot) || 0 };
+          }
+          if (cond.type === 'time') return { type: 'time', at: cond.at || '' };
+          if (cond.type === 'ha_state') {
+            return { type: 'ha_state', entityId: (cond.entityId || '').trim(), attr: (cond.attr || '').trim(), op: cond.op || 'eq', value: (cond.value || '').trim() };
+          }
+          return { type: 'window', days: (cond.days || []).map(Number), start: cond.start || '', end: cond.end || '' };
+        };
+        const serializeRules = (rules) => ({
+          rules: (rules || []).map((rule) => ({
+            conditions: (rule.conditions || []).map(serializeCondition),
+          })),
+        });
+
         const payload = {
           name: (draft.name || '').trim(),
           kind: draft.kind,
           enabled: draft.enabled !== false,
           cooldownSec: Number(draft.cooldownSec) || 0,
           window: draft.window,
-          actions: draft.actions.map((action) => {
-            if (action.type === 'delay') return { type: 'delay', seconds: Number(action.seconds) || 1, onError: action.onError };
-            if (action.type === 'remote') {
-              return { type: 'remote', target: action.target || '', action: action.action || '', param: (action.param || '').trim(), onError: action.onError };
-            }
-            if (action.type === 'scene') {
-              return { type: 'scene', sceneId: (action.sceneId || '').trim(), onError: action.onError };
-            }
-            return {
-              type: 'ha',
-              entityId: (action.entityId || '').trim(),
-              action: (action.action || '').trim(),
-              param: (action.param || '').trim(),
-              onError: action.onError,
-            };
-          }),
+          actions: draft.actions.map(serializeAction),
         };
-        if (draft.kind === 'auto') {
+        if (draft.kind === 'manual') {
+          // 执行分支与后台 trigger 完全分离；手动控制不会被后台自动触发。
+          payload.branches = draft.branches.map((branch) => ({
+            id: branch.id || '',
+            name: (branch.name || '').trim(),
+            when: serializeRules(branch.when && branch.when.rules),
+            actions: branch.actions.map(serializeAction),
+          }));
+        } else {
           // 规则内 AND、规则间 OR；服务端只认 rules 结构，旧结构在读入时已迁移。
-          payload.trigger = {
-            rules: draft.trigger.rules.map((rule) => ({
-              conditions: rule.conditions.map((cond) => {
-                if (cond.type === 'presence') {
-                  return { type: 'presence', deviceId: cond.deviceId || '', state: cond.state || 'present', holdSec: Number(cond.holdSec) || 0 };
-                }
-                if (cond.type === 'button') {
-                  return { type: 'button', deviceId: cond.deviceId || '', slot: Number(cond.slot) || 0 };
-                }
-                if (cond.type === 'time') return { type: 'time', at: cond.at || '' };
-                if (cond.type === 'ha_state') {
-                  return { type: 'ha_state', entityId: (cond.entityId || '').trim(), attr: (cond.attr || '').trim(), op: cond.op || 'eq', value: (cond.value || '').trim() };
-                }
-                return { type: 'window', days: (cond.days || []).map(Number), start: cond.start || '', end: cond.end || '' };
-              }),
-            })),
-          };
+          payload.trigger = serializeRules(draft.trigger && draft.trigger.rules);
         }
         if (!payload.name) {
           // 就地提示比 toast 更清楚：错误就在字段下面，不会跟着 3 秒后消失。
