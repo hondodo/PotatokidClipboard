@@ -53,6 +53,20 @@
     ['media_previous_track', '上一集'],
     ['select_source', '切换信源'],
     ['next_effect', '下个效果'],
+    // 绝对设值动作：动作名本身就是 service，具体值填在「参数」里。
+    // 封装（如灯的「二档」）翻译出来就是这种 {action:'brightness', param:'30'}；
+    // 下拉缺这些项时，选完封装会显示空白，看着像没填。必须与服务端 ACTION_SPECS 同步。
+    ['brightness', '设亮度'],
+    ['color_temp', '设色温'],
+    ['set_position', '设开合度'],
+    ['set_percentage', '设百分比'],
+    ['set_temperature', '设温度'],
+    ['set_hvac_mode', '设空调模式'],
+    ['set_operation_mode', '设运行模式'],
+    ['fan_mode', '设风扇模式'],
+    ['notify', '打开应用'],
+    ['select_option', '选择选项'],
+    ['number_set', '设数值'],
   ];
 
   const SMART_PRESENCE_LABEL = {
@@ -1221,7 +1235,17 @@
               entInput.value = wrapped.entityId;
               const aSel = actions.querySelector('[data-a="action"]');
               const pInput = actions.querySelector('[data-a="param"]');
-              if (aSel) aSel.value = wrapped.action;
+              if (aSel) {
+                // 封装翻译出的动作若不在下拉里（后端以后新增、或自定义 op），
+                // 动态补一个选项并选中，避免 aSel.value 落空显示空白。
+                if (!Array.from(aSel.options).some((opt) => opt.value === wrapped.action)) {
+                  const opt = document.createElement('option');
+                  opt.value = wrapped.action;
+                  opt.textContent = `${wrapped.action}（封装）`;
+                  aSel.appendChild(opt);
+                }
+                aSel.value = wrapped.action;
+              }
               if (pInput) pInput.value = wrapped.param;
               entNote.textContent = `已按封装「${wrapped.name}」填入：${wrapped.entityName} · ${wrapped.action}${wrapped.param ? '(' + wrapped.param + ')' : ''}`;
               return;
