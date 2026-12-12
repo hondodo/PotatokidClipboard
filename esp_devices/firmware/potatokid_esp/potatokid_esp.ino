@@ -306,7 +306,16 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           停顿 p50=280ms、p90=780ms、p95=1060ms，900ms 会切在 40% 录音里出现过的
 //           句中停顿上；1200ms 覆盖 p95。另加「至少说够 300ms」才允许自动收尾，
 //           咳一声/关门声不会再被当成一句话提交。
-static const char *APP_VER             = "oled-7.98";
+// oled-7.99：静音检测三处修正（7.97/7.98 实测：不说话时 7.97 会在 1.04 秒提交，
+//           7.98 会一路录到 30 秒）——
+//           1) 判定高通 40Hz → 100Hz：INMP441 上电后的近直流漂移（约 7Hz）过了
+//              40Hz 一阶高通仍有 116 的 RMS，正好压在固定下限 90 上；
+//           2) 开局 300ms 只学噪声底、不判开口：之前每条录音都在 105ms 被上电
+//              瞬态顶过阈值，直接置成「已开口」；
+//           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
+//              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
+//           另加每秒一行 [vad] stat 便于现场核对。
+static const char *APP_VER             = "oled-7.99";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4322,6 +4331,15 @@ static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允�
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
 static const uint32_t AI_VAD_SILENCE_MS = 1200;   // 说完后连续静音多久自动提交
 static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：取消本次提问
+// oled-7.99：判定的高通从 40Hz 提到 100Hz。上传音频仍走 recPostProcess 的 40Hz，
+// 这里只影响「判定用」的 RMS——麦克风上电后的近直流漂移（实测约 7Hz）过 40Hz 一阶
+// 高通还剩 116 的 RMS，压在固定下限 90 上，会被当成一直在说话。
+static const float    AI_VAD_HP_HZ      = 100.0f;
+// 开局守卫：上电瞬态（直流台阶）必然把前几个窗口顶过阈值，这段时间只学噪声底，
+// 不累计开口命中。7.97/7.98 的每条录音都在 105ms 被误判成「开口」。
+static const uint32_t AI_VAD_GUARD_MS   = 300;
+// 采集期每秒打一行 [vad] stat，事后按现场对阈值。
+static const uint32_t AI_VAD_STAT_MS    = 1000;
 // aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话。
 static uint8_t  aiStopReason = 0;
 static bool     aiAutoPending = false;   // 动作码设置的「本次开启静音检测」标记
@@ -4330,6 +4348,7 @@ static bool     aiVadSpeech = false;
 static uint8_t  aiVadHits = 0;
 static uint32_t aiVadSpeechMs = 0;       // 累计说话时长，太短（咳一声）不触发自动收尾
 static uint32_t aiVadSilentSince = 0;
+static uint32_t aiVadStatAt = 0;         // 上一次 [vad] stat 的墙钟（oled-7.99）
 static uint16_t aiVadAccN = 0;
 static float    aiVadAccSq = 0.0f;
 static float    aiVadNoise = 0.0f;
@@ -4344,6 +4363,7 @@ static void aiVadArm(bool autoMode) {
   aiVadHits = 0;
   aiVadSpeechMs = 0;
   aiVadSilentSince = 0;
+  aiVadStatAt = 0;
   aiVadAccN = 0;
   aiVadAccSq = 0.0f;
   aiVadNoise = 0.0f;
@@ -4355,7 +4375,7 @@ static void aiVadArm(bool autoMode) {
 
 // 喂一段刚采到的 PCM（左声道 16bit），返回 true = 该立即收尾。
 static bool aiVadFeed(const int16_t *pcm, size_t n) {
-  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * AI_VAD_HP_HZ / (float)REC_RATE);
   for (size_t i = 0; i < n; i++) {
     int32_t x = pcm[i];
     if (!aiVadHpInit) { aiVadHpX = x; aiVadHpInit = true; }
@@ -4368,31 +4388,38 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     float rms = sqrtf(aiVadAccSq / (float)aiVadAccN);
     aiVadAccSq = 0.0f;
     aiVadAccN = 0;
+    uint32_t wall = millis() - recCapStartAt;
     float thr = aiVadNoise * AI_VAD_NOISE_MULT;
     if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
+    // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
+    // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
+    // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
+    if (wall >= AI_VAD_NO_SPEECH_MS && aiVadSpeechMs < AI_VAD_MIN_SPEECH_MS
+        && (!aiVadSpeech
+            || (aiVadSilentSince && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS))) {
+      aiStopReason = 2;
+      espEvent("[vad] no-speech wall=%ums speech=%ums noise=%d thr=%d",
+               (unsigned)wall, (unsigned)aiVadSpeechMs, (int)aiVadNoise, (int)thr);
+      return true;
+    }
     if (!aiVadSpeech) {
-      if (rms > thr) {
+      if (wall < AI_VAD_GUARD_MS) {
+        // 开局守卫：只取这段时间最小的窗口当噪声底，不累计开口命中。
+        if (aiVadNoise <= 0.0f || rms < aiVadNoise) aiVadNoise = rms;
+        aiVadHits = 0;
+      } else if (rms > thr) {
         if (++aiVadHits >= AI_VAD_SPEECH_WIN) {
           aiVadSpeech = true;
           aiVadSilentSince = 0;
           espEvent("[vad] speech rms=%d noise=%d thr=%d at=%ums",
-                   (int)rms, (int)aiVadNoise, (int)thr,
-                   (unsigned)(millis() - recCapStartAt));
+                   (int)rms, (int)aiVadNoise, (int)thr, (unsigned)wall);
         }
       } else {
         aiVadHits = 0;
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
         aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
       }
-      if (!aiVadSpeech && millis() - recCapStartAt >= AI_VAD_NO_SPEECH_MS) {
-        aiStopReason = 2;
-        espEvent("[vad] no-speech wall=%ums noise=%d",
-                 (unsigned)(millis() - recCapStartAt), (int)aiVadNoise);
-        return true;
-      }
-      continue;
-    }
-    if (rms > thr) {
+    } else if (rms > thr) {
       aiVadSilentSince = 0;
       if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
     } else if (!aiVadSilentSince) {
@@ -4402,8 +4429,15 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       aiStopReason = 1;
       espEvent("[vad] auto-stop silence=%ums speech=%ums wall=%ums rms=%d thr=%d",
                (unsigned)(millis() - aiVadSilentSince), (unsigned)aiVadSpeechMs,
-               (unsigned)(millis() - recCapStartAt), (int)rms, (int)thr);
+               (unsigned)wall, (int)rms, (int)thr);
       return true;
+    }
+    // 每秒一行现场：判成什么、阈值离底噪多远，事后一眼能对上。
+    if (wall - aiVadStatAt >= AI_VAD_STAT_MS) {
+      aiVadStatAt = wall;
+      espEvent("[vad] stat wall=%ums rms=%d noise=%d thr=%d speech=%d ms=%ums",
+               (unsigned)wall, (int)rms, (int)aiVadNoise, (int)thr,
+               aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs);
     }
   }
   return false;
