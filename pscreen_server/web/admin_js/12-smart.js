@@ -697,9 +697,9 @@
         modeSel.addEventListener('change', (e) => {
           if (e.target.value === 'entity') cond.valueFrom = cond.valueFrom || { entityId: '', attr: '' };
           else cond.valueFrom = null;
-          renderValueBox();
+          renderCompareValue();
         });
-        renderValueBox();
+        renderCompareValue();
         box.querySelector('[data-c="pick"]').addEventListener('click', async () => {
           const entityInput = box.querySelector('[data-c="entityId"]');
           const attrInput = box.querySelector('[data-c="attr"]');
