@@ -215,3 +215,42 @@
       : '实时通道在线：—';
   }
 
+  // ---------------------------------------------------------------------------
+  // a11y 兜底：动态表单控件必须有 id 或 name。
+  // 后台大量 input/select/textarea 由 innerHTML / createElement 生成，且表格随心跳
+  // 反复重建节点，逐个生成点补属性既易漏、也挡不住后续新功能再犯。这里统一在
+  // 节点插入 DOM 后补一个唯一、中性的 name，消除 DevTools 的
+  // "A form field element should have an id or name attribute" 警告。
+  // 说明：
+  // - 只处理既无 id 又无 name 的控件；radio / 真实 form 内控件本来就有 name，不受影响。
+  // - 后台业务取值一律走 data-* / class / id，不依赖 name，也不依赖原生 form 提交，
+  //   因此补 name 不改变任何现有逻辑；唯一序号避免把控件误组成同名 radio 组。
+  // - 只观察 childList，补属性不会再触发本观察器，无递归风险。
+  (function installFormNameFallback() {
+    let seq = 0;
+    const NEED = 'input:not([id]):not([name]),select:not([id]):not([name]),textarea:not([id]):not([name])';
+
+    function patch(root) {
+      if (!root || root.nodeType !== 1) return;
+      if (root.matches && root.matches(NEED)) {
+        root.setAttribute('name', `field_${++seq}`);
+      }
+      if (root.querySelectorAll) {
+        root.querySelectorAll(NEED).forEach((el) => el.setAttribute('name', `field_${++seq}`));
+      }
+    }
+
+    try {
+      patch(document.body);
+      const observer = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of record.addedNodes) patch(node);
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    } catch (error) {
+      // 观察器绝不能影响后台主流程；失败时静默降级为「无兜底」。
+      console.warn('[a11y] form name fallback disabled:', error);
+    }
+  })();
+

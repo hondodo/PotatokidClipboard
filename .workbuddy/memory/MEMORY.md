@@ -18,6 +18,7 @@
 ## 部署铁律
 - 全部 pm2；先改源码再部署，绝不在部署机直接改文件；部署前 `git fetch`（共享机曾回退别人 admin.js）。
 - `server/*.js`→`/home/honghao/services/tools/server/`；`web/admin.html`→`build/web/admin.html`（machines.json 在 `datas/admin/`）；11-esp.js→`build/web/admin_js/`。
+- **后台 `api()` 不会自动序列化 body**（`web/admin_js/01-core.js`）：所有 `api(path,{method:'PUT/POST',body:...})` 必须写 `body: JSON.stringify(obj)`。传普通对象会被 fetch 转成 `[object Object]`，Express JSON 解析直接 400。2026-12-12 配置页天气/转发/HA 保存全踩过。
 - Windows CRLF：`diff --strip-trailing-cr`，上传前 `tr -d '\r'`、`node --check`、备份、`install -m 644`、md5 对齐后再重启。
 - 契约改动必须同步部署服务端。家长端管理接口 `POST /api/admin/login` 需 `username`+`password` 两字段；machines.json 被心跳持续写，md5 不同≠残留。
 
