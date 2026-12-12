@@ -18,63 +18,7 @@
   ];
   const ESP_SYS_VALUES = new Set(ESP_SYS_ACTION_LABELS.map(([value]) => value));
 
-  function editHaConfig() {
-    const wrap = document.createElement('div');
-    wrap.style.display = 'grid';
-    wrap.style.gap = '12px';
-
-    const baseLabel = document.createElement('label');
-    baseLabel.textContent = 'Home Assistant 地址';
-    const baseInput = document.createElement('input');
-    baseInput.placeholder = 'http://192.168.1.10:8123';
-    baseInput.maxLength = 200;
-    baseLabel.appendChild(baseInput);
-
-    const tokenLabel = document.createElement('label');
-    tokenLabel.textContent = '长期访问令牌';
-    const tokenInput = document.createElement('input');
-    tokenInput.type = 'password';
-    tokenInput.placeholder = '已设置则留空表示不修改';
-    tokenLabel.appendChild(tokenInput);
-
-    const clearLabel = document.createElement('label');
-    clearLabel.className = 'inline-check';
-    const clearBox = document.createElement('input');
-    clearBox.type = 'checkbox';
-    clearLabel.appendChild(clearBox);
-    clearLabel.appendChild(document.createTextNode('清除已保存的令牌'));
-
-    const note = document.createElement('p');
-    note.className = 'field-note';
-    note.textContent = '令牌在 HA「用户资料 → 长期访问令牌」里创建。设备按键时由服务端代为调用 HA，令牌不会下发到 ESP。';
-
-    wrap.append(baseLabel, tokenLabel, clearLabel, note);
-
-    api('/api/admin/ha').then((data) => {
-      if (!data) return;
-      baseInput.value = data.baseUrl || '';
-      // 令牌不回显：已保存时用 placeholder 提示，避免误以为被清空
-      tokenInput.placeholder = data.hasToken ? '已保存，留空表示不修改' : '粘贴长期访问令牌';
-      note.textContent = data.configured
-        ? '当前已配置完整，可直接保存。令牌不会下发到 ESP。'
-        : `尚未配置完整：地址${data.baseUrl ? '已填' : '为空'}、令牌${data.hasToken ? '已填' : '为空'}。设备按键会失败。`;
-    }).catch(() => {});
-
-    openDialog({
-      title: 'HA 连接',
-      content: wrap,
-      onSave: () => api('/api/admin/ha', {
-        method: 'PUT',
-        body: JSON.stringify({
-          baseUrl: baseInput.value.trim(),
-          token: tokenInput.value.trim(),
-          clearToken: clearBox.checked,
-        }),
-      }),
-    });
-  }
-
-  document.getElementById('ha-config-btn').addEventListener('click', editHaConfig);
+  // HA 连接已迁到「配置」页（17-config.js），复用 /api/admin/ha，不在本页重复放入口。
 
   // ------------------------------------------------------------ ESP 固件升级（OTA）
 

@@ -1,6 +1,6 @@
 'use strict';
 
-// 配置页：天气服务（心知 V3）+ 文件转发（yuntu）。
+// 配置页：HA 连接 + 天气服务（心知 V3）+ 文件转发（yuntu）。
 // 密钥字段铁律：value 恒空，打码值只放 placeholder；留空=不修改，绝不把打码串当真值提交。
 
 let cfgSettings = null;
@@ -48,9 +48,82 @@ async function loadSettings() {
         ` · 令牌 ${f.hasServiceToken ? '已设置' : '未设置'}` +
         (f.originServer ? ` · 来源 ${f.originServer}` : '');
     }
+    await loadHaConfig();
   } catch (error) {
     toast(error.message, 'error');
   }
+}
+
+async function loadHaConfig() {
+  try {
+    const data = await api('/api/admin/ha') || {};
+    cfgSetVal('cfg-ha-base', data.baseUrl || '');
+    // 令牌不回显：已保存时只改 placeholder，value 恒空，留空=不修改。
+    cfgSetPlaceholder('cfg-ha-token', data.hasToken ? '已保存，留空表示不修改' : '未设置');
+    cfgSetVal('cfg-ha-token', '');
+    const status = $('cfg-ha-status');
+    if (status) {
+      status.textContent = data.configured
+        ? `已配置完整：${data.baseUrl} · 令牌已保存（不下发到 ESP）`
+        : `尚未配置完整：地址${data.baseUrl ? '已填' : '为空'}、令牌${data.hasToken ? '已填' : '为空'}。设备按键会失败。`;
+    }
+  } catch (error) {
+    toast('读取 HA 连接失败：' + error.message, 'error');
+  }
+}
+
+async function saveHaConfig() {
+  const payload = {
+    baseUrl: cfgVal('cfg-ha-base'),
+    token: cfgVal('cfg-ha-token'), // 空=不修改
+  };
+  if (!payload.baseUrl) {
+    toast('HA 服务地址不能为空', 'error');
+    return;
+  }
+  try {
+    await api('/api/admin/ha', { method: 'PUT', body: JSON.stringify(payload) });
+    toast('HA 连接已保存', 'ok');
+    await loadHaConfig();
+  } catch (error) {
+    toast(error.message, 'error');
+  }
+}
+
+function clearHaToken() {
+  // 第一道：原生二次确认。第二道：弹窗输入当前管理员密码，由服务端校验。
+  const ok = window.confirm('确定要清除已保存的 HA 令牌吗？\n\n清除后 ESP 设备按键调用 HA 会失败，必须重新填入令牌。');
+  if (!ok) return;
+
+  const wrap = document.createElement('div');
+  wrap.style.display = 'grid';
+  wrap.style.gap = '14px';
+  const warn = document.createElement('p');
+  warn.className = 'hint';
+  warn.textContent = '高危操作：服务地址会保留，令牌立即失效。请输入当前登录管理员的密码确认。';
+  const label = document.createElement('label');
+  label.textContent = '管理员密码';
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.autocomplete = 'current-password';
+  input.placeholder = '请输入当前管理员密码';
+  label.appendChild(input);
+  wrap.append(warn, label);
+
+  openDialog({
+    title: '清除 HA 令牌',
+    content: wrap,
+    saveLabel: '确认清除',
+    saveToast: 'HA 令牌已清除',
+    onSave: async () => {
+      const password = input.value.trim();
+      if (!password) throw new Error('请输入管理员密码');
+      await api('/api/admin/ha/clear-token', { method: 'POST', body: JSON.stringify({ password }) });
+      input.value = '';
+      await loadHaConfig();
+    },
+  });
+  setTimeout(() => input.focus(), 0);
 }
 
 function cfgVal(id) {
@@ -76,7 +149,7 @@ async function saveWeatherSettings() {
   if (!payload.ipGeoHost) payload.ipGeoHost = 'https://ipwho.is/';
   if (!payload.ipGeoHostB) payload.ipGeoHostB = 'https://ipapi.co/json/';
   try {
-    await api('/api/admin/settings', { method: 'PUT', body: { weather: payload } });
+    await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ weather: payload }) });
     toast('天气配置已保存，立即生效', 'ok');
     await loadSettings();
   } catch (error) {
@@ -88,7 +161,7 @@ async function testWeatherSettings() {
   const btn = $('cfg-weather-test');
   if (btn) { btn.disabled = true; btn.textContent = '测试中…'; }
   try {
-    const data = await api('/api/admin/settings/weather/test', { method: 'POST', body: {} });
+    const data = await api('/api/admin/settings/weather/test', { method: 'POST', body: JSON.stringify({}) });
     toast(data && data.msg ? data.msg : '取数成功', 'ok');
   } catch (error) {
     toast('测试失败：' + error.message, 'error');
@@ -111,7 +184,7 @@ async function saveForwardSettings() {
     return;
   }
   try {
-    await api('/api/admin/settings', { method: 'PUT', body: { forward: payload } });
+    await api('/api/admin/settings', { method: 'PUT', body: JSON.stringify({ forward: payload }) });
     toast('转发配置已保存，立即生效', 'ok');
     await loadSettings();
   } catch (error) {
@@ -130,6 +203,10 @@ function bindConfigOnce() {
   if (wTest) wTest.addEventListener('click', testWeatherSettings);
   const fSave = $('cfg-fwd-save');
   if (fSave) fSave.addEventListener('click', saveForwardSettings);
+  const haSave = $('cfg-ha-save');
+  if (haSave) haSave.addEventListener('click', saveHaConfig);
+  const haClear = $('cfg-ha-clear-token');
+  if (haClear) haClear.addEventListener('click', clearHaToken);
 }
 
 // 脚本在 body 末尾加载，DOM 已就绪；直接绑定，同时保留 DOMContentLoaded 兜底。

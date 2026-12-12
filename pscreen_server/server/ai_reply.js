@@ -606,10 +606,13 @@ ${readLines}
 本机系统动作（只对当前提问主机生效，禁止指向其它设备）：
 vol_up｜音量 +
 vol_down｜音量 -
+vol_set:N｜把音量直接设为 N（N 为 0~100 的整数，0 即静音；例 vol_set:30 = 调到 30%）
 mute_on｜静音
 mute_off｜取消静音
 本机格式：{"intent":"device","say":"简短确认","calls":[{"kind":"self","id":"vol_up"}]}
-用户说「大声一点/小声一点/静音/取消静音/把声音关掉」时用 device，不要说做不到。一次最多 1 个本机动作。
+用户说「大声一点/小声一点/静音/取消静音/把声音关掉」时用 device，不要说做不到。
+用户说「音量调到30/设成50%/声音设为80」时用 vol_set:30 / vol_set:50 / vol_set:80，N 原样取用户给的数字。
+用户问「现在音量多少/声音多大」用 chat，按【当前环境】里的"本机当前音量"数值直接回答，不要用 query，不要说查不到。一次最多 1 个本机动作。
 注意：调其它设备的音量必须使用上面已授权且名称明确指向该设备的动作封装；目标不明确时用 chat 追问，绝不能把本机音量动作当成其它设备的音量控制。
 
 输出格式（另可使用上述music/device格式）：
@@ -678,7 +681,22 @@ mute_off｜取消静音
     }
 
     // 本机系统动作：只作用于提问的这台 ESP，不需要也不允许做跨设备授权。
+    // vol_set:N 是带数值的绝对音量设置（0~100），其余为固定动作。
     const SELF_ACTIONS = new Set(['vol_up', 'vol_down', 'mute_on', 'mute_off']);
+    const VOL_SET_RE = /^vol_set:(\d{1,3})$/;
+
+    // 规范化本机动作：固定动作原样返回；vol_set:N 校验 0~100，非法返回空串。
+    // 这样 pickSelfActions 与下发接口共用同一套校验，模型编造的 id 一律被挡掉。
+    function normalizeSelfAction(raw) {
+        const id = String(raw || '').trim();
+        if (SELF_ACTIONS.has(id)) return id;
+        const m = id.match(VOL_SET_RE);
+        if (m) {
+            const n = Number(m[1]);
+            if (Number.isInteger(n) && n >= 0 && n <= 100) return 'vol_set:' + n;
+        }
+        return '';
+    }
 
     function pickSelfActions(obj) {
         const out = [];
@@ -689,8 +707,9 @@ mute_off｜取消静音
                 if (raw.kind && String(raw.kind) !== 'self') continue;
                 id = String(raw.id || '').trim();
             }
-            if (!SELF_ACTIONS.has(id) || out.includes(id)) continue;
-            out.push(id);
+            const norm = normalizeSelfAction(id);
+            if (!norm || out.includes(norm)) continue;
+            out.push(norm);
             break;   // 一次只允许一个本机动作，避免音量被连加减
         }
         return out;
@@ -698,6 +717,11 @@ mute_off｜取消静音
 
     // 确认语用服务端模板，避免模型编造无法核实的说法；设备会在播报前先执行动作。
     function selfActionText(action, lang) {
+        const norm = normalizeSelfAction(action);
+        if (norm.startsWith('vol_set:')) {
+            const n = norm.slice(8);
+            return lang === 'zh-HK' ? `好，校到${n}%` : `好的，音量调到${n}%`;
+        }
         const cn = {
             vol_up: '好的，音量调大一点',
             vol_down: '好的，音量调小一点',
@@ -1340,8 +1364,24 @@ mute_off｜取消静音
         return `${period}${h}:${String(date.getMinutes()).padStart(2, '0')}`;
     }
     async function buildEnvContext(deviceId, question, now) {
+        // 本机实时音量：固件每次心跳上报实际 ampVolume（0=静音），与天气服务无关，
+        // 单独注入。这样用户问「现在音量多少」时模型有真实数值可答，不再说不知道。
+        let volumeLine = '';
+        let volumeVal = null;
+        try {
+            const vm = commandMachineOf(deviceId);
+            const rawVol = vm && vm.espVolNow;
+            if (rawVol !== null && rawVol !== undefined && Number.isFinite(Number(rawVol))) {
+                volumeVal = Math.max(0, Math.min(100, Math.round(Number(rawVol))));
+                volumeLine = `本机当前音量：${volumeVal === 0 ? '0%（已静音）' : volumeVal + '%'}。`;
+            }
+        } catch (_) {}
+
         if (!weatherProvider || typeof weatherProvider.lunarText !== 'function') {
-            return { text: '', debug: null };
+            return {
+                text: volumeLine ? `\n\n【当前环境】${volumeLine}` : '',
+                debug: volumeVal === null ? null : { volume: volumeVal },
+            };
         }
         const d = new Date(now);
         const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 `
@@ -1393,6 +1433,7 @@ mute_off｜取消静音
         const dateLine = `现在是${datePart}${lunarText}。`;
         let text = `\n\n【当前环境】${dateLine}`;
         if (weatherText) text += weatherText;
+        if (volumeLine) text += volumeLine;
         // 给模型的边界约束：日期/时间/农历照此回答；天气只认城市表里的城市，
         // 表外城市明确说不知道，绝不编造。粤语/普通话用语跟随【本次语言】。
         text += '日期、时间、星期、农历按上面给出的信息回答，不要说不知道。'
@@ -1403,12 +1444,16 @@ mute_off｜取消静音
             debug: {
                 date: datePart, lunar: lunarPart,
                 city: city ? `${city.name}(${city.id})` : '', citySource, weatherSource,
+                volume: volumeVal,
             },
         };
     }
 
     // 会话：按空闲超时决定是否开启新会话；返回裁剪后的上下文 messages。
-    async function buildMessages(deviceId, question, cfg, now, hintLang, cmdMode) {
+    // options.dryRun：后台文字测试复用同一套 system（含当前环境/语言/指令白名单），
+    // 但不写 sessions，避免把测试问答混进真实会话上下文。
+    async function buildMessages(deviceId, question, cfg, now, hintLang, cmdMode, options = {}) {
+        const dryRun = options && options.dryRun === true;
         const sessions = readSessions();
         let s = sessions[deviceId];
         const idle = cfg.idleTimeoutMin * 60 * 1000;
@@ -1423,7 +1468,7 @@ mute_off｜取消静音
         if (prevLang && hintLang && prevLang !== hintLang) {
             s = { messages: [], lastAt: now };
             langSwitched = true;
-            log('[ai] ' + deviceId + ' 语言切换 ' + prevLang + '→' + hintLang + '，清空上下文');
+            if (!dryRun) log('[ai] ' + deviceId + ' 语言切换 ' + prevLang + '→' + hintLang + '，清空上下文');
         }
         s.messages.push({ role: 'user', content: String(question).slice(0, 200) });
         const keep = cfg.ctxRounds * 2;
@@ -1456,12 +1501,14 @@ mute_off｜取消静音
         const messages = [{ role: 'system', content: systemContent }]
             .concat(history)
             .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
-        s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
-        s.messages = s.messages.slice(-(Math.max(2, cfg.ctxRounds * 2 + 2)));
-        s.lastAt = now;
-        s.lastLang = hintLang || s.lastLang || '';
-        sessions[deviceId] = s;
-        saveSessions(sessions);
+        if (!dryRun) {
+            s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
+            s.messages = s.messages.slice(-(Math.max(2, cfg.ctxRounds * 2 + 2)));
+            s.lastAt = now;
+            s.lastLang = hintLang || s.lastLang || '';
+            sessions[deviceId] = s;
+            saveSessions(sessions);
+        }
         // debug 给后台「请求/返回」用：上下文里存的是带标记的回答（见 finishSession），
         // system 尾部即实际追加的两条硬约束。
         return {
@@ -1872,13 +1919,26 @@ mute_off｜取消静音
             const question = String(req.body?.text || '').trim();
             if (!question || question.length > 500) throw new Error('请输入 1 至 500 字测试文字');
             const start = Date.now();
-            const raw = await llm([{ role: 'system', content: String(cfg.systemPrompt || '') + await buildCommandPrompt(id, cfg) }, { role: 'user', content: question }], cfg);
+            // 与真实语音链路完全同一套 system：当前环境（日期/农历/天气）、本次语言、
+            // 指令白名单、JSON 格式都由 buildMessages 生成；只是没有 STT，也没有 TTS/下发。
+            const decided = decideLang('', question);
+            const requestedLang = String(req.body?.lang || '').trim();
+            const hintLang = requestedLang === 'zh-HK' || requestedLang === 'zh-CN'
+                ? requestedLang : decided.lang;
+            const now = Date.now();
+            const ctx = await buildMessages(id, question, cfg, now, hintLang, cfg.cmdEnabled, { dryRun: true });
+            const raw = await llm(ctx.messages, cfg);
             const parsed = parseCommand(raw);
             const plan = parsed ? await textTestPlan(parsed, id, cfg) : { valid: false, message: '模型返回无法解析为 JSON' };
             const token = crypto.randomBytes(24).toString('hex');
             if (textTests.size >= 100) textTests.delete(textTests.keys().next().value);
             textTests.set(token, { id, question, parsed, plan, expires: Date.now() + 5 * 60 * 1000, owner: JSON.stringify(req.adminUser) });
-            return jsonOk(res, { source: '后台文字测试', token, raw, parsed, plan, elapsedMs: Date.now() - start, model: cfg.deepseekModel, expiresInSec: 300 });
+            return jsonOk(res, {
+                source: '后台文字测试', token, raw, parsed, plan,
+                lang: hintLang, langSource: requestedLang ? 'manual' : decided.source,
+                env: ctx.debug.env, systemTail: ctx.debug.systemTail, ctx: ctx.debug.ctx,
+                elapsedMs: Date.now() - start, model: cfg.deepseekModel, expiresInSec: 300,
+            });
         } catch (e) { return jsonFail(res, e.message); }
         finally { textTestBusy.delete(id); }
     });
@@ -2009,7 +2069,7 @@ mute_off｜取消静音
         const wantSid = String(req.query.sid || '').replace(/[^0-9]/g, '');
         const gotSid = String(r.sid || '').replace(/[^0-9]/g, '');
         if (wantSid && wantSid !== gotSid) return res.end('');
-        return res.end(r.sys.filter((a) => SELF_ACTIONS.has(a)).join(','));
+        return res.end(r.sys.map((a) => normalizeSelfAction(a)).filter(Boolean).join(','));
     });
 
     // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。

@@ -72,7 +72,7 @@
       bindAiReplyOnce();
       loadAiReply();
     }
-    // 配置：天气/转发服务，首次进入拉一次。
+    // 配置：HA 连接 / 天气 / 转发服务，首次进入拉一次。
     if (tab === 'config') {
       loadSettings();
     }

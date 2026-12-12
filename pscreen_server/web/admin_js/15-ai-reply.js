@@ -606,8 +606,12 @@
         const result = await api('/api/admin/ai-reply/text-test', { method: 'POST', body: JSON.stringify({ deviceId: id, text }) });
         if ($('ai-cmd-dev').value !== id || $('ai-text-test-input').value.trim() !== text || aiCmdDirty) throw new Error('输入或授权已变化，请重新测试');
         textTest = { ...result, deviceId: id };
-        $('ai-text-test-status').textContent = `${result.plan.message} · ${result.elapsedMs}ms`;
-        $('ai-text-test-result').innerHTML = testSection('模型原始返回', result.raw) + testSection('解析结果', result.parsed) + testSection('授权与实际目标（尚未执行）', result.plan);
+        $('ai-text-test-status').textContent = `${result.plan.message} · ${result.lang || 'zh-CN'} · ${result.elapsedMs}ms`;
+        $('ai-text-test-result').innerHTML = testSection('当前环境（日期/天气，与真实语音一致）', result.env || null)
+          + testSection('实际 system 尾部', result.systemTail || '')
+          + testSection('模型原始返回', result.raw)
+          + testSection('解析结果', result.parsed)
+          + testSection('授权与实际目标（尚未执行）', result.plan);
         // 本机音量动作只能由设备在收到应答后自己执行，后台无法远程代执行，禁用按钮避免误解。
         $('ai-text-test-execute').disabled = !result.plan.valid || result.plan.intent === 'chat' || result.plan.intent === 'device';
       } catch (e) { $('ai-text-test-status').textContent = '测试失败：' + e.message; }

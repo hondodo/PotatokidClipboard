@@ -1724,8 +1724,12 @@ function attachAdmin(app, options = {}) {
             // 智能应答「当地天气城市」：设备级，城市表里的 id；与屏显模板 {sys.weather.*} 解耦。
             localWeatherCity: typeof machine.localWeatherCity === 'string'
                 ? machine.localWeatherCity.slice(0, 24) : '',
-            // 语音播放音量（0~100）：心跳时按 vol= 下发。
+            // 语音播放音量（0~100，后台配置值）：心跳时按 vol= 下发。
             espVolume: normalizeEspVolume(machine.espVolume),
+            // 设备当前实际音量（心跳上报的 ampVolume，0=静音，未上报=null）：
+            // 与后台配置值分开存，语音 vol_set 改的是它，供智能应答「现在音量多少」查询。
+            espVolNow: Number.isFinite(Number(machine.espVolNow)) && machine.espVolNow !== null && machine.espVolNow !== ''
+                ? Math.max(0, Math.min(100, Math.round(Number(machine.espVolNow)))) : null,
             // 单条录音上限（秒）：10/20/30，随心跳 recSec= 下发。
             espRecSec: normalizeEspRecSec(machine.espRecSec),
             // 语音家长：只允许这些家长给本机发留言 / 看本机录音（ESP 专属，不影响电视 parents）。
@@ -4452,6 +4456,12 @@ function attachAdmin(app, options = {}) {
         // 播放诊断（oled-7.48）：定位 ESP「只播一小节/播得快/卡顿」，
         // rate/ch=I2S 实际配置，frames/dl/pcm/underrun=最近一次播放累计，eof=下载结束原因。
         if (body.playDiag && typeof body.playDiag === 'object') machine.playDiag = body.playDiag;
+        // 设备当前实际音量（心跳上报 ampVolume，0=静音）：与后台配置值 espVolume 分开存。
+        // 语音 vol_set 立刻改本机音量，这里让服务端看到真实值，供「现在音量多少」查询。
+        if (body.volNow !== undefined && body.volNow !== null && body.volNow !== ''
+            && Number.isFinite(Number(body.volNow))) {
+            machine.espVolNow = Math.max(0, Math.min(100, Math.round(Number(body.volNow))));
+        }
         // oled-7.75：上次死亡现场。固件只在开机后前 3 次心跳里带，同一 seq 会重复到 3 次，
         // 这里保留首次落库的 at（真正的开机时刻），避免被后两次覆盖成「晚 40 秒」。
         if (body.prev && typeof body.prev === 'object') {
@@ -7748,11 +7758,46 @@ function attachAdmin(app, options = {}) {
         const raw = readJson(haFile, {}) || {};
         const baseUrl = typeof body.baseUrl === 'string' ? body.baseUrl.trim().slice(0, 200) : (raw.baseUrl || '');
         let token = typeof raw.token === 'string' ? raw.token : '';
-        if (body.clearToken === true) token = '';
-        else if (typeof body.token === 'string' && body.token.trim()) token = body.token.trim();
+        // 清除令牌必须走 /api/admin/ha/clear-token（二次确认 + 管理员密码），
+        // 普通保存接口不再接受 clearToken，避免误触或被绕过。
+        if (typeof body.token === 'string' && body.token.trim()) token = body.token.trim();
         writeJson(haFile, { baseUrl, token });
         console.log(`[esp] HA 连接信息已更新: ${baseUrl || '(空)'} token=${token ? '已设置' : '未设置'}`);
         return jsonOk(res, haConfigView(), '已保存');
+    });
+
+    // 清除 HA 令牌：高风险操作，必须校验当前登录管理员的密码。
+    // 用内存级失败计数防爆破；只按 用户|IP 记，不写盘、不触发登录封禁（避免把管理页锁死）。
+    const haClearAttempts = new Map();
+    app.post('/api/admin/ha/clear-token', requireAdmin, (req, res) => {
+        try {
+            const name = (req.adminUser && req.adminUser.name) || '';
+            const password = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+            const ip = normalizeIp(req.ip || req.socket.remoteAddress);
+            const key = `${name}|${ip}`;
+            const now = nowMs();
+            const prev = haClearAttempts.get(key);
+            if (prev && prev.until > now && prev.count >= 5) {
+                return jsonFail(res, '密码错误次数过多，请 10 分钟后再试', 429, 429);
+            }
+            const file = passwordPath(name);
+            const stored = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
+            if (!name || !stored || !password || stored !== hashPassword(password)) {
+                const next = prev && prev.until > now
+                    ? { count: prev.count + 1, until: prev.until }
+                    : { count: 1, until: now + 10 * 60 * 1000 };
+                haClearAttempts.set(key, next);
+                console.log(`[admin] HA 令牌清除密码校验失败: ${name} from ${ip}`);
+                return jsonFail(res, '管理员密码错误');
+            }
+            haClearAttempts.delete(key);
+            const raw = readJson(haFile, {}) || {};
+            writeJson(haFile, { baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : '', token: '' });
+            console.log(`[admin] HA 令牌已清除 by ${name} from ${ip}`);
+            return jsonOk(res, haConfigView(), '令牌已清除');
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
     });
 
     // ------------------------------------------------------------ ESP 固件升级（OTA）

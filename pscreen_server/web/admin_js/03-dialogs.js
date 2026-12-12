@@ -26,7 +26,7 @@
   // 超过这个时间说明不是本机局域网那种快请求，补一句解释，免得用户以为卡死。
   const BUSY_SLOW_MS = 1800;
 
-  function openDialog({ title, content, onSave, saveLabel = '保存', wide = false }) {
+  function openDialog({ title, content, onSave, saveLabel = '保存', saveToast = '已保存', wide = false }) {
     const root = $('dialog-root');
     root.innerHTML = `
       <div class="overlay">
@@ -98,7 +98,7 @@
         await onSave();
         restore();
         close();
-        toast('已保存', 'ok');
+        toast(saveToast, 'ok');
         // 列表刷新不阻塞弹窗关闭：这一跳可能要代取 HA 实体目录（上千条），
         // 等它会让「点保存」到「弹窗消失」之间空出好几秒，正是「以为鼠标坏了」的来源。
         loadOverview(false);

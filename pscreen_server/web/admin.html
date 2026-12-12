@@ -74,7 +74,6 @@
         <div class="panel-actions">
           <span class="pill" id="realtime-pill">实时通道在线：—</span>
           <button class="btn small" id="firmware-btn" type="button">固件升级</button>
-          <button class="btn small" id="ha-config-btn" type="button">HA 连接</button>
         </div>
       </div>
       <div class="table-wrap">
@@ -1028,11 +1027,28 @@
       <div class="panel-head">
         <div>
           <h2>配置</h2>
-          <p>集中维护原本需要登录服务器手改的服务配置：天气服务密钥、文件转发令牌。保存后立即生效，无需重启服务。</p>
-          <p class="hint">密钥类字段始终打码显示；留空表示不修改。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
+          <p>集中维护原本需要登录服务器手改的服务配置：HA 连接、天气服务密钥、文件转发令牌。保存后立即生效，无需重启服务。</p>
+          <p class="hint">令牌 / 密钥字段始终打码显示；留空表示不修改。天气城市表在「ESP 设备分类 → 天气城市表」维护。</p>
         </div>
         <div class="panel-actions">
           <button class="btn small" id="cfg-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <h3>Home Assistant 连接</h3>
+        <p class="hint">ESP 设备按键时由服务端代为调用 HA；令牌只保存在服务端，不会下发到 ESP。令牌在 HA「用户资料 → 长期访问令牌」创建。</p>
+        <div class="esp-field-row"><label>服务地址</label>
+          <input id="cfg-ha-base" type="text" placeholder="http://192.168.1.10:8123">
+        </div>
+        <div class="esp-field-row"><label>长期访问令牌</label>
+          <input id="cfg-ha-token" type="password" autocomplete="off" placeholder="未设置">
+        </div>
+        <p class="hint">清除令牌需二次确认并输入当前管理员密码；清除后设备按键会调用 HA 失败，需重新填入令牌。</p>
+        <p class="hint" id="cfg-ha-status">—</p>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn small primary" id="cfg-ha-save" type="button">保存 HA 连接</button>
+          <button class="btn small danger" id="cfg-ha-clear-token" type="button">清除已保存的令牌</button>
         </div>
       </div>
 
@@ -1089,26 +1105,26 @@
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261212cfg"></script>
-  <script src="admin_js/02-machines.js?v=20261212cfg"></script>
-  <script src="admin_js/03-dialogs.js?v=20261212cfg"></script>
-  <script src="admin_js/04-ha.js?v=20261212cfg"></script>
-  <script src="admin_js/04b-ha-devices.js?v=20261212cfg"></script>
-  <script src="admin_js/05-config.js?v=20261212cfg"></script>
-  <script src="admin_js/06-parental.js?v=20261212cfg"></script>
-  <script src="admin_js/07-layouts.js?v=20261212cfg"></script>
-  <script src="admin_js/08-traffic.js?v=20261212cfg"></script>
-  <script src="admin_js/09-programs.js?v=20261212cfg"></script>
-  <script src="admin_js/10-device-types.js?v=20261212cfg"></script>
-  <script src="admin_js/11-esp.js?v=20261212cfg"></script>
-  <script src="admin_js/12-smart.js?v=20261212cfg"></script>
-  <script src="admin_js/12b-wrappers.js?v=20261212cfg"></script>
-  <script src="admin_js/13-device-placements.js?v=20261212cfg"></script>
-  <script src="admin_js/14-kws.js?v=20261212cfg"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261212cfg"></script>
-  <script src="admin_js/16-music.js?v=20261212cfg"></script>
-  <script src="admin_js/17-config.js?v=20261212cfg"></script>
-  <script src="admin_js/99-boot.js?v=20261212cfg"></script>
+  <script src="admin_js/01-core.js?v=20261212textenv"></script>
+  <script src="admin_js/02-machines.js?v=20261212textenv"></script>
+  <script src="admin_js/03-dialogs.js?v=20261212textenv"></script>
+  <script src="admin_js/04-ha.js?v=20261212textenv"></script>
+  <script src="admin_js/04b-ha-devices.js?v=20261212textenv"></script>
+  <script src="admin_js/05-config.js?v=20261212textenv"></script>
+  <script src="admin_js/06-parental.js?v=20261212textenv"></script>
+  <script src="admin_js/07-layouts.js?v=20261212textenv"></script>
+  <script src="admin_js/08-traffic.js?v=20261212textenv"></script>
+  <script src="admin_js/09-programs.js?v=20261212textenv"></script>
+  <script src="admin_js/10-device-types.js?v=20261212textenv"></script>
+  <script src="admin_js/11-esp.js?v=20261212textenv"></script>
+  <script src="admin_js/12-smart.js?v=20261212textenv"></script>
+  <script src="admin_js/12b-wrappers.js?v=20261212textenv"></script>
+  <script src="admin_js/13-device-placements.js?v=20261212textenv"></script>
+  <script src="admin_js/14-kws.js?v=20261212textenv"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261212textenv"></script>
+  <script src="admin_js/16-music.js?v=20261212textenv"></script>
+  <script src="admin_js/17-config.js?v=20261212textenv"></script>
+  <script src="admin_js/99-boot.js?v=20261212textenv"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

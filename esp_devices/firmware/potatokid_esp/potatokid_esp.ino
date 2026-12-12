@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.00";
+static const char *APP_VER             = "oled-8.01";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -2257,6 +2257,9 @@ void reportToServer(bool isRegister) {
   // 远程配置：本机已应用版本 + 当前实际值，后台据此对照并编辑「期望配置」。
   body += ",\"cfgVer\":" + String(cfgVerApplied);
   // oled-7.75 当前运行模式：0=正常 1=安全 2=救援。后台据此显示并给出「清除安全模式」。
+  // oled-8.01：本机当前实际软件音量（0=静音），与后台下发的配置值 vol 区分。
+  // 服务端存成 espVolNow，供语音问「现在音量多少」时注入模型上下文；本地 vol_set 后下一轮心跳即刷新。
+  body += ",\"volNow\":" + String(ampVolume);
   body += ",\"runMode\":" + String((int)runMode);
   // 当前连续自愈次数：后台用来判断「这台设备最近是不是一直在崩」。
   body += ",\"hangCount\":" + String((unsigned long)gScene.hangTotal);
@@ -3271,6 +3274,23 @@ bool applySysActionLocal(const String &act) {
   // 静音记住静音前的值，再按一次恢复；音量键会解除静音。
   // oled-7.96：语音用 mute_on / mute_off 明确开/关静音，避免「取消静音」被当成切换。
   static int mutePrev = 0;
+  // oled-8.01：语音可把音量直接设为指定百分比（vol_set:0~100）。
+  // 数字解析失败/越界一律忽略，返回 false 交给上层当无效动作；0 表示静音并记住原值。
+  if (act.startsWith("vol_set:")) {
+    String num = act.substring(8);
+    num.trim();
+    if (num.length() < 1 || num.length() > 3) return false;
+    for (int i = 0; i < num.length(); i++) {
+      if (num.charAt(i) < '0' || num.charAt(i) > '9') return false;
+    }
+    int v = num.toInt();
+    if (v < 0 || v > 100) return false;
+    if (v == 0 && ampVolume > 0) mutePrev = ampVolume;
+    ampVolume = v;
+    Serial.printf("[sys] vol_set: vol=%d\n", ampVolume);
+    oledToast("音量", String(ampVolume), ampVolume == 0 ? "静音" : "");
+    return true;
+  }
   if (act == "vol_up" || act == "vol_down" || act == "mute" || act == "mute_on" || act == "mute_off") {
     if (act == "mute" || act == "mute_on") {
       if (ampVolume > 0) { mutePrev = ampVolume; ampVolume = 0; }
