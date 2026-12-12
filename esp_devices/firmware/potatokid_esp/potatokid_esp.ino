@@ -298,7 +298,15 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           在本地执行 vol_up/vol_down/mute_on/mute_off，只影响提问的这台设备，
 //           于是「大声一点」的确认语本身就用上了新音量。动作走独立接口，
 //           不拼进 aiReply，老固件不会把动作当成一句话播出来。
-static const char *APP_VER             = "oled-7.96";
+// oled-7.97：实验性「智能提问（自动检测静音提交）」——提问后本地按 40ms 窗算
+//           高通后 RMS，跟自适应噪声底比：检测到说话、随后连续静音约 0.9 秒
+//           就自动收尾上传，不用再按一次；8 秒没检测到说话则直接取消。
+//           纯本地判断，不联网、不新增任务/缓冲；阈值写死并打 [vad] 日志便于调。
+// oled-7.98：静音自动提交的等待从 900ms 调到 1200ms。用历史 40 条语音实测：句内
+//           停顿 p50=280ms、p90=780ms、p95=1060ms，900ms 会切在 40% 录音里出现过的
+//           句中停顿上；1200ms 覆盖 p95。另加「至少说够 300ms」才允许自动收尾，
+//           咳一声/关门声不会再被当成一句话提交。
+static const char *APP_VER             = "oled-7.98";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -683,7 +691,8 @@ void kwsStepCapture();
 void kwsFinishCapture();
 void kwsSelectWord(int delta);
 // 智能应答：提问切换 / 中断 / 重播 / 上传 / 解析清单。
-void aiTalkToggle();
+// autoSilence=true 时本次提问走「本地静音检测」：说完全自动提交（oled-7.97 实验）。
+void aiTalkToggle(bool autoSilence = false);
 void aiAbort();
 void aiReplay();
 void aiUploadCapture();
@@ -4300,6 +4309,106 @@ void kwsService() {
   kwsInRun();
 }
 
+// ============ 实验：智能提问的本地静音检测（oled-7.97） ============
+// 只服务「智能提问（自动检测静音提交）」这一个动作码：采集期间按 ~40ms 窗口做
+// 40Hz 高通后算 RMS，与自适应噪声底比较，判断「在说话 / 说完了」。
+// 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
+static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
+static const float    AI_VAD_MIN_RMS    = 90.0f;  // 绝对下限：极安静房间/数字静音
+static const float    AI_VAD_NOISE_MULT = 3.0f;   // 高于噪声底 3 倍算说话
+static const uint8_t  AI_VAD_SPEECH_WIN = 2;      // 连续 2 窗（80ms）才认开口
+static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
+// 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
+// 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
+static const uint32_t AI_VAD_SILENCE_MS = 1200;   // 说完后连续静音多久自动提交
+static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：取消本次提问
+// aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话。
+static uint8_t  aiStopReason = 0;
+static bool     aiAutoPending = false;   // 动作码设置的「本次开启静音检测」标记
+static bool     aiVadAuto = false;       // 本次采集是否处于静音检测模式
+static bool     aiVadSpeech = false;
+static uint8_t  aiVadHits = 0;
+static uint32_t aiVadSpeechMs = 0;       // 累计说话时长，太短（咳一声）不触发自动收尾
+static uint32_t aiVadSilentSince = 0;
+static uint16_t aiVadAccN = 0;
+static float    aiVadAccSq = 0.0f;
+static float    aiVadNoise = 0.0f;
+static float    aiVadHpY = 0.0f;
+static int32_t  aiVadHpX = 0;
+static bool     aiVadHpInit = false;
+
+// 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
+static void aiVadArm(bool autoMode) {
+  aiVadAuto = autoMode;
+  aiVadSpeech = false;
+  aiVadHits = 0;
+  aiVadSpeechMs = 0;
+  aiVadSilentSince = 0;
+  aiVadAccN = 0;
+  aiVadAccSq = 0.0f;
+  aiVadNoise = 0.0f;
+  aiVadHpY = 0.0f;
+  aiVadHpX = 0;
+  aiVadHpInit = false;
+  aiStopReason = 0;
+}
+
+// 喂一段刚采到的 PCM（左声道 16bit），返回 true = 该立即收尾。
+static bool aiVadFeed(const int16_t *pcm, size_t n) {
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  for (size_t i = 0; i < n; i++) {
+    int32_t x = pcm[i];
+    if (!aiVadHpInit) { aiVadHpX = x; aiVadHpInit = true; }
+    float y = hpA * (aiVadHpY + (float)x - (float)aiVadHpX);
+    aiVadHpX = x;
+    aiVadHpY = y;
+    aiVadAccSq += y * y;
+    if (aiVadAccN < 0xFFFF) aiVadAccN++;
+    if (aiVadAccN < AI_VAD_WIN) continue;
+    float rms = sqrtf(aiVadAccSq / (float)aiVadAccN);
+    aiVadAccSq = 0.0f;
+    aiVadAccN = 0;
+    float thr = aiVadNoise * AI_VAD_NOISE_MULT;
+    if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
+    if (!aiVadSpeech) {
+      if (rms > thr) {
+        if (++aiVadHits >= AI_VAD_SPEECH_WIN) {
+          aiVadSpeech = true;
+          aiVadSilentSince = 0;
+          espEvent("[vad] speech rms=%d noise=%d thr=%d at=%ums",
+                   (int)rms, (int)aiVadNoise, (int)thr,
+                   (unsigned)(millis() - recCapStartAt));
+        }
+      } else {
+        aiVadHits = 0;
+        // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
+        aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
+      }
+      if (!aiVadSpeech && millis() - recCapStartAt >= AI_VAD_NO_SPEECH_MS) {
+        aiStopReason = 2;
+        espEvent("[vad] no-speech wall=%ums noise=%d",
+                 (unsigned)(millis() - recCapStartAt), (int)aiVadNoise);
+        return true;
+      }
+      continue;
+    }
+    if (rms > thr) {
+      aiVadSilentSince = 0;
+      if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
+    } else if (!aiVadSilentSince) {
+      aiVadSilentSince = millis();
+    } else if (aiVadSpeechMs >= AI_VAD_MIN_SPEECH_MS
+               && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS) {
+      aiStopReason = 1;
+      espEvent("[vad] auto-stop silence=%ums speech=%ums wall=%ums rms=%d thr=%d",
+               (unsigned)(millis() - aiVadSilentSince), (unsigned)aiVadSpeechMs,
+               (unsigned)(millis() - recCapStartAt), (int)rms, (int)thr);
+      return true;
+    }
+  }
+  return false;
+}
+
 // 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
 void kwsStartCapture(bool isKws) {
   // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地状态，哪个守卫拒绝一目了然。
@@ -4344,6 +4453,9 @@ void kwsStartCapture(bool isKws) {
   recCapLen = 0;
   recStopReq = false;
   kwsDiscardPending = false;
+  // 智能提问是否走静音自动提交：动作码预先置 aiAutoPending，这里一次性消费。
+  aiVadArm(recIsAi && aiAutoPending);
+  aiAutoPending = false;
   recIsKws = isKws;
   recCapStartAt = millis();
   recBusy = true;
@@ -4432,12 +4544,14 @@ static void drawRecCapture() {
     snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
   if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / 5s 自动提交", elapsed / 1000.0f);
+  else if (recIsAi && aiVadAuto) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
   else if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
   else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
   // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
   // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
   if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
-  oledShow(aiRemoteCapture ? "远程现场录音" : (recIsAi ? "提问中…" : (recIsKws ? "采集中" : "录音中")),
+  oledShow(aiRemoteCapture ? "远程现场录音"
+             : (recIsAi ? (aiVadAuto ? "聆听中…" : "提问中…") : (recIsKws ? "采集中" : "录音中")),
            String(mainBuf), String(subBuf),
            recIsKws && kwsTips ? String(kwsTips) : String(""));
 }
@@ -4460,6 +4574,7 @@ void kwsStepCapture() {
   if (expected > dataCap) expected = dataCap;
   // oled-7.72：16bit stereo，同上。
   static int16_t raw[REC_READ_FRAMES * 2];
+  size_t lenBefore = recCapLen;   // oled-7.97：只看本轮新样本喂静音检测
   for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
     size_t framesWant = (dataCap - recCapLen) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
@@ -4471,6 +4586,15 @@ void kwsStepCapture() {
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
     for (size_t f = 0; f < frames; f++) dst[f] = raw[f * 2];
     recCapLen += frames * 2;
+  }
+  // 智能提问（自动检测静音提交）：说完就收尾。检测到一直没说话时直接丢弃，
+  // 避免把几十秒静音当问题提交上去。
+  if (aiVadAuto && recIsAi && recCapMicOpen && recCapLen > lenBefore) {
+    size_t added = recCapLen - lenBefore;
+    if (aiVadFeed((const int16_t *)(recCapBuf + 44 + lenBefore), added / 2)) {
+      recStopReq = true;
+      if (aiStopReason == 2) kwsDiscardPending = true;
+    }
   }
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
   // 到上限自动收尾；停止请求由按键/433 设置。
@@ -4496,16 +4620,22 @@ void kwsFinishCapture() {
   uint32_t recordedMs = millis() - recCapStartAt;
   // oled-7.67：收尾原因（按键停止 / 30s 超时）也进日志，直接回答
   // 「按停止为什么没生效」——不再靠猜手势。
+  // oled-7.97：静音检测的两种自动收尾单独标注，便于现场核对误判。
+  const char *stopBy = aiStopReason == 1 ? "vad-silence"
+                     : aiStopReason == 2 ? "vad-no-speech"
+                     : (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key";
+  uint8_t stopReason = aiStopReason;
+  aiStopReason = 0;
   espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s", isKws ? 1 : 0,
-           (unsigned)recordedMs, (unsigned)recCapLen,
-           (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key");
+           (unsigned)recordedMs, (unsigned)recCapLen, stopBy);
   // 智能应答：跳过试听/倒计时，直接上传（purpose=ai），屏幕进「思考中」。
   if (recIsAi) {
     bool tooShort = recCapLen < REC_RATE / 4;
     if (discard || tooShort) {
       free(recCapBuf); recCapBuf = nullptr; recCapLen = 0;
       recBusy = false; recIsAi = false;
-      oledToast("提问", tooShort ? "太短没听清" : "已取消", "再按提问键重来", 2500);
+      oledToast("提问", tooShort ? "太短没听清" : (stopReason == 2 ? "没听到说话" : "已取消"),
+                "再按提问键重来", 2500);
       drawMain();
       return;
     }
@@ -4561,7 +4691,9 @@ void kwsFinishCapture() {
 //           不新增任何任务/栈/大缓冲。所有新分配都检查失败并降级。
 
 // 提问键：空闲→开始录音；录音中→提交（停止）。
-void aiTalkToggle() {
+// autoSilence=true（oled-7.97 实验）：本次录音由本地静音检测自动收尾，不用再按一次；
+// 录音中再按仍然立即提交，作为手动兜底。
+void aiTalkToggle(bool autoSilence) {
   if (deviceRole == "slave") {
     oledToast("智能提问", "从机不支持", "请在主机上操作");
     return;
@@ -4588,7 +4720,9 @@ void aiTalkToggle() {
   aiTraceUploadAt = 0;
   aiTraceReplyAt = 0;
   recIsAi = true;
+  aiAutoPending = autoSilence;   // 由 kwsStartCapture 消费，决定本次是否开静音检测
   kwsStartCapture(false);   // 复用留言采集通道；kwsFinishCapture 见 recIsAi 分支
+  aiAutoPending = false;    // 启动失败（守卫/分配失败）时不留残标记污染下一次提问
   // 采集屏文案改为「提问中」系（drawRecCapture 内按 recIsAi 选择，见该函数）。
 }
 
@@ -6535,6 +6669,8 @@ bool handleRecAction(const String &act) {
   }
   // ---- 智能应答（提问 / 中断 / 重播）----
   if (act == "rec_ai_talk") { aiTalkToggle(); return true; }
+  // oled-7.97 实验：提问后本地检测静音，说完自动提交。
+  if (act == "rec_ai_talk_silence") { aiTalkToggle(true); return true; }
   if (act == "rec_ai_abort") { aiAbort(); return true; }
   if (act == "rec_ai_replay") { aiReplay(); return true; }
   return false;

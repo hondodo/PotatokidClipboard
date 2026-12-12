@@ -136,6 +136,8 @@ const ESP_REC_MODES = new Map([
     ['kws_delete', 'rec_kws_delete'],
     // 智能应答：提问/提交切换 + 中断 + 重播（动作码下发到固件 handleRecAction）。
     ['ai_talk', 'rec_ai_talk'],
+    // oled-7.97 实验：提问后本地检测静音，说完自动提交（不用再按一次）。
+    ['ai_talk_silence', 'rec_ai_talk_silence'],
     ['ai_abort', 'rec_ai_abort'],
     ['ai_replay', 'rec_ai_replay'],
 ]);
@@ -163,6 +165,7 @@ const ESP_REC_NAME = {
     kws_send: '发送采集',
     kws_delete: '丢弃采集',
     ai_talk: '智能提问',
+    ai_talk_silence: '静音提问',
     ai_abort: '中断应答',
     ai_replay: '重播应答',
 };
