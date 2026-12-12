@@ -2786,7 +2786,16 @@
     const bind = () => {
       layer.querySelectorAll('[data-g-close]').forEach((el) => el.addEventListener('click', close));
       const overlay = layer.querySelector('.overlay');
-      if (overlay) overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+      if (overlay) {
+        // 拖选文字划出浮层到遮罩上松开时 click 会在 overlay 上派发；只认 mousedown
+        // 也落在遮罩上的才算点遮罩关闭，避免选个文字就把手势配置关掉。
+        let pressOnOverlay = false;
+        overlay.addEventListener('mousedown', (event) => { pressOnOverlay = event.target === overlay; });
+        overlay.addEventListener('click', (event) => {
+          if (event.target === overlay && pressOnOverlay) close();
+          pressOnOverlay = false;
+        });
+      }
 
       layer.querySelectorAll('[data-g-on]').forEach((el) => el.addEventListener('change', () => {
         const key = el.dataset.gOn;

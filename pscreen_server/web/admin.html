@@ -940,6 +940,10 @@
         <label style="margin-top:12px;display:block">系统提示词（决定回答风格，面向小朋友建议简短口语化）
           <textarea id="ai-system" rows="3" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
         </label>
+        <label style="margin-top:10px;display:block">查询播报风格（只影响"读状态"时的说法，不碰动作/JSON 格式；留空用默认）
+          <textarea id="ai-query-style" rows="3" style="width:100%;margin-top:3px;box-sizing:border-box" placeholder="例：查到成对的开机/关机时间时，直接说现在是开着还是关着；用户没问具体时间就不要念时间戳。"></textarea>
+          <span class="hint">例如想让"投影仪现在开机还是关机"直接答状态而不念一堆时间戳，就在这里写规则。只影响查询播报，不影响控制动作。</span>
+        </label>
         <div style="margin-top:14px;display:flex;gap:10px;align-items:center">
           <button class="btn small primary" id="ai-save-btn" type="button">保存配置</button>
           <button class="btn small" id="ai-fallback-upload" type="button">上传兜底语音</button>
@@ -1105,26 +1109,26 @@
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261212a11y"></script>
-  <script src="admin_js/02-machines.js?v=20261212a11y"></script>
-  <script src="admin_js/03-dialogs.js?v=20261212a11y"></script>
-  <script src="admin_js/04-ha.js?v=20261212a11y"></script>
-  <script src="admin_js/04b-ha-devices.js?v=20261212a11y"></script>
-  <script src="admin_js/05-config.js?v=20261212a11y"></script>
-  <script src="admin_js/06-parental.js?v=20261212a11y"></script>
-  <script src="admin_js/07-layouts.js?v=20261212a11y"></script>
-  <script src="admin_js/08-traffic.js?v=20261212a11y"></script>
-  <script src="admin_js/09-programs.js?v=20261212a11y"></script>
-  <script src="admin_js/10-device-types.js?v=20261212a11y"></script>
-  <script src="admin_js/11-esp.js?v=20261212a11y"></script>
-  <script src="admin_js/12-smart.js?v=20261212a11y"></script>
-  <script src="admin_js/12b-wrappers.js?v=20261212a11y"></script>
-  <script src="admin_js/13-device-placements.js?v=20261212a11y"></script>
-  <script src="admin_js/14-kws.js?v=20261212a11y"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261212a11y"></script>
-  <script src="admin_js/16-music.js?v=20261212a11y"></script>
-  <script src="admin_js/17-config.js?v=20261212a11y"></script>
-  <script src="admin_js/99-boot.js?v=20261212a11y"></script>
+  <script src="admin_js/01-core.js?v=20261212autowrapper"></script>
+  <script src="admin_js/02-machines.js?v=20261212autowrapper"></script>
+  <script src="admin_js/03-dialogs.js?v=20261212autowrapper"></script>
+  <script src="admin_js/04-ha.js?v=20261212autowrapper"></script>
+  <script src="admin_js/04b-ha-devices.js?v=20261212autowrapper"></script>
+  <script src="admin_js/05-config.js?v=20261212autowrapper"></script>
+  <script src="admin_js/06-parental.js?v=20261212autowrapper"></script>
+  <script src="admin_js/07-layouts.js?v=20261212autowrapper"></script>
+  <script src="admin_js/08-traffic.js?v=20261212autowrapper"></script>
+  <script src="admin_js/09-programs.js?v=20261212autowrapper"></script>
+  <script src="admin_js/10-device-types.js?v=20261212autowrapper"></script>
+  <script src="admin_js/11-esp.js?v=20261212autowrapper"></script>
+  <script src="admin_js/12-smart.js?v=20261212autowrapper"></script>
+  <script src="admin_js/12b-wrappers.js?v=20261212autowrapper"></script>
+  <script src="admin_js/13-device-placements.js?v=20261212autowrapper"></script>
+  <script src="admin_js/14-kws.js?v=20261212autowrapper"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261212autowrapper"></script>
+  <script src="admin_js/16-music.js?v=20261212autowrapper"></script>
+  <script src="admin_js/17-config.js?v=20261212autowrapper"></script>
+  <script src="admin_js/99-boot.js?v=20261212autowrapper"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

@@ -566,7 +566,14 @@
       }));
     }
     const overlay = layer.querySelector('.overlay');
-    overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+    // 拖选文字划出浮层到遮罩上松开时，click 会在 overlay 上派发；只认 mousedown
+    // 也落在遮罩上的才算点遮罩关闭，避免选个文字就把选择器关掉。
+    let pressOnOverlay = false;
+    overlay.addEventListener('mousedown', (event) => { pressOnOverlay = event.target === overlay; });
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay && pressOnOverlay) close();
+      pressOnOverlay = false;
+    });
 
     const homeSel = layer.querySelector('[data-filter="home"]');
     const roomSel = layer.querySelector('[data-filter="room"]');

@@ -41,7 +41,15 @@
    * @param {string[]} classes 场景过滤：状态模板传 ['state','attr']，动作场景传 ['action']
    */
   async function buildWrapperPickerEntities(classes = ['state', 'attr']) {
-    const classMap = await loadWrapperClasses();
+    // 类型数据由「判定规则 / ESP」tab 激活时加载；智能页直接打开时 state.deviceTypes
+    // 还是空的，那时空 typeMap 会让所有封装伪实体都生成不出来（选择器看不到封装）。
+    // 这里在公共层兜底加载一次，已有缓存则直接返回，对所有调用方都生效。
+    const [classMap] = await Promise.all([
+      loadWrapperClasses(),
+      (state.deviceTypes || state.espTypes)
+        ? Promise.resolve()
+        : (typeof loadDeviceTypes === 'function' ? loadDeviceTypes().catch(() => {}) : Promise.resolve()),
+    ]);
     const typeMap = wrapperTypeMap();
     const byDevice = new Map();
     for (const e of ((state.haEntities && state.haEntities.entities) || [])) {
@@ -123,6 +131,37 @@
       param,
       name: w.name || wrapperId,
       entityName: hit.name || hit.id,
+    };
+  }
+
+  /**
+   * 状态/属性类封装 → 自动化触发条件可直接存的 {entityId, attr, name}。
+   * 触发条件的执行链路（scenes.ha_state）只认真实 entity_id + 属性名，不认 {@w:} 令牌，
+   * 所以点选封装时在这里翻译成真实实体：state 封装取命中实体 state，attr 封装附带属性名。
+   * 与 wrapperActionOf 同构：取不到封装返回 null，调用方回落到普通实体选择。
+   */
+  function wrapperStateOf(entity) {
+    if (!entity || !entity.__wrapper || !['state', 'attr'].includes(entity.__wrapper.class)) return null;
+    const { deviceId, wrapperId } = entity.__wrapper;
+    const typeMap = wrapperTypeMap();
+    const type = typeMap.get(wrapperClassesNow()[deviceId]);
+    const w = ((type && type.wrappers) || []).find((item) =>
+      item.id === wrapperId && item.enabled !== false);
+    if (!w) return null;
+    const entities = [];
+    for (const e of ((state.haEntities && state.haEntities.entities) || [])) {
+      if ((e.deviceId || e.id) === deviceId) entities.push(e);
+    }
+    const hit = wrapperMatchEntity(entities, w)[0];
+    if (!hit) return null;
+    // attr 封装的属性名在 op 里（形如 attr:current_temperature），与服务端 buildCatalog 一致。
+    const attr = w.class === 'attr' ? String(w.op || '').replace(/^attr:/, '') : '';
+    return {
+      entityId: hit.id,
+      attr,
+      name: w.name || wrapperId,
+      entityName: hit.name || hit.id,
+      sampleState: hit.state,
     };
   }
 

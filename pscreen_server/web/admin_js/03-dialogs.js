@@ -70,8 +70,16 @@
       close();
     };
     closeBtns.forEach((btn) => btn.addEventListener('click', tryClose));
+    // 点遮罩关闭：必须「按下和松开都在遮罩上」才算真正的点击。
+    // 从弹窗内拖选文字划到遮罩上松开时，click 会在共同祖先 overlay 上派发，
+    // 只看 event.target===overlay 会把弹窗误关（选个文字草稿就没了）。记下 mousedown 起点。
+    let pressOnOverlay = false;
+    overlay.addEventListener('mousedown', (event) => {
+      pressOnOverlay = event.target === overlay;
+    });
     overlay.addEventListener('click', (event) => {
-      if (event.target === overlay) tryClose();
+      if (event.target === overlay && pressOnOverlay) tryClose();
+      pressOnOverlay = false;
     });
 
     saveBtn.addEventListener('click', async () => {

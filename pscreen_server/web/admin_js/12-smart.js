@@ -589,20 +589,40 @@
         box.querySelector('[data-c="attr"]').addEventListener('input', (e) => { cond.attr = e.target.value.trim(); });
         box.querySelector('[data-c="op"]').addEventListener('change', (e) => { cond.op = e.target.value; });
         box.querySelector('[data-c="value"]').addEventListener('input', (e) => { cond.value = e.target.value; });
-        box.querySelector('[data-c="pick"]').addEventListener('click', () => {
+        box.querySelector('[data-c="pick"]').addEventListener('click', async () => {
           const entityInput = box.querySelector('[data-c="entityId"]');
+          const attrInput = box.querySelector('[data-c="attr"]');
           const note = box.querySelector('[data-c="ha-note"]');
+          // 触发条件也可用「状态/属性封装」（判定规则里定义、语义化命名）。
+          // 执行链路只认真实 entity_id + 属性名，故 onPick 时把封装翻译成真实实体；
+          // 取不到封装目录时退化为原实体选择，不影响老功能。
+          const wrappers = typeof buildWrapperPickerEntities === 'function'
+            ? await buildWrapperPickerEntities(['state', 'attr']) : [];
           openEntityPicker({
             title: '选择触发条件 · 实体状态',
             value: cond.entityId || '',
             // 与 ESP「插入实体到主状态」同源：HA 实体 + 遥控状态伪实体混选。
             extraEntities: typeof espRemoteStatusEntities === 'function' ? espRemoteStatusEntities() : null,
+            wrappers,
             withAttributes: true,
             onPick: (entity) => {
+              if (entity.__wrapper && typeof wrapperStateOf === 'function') {
+                const wrapped = wrapperStateOf(entity);
+                if (!wrapped) {
+                  note.textContent = '该封装的状态读不到（实体未命中或已停用），请改用原始实体';
+                  return;
+                }
+                cond.entityId = wrapped.entityId;
+                cond.attr = wrapped.attr;
+                entityInput.value = wrapped.entityId;
+                attrInput.value = cond.attr;
+                note.textContent = `${wrapped.name}（封装 → ${wrapped.entityName}）｜当前值：${wrapped.sampleState || '—'}${cond.attr ? ` · 属性 ${cond.attr}` : ''}`;
+                return;
+              }
               cond.entityId = entity.id;
               cond.attr = entity.attr || '';
               entityInput.value = cond.entityId;
-              box.querySelector('[data-c="attr"]').value = cond.attr;
+              attrInput.value = cond.attr;
               note.textContent = `${entity.name || entity.id}｜当前值：${entity.state || '—'}${cond.attr ? ` · 属性 ${cond.attr}` : ''}`;
             },
           });

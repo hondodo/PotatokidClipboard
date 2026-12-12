@@ -1013,9 +1013,11 @@ function normalizeDictEntry(key, value) {
 }
 
 // 动作封装：按设备类型定义一套语义能力，同类设备全复用。
-// 三类：action 动作 / state 读 state / attr 读属性；动作枚举收敛自
+// 四类：action 动作 / state 读 state / attr 读属性 / appname 应用名解析；动作枚举收敛自
 // 12-smart.js 的 SMART_HA_ACTIONS 与卡片 JSON 的 onClick 白名单。
-const WRAPPER_CLASSES = new Set(['action', 'state', 'attr']);
+// appname 是通用派生读取：feature=应用列表实体，param=当前包名实体，
+// 读取时从列表的 name/pkg 映射查出当前包名的中文名（查不到回落包名）。
+const WRAPPER_CLASSES = new Set(['action', 'state', 'attr', 'appname']);
 const WRAPPER_ACTIONS = new Set([
     'turn_on', 'turn_off', 'toggle', 'press', 'run',
     'set_temperature', 'set_hvac_mode', 'set_operation_mode', 'set_percentage',
@@ -1052,6 +1054,8 @@ function normalizeWrappers(value) {
             op = WRAPPER_ACTIONS.has(raw.op) ? raw.op : 'toggle';
         } else if (cls === 'state') {
             op = 'state';
+        } else if (cls === 'appname') {
+            op = 'appname';
         } else {
             const candidate = String(raw.op == null ? '' : raw.op).trim();
             // T1：op=attr:<属性名>；未填时回落到 feature 本身（feature 即属性名）。

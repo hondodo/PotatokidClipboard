@@ -9,7 +9,7 @@
   const AI_FIELD_IDS = [
     'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
-    'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-cmd-max',
+    'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
   ];
 
   function aiSet(id, value) {
@@ -83,6 +83,7 @@
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxSentences', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
+      'ai-query-style': 'queryStylePrompt',
       'ai-cmd-max': 'cmdMaxActions',
     };
     return map[id] || '';
@@ -501,6 +502,7 @@
       idleTimeoutMin: Number(aiVal('ai-idle')) || 10,
       fallbackText: aiVal('ai-fallback-text'),
       systemPrompt: aiVal('ai-system'),
+      queryStylePrompt: aiVal('ai-query-style'),
       cmdEnabled: !!($('ai-cmd-enabled') && $('ai-cmd-enabled').checked),
       cmdMaxActions: Number(aiVal('ai-cmd-max')) || 3,
     };

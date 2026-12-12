@@ -261,6 +261,7 @@
     { v: 'action', d: '动作' },
     { v: 'state', d: '状态' },
     { v: 'attr', d: '属性' },
+    { v: 'appname', d: '应用名' },
   ];
   // 与 server/deviceTypes.js 的 WRAPPER_ACTIONS 保持一致（顺序便于查找）。
   const RW_ACTIONS = [
@@ -293,6 +294,10 @@
       host.innerHTML = '<span class="hint" style="display:inline-flex;align-items:center;padding:0 6px">读取 state</span>';
       return;
     }
+    if (cls === 'appname') {
+      host.innerHTML = '<span class="hint" style="display:inline-flex;align-items:center;padding:0 6px">列表→包名→中文名</span>';
+      return;
+    }
     if (cls === 'action') {
       const cur = RW_ACTIONS.indexOf(w.op) >= 0 ? w.op : 'toggle';
       host.innerHTML = '<select data-w="op" title="语义动作，保存后各场景翻译自己的语法">'
@@ -314,6 +319,10 @@
     }
     host.innerHTML = list.map((w, i) => {
       const cls = RW_CLASSES.some((c) => c.v === w.class) ? w.class : 'state';
+      const paramPh = cls === 'appname' ? '当前包名实体特征' : '参数（可选）';
+      const paramTitle = cls === 'appname'
+        ? '应用名封装：这里填「当前包名实体」的 ID 后缀，实体特征栏填「应用列表实体」的后缀'
+        : '步长或预设值，如 +25 / 制冷';
       return `<div class="re-wrapper-row" data-id="${esc(w.id || newWrapperId())}" data-i="${i}" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:var(--panel-2)">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
           <span class="hint" style="font-size:11px;color:var(--accent)">封装 ${i + 1}</span>
@@ -322,10 +331,10 @@
           <button class="re-btn-icon" type="button" data-del-wrapper="${i}" title="删除封装">×</button>
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-          <select data-w="class" title="动作 / 状态 / 属性">${RW_CLASSES.map((c) => `<option value="${c.v}"${cls === c.v ? ' selected' : ''}>${c.d}</option>`).join('')}</select>
+          <select data-w="class" title="动作 / 状态 / 属性 / 应用名">${RW_CLASSES.map((c) => `<option value="${c.v}"${cls === c.v ? ' selected' : ''}>${c.d}</option>`).join('')}</select>
           <input type="text" data-w="feature" value="${esc(w.feature || '')}" placeholder="实体特征（后缀/子串）" style="flex:2 1 180px" title="在该设备的实体组内匹配；不要写完整 entity_id">
           <span data-role="op-slot"></span>
-          <input type="text" data-w="param" value="${esc(w.param || '')}" placeholder="参数（可选）" style="flex:1 1 90px" title="步长或预设值，如 +25 / 制冷">
+          <input type="text" data-w="param" value="${esc(w.param || '')}" placeholder="${esc(paramPh)}" style="flex:1 1 120px" title="${esc(paramTitle)}">
           <input type="text" data-w="domain" value="${esc(w.domain || '')}" placeholder="域（可选）" style="flex:1 1 80px" title="限定只在某个 HA 域匹配，如 fan / button">
         </div>
         <div class="hint" style="font-size:11px;margin-top:6px">ID ${esc(w.id || '')}</div>
@@ -361,6 +370,7 @@
       const cls = get('class') || 'state';
       let op = 'state';
       if (cls === 'action') op = get('op') || 'toggle';
+      else if (cls === 'appname') op = 'appname';
       else if (cls === 'attr') op = 'attr:' + get('op').replace(/[^a-zA-Z0-9_.]/g, '');
       const en = row.querySelector('[data-w="enabled"]');
       return {
@@ -449,6 +459,35 @@
     return '—';
   }
 
+  /** 与服务端 voice_wrappers.parseAppList 同构：只取闭合完整的 name/pkg 对，跳过被 255 字符截断的尾巴。 */
+  function reParseAppList(raw) {
+    const out = [];
+    const re = /"name"\s*:\s*"([^"]*)"\s*,\s*"pkg"\s*:\s*"([^"]*)"/g;
+    let m;
+    while ((m = re.exec(String(raw == null ? '' : raw)))) {
+      const name = m[1].trim(), pkg = m[2].trim();
+      if (name && pkg) out.push({ name, pkg });
+    }
+    return out;
+  }
+
+  /** appname 试运行：实体特征=应用列表，参数=当前包名实体，合成中文名（查不到回落包名）。 */
+  function reWrapAppNameTest(ents, w, mark) {
+    const list = reWrapHits(ents, w);
+    const f2 = String(w.param || '').toLowerCase();
+    const exact2 = f2 ? ents.filter((e) => e.id && e.id.toLowerCase().endsWith(f2)) : [];
+    const hits2 = f2 ? (exact2.length ? exact2 : ents.filter((e) => e.id && e.id.toLowerCase().includes(f2))) : [];
+    for (const e of hits2) mark(e.id, w.name || w.id);
+    let value = '—';
+    if (list.hits.length === 1 && hits2.length === 1) {
+      const apps = reParseAppList(list.hits[0].state);
+      const pkg = String(hits2[0].state || '').trim();
+      const hit = apps.find((a) => a.pkg === pkg);
+      value = hit ? hit.name : (pkg || '—');
+    }
+    return { list, hits2, value };
+  }
+
   /** 属性值格式化：对象/数组转 JSON，便于照着看当前值。 */
   function reWrapAttrVal(v) {
     if (v == null) return '—';
@@ -478,6 +517,20 @@
         marks.get(e.id).push(name);
       }
       const legal = w.class !== 'action' || RW_ACTIONS.indexOf(w.op) >= 0;
+      if (w.class === 'appname') {
+        const t = reWrapAppNameTest(ents, w, (id, label) => {
+          if (!marks.has(id)) marks.set(id, []);
+          if (marks.get(id).indexOf(label) < 0) marks.get(id).push(label);
+        });
+        const detail = (!w.feature || !w.param)
+          ? '<span class="hint">两个特征都要填：实体特征栏=应用列表实体，参数栏=当前包名实体</span>'
+          : (t.list.hits.length !== 1 || t.hits2.length !== 1
+            ? `<span style="color:#ff8080">应用列表命中 ${t.list.hits.length} 个、当前包名实体命中 ${t.hits2.length} 个，必须各 1 个</span>`
+            : `<span style="color:#4dd4ac">解析结果 = ${esc(t.value)}</span>
+               <div class="hint" style="margin-top:2px">列表 <code>${esc(t.list.hits[0].id)}</code> · 包名 <code>${esc(t.hits2[0].id)}</code> = ${esc(t.hits2[0].state)}</div>`);
+        checks.push(`<div style="margin:6px 0"><b>${esc(name)}</b> <span class="hint">(${esc(w.class)} · 列表 ${esc(w.feature)} · 包名 ${esc(w.param)}${w.domain ? ' · 域 ' + esc(w.domain) : ''})</span><br>${detail}</div>`);
+        continue;
+      }
       // 特征还没填时不要报「未命中」，直接引导去看上面列出的实体，避免第一次无从下手。
       const detail = !w.feature
         ? '<span class="hint">还没填实体特征：照上面列出的实体，填 ID 的后缀或子串即可</span>'
