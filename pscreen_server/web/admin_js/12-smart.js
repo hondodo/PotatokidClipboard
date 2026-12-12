@@ -180,6 +180,7 @@
       <div class="smart-card-head">
         <strong title="${esc(scene.name)}">${esc(scene.name)}</strong>
         <span class="smart-card-ops">
+          <button class="icon-btn" type="button" data-act="copy" title="复制一份">⧉</button>
           <button class="icon-btn" type="button" data-act="edit" title="编辑">✎</button>
           <button class="icon-btn danger" type="button" data-act="del" title="删除">×</button>
         </span>
@@ -206,6 +207,7 @@
         </label>
         <strong title="${esc(scene.name)}">${esc(scene.name)}</strong>
         <span class="smart-card-ops">
+          <button class="icon-btn" type="button" data-act="copy" title="复制一份">⧉</button>
           <button class="icon-btn" type="button" data-act="edit" title="编辑">✎</button>
           <button class="icon-btn danger" type="button" data-act="del" title="删除">×</button>
         </span>
@@ -247,6 +249,7 @@
       if (!scene) return;
       const act = trigger.dataset.act;
       if (act === 'edit') return openSceneEditor(scene);
+      if (act === 'copy') return copyScene(scene);
       if (act === 'del') return deleteScene(scene);
       if (act === 'run') return runSceneNow(scene, trigger);
     });
@@ -460,19 +463,34 @@
     presence: '人体感应', button: '小屏按键', time: '定时', ha_state: '实体状态', window: '允许触发时间',
   };
 
-  function openSceneEditor(scene, kind) {
-    const isNew = !scene;
-    const draft = isNew ? {
-      id: '',
-      kind: kind || 'auto',
-      name: '',
-      enabled: true,
-      cooldownSec: 30,
-      trigger: { rules: [{ conditions: [smartNewCondition()] }] },
-      window: { days: [], start: '', end: '' },
-      branches: [],
-      actions: [{ type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' }],
-    } : JSON.parse(JSON.stringify(scene));
+  /** 复制一条手动控制/自动化：带原数据打开编辑器，但按「新建」保存。 */
+  function copyScene(scene) {
+    openSceneEditor(scene, null, true);
+  }
+
+  function openSceneEditor(scene, kind, asCopy = false) {
+    const isNew = !scene || asCopy;
+    const draft = isNew ? (asCopy
+      ? JSON.parse(JSON.stringify(scene)) // 复制：用原场景数据当草稿
+      : {
+        id: '',
+        kind: kind || 'auto',
+        name: '',
+        enabled: true,
+        cooldownSec: 30,
+        trigger: { rules: [{ conditions: [smartNewCondition()] }] },
+        window: { days: [], start: '', end: '' },
+        branches: [],
+        actions: [{ type: 'ha', entityId: '', action: 'turn_on', param: '', onError: 'stop' }],
+      }) : JSON.parse(JSON.stringify(scene));
+    if (asCopy) {
+      draft.id = '';
+      draft.name = `${draft.name || ''} 副本`.slice(0, 40);
+      // 运行统计属于原场景，副本从零开始。
+      delete draft.lastRunAt; delete draft.lastResult; delete draft.runCount; delete draft.lastResultAt;
+      // 分支 id 去掉，让下面归一化重新生成，避免与原场景重合。
+      if (Array.isArray(draft.branches)) draft.branches.forEach((branch) => { delete branch.id; });
+    }
     if (draft.kind === 'manual') {
       draft.trigger = null;
       // 老手动控制没有 branches；编辑时统一成规则卡片结构。
