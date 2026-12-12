@@ -45,3 +45,96 @@ ssh aliyun-root → 生产机 root 登录入口，需要时再用
 ssh aliyun-test → 测试机 8.148.177.121（原 aliyun），以 honghao 登录，保留作回退/测试；HA(8123) 仍留在旧机 100.83.142.107
 ssh aliyun-test-root → 测试机 root 登录入口
 注意：ssh aliyun 与 aliyun-test 是两台不同的机器，部署目标以 alias 为准，勿混用。
+
+## 后台 UI 约定（铁律，改 admin 页面前必读）
+
+后台是单一深色主题，样式集中在 `pscreen_server/web/admin.css`，JS 只拼结构。**新增页面／弹窗／表格一律照抄已有范例，不要裸写新结构**。2026-12-12 音乐弹窗贴边就是因为违反这些约定。
+
+### 1. 弹窗必须 `dialog-head / dialog-body / dialog-foot` 三段（最常踩）
+
+CSS 事实（不是建议）：
+
+```css
+.card          { padding: var(--space-4); }
+.card.dialog   { padding: 0; }   /* 弹窗内边距强制归零 */
+.dialog-head   { padding: 16px 18px; border-bottom: 1px solid var(--line); }
+.dialog-body   { padding: 18px; overflow: auto; display: grid; gap: 14px; }
+.dialog-foot   { padding: 14px 18px; border-top: 1px solid var(--line); }
+.dialog        { width: min(560px, 100%); max-height: 88vh; display: flex; flex-direction: column; }
+.dialog.wide   { width: min(880px, 100%); }
+```
+
+所以**把内容直接塞进 `.card dialog` = padding:0 = 全部贴边**。正确模板（参照 `web/admin_js/15-ai-reply.js` 波形弹窗）：
+
+```js
+root.innerHTML = `<div class="overlay">
+  <div class="card dialog" role="dialog" aria-modal="true">
+    <div class="dialog-head">
+      <h3>标题</h3>
+      <button class="icon-btn" type="button" data-close>×</button>
+    </div>
+    <div class="dialog-body">
+      ...实际内容（搜索框、列表、表单）...
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" data-cancel>取消</button>
+      <button class="btn primary" data-save>保存</button>
+    </div>
+  </div>
+</div>`;
+```
+
+要点：
+- 内容多时滚动交给 `.dialog-body`（已有 `overflow:auto`），**不要给整个 dialog 加 `max-height;overflow:auto`**，否则头/脚会被一起滚走。
+- **不要**用内联 `padding:24px` 之类的补丁绕过约定。已知历史例外：「编辑歌曲信息」弹窗用了内联 padding，不要照抄它当范例。
+- 关闭入口：头部 `×` 和底部「取消」都要绑定；点遮罩关闭是可选加分项。
+- 标题和说明文字分两行：`h3` / `h4` + 独立 `<p class="hint">`。**不要**把 `.hint` 写成行内 `span` 紧跟标题（会挤成一行）。
+
+### 2. 遮罩与浮层层级
+
+- `.overlay` 是 `position:fixed; inset:0; z-index:50`，自带 `padding:18px`。
+- 候选菜单／下拉**必须挂到 `body` 上用 `position:fixed`**（z-index 95/96），放弹窗里会被 `.dialog-body` 的 `overflow:auto` 裁掉；放表格里会被 `overflow:auto` / sticky 表头裁掉。参照 `.re-combo-menu` / `.dp-menu`。
+- 叠在弹窗之上的第二层选择器用 `.ent-pick-layer`（z-index 60，高于 overlay）。
+
+### 3. 令牌与卡片间距
+
+`:root` 里已有字号/间距令牌，**新增页面一律引用，不要写魔法数字**：
+
+- 字号：`--fs-xs:11px` `--fs-sm:12px` `--fs-base:13px` `--fs-lg:14px` `--fs-xl:16px` `--fs-2xl:19px`
+- 间距：`--space-1:4px` `--space-2:8px` `--space-3:12px` `--space-4:16px`
+- `input / select / textarea / button` 统一用 `--fs-base`，别再单独写 13px。
+- 普通卡片自带 `padding: var(--space-4)`；`.dialog` 是唯一例外，靠三段结构给 padding。
+
+### 4. 表格
+
+- 外层 `.table-wrap`，`table{min-width:980px}`；需要固定列宽时 `table-layout:fixed` + 手写每列 `th` 宽度 + `td{overflow-wrap:anywhere}`（参照 `.esp-btn-table`）。
+- sticky 表头背景**必须不透明**，否则内容会透上来。
+- 长文本完整换行，不要 `white-space:nowrap` 截断关键内容。
+
+### 5. 新增顶级页面（tab）
+
+`admin.html` 里同时加 `data-tab="xxx"` 按钮和 `<section id="tab-xxx" class="panel" hidden>`；`web/admin_js/99-boot.js` 的 tab 列表和首次进入加载分支也要加，否则 JS 不加载。范例：独立「我的音乐」页。
+
+### 6. 静态资源缓存版本
+
+改 `admin.html` 或 `admin_js/*.js` **必须同步升 `<script src="...?v=...">` 的版本号**，否则浏览器吃旧缓存，线上看不出改动。部署后用 `fetch` 核对版本字符串和新增代码标记，别只看 HTTP 200。
+
+### 7. 多勾选列表的交互（用户明确要求，反复强调过）
+
+任何"勾选一批歌曲／设备"的地方：
+- 必须有**搜索筛选 + 全选筛选结果 + 取消筛选结果选择**；**各区域独立一套**（例如「动态列表授权」和「单独授权歌曲」不能共用工具栏，否则选歌曲会连列表一起选上）。
+- 流程尽量两步：**勾选 → 保存**，不要要求"先点加入、再点保存"三步（用户漏过导致列表为空）。需要保存前调序时，"加入"按钮才作为可选步骤保留。
+- 搜索为空时，"全选筛选结果"= 全选当前区域全部项；隐藏项已有勾选不被搜索清除。
+- 上传队列：**成功项自动移出**，失败项保留可重试；批次结束清空文件选择框。
+- 提示语要具体（指出哪个字段、来源是什么）；没有诊断原因时明说"旧记录无法还原"，不要写"请核对信息"这种空泛提示。
+
+### 8. 改完 UI 的自查清单
+
+- [ ] 弹窗用了三段结构，没有裸塞内容、没有内联 padding 补丁
+- [ ] 头部 × 和底部取消都能关闭
+- [ ] 浮层挂 body + fixed，z-index 高于 overlay
+- [ ] 引用令牌，没有新写的魔法数字
+- [ ] 新 tab 已在 `99-boot.js` 注册
+- [ ] `v=` 缓存版本已升
+- [ ] `node --check` + 线上 `fetch` 核对版本字符串与实际代码
+- [ ] 纯静态改动可只部署 `build/web/`；服务端契约变了才重启 pm2，固件逻辑变了才编译 OTA（三件事不要混为一谈）

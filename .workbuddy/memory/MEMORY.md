@@ -1,6 +1,7 @@
 # 项目长期记忆（potatokid_clipboard）
 
 完整约定见根目录 `rules.md`；部署前先确认。逐日踩坑见 `.workbuddy/memory/YYYY-MM-DD.md`。
+**改后台 admin 页面前必读 `rules.md`「后台 UI 约定（铁律）」**：弹窗必须 `dialog-head/-body/-foot` 三段（`.card.dialog{padding:0}`，裸塞内容必贴边）、浮层挂 body+fixed、`v=` 缓存版本必须升、多勾选列表要独立全选工具栏。2026-12-12 因音乐弹窗贴边踩坑补充。
 
 ## 术语 / 机器
 - home端=`pscreen_home`；tv端=`potatokid_screen`；本地服务=`pscreen_server/server`；应用服务=`app_server`。

@@ -18,15 +18,19 @@ async function editMusicAction(spec, changed) {
   const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.style.zIndex = '10050'; document.body.appendChild(overlay);
   const render = () => {
     const options = (pairs, value) => pairs.map(([v, n]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(n)}</option>`).join('');
-    overlay.innerHTML = `<div class="card dialog" role="dialog" aria-modal="true"><h3>本机音乐播放</h3><div style="display:grid;gap:12px">
-      <label>操作<select data-m="op">${options([['play','开始播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
-      ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表']],c.source)}</select></label>
-      <label>歌曲或列表<select data-m="id"><option value="">请选择</option>${options((c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
-      ${c.source === 'playlist' ? `<label>顺序<select data-m="order">${options([['sequential','顺序'],['shuffle','随机']],c.order)}</select></label>` : ''}
-      <label>循环<select data-m="repeat">${options(c.source === 'track' ? [['none','不循环'],['one','单曲循环']] : [['none','不循环'],['one','单曲循环'],['all','列表循环']],c.repeat)}</select></label>` : ''}
-      <p class="hint">仅在按下此按钮的主机播放；按钮绑定不自动授予语音权限。保存后还需保存设备页面配置。</p>
-      <div><button class="btn" data-cancel>取消</button> <button class="btn primary" data-save>确定</button></div></div></div>`;
-    overlay.querySelector('[data-cancel]').onclick = () => overlay.remove();
+    overlay.innerHTML = `<div class="card dialog" role="dialog" aria-modal="true" aria-labelledby="music-action-title">
+      <div class="dialog-head"><h3 id="music-action-title">本机音乐播放</h3><button class="icon-btn" type="button" data-cancel aria-label="关闭">×</button></div>
+      <div class="dialog-body">
+        <label>操作<select data-m="op">${options([['play','开始播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
+        ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表']],c.source)}</select></label>
+        <label>歌曲或列表<select data-m="id"><option value="">请选择</option>${options((c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
+        ${c.source === 'playlist' ? `<label>顺序<select data-m="order">${options([['sequential','顺序'],['shuffle','随机']],c.order)}</select></label>` : ''}
+        <label>循环<select data-m="repeat">${options(c.source === 'track' ? [['none','不循环'],['one','单曲循环']] : [['none','不循环'],['one','单曲循环'],['all','列表循环']],c.repeat)}</select></label>` : ''}
+        <p class="hint">仅在按下此按钮的主机播放；按钮绑定不自动授予语音权限。保存后还需保存设备页面配置。</p>
+      </div>
+      <div class="dialog-foot"><button class="btn" data-cancel>取消</button><button class="btn primary" data-save>确定</button></div>
+    </div>`;
+    overlay.querySelectorAll('[data-cancel]').forEach(el => el.onclick = () => overlay.remove());
     overlay.querySelectorAll('[data-m]').forEach(el => el.onchange = () => { c[el.dataset.m] = el.value; if (el.dataset.m === 'source') { c.id = ''; c.order = 'sequential'; c.repeat = 'none'; } render(); });
     overlay.querySelector('[data-save]').onclick = () => {
       if (c.op === 'play' && !c.id) { toast('请选择歌曲或列表','err'); return; }
@@ -93,9 +97,20 @@ async function editMusicPlaylist(id) {
   let name = old ? old.name : '', tracks = old ? old.tracks.slice() : [];
   const overlay = document.createElement('div'); overlay.className='overlay'; overlay.style.zIndex='10050'; document.body.appendChild(overlay);
   const render = () => {
-    overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true" style="max-height:85vh;overflow:auto"><h3>编辑播放列表</h3><label>列表名称<input data-name maxlength="80" value="${esc(name)}"></label><p class="hint">已授权此列表的主机，下次启动播放时自动包含新增歌曲。</p><div>${tracks.map((id,i) => `<div style="display:flex;gap:8px;margin:6px 0"><span>${i+1}. ${esc((musicLibrary.tracks.find(t=>t.id===id)||{}).name||'已删除')}</span><button class="btn small" data-up="${i}" ${i?'':'disabled'}>上移</button><button class="btn small" data-down="${i}" ${i<tracks.length-1?'':'disabled'}>下移</button><button class="btn small" data-remove="${i}">移出</button></div>`).join('')}</div><h4>批量添加歌曲 <span class="hint" style="font-weight:normal;font-size:12px">勾选后直接点「保存列表」即可，无需先点加入</span></h4><div data-picker>${musicLibrary.tracks.filter(t=>!tracks.includes(t.id)).map(t=>`<label data-pick-row style="display:flex;align-items:center;gap:8px;margin:6px 0"><input type="checkbox" value="${t.id}" style="width:16px;flex:0 0 16px"><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}</div><button class="btn primary" type="button" data-add>将勾选歌曲加入列表</button><div style="margin-top:16px"><button class="btn" data-close>取消</button> <button class="btn primary" data-save>保存列表</button></div></div>`;
+    overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true" aria-labelledby="music-list-title">
+      <div class="dialog-head"><h3 id="music-list-title">编辑播放列表</h3><button class="icon-btn" type="button" data-close aria-label="关闭">×</button></div>
+      <div class="dialog-body">
+        <label>列表名称<input data-name maxlength="80" value="${esc(name)}"></label>
+        <p class="hint">已授权此列表的主机，下次启动播放时自动包含新增歌曲。</p>
+        <div>${tracks.map((id,i) => `<div style="display:flex;gap:8px;align-items:center"><span>${i+1}. ${esc((musicLibrary.tracks.find(t=>t.id===id)||{}).name||'已删除')}</span><button class="btn small" data-up="${i}" ${i?'':'disabled'}>上移</button><button class="btn small" data-down="${i}" ${i<tracks.length-1?'':'disabled'}>下移</button><button class="btn small" data-remove="${i}">移出</button></div>`).join('')}</div>
+        <div><h4>批量添加歌曲</h4><p class="hint" style="margin-top:4px">勾选后直接点「保存列表」即可，无需先点加入</p></div>
+        <div data-picker>${musicLibrary.tracks.filter(t=>!tracks.includes(t.id)).map(t=>`<label data-pick-row style="display:flex;align-items:center;gap:8px"><input type="checkbox" value="${t.id}" style="width:16px;flex:0 0 16px"><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}</div>
+        <button class="btn primary" type="button" data-add>将勾选歌曲加入列表</button>
+      </div>
+      <div class="dialog-foot"><button class="btn" data-close>取消</button><button class="btn primary" data-save>保存列表</button></div>
+    </div>`;
     overlay.querySelector('[data-name]').oninput=e=>name=e.target.value;
-    overlay.querySelector('[data-close]').onclick=()=>overlay.remove();
+    overlay.querySelectorAll('[data-close]').forEach(el=>el.onclick=()=>overlay.remove());
     const picker = overlay.querySelector('[data-picker]');
     bindMusicBulkPicker(picker, Array.from(picker.querySelectorAll('[data-pick-row]')), () => {});
     overlay.querySelector('[data-add]').onclick=()=>{picker.querySelectorAll('input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});render();};
