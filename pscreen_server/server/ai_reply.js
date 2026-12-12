@@ -612,7 +612,7 @@ mute_off｜取消静音
 本机格式：{"intent":"device","say":"简短确认","calls":[{"kind":"self","id":"vol_up"}]}
 用户说「大声一点/小声一点/静音/取消静音/把声音关掉」时用 device，不要说做不到。
 用户说「音量调到30/设成50%/声音设为80」时用 vol_set:30 / vol_set:50 / vol_set:80，N 原样取用户给的数字。
-用户问「现在音量多少/声音多大」用 chat，按【当前环境】里的"本机当前音量"数值直接回答，不要用 query，不要说查不到。一次最多 1 个本机动作。
+用户问「现在音量多少/声音多大」用 chat：若【当前环境】里有"本机当前音量"就照实回答那个数值；若没有该数值，就说暂时读不到本机音量，绝不能编造具体数字。不要用 query。一次最多 1 个本机动作。
 注意：调其它设备的音量必须使用上面已授权且名称明确指向该设备的动作封装；目标不明确时用 chat 追问，绝不能把本机音量动作当成其它设备的音量控制。
 
 输出格式（另可使用上述music/device格式）：
@@ -1378,10 +1378,11 @@ mute_off｜取消静音
         } catch (_) {}
 
         if (!weatherProvider || typeof weatherProvider.lunarText !== 'function') {
-            return {
-                text: volumeLine ? `\n\n【当前环境】${volumeLine}` : '',
-                debug: volumeVal === null ? null : { volume: volumeVal },
-            };
+            let t = volumeLine ? `\n\n【当前环境】${volumeLine}` : '';
+            if (t) t += volumeLine
+                ? '本机音量按上面给出的数值回答。'
+                : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。';
+            return { text: t, debug: volumeVal === null ? null : { volume: volumeVal } };
         }
         const d = new Date(now);
         const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 `
@@ -1438,7 +1439,8 @@ mute_off｜取消静音
         // 表外城市明确说不知道，绝不编造。粤语/普通话用语跟随【本次语言】。
         text += '日期、时间、星期、农历按上面给出的信息回答，不要说不知道。'
             + '天气只回答上面给出的城市；用户问了别的城市而上面没有该城市天气的，'
-            + '明确说暂时查不到那里的天气，绝不能把上面那条天气当成用户问的城市来回答。';
+            + '明确说暂时查不到那里的天气，绝不能把上面那条天气当成用户问的城市来回答。'
+            + (volumeLine ? '本机音量按上面给出的数值回答。' : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。');
         return {
             text,
             debug: {
