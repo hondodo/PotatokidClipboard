@@ -310,6 +310,12 @@ function buildWebBlock(webCtx, maxChars, cmdMode) {
             + '\n资料只要沾一点边就说出确定的事实，不要加「资料没说所以不敢乱说」这类否定尾巴；'
             + '完全答不上才说「查不到」。只有数字真的互相冲突（比如两个页面给的价格不同）才说「说法不一致」，'
             + '同一批机型重复出现在多个页面里不算矛盾。'
+            // 上下文回声：家里人会把同一句问四遍（「苹果最新款是什么」），前几轮没资料时
+            // 模型回了「查不到，不敢乱说」，这句进了上下文，下一轮**即使拿到了资料**也照着
+            // 自己上一轮的结论继续拒答（实测 00:34~00:44 连问四次全拒答，llm 仅 400ms 级 ——
+            // 是在复述模板，不是在读资料）。这句提示 + 调用侧的 stripRefusalEcho 一起拆掉回声。
+            + '\n上下文里此前对同类问题的回答（尤其「查不到」「不敢乱说」）不算依据：'
+            + '这次有资料，就按这次的资料重新回答。'
             + (cmdMode
                 ? '\n注意：上面的资料只用来决定 say 的内容。你仍然必须只输出前述规定的那一个 JSON 对象，'
                     + '不要因为出现了资料就改成闲聊，也不要输出 JSON 以外的任何文字。'
@@ -322,6 +328,30 @@ function buildWebBlock(webCtx, maxChars, cmdMode) {
             + '确实不知道就直说不知道，不要编造具体的数字、日期或版本。';
     }
     return '';
+}
+
+// 上下文回声：模型会把「自己上一轮的结论」当依据。实测同一句「苹果最新款是什么」连问
+// 四次（00:34~00:44），前几轮没资料时它回了「查不到，不敢乱说」，这句话进入 session 上下文
+// 之后，后面几轮**明明检索到了 2 条资料、注入 1102 字**，仍然 400ms 级秒回同样的拒答。
+// 对照组：同样的问题、同样的资料，在干净会话里跑 3 次全部答对（iPhone Duo / iPhone 18 Pro Max）。
+// 所以问题不在检索层、也不在指令层的判据措辞，而在历史把模型锁死了。
+// 处理很轻：只在**本轮确实拿到资料**时调用，把含拒答的 assistant 回复连同它前面的 user
+// 成对丢掉（只丢 assistant 会留下连续两条 user）。本轮没有资料时不剥，正常对话照旧。
+// 正则刻意收窄（不含「不知道」「不确定」这类日常答法），避免误删正常的上下文。
+const REFUSAL_ECHO_RE = /(查不到|不敢乱说|帮不上|没法查|没有这方面的资料)/;
+
+function stripRefusalEcho(history) {
+    if (!Array.isArray(history) || !history.length) return [];
+    const out = [];
+    for (let i = 0; i < history.length; i++) {
+        const m = history[i];
+        if (m && m.role === 'assistant' && REFUSAL_ECHO_RE.test(String(m.content || ''))) {
+            if (out.length && out[out.length - 1].role === 'user') out.pop();
+            continue;
+        }
+        out.push(m);
+    }
+    return out;
 }
 
 // 返回 { used, hits, ms, query, cached, error, text }；任何失败都只返回空 text，
@@ -2153,10 +2183,24 @@ mute_off｜取消静音
         // 就整段放弃、回一句「查不到」，检索白做。有资料时以资料为准，
         // 「能答多少答多少」由 buildWebBlock 里那条约束接管。
         const freshness = webCtx.text ? '' : FRESHNESS_RULE;
+        // 联网资料放在 system 的**最末**，紧跟用户消息之前。
+        // 早先它排在 langRule/formatRule 之前，指令模式下 formatRule 是 buildCommandPrompt()
+        // 生成的设备白名单（手动控制 + 动作封装 + JSON 示例，实测近 3000 字），
+        // 1102 字的资料被埋在中间，后面还有一大段格式要求盖着 —— 位置效应直接体现为
+        // 「检索命中却 400ms 秒回查不到」。实测同一份资料：放在尾部时 3/3 答对，
+        // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
+        // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + freshness
-            + webBlock + langRule + formatRule;
+            + langRule + formatRule + webBlock;
+        // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
+        // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
+        const historyForModel = webCtx.text ? stripRefusalEcho(history) : history;
+        const droppedRounds = history.length - historyForModel.length;
+        if (droppedRounds > 0) {
+            log('[ai] ' + deviceId + ' 检索命中，剥掉上下文拒答回声 ' + droppedRounds + ' 条');
+        }
         const messages = [{ role: 'system', content: systemContent }]
-            .concat(history)
+            .concat(historyForModel)
             .concat([{ role: 'user', content: String(question).slice(0, 200) }]);
         if (!dryRun) {
             s.messages.push({ role: 'assistant', content: '' }); // 占位，成功后再填
@@ -2184,8 +2228,11 @@ mute_off｜取消静音
                     // 两个都存：后台能看出改写是不是帮了忙，也留痕「到底发出去什么」。
                     rawQuery: webCtx.rawQuery, rewriteMs: webCtx.rewriteMs,
                     injected: webBlock.length,
+                    // 因命中资料而剥掉的上下文条目数：后台能看出「这次是不是在重问」，
+                    // 也让「仍然拒答」这种回归一眼定位是回声没拆干净，还是资料本身不行。
+                    historyDropped: droppedRounds,
                 },
-                ctx: history.slice(-6).map((m) => ({
+                ctx: historyForModel.slice(-6).map((m) => ({
                     role: m.role, content: String(m.content || '').slice(0, 90),
                 })),
                 langSwitched,
@@ -2971,4 +3018,4 @@ module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVo
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
     rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
-    askedDayIndex, formatAskedDay };
+    askedDayIndex, formatAskedDay, stripRefusalEcho };

@@ -9,6 +9,7 @@ const http = require('http');
 const {
   sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet, FRESHNESS_RULE,
   rewriteSearchQuery, needsForecast, formatForecastText, askedDayIndex, formatAskedDay,
+  stripRefusalEcho,
 } = require('../server/ai_reply.js');
 
 let pass = 0;
@@ -493,6 +494,54 @@ const OK_BODY = JSON.stringify({
   await aok('预报为空时返回空串，调用方回退「只有实况」', async () => {
     assert.equal(formatForecastText('广州', []), '');
     assert.equal(formatForecastText('广州', null), '');
+  });
+
+  // 上下文回声：家里人会连问四遍「苹果最新款是什么」，前几轮没资料时的「查不到，
+  // 不敢乱说」进了 session 上下文，后面即使拿到资料也照着上一轮继续拒答（00:34~00:44
+  // 实测四次全拒答，llm 400ms 级）。修法：有资料时把这类回答成对剥掉。
+  await aok('剥回声：拒答连同它前面的提问一起丢掉，正常的对话保留', async () => {
+    const ctx = [
+      { role: 'user', content: '广州明天天气怎么样？' },
+      { role: 'assistant', content: '{"intent":"chat","say":"广州明天多云，12到19度。"}' },
+      { role: 'user', content: '苹果最新款是什么？' },
+      { role: 'assistant', content: '{"intent":"chat","say":"我这边查不到苹果最新是哪款，不敢乱说。"}' },
+      { role: 'user', content: '苹果最新的手机是哪一款？' },
+      { role: 'assistant', content: '{"intent":"chat","say":"我这边查不到苹果最新是哪款，不敢乱说。"}' },
+    ];
+    const out = stripRefusalEcho(ctx);
+    const all = out.map((m) => m.content).join('|');
+    assert.ok(all.indexOf('不敢乱说') === -1, '拒答没剥掉');
+    assert.ok(all.indexOf('广州明天多云') > -1, '正常问答被误删');
+    assert.ok(all.indexOf('苹果最新款是什么') === -1, '拒答的提问应成对删掉');
+    // 链路必须是 user → assistant 交替，不能出现连续两条 user 让模型读错角色
+    for (let i = 1; i < out.length; i += 1) {
+      assert.notStrictEqual(out[i].role, out[i - 1].role, '第 ' + i + ' 条角色重复：' + out[i].role);
+    }
+  });
+
+  await aok('剥回声：没有拒答时原样返回，不删正常上下文', async () => {
+    const ctx = [
+      { role: 'user', content: '洗衣液是洗衣粉兑水的吗' },
+      { role: 'assistant', content: '{"intent":"chat","say":"不是，配方不一样。"}' },
+    ];
+    assert.equal(stripRefusalEcho(ctx).length, 2);
+    assert.equal(stripRefusalEcho([]).length, 0);
+    assert.equal(stripRefusalEcho(null).length, 0);
+  });
+
+  await aok('剥回声：「不知道」这类日常说法不算拒答，不误删', async () => {
+    // 收窄正则的原因：问「我明天几点开会」答「不知道」是合理上下文，
+    // 把它删掉会丢掉正在进行的对话线索。
+    const ctx = [
+      { role: 'user', content: '我明天几点开会' },
+      { role: 'assistant', content: '{"intent":"chat","say":"这个我这边不知道，你查一下日程。"}' },
+    ];
+    assert.equal(stripRefusalEcho(ctx).length, 2);
+  });
+
+  await aok('注入段带上「别沿用上一轮回答」的约束', async () => {
+    const block = buildWebBlock({ text: 'iPhone Duo 推出年份：2026', used: true, hits: 1 }, 200, true);
+    assert.ok(block.indexOf('按这次的资料重新回答') > -1, '缺回声约束：' + block);
   });
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
