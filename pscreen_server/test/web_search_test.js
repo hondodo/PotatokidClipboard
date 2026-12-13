@@ -8,7 +8,7 @@ const http = require('http');
 
 const {
   sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet, FRESHNESS_RULE,
-  rewriteSearchQuery,
+  rewriteSearchQuery, needsForecast, formatForecastText, askedDayIndex, formatAskedDay,
 } = require('../server/ai_reply.js');
 
 let pass = 0;
@@ -408,6 +408,75 @@ const OK_BODY = JSON.stringify({
       assert.ok(sent.includes('月份') === false || sent.includes('不要写月份'),
         '应禁止在时间限定里写月份');
     });
+  });
+
+  // ===== 天气预报（明天/未来几天）=====
+  await aok('问「明天/未来几天」才取预报，问「现在」不取', async () => {
+    assert.equal(needsForecast('广州明天天气怎么样'), true);
+    assert.equal(needsForecast('明天会下雨吗'), true);
+    assert.equal(needsForecast('广州未来三天的天气'), true);
+    assert.equal(needsForecast('广州今天天气怎么样'), false);
+    assert.equal(needsForecast('广州现在几度'), false);
+    assert.equal(needsForecast('帮我开客厅的灯'), false);
+  });
+
+  await aok('预报文本：日期/天气/低~高，降水才提', async () => {
+    const s = formatForecastText('广州', [
+      { date: '2026-12-15', text: '多云', high: 19, low: 12, rain: 0 },
+      { date: '2026-12-16', text: '小雨', high: 15, low: 10, rain: 1.97 },
+    ]);
+    assert.ok(s.startsWith('广州未来2天预报：'), s);
+    assert.ok(s.includes('12/15 多云 12~19℃'), s);
+    assert.ok(s.includes('12/16 小雨 10~15℃'), s);
+    assert.ok(s.includes('降水'), s);
+    assert.ok(s.indexOf('17℃') === -1, '无降水的那天不该提降水');
+  });
+
+  await aok('预报文本：给了今天日期就标今天/明天/后天', async () => {
+    // 实测教训：只给 12/14、12/15 时，模型会把第一行（今天）当成明天来答。
+    const s = formatForecastText('广州', [
+      { date: '2026-12-14', text: '多云', high: 20, low: 12, rain: 0 },
+      { date: '2026-12-15', text: '多云', high: 19, low: 12, rain: 0 },
+      { date: '2026-12-16', text: '小雨', high: 15, low: 10, rain: 1.97 },
+    ], '2026-12-14');
+    assert.ok(s.includes('今天(12/14) 多云 12~20℃'), s);
+    assert.ok(s.includes('明天(12/15) 多云 12~19℃'), s);
+    assert.ok(s.includes('后天(12/16) 小雨 10~15℃'), s);
+  });
+
+  await aok('预报文本：日期超出「后天」仍显示日期，不硬套相对名', async () => {
+    const s = formatForecastText('广州', [
+      { date: '2026-12-18', text: '晴', high: 21, low: 13, rain: 0 },
+    ], '2026-12-14');
+    assert.ok(s.includes('12/18 晴 13~21℃'), s);
+    assert.ok(s.indexOf('今天') === -1, '第 5 天不能标成今天');
+  });
+
+  await aok('问哪一天要能识别：明天/后天/今天，问两天以上不指定', async () => {
+    assert.equal(askedDayIndex('广州明天天气怎么样'), 1);
+    assert.equal(askedDayIndex('明天用带伞吗'), 1);
+    assert.equal(askedDayIndex('后天会不会下雨'), 2);
+    assert.equal(askedDayIndex('今天热不热'), 0);
+    assert.equal(askedDayIndex('未来三天天气'), -1);
+    assert.equal(askedDayIndex('明天和后天呢'), -1, '同时问两天不能只挑一天');
+  });
+
+  await aok('代码直接点名「问的那一天」，不靠模型对齐日期', async () => {
+    // 实测教训：短句「明天用带伞吗」模型仍会念成今天那一行。
+    const days = [
+      { date: '2026-12-14', text: '多云', high: 20, low: 12, rain: 0 },
+      { date: '2026-12-15', text: '多云', high: 19, low: 12, rain: 0 },
+    ];
+    const s = formatAskedDay('广州', days, 1);
+    assert.ok(s.includes('用户问的是明天（12/15）'), s);
+    assert.ok(s.includes('12~19℃'), s);
+    assert.ok(s.indexOf('12~20') === -1, '不能指向今天那一行');
+    assert.equal(formatAskedDay('广州', days, 2), '', '没有后天数据时返回空串');
+  });
+
+  await aok('预报为空时返回空串，调用方回退「只有实况」', async () => {
+    assert.equal(formatForecastText('广州', []), '');
+    assert.equal(formatForecastText('广州', null), '');
   });
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');

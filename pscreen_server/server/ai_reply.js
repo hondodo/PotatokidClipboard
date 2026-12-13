@@ -150,6 +150,62 @@ const SEARCH_HINT_RE = /(现在|目前|当前|最新|近期|最近|今年|明年
 // 天气已有本机权威数据源（weatherProvider），联网搜反而更不准，auto 模式跳过。
 const SEARCH_SKIP_RE = /(天气|气温|下雨|下雪|空气质量|几度)/;
 
+// 问「明天/后天/未来几天」才去取预报。实况（weather/now）只回答「现在」，
+// 拿它答「明天」就是编 —— 实测模型真的会把当前 17° 说成明天的天气。
+// 所以只要问题里出现这些词，就把 daily 预报一起注入，没有对应日期则要求它明说查不到。
+const FORECAST_ASK_RE = /(明天|明日|后天|大后天|未来|接下来|这几天|这两天|一周|本周|这个星期|周末|预报|天气预报)/;
+
+function needsForecast(question) {
+    return FORECAST_ASK_RE.test(String(question || ''));
+}
+
+// 把 daily 数组拼成一行注入文本。纯函数，便于测试。
+// 只给日期/天气/温度区间，不带风力湿度 —— 语音场景一句说完，字段越多越容易被念成流水账。
+// todayIso（YYYY-MM-DD）用来给每行标「今天/明天/后天」：
+// 实测只给 12/14、12/15 这种日期时，模型会把第一行（今天）当成「明天」来答，
+// 于是把今天的 12~20℃ 说成明天的天气。标注相对名之后就不会错位。
+function formatForecastText(cityName, days, todayIso) {
+    if (!Array.isArray(days) || !days.length) return '';
+    const base = todayIso ? Date.parse(todayIso + 'T00:00:00') : NaN;
+    const items = days.map((d) => {
+        const md = String(d.date || '').slice(5).replace('-', '/');
+        let label = md;
+        if (Number.isFinite(base)) {
+            const diff = Math.round((Date.parse(d.date + 'T00:00:00') - base) / 86400000);
+            const rel = ['今天', '明天', '后天'][diff];
+            if (rel) label = `${rel}(${md})`;
+        }
+        const rain = Number(d.rain) > 0 ? `，有降水${d.rain}mm` : '';
+        return `${label} ${d.text} ${Math.round(d.low)}~${Math.round(d.high)}℃${rain}`;
+    });
+    return `${cityName}未来${days.length}天预报：${items.join('；')}。`;
+}
+
+// 问题问的是哪一天：0=今天 1=明天 2=后天，-1=没问具体某天（或同时问了两天以上）。
+// 用来让代码直接点出那一行，而不是指望模型自己从「今天/明天/后天」里挑对 ——
+// 实测「明天用带伞吗」这种短句，模型仍会把第一行（今天）念成明天。
+function askedDayIndex(question) {
+    const q = String(question || '');
+    const tomorrow = /(明天|明日)/.test(q);
+    const after = /(后天|大后天)/.test(q);
+    if (tomorrow && after) return -1;
+    if (after) return 2;
+    if (tomorrow) return 1;
+    if (/(今天|今日)/.test(q)) return 0;
+    return -1;
+}
+
+// 把「用户问的那一天」单独指出来，避免模型错位到别的行。
+function formatAskedDay(cityName, days, idx) {
+    const d = Array.isArray(days) ? days[idx] : null;
+    if (!d) return '';
+    const name = ['今天', '明天', '后天'][idx];
+    const md = String(d.date || '').slice(5).replace('-', '/');
+    const rain = Number(d.rain) > 0 ? `，有降水${d.rain}mm` : '';
+    return `用户问的是${name}（${md}）：${d.text} ${Math.round(d.low)}~${Math.round(d.high)}℃${rain}。`
+        + `回答${name}时用这一行，不要用别的日期。`;
+}
+
 // 脱敏：家庭称谓/家庭位置对检索没有任何价值，却能把「家里的事」带出去，先抹掉。
 // 注意这只是降低暴露面，不保证匿名 —— 地名、小区名、门牌这类硬标识靠规则抹不干净，
 // 所以默认 off，由家长自己决定是否开。
@@ -1971,21 +2027,56 @@ mute_off｜取消静音
             } catch (_) {}
         }
 
+        // 预报：只有问到「明天/未来几天」才取（多一次上游请求，平时不花）。
+        // 用独立 2500ms 预算，和实况一致 —— 取不到就退回「只有实况」，由下面的约束兜住不许编。
+        let forecastText = '';
+        let forecastDays = 0;
+        let askedDayText = '';
+        if (city && needsForecast(question) && typeof weatherProvider.weatherForecastFor === 'function') {
+            try {
+                const days = await Promise.race([
+                    Promise.resolve(weatherProvider.weatherForecastFor(city)),
+                    new Promise((r) => setTimeout(() => r(null), 2500)),
+                ]);
+                if (Array.isArray(days) && days.length) {
+                    const todayIso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                    forecastText = formatForecastText(city.name, days, todayIso);
+                    // 问题点名了某一天（明天/后天/今天）就再单独指出来一行 —— 实测短句
+                    // 「明天用带伞吗」模型仍会错位到第一行（今天）。
+                    const idx = askedDayIndex(question);
+                    if (idx >= 0) {
+                        const line = formatAskedDay(city.name, days, idx);
+                        if (line) askedDayText = '\n' + line;
+                    }
+                    forecastDays = days.length;
+                }
+            } catch (_) {}
+        }
+
         const dateLine = `现在是${datePart}${lunarText}。`;
         let text = `\n\n【当前环境】${dateLine}`;
         if (weatherText) text += weatherText;
+        if (forecastText) text += forecastText + askedDayText;
         if (volumeLine) text += volumeLine;
         // 给模型的边界约束：日期/时间/农历照此回答；天气只认城市表里的城市，
         // 表外城市明确说不知道，绝不编造。粤语/普通话用语跟随【本次语言】。
         text += '日期、时间、星期、农历按上面给出的信息回答，不要说不知道。'
             + '天气只回答上面给出的城市；用户问了别的城市而上面没有该城市天气的，'
             + '明确说暂时查不到那里的天气，绝不能把上面那条天气当成用户问的城市来回答。'
+            + (forecastText
+                // 有预报时：明确「当前天气」不能拿来当明天的，预报只覆盖列出的日期。
+                ? '上面「当前天气」是此刻的实况，不能当成明天或后天的天气来回答；'
+                    + '问明天/后天/未来几天时只用预报里对应日期的数据，预报没列出的日期就说查不到那天的预报。'
+                // 没取到预报时：不许把实况推到别的日子上。
+                : '如果用户问的是明天、后天或未来几天，而上面只有「当前天气」，'
+                    + '就明确说查不到那天的预报，绝不能把当前天气说成明天的。')
             + (volumeLine ? '本机音量按上面给出的数值回答。' : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。');
         return {
             text,
             debug: {
                 date: datePart, lunar: lunarPart,
                 city: city ? `${city.name}(${city.id})` : '', citySource, weatherSource,
+                forecast: forecastDays,
                 volume: volumeVal,
             },
         };
@@ -2878,4 +2969,5 @@ mute_off｜取消静音
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
-    rewriteSearchQuery, FRESHNESS_RULE };
+    rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
+    askedDayIndex, formatAskedDay };

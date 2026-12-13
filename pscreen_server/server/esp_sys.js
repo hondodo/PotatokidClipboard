@@ -361,6 +361,64 @@ function createEspSys(opts) {
     return null;
   }
 
+  // ---------- 预报（daily）----------
+  // 小屏只显示实况，所以预报单独一份缓存，不参与 buildWeatherDict 的 id 字典。
+  // 只有智能应答在用户问「明天/后天/未来几天」时才取一次，实测 171ms，
+  // 与被问到的实况共用同一 key，不额外增加配置项。
+  const FORECAST_DAYS = 3;
+  const FORECAST_TTL_MS = 30 * 60 * 1000;
+  const forecastCache = new Map();   // id -> { days, at }
+
+  async function fetchForecastFor(city) {
+    if (!city) return null;
+    const cfg = readWeatherCfg();
+    if (!cfg.key) return null;
+    const id = city.id;
+    const cached = forecastCache.get(id);
+    if (cached && Date.now() - cached.at < FORECAST_TTL_MS) return cached;
+
+    let location = city.location || city.name;
+    if (id === 'auto') {
+      const geo = await resolveGeo();
+      location = geo ? `${geo.lat.toFixed(4)}:${geo.lon.toFixed(4)}` : cfg.defaultCity;
+    }
+    if (!location) return null;
+
+    try {
+      const url = `${cfg.host.replace(/\/+$/, '')}/weather/daily.json?key=${encodeURIComponent(cfg.key)}`
+        + `&language=zh-Hans&unit=c&location=${encodeURIComponent(location)}&days=${FORECAST_DAYS}`;
+      const { status, text, body } = await fetchJson(url);
+      const daily = status === 200 && body && Array.isArray(body.results)
+        && body.results[0] && body.results[0].daily;
+      if (Array.isArray(daily) && daily.length) {
+        const days = daily.slice(0, FORECAST_DAYS).map((d) => ({
+          date: String(d.date || ''),
+          text: String(d.text_day || d.text_night || '').trim(),
+          high: Number(d.high),
+          low: Number(d.low),
+          rain: Number(d.rainfall) || 0,
+        })).filter((d) => d.date && Number.isFinite(d.high) && Number.isFinite(d.low));
+        if (days.length) {
+          const hit = { days, at: Date.now() };
+          forecastCache.set(id, hit);
+          return hit;
+        }
+      }
+      log(`[esp-sys] 预报取数失败 ${id}/${location}: HTTP ${status} ${String(text || '').slice(0, 80)}`);
+    } catch (e) {
+      log(`[esp-sys] 预报取数异常 ${id}: ${e.message}`);
+    }
+    // 降级：过期缓存也比没有好（预报比实况更不怕旧一点）
+    if (cached && cached.days && cached.days.length) return cached;
+    return null;
+  }
+
+  /** 智能应答用：未来几天预报（数组），取不到返回空数组。 */
+  async function weatherForecastFor(city) {
+    const hit = await fetchForecastFor(city);
+    return hit && Array.isArray(hit.days) ? hit.days : [];
+  }
+
   /** 默认城市兜底专用（不再递归回退）。 */
   async function fetchWeatherByIdOnly(city) {
     try {
@@ -468,6 +526,7 @@ function createEspSys(opts) {
     // 智能应答（日期/天气注入）
     resolveCityFromQuestion,
     weatherNowFor,
+    weatherForecastFor,
   };
 }
 

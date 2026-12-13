@@ -2342,6 +2342,8 @@ function attachAdmin(app, options = {}) {
             lunarText: (date) => espSys.lunarText(date),
             resolveCityFromQuestion: (text) => espSys.resolveCityFromQuestion(text),
             weatherNowFor: (city) => espSys.weatherNowFor(city),
+            // 问「明天/未来几天」时才取，取不到返回空数组（调用方按「查不到」处理）
+            weatherForecastFor: (city) => espSys.weatherForecastFor(city),
             cityById: (id) => espSys.cityById(id),
             readCities: () => espSys.readCities(),
         },
