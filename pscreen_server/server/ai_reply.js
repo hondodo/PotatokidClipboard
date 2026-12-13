@@ -158,7 +158,9 @@ function cleanAnswer(text, maxChars) {
 // 回答正文里出现 zh-HK 字样（比如用户正好问「zh-HK 是什么」）属于内容本身，
 // 必须原样下发给设备并参与合成，不能被当成标记剥掉。
 // 标记可能被模型写成 "zh-HK"、【zh-HK】、**zh-HK**、zh-HK：等，统一容错。
-const LANG_PREFIX_RE = /^[\s"'“”‘’「」『』【】\[\]()（）*#`_>~:：,，\-—.]*?(zh-hk|zh-cn)[\s"'“”‘’」』】\]()）*#`_>~:：,，\-—.—\n]*/i;
+// 标记后必须跟至少一个分隔符（提示词要求"紧跟一个空格"）：正文恰好以
+// "zh-HK是什么" 开头时属于内容本身，不能被误当成标记剥掉。
+const LANG_PREFIX_RE = /^[\s"'“”‘’「」『』【】\[\]()（）*#`_>~:：,，\-—.]*?(zh-hk|zh-cn)[\s"'“”‘’」』】\]()）*#`_>~:：,，\-—.—\n]+/i;
 
 function parseLangMark(text) {
     const s = String(text || '').replace(/\r/g, '');
@@ -554,10 +556,20 @@ function attachAiReply(app, opts) {
             .filter((id) => sceneById.has(id))
             .map((id) => {
                 const scene = sceneById.get(id);
+                // 只列主动作会让「0 个分支外动作」的手动控制显示成没有动作，模型因此
+                // 改挑动作封装拼凑。把分支动作也并进 desc，模型才知道这一条能干什么。
+                const mainTexts = Array.isArray(scene.actionTexts) ? scene.actionTexts : [];
+                const branchParts = (Array.isArray(scene.branchTexts) ? scene.branchTexts : [])
+                    .map((branch) => {
+                        const acts = Array.isArray(branch.actions) ? branch.actions : [];
+                        if (!acts.length) return '';
+                        return branch.name ? `${branch.name}：${acts.join('、')}` : acts.join('、');
+                    })
+                    .filter(Boolean);
                 return {
                     id,
                     name: String(scene.name || id).slice(0, 40),
-                    desc: (Array.isArray(scene.actionTexts) ? scene.actionTexts.join('、') : '').slice(0, 120),
+                    desc: [...mainTexts, ...branchParts].join('；').slice(0, 160),
                 };
             });
         return { scenes, reads: allow.reads };
@@ -635,6 +647,7 @@ mute_off｜取消静音
 
 要求：
 - 一次最多 ${cfg.cmdMaxActions} 个动作，同一件事只选一个最合适的。
+- 优先用手动控制完成一整件事：当用户要的效果和上面某个手动控制的名称或动作相符时，必须用那条手动控制（kind=scene 一次调用即可，它内部会按分支和等待顺序做完），不得拆成多个 wrapper 动作拼凑；只有没有任何手动控制覆盖该效果时，才用设备动作封装，且实现同一件事只选一个，不得重复执行。
 - 用户没明确要求控制设备时，用 chat，不要硬凑动作。
 - 用户要求的动作不在清单里时，用 chat 说明做不到，不要编造 id。
 - say 要口语化、简短，适合语音朗读；查询状态时不要在 say 里猜数值。
@@ -1707,8 +1720,11 @@ mute_off｜取消静音
             let langWarn = '';
 
             // 说出口的文本统一净化：普通话提问时把模型偶发的粤语用字改回普通话。
+            // 先剥掉模型偶发写在 say 开头的 zh-HK / zh-CN 残留标记（第一版提示词的
+            // 遗留习惯）——音色由 hintLang 决定，标记不参与判定，念出来只会读成字母。
             const speak = (text) => {
                 let s = cleanAnswer(typeof text === 'string' ? text : '', cfg.maxChars);
+                s = parseLangMark(s).text;
                 if (lang === 'zh-CN') {
                     const fixed = mandarinize(s);
                     if (fixed && fixed !== s) s = fixed;
