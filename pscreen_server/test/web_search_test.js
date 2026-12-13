@@ -386,6 +386,30 @@ const OK_BODY = JSON.stringify({
     assert.ok(blk.includes('只有资料完全答不上'), '应保留「完全答不上才说查不到」的边界');
   });
 
+  await aok('改写提示词要求消解「版本」这类歧义词', async () => {
+    let sent = '';
+    await withMockServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        sent = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '苹果 2026 最新型号' } }] }));
+      });
+    }, async (url, port) => {
+      const cfg = Object.assign(baseCfg(url), {
+        deepseekUrl: 'http://127.0.0.1:' + port + '/v1/chat/completions',
+      });
+      await rewriteSearchQuery('苹果手机现在最新的版本', cfg, Date.now(), Date.now() + 5000);
+      // 「版本」保留会让模型判错：资料里写着「iPhone Duo 推出年份：2026」，
+      // 模型却认为「推出年份」不等于「版本」，回一句「查不到」。
+      assert.ok(sent.includes('歧义词'), '提示词应要求消解歧义词');
+      assert.ok(sent.includes('型号'), '「版本」应被要求具体化为「型号」');
+      assert.ok(sent.includes('月份') === false || sent.includes('不要写月份'),
+        '应禁止在时间限定里写月份');
+    });
+  });
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })();
