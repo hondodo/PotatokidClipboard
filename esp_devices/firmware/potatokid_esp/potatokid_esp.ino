@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.01";
+static const char *APP_VER             = "oled-8.02";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5516,7 +5516,13 @@ static void serviceAmpPlayback() {
   if (recBusy || recPhase != REC_IDLE) return;
   if (ampCur.kind == AMP_NONE) {
     // 流式就绪：streamTask 已解析头且预缓冲足够 → 启动流式播放
-    if (streamActive && !streamAbort && !streamFail && streamUsed() >= STREAM_PREFILL) {
+    // oled-8.02【短语音永不起播修复】：64KB 预缓冲是为吸收网络抖动（7.48），
+    // 但 streamEof 后数据已全部落地、不会再有抖动，此时死等 64KB 只会永久卡住。
+    // 实测百炼短句（1.9~2.3s）解完只有约 40KB，下载完成却不开播，屏幕停在 1/2。
+    // 兜底：EOF 且 ring 有数据即开播。mp3Drain 在置 eof 前已 flush 解完尾部，
+    // ampStartStream 也不清 ring，不会破坏 7.56 的 bit reservoir「咕噜」修复。
+    if (streamActive && !streamAbort && !streamFail &&
+        (streamUsed() >= STREAM_PREFILL || (streamEof && streamUsed() > 0))) {
       AmpJob j;
       j.kind = streamKind;
       j.type = AMPREQ_DOWNLOAD;
