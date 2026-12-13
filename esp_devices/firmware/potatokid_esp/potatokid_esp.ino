@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.02";
+static const char *APP_VER             = "oled-8.03";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4365,6 +4365,16 @@ static const uint32_t AI_VAD_GUARD_MS   = 300;
 static const uint32_t AI_VAD_STAT_MS    = 1000;
 // aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话。
 static uint8_t  aiStopReason = 0;
+// oled-8.03：本地 VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
+// 用户「说完再按一次」想兜底提交时，VAD 可能已经抢先自动提交了；这补按会在
+// 等待窗口结束后才派发到 handleRecAction，那时已经是空闲态 → 被当成新一轮提问。
+// 用这个时间戳在窗口内忽略那一下补按。0=还没发生过自动提交。
+static uint32_t aiAutoStopAt = 0;
+// 补按保护窗口：必须大于「tap→single 派发延迟」的最大值。线上实测 126 个样本：
+// p50=390ms p90=457ms p99=928ms max=1422ms（无 >=1500ms 样本），取 2000ms 覆盖
+// 长尾并留余量。窗口只作用于实验模式（rec_ai_talk_silence）的本地按键；
+// 正常提问（rec_ai_talk）不跑 VAD，不存在这个竞态，不受影响。
+static const uint32_t AI_AUTOSTOP_GUARD_MS = 2000;
 static bool     aiAutoPending = false;   // 动作码设置的「本次开启静音检测」标记
 static bool     aiVadAuto = false;       // 本次采集是否处于静音检测模式
 static bool     aiVadSpeech = false;
@@ -4702,6 +4712,12 @@ void kwsFinishCapture() {
       return;
     }
     aiUploadCapture();   // 内部完成后处理 WAV、写头、POST、释放 recCapBuf
+    // oled-8.03：VAD 静音自动提交成功 → 记下时刻，用来忽略随后姗姗来迟的「再按一次提交」。
+    // 必须等上传返回再记，不能在上传前记：上传是阻塞 HTTP（1~3s），若在上传前记，
+    // 补按的派发延迟会被算到窗口外，修复直接失效。
+    // 只认 vad-silence（stopReason==1）：vad-no-speech 是丢弃态，用户要能立刻重按；
+    // 上传失败时 aiPendingUntil 为 0，也不记 —— 失败 toast 明确提示「再按提问键重来」。
+    if (stopReason == 1 && aiPendingUntil) aiAutoStopAt = millis();
     return;
   }
   if (discard) {
@@ -4774,6 +4790,7 @@ void aiTalkToggle(bool autoSilence) {
   }
   // 新提问：中断正在进行的应答播放，递增会话号。
   aiAbort();
+  aiAutoStopAt = 0;   // oled-8.03：已开启新一轮提问，上一轮的补按保护作废
   aiSid++;
   prefs.begin("cfg", false);
   prefs.putUInt("aisid", aiSid);
@@ -6739,7 +6756,21 @@ bool handleRecAction(const String &act) {
   // ---- 智能应答（提问 / 中断 / 重播）----
   if (act == "rec_ai_talk") { aiTalkToggle(); return true; }
   // oled-7.97 实验：提问后本地检测静音，说完自动提交。
-  if (act == "rec_ai_talk_silence") { aiTalkToggle(true); return true; }
+  if (act == "rec_ai_talk_silence") {
+    // oled-8.03：VAD 抢先自动提交时，用户「说完再按一次」想兜底提交的那一下，
+    // 会因为按键手势的 500ms 双击等待姗姗来迟，派发到这儿时已是空闲态 →
+    // 被当成新一轮提问（现场表现：屏幕闪回「聆听中」，刚提交的问题作废）。
+    // 这里在保护窗口内忽略它。
+    // 只作用于本地按键路径：远程 claim 直接调 aiTalkToggle，不经过这里。
+    if (aiAutoStopAt && aiPendingUntil && !recBusy && recPhase == REC_IDLE
+        && (uint32_t)(millis() - aiAutoStopAt) < AI_AUTOSTOP_GUARD_MS) {
+      espEvent("[ai-trace] ignore-late-submit-tap after=%ums",
+               (unsigned)(millis() - aiAutoStopAt));
+      return true;
+    }
+    aiTalkToggle(true);
+    return true;
+  }
   if (act == "rec_ai_abort") { aiAbort(); return true; }
   if (act == "rec_ai_replay") { aiReplay(); return true; }
   return false;
