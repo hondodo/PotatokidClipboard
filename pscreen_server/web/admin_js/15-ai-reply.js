@@ -6,8 +6,22 @@
   let aiReplyBound = false;
   let aiCmdScenes = null;   // 手动控制清单缓存，切设备时不必重复请求
 
+  // 历史卡片里把引擎内部标识翻成短标签，便于一眼看清双引擎对照
+  function engineLabel(e) {
+    const map = { sdk: 'Azure SDK', rest: 'Azure REST', sensevoice: 'SenseVoice',
+      'sensevoice-int8': 'SenseVoice' };
+    const s = String(e || '');
+    if (map[s]) return map[s];
+    if (s.indexOf('sensevoice') === 0) return 'SenseVoice';
+    if (s.indexOf('azure') === 0) return 'Azure';
+    return s || '未知引擎';
+  }
+
   const AI_FIELD_IDS = [
-    'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-tts-voice', 'ai-tts-voice-yue',
+    'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-stt-engine', 'ai-sv-url',
+    'ai-tts-voice', 'ai-tts-voice-yue',
+    'ai-tts-engine', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region',
+    'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint',
     'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
   ];
@@ -45,7 +59,10 @@
       if (cmdEnabled) cmdEnabled.checked = !!cfg.cmdEnabled;
       // 密钥框 value 恒为空（避免误把打码串当成真值存回去），状态只通过 placeholder 表达：
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
-      const keyHints = { 'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey };
+      const keyHints = {
+        'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey,
+        'ai-bailian-key': cfg.bailianKey,
+      };
       AI_FIELD_IDS.forEach((id) => {
         const el = $(id);
         if (!el) return;
@@ -61,8 +78,14 @@
       const fbName = $('ai-fallback-name');
       if (fbName) fbName.textContent = cfg.hasFallbackAudio ? '已上传兜底语音' : '未上传兜底语音';
       const status = $('ai-status');
+      const sttEngineLabel = { azure: 'Azure', sensevoice: 'SenseVoice', both: '双引擎对照' }[cfg.sttEngine] || 'Azure';
+      const ttsEngineLabel = { azure: 'Azure', bailian: '百炼' }[cfg.ttsEngine] || 'Azure';
+      const ttsDetail = (cfg.ttsEngine || 'azure') === 'bailian'
+        ? ' · 音色 ' + (cfg.bailianVoice || '-') + '/' + (cfg.bailianVoiceYue || '-')
+          + ' · 模型 ' + (cfg.bailianModel || '-') + (cfg.bailianWorkspaceId ? ' · 空间已填' : ' · 空间未填')
+        : ' · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-');
       if (status) status.textContent = cfg.enabled
-        ? '已启用 · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-')
+        ? '已启用 · STT ' + sttEngineLabel + ' · TTS ' + ttsEngineLabel + ttsDetail
           + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
           + ' · 指令控制 ' + (cfg.cmdEnabled ? '开' : '关')
         : '未启用（设备提问会播放兜底语音）';
@@ -78,8 +101,13 @@
   function aiCfgKey(id) {
     const map = {
       'ai-azure-key': 'azureKey', 'ai-ds-key': 'deepseekKey',
-      'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage', 'ai-tts-voice': 'ttsVoice',
-      'ai-tts-voice-yue': 'ttsVoiceYue',
+      'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage',
+      'ai-stt-engine': 'sttEngine', 'ai-sv-url': 'sensevoiceUrl',
+      'ai-tts-voice': 'ttsVoice', 'ai-tts-voice-yue': 'ttsVoiceYue',
+      'ai-tts-engine': 'ttsEngine', 'ai-bailian-key': 'bailianKey', 'ai-bailian-ws': 'bailianWorkspaceId',
+      'ai-bailian-region': 'bailianRegion', 'ai-bailian-model': 'bailianModel',
+      'ai-bailian-voice': 'bailianVoice', 'ai-bailian-voice-yue': 'bailianVoiceYue',
+      'ai-bailian-yue-hint': 'bailianYueHint',
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxSentences', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
@@ -469,6 +497,11 @@
           ${warnTag}
           ${cmdTag}
         </summary>
+        ${h.sttAltText ? `<div style="margin:6px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:baseline">
+          <span class="hint">STT 对照：</span>
+          <span>主（${esc(engineLabel(h.sttEngine))}）：${esc(h.question || '')}</span>
+          <span>副（${esc(engineLabel(h.sttAltEngine))}）：${esc(h.sttAltText)}</span>
+        </div>` : ''}
         ${qMediaRow}
         <div style="margin:8px 0 4px"><span class="hint">答：</span>${langPrefix}${esc(h.answer || '')}</div>
         ${wholeDiff}
@@ -491,8 +524,18 @@
       azureKey: aiVal('ai-azure-key'),
       azureRegion: aiVal('ai-azure-region'),
       sttLanguage: aiVal('ai-stt-lang'),
+      sttEngine: aiVal('ai-stt-engine') || 'azure',
+      sensevoiceUrl: aiVal('ai-sv-url'),
       ttsVoice: aiVal('ai-tts-voice'),
       ttsVoiceYue: aiVal('ai-tts-voice-yue'),
+      ttsEngine: aiVal('ai-tts-engine') || 'azure',
+      bailianKey: aiVal('ai-bailian-key'),
+      bailianWorkspaceId: aiVal('ai-bailian-ws'),
+      bailianRegion: aiVal('ai-bailian-region') || 'cn-beijing',
+      bailianModel: aiVal('ai-bailian-model') || 'qwen-audio-3.1-tts-flash',
+      bailianVoice: aiVal('ai-bailian-voice') || 'longanhuan_v3.1',
+      bailianVoiceYue: aiVal('ai-bailian-voice-yue') || 'longanhuan_v3.1',
+      bailianYueHint: aiVal('ai-bailian-yue-hint') || 'zh-yue',
       deepseekKey: aiVal('ai-ds-key'),
       deepseekUrl: aiVal('ai-ds-url'),
       deepseekModel: aiVal('ai-ds-model'),

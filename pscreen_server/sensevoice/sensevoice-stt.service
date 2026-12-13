@@ -1,0 +1,16 @@
+[Unit]
+Description=SenseVoice local STT service (sherpa-onnx int8, CPU)
+After=network.target
+
+[Service]
+Type=simple
+User=honghao
+WorkingDirectory=/home/honghao/services/sensevoice
+ExecStart=/usr/bin/python3 /home/honghao/services/sensevoice/stt_server.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

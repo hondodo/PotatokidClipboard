@@ -23,6 +23,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const https = require('https');
+const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
@@ -66,7 +67,22 @@ const DEFAULT_CONFIG = () => ({
     deepseekModel: 'deepseek-chat',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
     ttsVoiceYue: 'zh-HK-HiuMaanNeural',   // 粤语音色：模型开头标 zh-HK 时用它合成
+    // TTS 引擎：azure(默认，官方 SDK/REST) / bailian(阿里云百炼 Qwen-Audio TTS)。
+    // 百炼走 HTTP：POST 合成拿 output.audio.url，再 GET 下载 mp3（两步）。
+    // 与 STT 引擎互相独立，可分别切换；切到百炼失败不回退 Azure，便于 A/B 对比音色。
+    ttsEngine: 'azure',
+    bailianKey: '',             // 百炼 API Key（sk-...），存服务端，前端打码
+    bailianWorkspaceId: '',     // 百炼业务空间 ID（URL 里的 {WorkspaceId}）
+    bailianRegion: 'cn-beijing',// 地域，决定接入域名 {ws}.{region}.maas.aliyuncs.com
+    bailianModel: 'qwen-audio-3.1-tts-flash',
+    bailianVoice: 'longanhuan_v3.1',      // 普通话音色
+    bailianVoiceYue: 'longanhuan_v3.1',   // 粤语音色：该音色本身支持广东话，配 language_hints 使用
+    bailianYueHint: 'zh-yue',   // 粤语方言代号（广东话=zh-yue）；普通话不传 language_hints
     sttLanguage: 'zh-CN',
+    // STT 引擎：azure(默认，Azure SDK+REST 回退) / sensevoice(备份机本地 SenseVoice) /
+    // both(两路都跑：SenseVoice 作主结果，Azure 结果并存进 sttAltText 供后台对照识别率)。
+    sttEngine: 'azure',
+    sensevoiceUrl: 'http://100.83.142.107:8765/transcribe',
     maxChars: 200,        // 回答字数上限（驱动 deepseek max_tokens 与文本截断）
     maxSentences: 8,      // 最多分几句（设备逐句播）
     ctxRounds: 6,         // 保留最近几轮问答
@@ -115,14 +131,16 @@ function xmlEscape(s) {
         .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
 
+// 通用 POST：http/https 都支持（SenseVoice 走备份机内网 http://）。
 function httpsPost(url, headers, body, timeoutMs) {
     return new Promise((resolve, reject) => {
         let u;
         try { u = new URL(url); } catch (e) { return reject(new Error('URL 无效')); }
-        if (u.protocol !== 'https:') return reject(new Error('仅支持 https'));
-        const req = https.request({
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return reject(new Error('仅支持 http/https'));
+        const transport = u.protocol === 'https:' ? https : http;
+        const req = transport.request({
             hostname: u.hostname,
-            port: u.port || 443,
+            port: u.port || (u.protocol === 'https:' ? 443 : 80),
             path: u.pathname + u.search,
             method: 'POST',
             headers,
@@ -139,6 +157,39 @@ function httpsPost(url, headers, body, timeoutMs) {
         req.on('error', reject);
         if (body) req.write(body);
         req.end();
+    });
+}
+
+// GET 下载（跟随 3xx 跳转，最多 5 次）；百炼合成返回的音频 URL 是临时外链。
+function httpsGet(url, timeoutMs, redirectsLeft) {
+    return new Promise((resolve, reject) => {
+        let u;
+        try { u = new URL(url); } catch (e) { return reject(new Error('URL 无效')); }
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return reject(new Error('仅支持 http/https'));
+        const transport = u.protocol === 'https:' ? https : http;
+        const req = transport.get({
+            hostname: u.hostname,
+            port: u.port || (u.protocol === 'https:' ? 443 : 80),
+            path: u.pathname + u.search,
+            headers: { 'User-Agent': 'potatokid-ai-reply/1' },
+        }, (res) => {
+            const code = res.statusCode || 0;
+            if (code >= 300 && code < 400 && res.headers.location) {
+                res.resume();
+                if ((redirectsLeft || 0) <= 0) return reject(new Error('下载跳转过多'));
+                const next = new URL(res.headers.location, u).toString();
+                return httpsGet(next, timeoutMs, (redirectsLeft || 0) - 1).then(resolve, reject);
+            }
+            if (code !== 200) {
+                res.resume();
+                return reject(new Error('下载 HTTP ' + code));
+            }
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve(Buffer.concat(chunks)));
+        });
+        req.setTimeout(timeoutMs || 30000, () => req.destroy(new Error('下载超时')));
+        req.on('error', reject);
     });
 }
 
@@ -213,6 +264,41 @@ function decideLang(sttLang, question) {
 function voiceFor(lang, cfg) {
     if (lang === 'zh-HK') return cfg.ttsVoiceYue || 'zh-HK-HiuMaanNeural';
     return cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
+}
+
+// 百炼音色：与 Azure 分开配置。longanhuan_v3.1 属多语种/方言音色，
+// 粤语靠 language_hints=zh-yue 切换，音色本身不必换（换也支持 zh-yue）。
+function bailianVoiceFor(lang, cfg) {
+    if (lang === 'zh-HK') return cfg.bailianVoiceYue || cfg.bailianVoice || 'longanhuan_v3.1';
+    return cfg.bailianVoice || 'longanhuan_v3.1';
+}
+
+// 百炼 TTS 请求体（纯函数，便于单测）。粤语传 language_hints，普通话不传。
+function buildBailianTtsBody(text, cfg, voice, lang) {
+    const input = {
+        text: String(text || ''),
+        voice: voice || bailianVoiceFor(lang, cfg),
+        format: 'mp3',            // 设备 minimp3 链路固定用 mp3
+        sample_rate: 24000,       // 与 Azure 24k 一致，避免设备端重采样
+    };
+    if (lang === 'zh-HK') {
+        const hint = String(cfg.bailianYueHint || 'zh-yue').trim();
+        if (hint) input.language_hints = [hint];
+    }
+    return {
+        model: String(cfg.bailianModel || 'qwen-audio-3.1-tts-flash'),
+        input,
+    };
+}
+
+// 百炼接入域名：{WorkspaceId}.{region}.maas.aliyuncs.com
+function bailianTtsUrl(cfg) {
+    const ws = String(cfg.bailianWorkspaceId || '').trim();
+    const region = String(cfg.bailianRegion || 'cn-beijing').trim();
+    if (!ws) throw new Error('未配置百炼 WorkspaceId');
+    if (!/^[A-Za-z0-9_-]+$/.test(ws)) throw new Error('百炼 WorkspaceId 格式无效');
+    if (!/^[a-z0-9-]+$/.test(region)) throw new Error('百炼地域格式无效');
+    return `https://${ws}.${region}.maas.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer`;
 }
 
 // 按中文句末标点切句；过长句再按逗号/顿号切；最多 maxSentences 句。
@@ -436,7 +522,7 @@ function attachAiReply(app, opts) {
         const input = (raw && typeof raw === 'object') ? raw : {};
         const prev = readConfig();
         const next = Object.assign({}, prev);
-        const SECRET_KEYS = ['azureKey', 'deepseekKey'];
+        const SECRET_KEYS = ['azureKey', 'deepseekKey', 'bailianKey'];
         for (const k of CFG_KEYS) {
             if (k === 'enabled' || k === 'cmdEnabled') { next[k] = !!input[k]; continue; }
             if (k === 'fallbackAudio') continue; // 保留由上传接口维护的兜底语音
@@ -964,11 +1050,11 @@ mute_off｜取消静音
     }
 
     // 单句合成（失败只丢声音，不丢文字）。
-    async function ttsPart(text, cfg, voice) {
+    async function ttsPart(text, cfg, voice, lang) {
         const t = String(text || '').trim();
         const d = screenSafe(t);
         try {
-            const mp3 = await tts(t, cfg, voice);
+            const mp3 = await tts(t, cfg, voice, lang);
             return { t, d, u: saveAudio(mp3) };
         } catch (e) {
             log('[ai] 分句 TTS 失败: ' + e.message);
@@ -980,6 +1066,7 @@ mute_off｜取消静音
         const c = readConfig();
         const out = Object.assign({}, c);
         out.azureKey = mask(c.azureKey);
+        out.bailianKey = mask(c.bailianKey);
         out.deepseekKey = mask(c.deepseekKey);
         out.hasFallbackAudio = fs.existsSync(fallbackFile);
         return out;
@@ -1054,8 +1141,8 @@ mute_off｜取消静音
         });
     }
 
-    // 返回 { text, lang, engine }：lang 为空表示「没拿到语种」（REST 回退时有此情况）。
-    async function stt(wav, cfg) {
+    // Azure 原链路：SDK 自动语种 + REST 回退。返回 { text, lang, engine }。
+    async function sttAzure(wav, cfg) {
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
         // 1) 优先 SDK + 自动语种检测（同时改善粤语转写用字）。
         if (getSttSdk()) {
@@ -1081,6 +1168,65 @@ mute_off｜取消静音
             throw new Error('STT 未识别');
         }
         return { text: String(data.DisplayText).trim(), lang: '', engine: 'rest' };
+    }
+
+    // 备份机本地 SenseVoice：POST 16k mono PCM16 wav，返回 { text, lang, engine }。
+    // lang 由服务端从 <|yue|>/<|zh|> 映射成 zh-HK/zh-CN；跨 Tailscale，超时放宽到 15s。
+    const SENSEVOICE_TIMEOUT_MS = 15000;
+    async function sttSenseVoice(wav, cfg) {
+        const url = String(cfg.sensevoiceUrl || '').trim()
+            || 'http://100.83.142.107:8765/transcribe';
+        const res = await httpsPost(url, {
+            'Content-Type': 'audio/wav',
+            'Content-Length': wav.length,
+        }, wav, SENSEVOICE_TIMEOUT_MS);
+        if (res.status !== 200) throw new Error('SenseVoice HTTP ' + res.status);
+        let data;
+        try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('SenseVoice 响应异常'); }
+        if (!data.ok || !data.text) throw new Error('SenseVoice 未识别');
+        return {
+            text: String(data.text).trim(),
+            lang: String(data.lang || ''),   // zh-HK / zh-CN / ''
+            engine: String(data.engine || 'sensevoice-int8') || 'sensevoice-int8',
+        };
+    }
+
+    // 统一 STT 入口，按 cfg.sttEngine 分派：
+    // - azure      : 只走 Azure（原行为，默认值，升级不改变现状）
+    // - sensevoice : 只走 SenseVoice，失败回退 Azure（保底，不影响设备可用性）
+    // - both       : 两路并行，SenseVoice 作主结果，Azure 结果写进 altText/altLang/altEngine
+    //               供后台对照识别率；SenseVoice 失败则改用 Azure 主结果。
+    // 返回 { text, lang, engine, altText?, altLang?, altEngine? }。
+    async function stt(wav, cfg) {
+        const mode = String(cfg.sttEngine || 'azure');
+        if (mode === 'sensevoice') {
+            try {
+                return await sttSenseVoice(wav, cfg);
+            } catch (e) {
+                log('[ai] SenseVoice STT 失败，回退 Azure: ' + e.message);
+                return await sttAzure(wav, cfg);
+            }
+        }
+        if (mode === 'both') {
+            const runSv = sttSenseVoice(wav, cfg).catch((e) => {
+                log('[ai] both: SenseVoice 失败: ' + e.message);
+                return null;
+            });
+            const runAz = sttAzure(wav, cfg).catch((e) => {
+                log('[ai] both: Azure 失败: ' + e.message);
+                return null;
+            });
+            const [sv, az] = await Promise.all([runSv, runAz]);
+            if (!sv && !az) throw new Error('SenseVoice 与 Azure 均未识别');
+            const main = sv || az;
+            const alt = sv && az ? az : null;
+            return Object.assign({}, main, {
+                altText: alt ? alt.text : '',
+                altLang: alt ? alt.lang : '',
+                altEngine: alt ? alt.engine : '',
+            });
+        }
+        return await sttAzure(wav, cfg);
     }
 
     async function llm(messages, cfg) {
@@ -1161,7 +1307,41 @@ mute_off｜取消静音
         });
     }
 
-    async function tts(text, cfg, voice) {
+    // 百炼 TTS：POST 拿 output.audio.url → GET 下载 mp3。
+    // 不做 Azure 回退——引擎切换用于 A/B 对比音色，静默回退会让结果不可信。
+    async function ttsViaBailian(text, cfg, voice, lang) {
+        if (!cfg.bailianKey) throw new Error('未配置百炼 API Key');
+        const url = bailianTtsUrl(cfg);
+        const body = Buffer.from(JSON.stringify(buildBailianTtsBody(text, cfg, voice, lang)), 'utf8');
+        const res = await httpsPost(url, {
+            'Authorization': 'Bearer ' + cfg.bailianKey,
+            'Content-Type': 'application/json',
+            'Content-Length': body.length,
+        }, body, TTS_TIMEOUT_MS);
+        if (res.status !== 200) {
+            let msg = '';
+            try {
+                const j = JSON.parse(res.body.toString('utf8'));
+                msg = (j && (j.message || (j.error && j.error.message))) || '';
+            } catch (_) {}
+            throw new Error('百炼合成 HTTP ' + res.status + (msg ? ': ' + msg.slice(0, 120) : ''));
+        }
+        let audioUrl = '';
+        try {
+            const j = JSON.parse(res.body.toString('utf8'));
+            audioUrl = j && j.output && j.output.audio && j.output.audio.url;
+        } catch (_) {}
+        if (!audioUrl) throw new Error('百炼响应缺少音频 URL');
+        const mp3 = await httpsGet(audioUrl, TTS_TIMEOUT_MS, 5);
+        if (!mp3 || mp3.length < 100) throw new Error('百炼音频过短');
+        return mp3;
+    }
+
+    async function tts(text, cfg, voice, lang) {
+        if ((cfg.ttsEngine || 'azure') === 'bailian') {
+            // 音色与语种都由主流程按引擎算好后传进来，避免从音色名反推语种。
+            return await ttsViaBailian(text, cfg, voice, lang);
+        }
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
         const useVoice = voice || cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
         // 1) 优先官方 SDK（该 F0 资源 REST 恒 400，SDK 可用）。
@@ -1701,7 +1881,8 @@ mute_off｜取消静音
             const raw = await timed('llm', () => llm(ctx.messages, cfg));
             // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对。
             const lang = hintLang;
-            const voice = voiceFor(lang, cfg);
+            const voice = (cfg.ttsEngine || 'azure') === 'bailian'
+                ? bailianVoiceFor(lang, cfg) : voiceFor(lang, cfg);
             const cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
             let intent = 'chat';
             if (cmdObj) {
@@ -1757,10 +1938,10 @@ mute_off｜取消静音
                     const say = cmdPhrase(lang, '好的，我尝试执行', '好，我試下執行');
                     // 执行与「确认语」合成并行：总延迟约 max(执行, 合成)，不是相加。
                     const execP = timed('execute', () => executeSceneCalls(calls, deviceId));
-                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice));
+                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice, lang));
                     const results = await execP;
                     cmdStatus = actionStatusText(results, deviceId, lang);
-                    const statusPart = await timed('ttsResult', () => ttsPart(cmdStatus, cfg, voice));
+                    const statusPart = await timed('ttsResult', () => ttsPart(cmdStatus, cfg, voice, lang));
                     sentences = [sayPart, statusPart];
                     answer = [say, cmdStatus].filter(Boolean).join('。');
                     cmdCalls = ids;
@@ -1781,11 +1962,11 @@ mute_off｜取消静音
                     if (!say) say = cmdPhrase(lang, '我看看', '我睇睇');
                     // 读状态与「我看看」合成并行，读到真实值后再补状态句。
                     const readP = timed('read', () => readStatesOf(reads, deviceId));
-                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice));
+                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice, lang));
                     const rows = await readP;
                     const narration = await timed('narration', () => narrateReadResults(rows, deviceId, question, cfg, lang));
                     cmdStatus = narration.text;
-                    const statusPart = await timed('ttsResult', () => ttsPart(cmdStatus, cfg, voice));
+                    const statusPart = await timed('ttsResult', () => ttsPart(cmdStatus, cfg, voice, lang));
                     sentences = [sayPart, statusPart];
                     answer = [say, cmdStatus].filter(Boolean).join('。');
                     cmdReads = reads.map((item) => item.capabilityId || item.entityId);
@@ -1806,7 +1987,7 @@ mute_off｜取消静音
                 } else {
                     selfActions = acts;
                     const say = selfActionText(acts[0], lang);
-                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice));
+                    const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice, lang));
                     sentences = [sayPart];
                     answer = say;
                     cmdStatus = say;
@@ -1840,7 +2021,7 @@ mute_off｜取消静音
                 const texts = splitSentences(answer, cfg.maxSentences);
                 if (!texts.length) throw new Error('分句为空');
                 // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
-                sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice))));
+                sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
             }
             if (!sentences.length) throw new Error('分句为空');
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
@@ -1856,6 +2037,9 @@ mute_off｜取消静音
                 lang, voice, marked: mark.marked,
                 // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
                 sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
+                // both 模式：另一路 STT 的识别结果，后台用来直接对照两个引擎的识别率
+                sttAltText: sttRes.altText || '', sttAltLang: sttRes.altLang || '',
+                sttAltEngine: sttRes.altEngine || '',
                 // 模型原始输出（含 JSON/标记），后台「查看原文」用；下发与合成都不含它。
                 answerRaw: String(raw || '').replace(/\r/g, '').slice(0, 600),
                 // 设备实际显示的文字（简繁/粤语口语已转写、字库缺字已清理），后台用来核对转换
@@ -2201,6 +2385,8 @@ mute_off｜取消静音
                 display: h.display || '',
                 // 判定证据链（同样是白名单，不加就永远拿不到）
                 sttLang: h.sttLang || '', langSource: h.langSource || '', sttEngine: h.sttEngine || '',
+                sttAltText: h.sttAltText || '', sttAltLang: h.sttAltLang || '',
+                sttAltEngine: h.sttAltEngine || '',
                 langWarn: h.langWarn || '', llmReq: h.llmReq || null,
                 // 语音指令执行证据（白名单同样要显式带出）
                 cmdMode: h.cmdMode === true, intent: h.intent || '',
@@ -2311,7 +2497,11 @@ mute_off｜取消静音
     app.post('/api/admin/ai-reply/test', requireAdmin, (req, res) => {
         const cfg = readConfig();
         if (!cfg.enabled) return jsonFail(res, '智能应答未开启，请先开启');
-        if (!cfg.azureKey || !cfg.azureRegion) return jsonFail(res, '未配置 Azure 密钥/区域');
+        if ((cfg.ttsEngine || 'azure') === 'bailian') {
+            if (!cfg.bailianKey || !cfg.bailianWorkspaceId) return jsonFail(res, '未配置百炼 API Key/WorkspaceId');
+        } else if (!cfg.azureKey || !cfg.azureRegion) {
+            return jsonFail(res, '未配置 Azure 密钥/区域');
+        }
         if (!req.body || req.body.confirmed !== true) return jsonFail(res, '请确认现场录音授权');
         const device = safeDeviceId(String(req.body.deviceId || ''));
         const machine = commandMachineOf(device);
@@ -2355,4 +2545,4 @@ mute_off｜取消静音
     return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory, remoteTestFor };
 }
 
-module.exports = { attachAiReply, DEFAULT_CONFIG };
+module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl };

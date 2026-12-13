@@ -873,7 +873,7 @@
       <div class="panel-head">
         <div>
           <h2>智能应答</h2>
-          <p>ESP 提问 → Azure 语音识别 → DeepSeek 回答 → Azure 语音合成 → 逐句下发播放。密钥只存服务端，前端打码显示。</p>
+          <p>ESP 提问 → 语音识别（Azure / 本地 SenseVoice）→ DeepSeek 回答 → 语音合成（Azure / 阿里云百炼）→ 逐句下发播放。密钥只存服务端，前端打码显示。</p>
           <p class="hint">按键配置在「ESP 设备分类」里，动作组「智能应答」下有「提问 / 中断 / 重播」三个动作。设备提问录音走 16kHz WAV，最长时长同「单条录音上限」。回答按标点分句，边播边显示；超长句自动滚动。</p>
           <p class="hint" id="ai-status">—</p>
         </div>
@@ -896,8 +896,15 @@
         </div>
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px">
           <div>
-            <h3 style="margin:0 0 8px;font-size:13px">Azure 语音（STT + TTS）</h3>
-            <label>Key<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
+            <h3 style="margin:0 0 8px;font-size:13px">语音识别 / 合成（STT + TTS）</h3>
+            <label>语音转文字引擎<select id="ai-stt-engine" style="margin-top:3px">
+              <option value="azure">Azure 云识别（默认）</option>
+              <option value="sensevoice">SenseVoice 本地（备份机）</option>
+              <option value="both">双引擎对照（主 SenseVoice + Azure 对照）</option>
+            </select></label>
+            <div class="hint" style="margin:-2px 0 6px">双引擎对照会在历史记录里同时显示两路识别文本，方便实测识别率；SenseVoice 失败时自动回退 Azure</div>
+            <label>SenseVoice 接口<input id="ai-sv-url" type="text" placeholder="http://100.83.142.107:8765/transcribe" style="margin-top:6px"></label>
+            <label>Key（Azure）<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:6px"></label>
             <label>Region<input id="ai-azure-region" type="text" placeholder="如 eastasia" style="margin-top:6px"></label>
             <label>识别语言（仅回退用）<input id="ai-stt-lang" type="text" placeholder="zh-CN" style="margin-top:6px"></label>
             <div class="hint" style="margin:-2px 0 4px">正常走 SDK 自动检测（普通话 / 粤语），此项只在 SDK 失败回退 REST 时使用</div>
@@ -914,6 +921,35 @@
               <option value="zh-HK-HiuGaaiNeural">晓佳 · 女声</option>
               <option value="zh-HK-WanLungNeural">云龙 · 男声</option>
             </select></label>
+            <div class="hint" style="margin:8px 0 4px">— 以下为阿里云百炼 TTS（切换右侧「语音合成引擎」生效，与识别引擎互不干扰）—</div>
+            <label>语音合成引擎<select id="ai-tts-engine" style="margin-top:3px">
+              <option value="azure">Azure 合成（默认）</option>
+              <option value="bailian">阿里云百炼 Qwen-Audio TTS</option>
+            </select></label>
+            <div class="hint" style="margin:-2px 0 6px">切到百炼后失败不回退 Azure，便于对比音色；需在百炼控制台开通并实名</div>
+            <label>百炼 API Key<input id="ai-bailian-key" type="text" placeholder="留空表示不修改" style="margin-top:6px"></label>
+            <label>WorkspaceId<input id="ai-bailian-ws" type="text" placeholder="百炼业务空间 ID" style="margin-top:6px"></label>
+            <label>地域<select id="ai-bailian-region" style="margin-top:6px">
+              <option value="cn-beijing">华北2（北京）</option>
+              <option value="ap-southeast-1">新加坡</option>
+            </select></label>
+            <label>模型<input id="ai-bailian-model" type="text" placeholder="qwen-audio-3.1-tts-flash" style="margin-top:6px"></label>
+            <label>音色（普通话）<select id="ai-bailian-voice" style="margin-top:6px">
+              <option value="longanhuan_v3.1">龙安欢 · 女声（默认，支持方言）</option>
+              <option value="longanlingxin_v3.1">龙安灵心 · 女声（支持方言）</option>
+              <option value="longanfengyue_v3.1">龙安风悦 · 女声（支持方言）</option>
+              <option value="xunanchuan_v3.1">许南川 · 男声（支持方言）</option>
+              <option value="longanya_v3.1">龙安雅 · 女声</option>
+              <option value="longxiaocheng_v3.1">龙小诚 · 男声</option>
+            </select></label>
+            <label>音色（粤语）<select id="ai-bailian-voice-yue" style="margin-top:6px">
+              <option value="longanhuan_v3.1">龙安欢 · 女声（默认，支持粤语）</option>
+              <option value="longanlingxin_v3.1">龙安灵心 · 女声</option>
+              <option value="longanfengyue_v3.1">龙安风悦 · 女声</option>
+              <option value="xunanchuan_v3.1">许南川 · 男声</option>
+            </select></label>
+            <label>粤语方言代号<input id="ai-bailian-yue-hint" type="text" placeholder="zh-yue" style="margin-top:6px"></label>
+            <div class="hint" style="margin:-2px 0 4px">广东话=zh-yue；只有粤语提问才传此参数，普通话不传</div>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">DeepSeek</h3>
@@ -1125,7 +1161,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261212branchcount"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261212branchcount"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261213bailiantts"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>
   <script src="admin_js/99-boot.js?v=20261212branchcount"></script>
