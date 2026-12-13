@@ -24,7 +24,13 @@
     if (!w || typeof w !== 'object') return '（本次未记录）';
     if (w.mode === 'off') return '未开启（联网资料＝关闭）';
     if (!w.used) return '本次提问未触发检索（自动模式下只有命中时效词才搜）';
-    return '模式 ' + w.mode + ' · query「' + (w.query || '') + '」 · 命中 ' + (w.hits || 0) + ' 条 · '
+    // 改写前后都显示：口语直接当 query 往往搜不准（「苹果手机最新版本」会搜到 iOS
+    // 系统更新页），看到改写结果才知道这一次是「改写帮上了」还是「改写跑偏了」。
+    const rewrite = (w.rawQuery && w.query && w.rawQuery !== w.query)
+      ? '原话「' + w.rawQuery + '」→ 改写「' + w.query + '」'
+      : (w.query ? 'query「' + w.query + '」' : '');
+    return '模式 ' + w.mode + ' · ' + rewrite + (w.rewriteMs ? ' · 改写 ' + w.rewriteMs + 'ms' : '')
+      + ' · 命中 ' + (w.hits || 0) + ' 条 · '
       + (w.ms || 0) + 'ms' + (w.cached ? ' · 命中缓存' : '')
       + (w.error ? ' · 降级：' + w.error : '')
       + ' · 注入 ' + (w.injected || 0) + ' 字';
@@ -71,6 +77,9 @@
       if (enabled) enabled.checked = !!cfg.enabled;
       const cmdEnabled = $('ai-cmd-enabled');
       if (cmdEnabled) cmdEnabled.checked = !!cfg.cmdEnabled;
+      // 改写开关默认开：老配置里没有这个字段时也要显示成勾选，和 normalizeConfig 的默认保持一致。
+      const webRewrite = $('ai-web-rewrite');
+      if (webRewrite) webRewrite.checked = cfg.webSearchRewrite !== false;
       // 密钥框 value 恒为空（避免误把打码串当成真值存回去），状态只通过 placeholder 表达：
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = {
@@ -594,6 +603,7 @@
       webSearchTimeoutMs: aiNum('ai-web-timeout', 3000),
       webSearchMaxResults: aiNum('ai-web-max', 3),
       webSearchCacheMin: aiNum('ai-web-cache', 10),
+      webSearchRewrite: !!($('ai-web-rewrite') && $('ai-web-rewrite').checked),
     };
     try {
       await api('/api/admin/ai-reply/config', { method: 'POST', body: JSON.stringify(payload) });

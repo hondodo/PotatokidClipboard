@@ -986,9 +986,10 @@
             <label style="display:flex;gap:6px;align-items:center">检索超时 <input id="ai-web-timeout" type="number" min="500" max="10000" step="500" style="width:76px"> ms</label>
             <label style="display:flex;gap:6px;align-items:center">条数 <input id="ai-web-max" type="number" min="1" max="10" style="width:56px"></label>
             <label style="display:flex;gap:6px;align-items:center">缓存 <input id="ai-web-cache" type="number" min="0" max="1440" style="width:64px"> 分钟</label>
+            <label style="display:flex;gap:6px;align-items:center" title="用一次极短模型调用把口语改写成搜索关键词，约多 0.35 秒"><input id="ai-web-rewrite" type="checkbox"> 改写搜索词</label>
           </div>
           <label style="margin-top:8px;display:block">搜索接口地址<input id="ai-web-url" type="text" placeholder="https://api.deepseek.com/v1/tools/search" style="margin-top:3px;width:100%;box-sizing:border-box"></label>
-          <p class="hint" style="margin:8px 0 0">隐私：开启后提问会作为搜索词发到 DeepSeek，被搜到的网站日志里也会留下这句话。这里只发<b>当前这一句</b>（不带上下文、不带设备名和房间名），并会先抹掉"我家 / 孩子 / 爸爸"这类词——但地名、小区名抹不干净。<b>儿童场景建议保持关闭</b>。检索是独立的 3 秒预算，超时或失败按"没查到"继续回答，不会给用户报错；指令控制模式下强制不联网。检索结果只进本次请求的提示词，不进会话历史。</p>
+          <p class="hint" style="margin:8px 0 0">隐私：开启后提问会作为搜索词发到 DeepSeek，被搜到的网站日志里也会留下这句话。这里只发<b>当前这一句</b>（不带上下文、不带设备名和房间名），并会先抹掉"我家 / 孩子 / 爸爸"这类词——但地名、小区名抹不干净。<b>儿童场景建议保持关闭</b>。检索是独立的 3 秒预算，超时或失败按"没查到"继续回答，不会给用户报错。检索结果只进本次请求的提示词，不进会话历史。<br>「改写搜索词」：实测能用口语直接搜到的内容很少（问"苹果手机最新版本"会搜到 iOS 系统更新页，答非所问），改写后会变成"苹果 最新 iPhone 型号 2026"这类关键词，命中率高得多，代价约多 0.35 秒。失败会自动退回用原话搜索。</p>
         </div>
         <label style="margin-top:12px;display:block">系统提示词（决定回答风格，面向小朋友建议简短口语化）
           <textarea id="ai-system" rows="3" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
@@ -1178,7 +1179,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261212branchcount"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261214websearch"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261214rewrite"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>
   <script src="admin_js/99-boot.js?v=20261212branchcount"></script>

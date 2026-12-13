@@ -7,7 +7,8 @@ const assert = require('assert');
 const http = require('http');
 
 const {
-  sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, FRESHNESS_RULE,
+  sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet, FRESHNESS_RULE,
+  rewriteSearchQuery,
 } = require('../server/ai_reply.js');
 
 let pass = 0;
@@ -41,6 +42,9 @@ function baseCfg(url, extra) {
     webSearchTimeoutMs: 3000,
     webSearchMaxResults: 3,
     webSearchCacheMin: 10,
+    // 默认关掉改写：绝大多数用例只验检索本身，开着会让每个用例都去尝试一次
+    // 模型调用（降到本地 mock 之外的空地址）白白耗时。改写的用例单独开。
+    webSearchRewrite: false,
   }, extra || {});
 }
 
@@ -288,6 +292,98 @@ const OK_BODY = JSON.stringify({
     // 普通问答不该有这句，否则白占 token
     const plain = buildWebBlock({ used: true, hits: 1, text: '1. A：x' }, 200, false);
     assert.ok(!plain.includes('仍然必须只输出'), '普通模式不该出现指令模式专用约束');
+  });
+
+  // ===== 摘要清噪（Markdown 噪音会淹没关键数字）=====
+  await aok('cleanSnippet 去掉 Markdown 标题符号，保留正文与数字', async () => {
+    const raw = '# Apple security releases ## Get the latest software updates\n'
+      + 'The latest version of iOS and iPadOS is 27.2.1.';
+    const s = cleanSnippet(raw);
+    assert.ok(!s.includes('#'), '不应残留 # 符号，实际：' + s);
+    assert.ok(s.includes('27.2.1'), '必须保留关键版本号，实际：' + s);
+  });
+
+  await aok('cleanSnippet 去掉链接语法只留文字、去掉加粗符号', async () => {
+    const s = cleanSnippet('看[这里](https://x.com/a) **重要** `code`');
+    assert.ok(s.includes('这里') && !s.includes('http'), '链接应只留文字：' + s);
+    assert.ok(!s.includes('**') && s.includes('重要'), '加粗符号应去掉：' + s);
+  });
+
+  // ===== query 改写（口语 → 关键词）=====
+  // 这两条锁住线上实测的缺陷：不改写时「苹果手机最新版本」只能搜到 iOS 系统更新页，
+  // 答的不是用户想知道的机型。
+  await aok('改写时注入当前日期，避免模型把年份写成知识截止年', async () => {
+    let sent = '';
+    await withMockServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        sent = Buffer.concat(chunks).toString('utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '苹果 最新 iPhone 型号' } }] }));
+      });
+    }, async (url, port) => {
+      const cfg = Object.assign(baseCfg(url), {
+        deepseekUrl: 'http://127.0.0.1:' + port + '/v1/chat/completions',
+      });
+      const out = await rewriteSearchQuery('苹果现在最新的手机版本是什么', cfg,
+        new Date('2026-12-14T00:00:00+08:00').getTime(), Date.now() + 5000);
+      assert.strictEqual(out, '苹果 最新 iPhone 型号');
+      assert.ok(sent.includes('2026年12月14日'), 'system 里必须带今天日期，实际：' + sent.slice(0, 400));
+      assert.ok(sent.includes('温度') === false, '不应出现无关字段');
+    });
+  });
+
+  await aok('改写结果会被清掉引号与句号', async () => {
+    await withMockServer((req, res) => {
+      req.on('data', () => {});
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: '「小米最新款手机 价格 2026」。' } }] }));
+      });
+    }, async (url, port) => {
+      const cfg = Object.assign(baseCfg(url), {
+        deepseekUrl: 'http://127.0.0.1:' + port + '/v1/chat/completions',
+      });
+      const out = await rewriteSearchQuery('小米最新款多少钱', cfg, Date.now(), Date.now() + 5000);
+      assert.ok(!/[「」。]/.test(out), '应剥掉引号句号，实际：' + out);
+      assert.ok(out.includes('小米'), 'actual=' + out);
+    });
+  });
+
+  await aok('改写失败时降级用原 query，检索照常发出', async () => {
+    let sentQuery = '';
+    await withMockServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        if (req.url.indexOf('chat') >= 0) {
+          // 模型接口故意 500，模拟改写失败
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end('{"error":"boom"}');
+          return;
+        }
+        sentQuery = JSON.parse(body).query;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ results: [{ title: 'T', summary: 'S', date: '2026-12-01' }] }));
+      });
+    }, async (url, port) => {
+      const cfg = Object.assign(baseCfg(url, { webSearchRewrite: true }), {
+        deepseekUrl: 'http://127.0.0.1:' + port + '/v1/chat/completions',
+      });
+      const out = await searchWeb('小米最新款多少钱', cfg, () => {});
+      assert.strictEqual(out.error, '', '改写失败不应让检索失败：' + out.error);
+      assert.strictEqual(out.hits, 1);
+      assert.ok(sentQuery.includes('小米'), '检索应仍发出（用原 query），实际：' + sentQuery);
+    });
+  });
+
+  // ===== 有资料时不再说「查不到」=====
+  await aok('注入段要求「能答多少答多少」，不再任由模型整段放弃', async () => {
+    const blk = buildWebBlock({ used: true, hits: 2, text: '1. A：iOS 27.2.1' }, 200, true);
+    assert.ok(blk.includes('能回答多少就答多少'), '应有部分覆盖也要回答的约束');
+    assert.ok(blk.includes('只有资料完全答不上'), '应保留「完全答不上才说查不到」的边界');
   });
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
