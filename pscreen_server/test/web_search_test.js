@@ -382,8 +382,24 @@ const OK_BODY = JSON.stringify({
   // ===== 有资料时不再说「查不到」=====
   await aok('注入段要求「能答多少答多少」，不再任由模型整段放弃', async () => {
     const blk = buildWebBlock({ used: true, hits: 2, text: '1. A：iOS 27.2.1' }, 200, true);
-    assert.ok(blk.includes('能回答多少就答多少'), '应有部分覆盖也要回答的约束');
-    assert.ok(blk.includes('只有资料完全答不上'), '应保留「完全答不上才说查不到」的边界');
+    assert.ok(blk.includes('沾一点边'), '应有部分覆盖也要回答的约束');
+    assert.ok(blk.includes('完全答不上才说'), '应保留「完全答不上才说查不到」的边界');
+    assert.ok(blk.includes('否定尾巴'), '应禁止「资料没说所以不敢乱说」这类尾巴');
+  });
+
+  await aok('「最新」给出判据：年份最大即最新，同年可并列，不需资料明写', async () => {
+    // 实测（苹果最新款）：资料明写「iPhone Duo 推出年份：2026」，模型仍回
+    // 「哪个算最新说法不一致，我不敢乱说」—— 它在等一句「最新的是 X」。
+    const blk = buildWebBlock({ used: true, hits: 2, text: '1. iPhone Duo 推出年份：2026' }, 200, false);
+    assert.ok(blk.includes('年份最大'), blk.slice(0, 200));
+    assert.ok(blk.includes('并列算最新'), '同年多款要允许并列');
+    assert.ok(blk.includes('不用资料里出现「最新」'), '不能要求资料明写「最新」');
+  });
+
+  await aok('「说法不一致」限定为数字真冲突，同批机型重复不算矛盾', async () => {
+    const blk = buildWebBlock({ used: true, hits: 2, text: '1. A：1' }, 200, false);
+    assert.ok(blk.includes('数字真的互相冲突'), '应限定为数字冲突');
+    assert.ok(blk.includes('不算矛盾'), '同一批机型重复不该判成矛盾');
   });
 
   await aok('改写提示词要求消解「版本」这类歧义词', async () => {
