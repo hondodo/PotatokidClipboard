@@ -963,6 +963,8 @@
             <label>最多分几句<input id="ai-max-sent" type="number" min="1" max="12" style="margin-top:6px"></label>
             <label>上下文轮数（0=单轮）<input id="ai-ctx" type="number" min="0" max="20" style="margin-top:6px"></label>
             <label>会话空闲超时（分钟）<input id="ai-idle" type="number" min="1" max="1440" style="margin-top:6px"></label>
+            <label>模型生成超时（毫秒，含重试）<input id="ai-llm-timeout" type="number" min="3000" max="60000" step="1000" style="margin-top:6px"></label>
+            <div class="hint" style="margin:-2px 0 4px">这是「一次问答必须在这个时间内结束」的总预算，不是网络空闲超时。超时后走兜底语音。</div>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">兜底（失败时播放）</h3>
@@ -972,6 +974,21 @@
             </label>
             <span class="hint" id="ai-fallback-name">—</span>
           </div>
+        </div>
+        <div style="margin-top:12px;padding:10px 12px;border:1px solid var(--border);border-radius:10px">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+            <h3 style="margin:0;font-size:13px">联网资料（DeepSeek 搜索）</h3>
+            <select id="ai-web-mode">
+              <option value="off">关闭（默认）</option>
+              <option value="auto">自动：只在问"最新 / 价格 / 发布了什么"这类问题时搜</option>
+              <option value="always">总是：纯问答都先搜一遍</option>
+            </select>
+            <label style="display:flex;gap:6px;align-items:center">检索超时 <input id="ai-web-timeout" type="number" min="500" max="10000" step="500" style="width:76px"> ms</label>
+            <label style="display:flex;gap:6px;align-items:center">条数 <input id="ai-web-max" type="number" min="1" max="10" style="width:56px"></label>
+            <label style="display:flex;gap:6px;align-items:center">缓存 <input id="ai-web-cache" type="number" min="0" max="1440" style="width:64px"> 分钟</label>
+          </div>
+          <label style="margin-top:8px;display:block">搜索接口地址<input id="ai-web-url" type="text" placeholder="https://api.deepseek.com/v1/tools/search" style="margin-top:3px;width:100%;box-sizing:border-box"></label>
+          <p class="hint" style="margin:8px 0 0">隐私：开启后提问会作为搜索词发到 DeepSeek，被搜到的网站日志里也会留下这句话。这里只发<b>当前这一句</b>（不带上下文、不带设备名和房间名），并会先抹掉"我家 / 孩子 / 爸爸"这类词——但地名、小区名抹不干净。<b>儿童场景建议保持关闭</b>。检索是独立的 3 秒预算，超时或失败按"没查到"继续回答，不会给用户报错；指令控制模式下强制不联网。检索结果只进本次请求的提示词，不进会话历史。</p>
         </div>
         <label style="margin-top:12px;display:block">系统提示词（决定回答风格，面向小朋友建议简短口语化）
           <textarea id="ai-system" rows="3" style="width:100%;margin-top:3px;box-sizing:border-box"></textarea>
@@ -1161,7 +1178,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261212branchcount"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261213bailiantts"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261214websearch"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>
   <script src="admin_js/99-boot.js?v=20261212branchcount"></script>

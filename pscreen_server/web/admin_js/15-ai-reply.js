@@ -17,6 +17,19 @@
     return s || '未知引擎';
   }
 
+  // 联网检索的核对行：把「是否触发 / 实际发出去的 query / 命中几条 / 耗时 / 是否降级」摊开。
+  // query 原文必须显示 —— 家长要能确认「它到底把哪一句话发出去搜了」，
+  // 这是隐私护栏里最有效的一条（可观测即约束）。
+  function webLine(w) {
+    if (!w || typeof w !== 'object') return '（本次未记录）';
+    if (w.mode === 'off') return '未开启（联网资料＝关闭）';
+    if (!w.used) return '本次提问未触发检索（自动模式下只有命中时效词才搜）';
+    return '模式 ' + w.mode + ' · query「' + (w.query || '') + '」 · 命中 ' + (w.hits || 0) + ' 条 · '
+      + (w.ms || 0) + 'ms' + (w.cached ? ' · 命中缓存' : '')
+      + (w.error ? ' · 降级：' + w.error : '')
+      + ' · 注入 ' + (w.injected || 0) + ' 字';
+  }
+
   const AI_FIELD_IDS = [
     'ai-azure-key', 'ai-azure-region', 'ai-stt-lang', 'ai-stt-engine', 'ai-sv-url',
     'ai-tts-voice', 'ai-tts-voice-yue',
@@ -24,6 +37,7 @@
     'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint',
     'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
+    'ai-llm-timeout', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
   ];
 
   function aiSet(id, value) {
@@ -84,10 +98,15 @@
         ? ' · 音色 ' + (cfg.bailianVoice || '-') + '/' + (cfg.bailianVoiceYue || '-')
           + ' · 模型 ' + (cfg.bailianModel || '-') + (cfg.bailianWorkspaceId ? ' · 空间已填' : ' · 空间未填')
         : ' · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-');
+      const webModeLabel = { off: '关', auto: '自动搜', always: '总是搜' }[cfg.webSearchMode] || '关';
       if (status) status.textContent = cfg.enabled
         ? '已启用 · STT ' + sttEngineLabel + ' · TTS ' + ttsEngineLabel + ttsDetail
           + ' · 上限 ' + cfg.maxChars + ' 字 · 上下文 ' + cfg.ctxRounds + ' 轮 · 空闲 ' + cfg.idleTimeoutMin + ' 分钟'
           + ' · 指令控制 ' + (cfg.cmdEnabled ? '开' : '关')
+          + ' · 联网资料 ' + webModeLabel + (cfg.webSearchMode !== 'off'
+            ? '（超时 ' + cfg.webSearchTimeoutMs + 'ms · ' + cfg.webSearchMaxResults + ' 条 · 缓存 '
+              + cfg.webSearchCacheMin + ' 分钟）' : '')
+          + ' · 模型上限 ' + cfg.llmTimeoutMs + 'ms'
         : '未启用（设备提问会播放兜底语音）';
       await loadAiDeviceStatus(overview);
       await loadAiHistory(overview);
@@ -113,6 +132,10 @@
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
       'ai-query-style': 'queryStylePrompt',
       'ai-cmd-max': 'cmdMaxActions',
+      'ai-llm-timeout': 'llmTimeoutMs',
+      'ai-web-mode': 'webSearchMode', 'ai-web-url': 'webSearchUrl',
+      'ai-web-timeout': 'webSearchTimeoutMs', 'ai-web-max': 'webSearchMaxResults',
+      'ai-web-cache': 'webSearchCacheMin',
     };
     return map[id] || '';
   }
@@ -409,6 +432,14 @@
           + (h.cmdStatus ? ` · ${esc(h.cmdStatus)}` : '')
           + '</span>'
         : '';
+      // 联网标记：不展开也能一眼分清「这个答案是查来的还是编的」。
+      // 降级（超时/HTTP 错）也标出来 —— 否则会以为搜过了，其实是按旧知识答的。
+      const webInfo = (h.llmReq && h.llmReq.web) || null;
+      const webTag = (webInfo && webInfo.used)
+        ? (webInfo.error
+          ? '<span class="hint"> · <span style="color:#FF7043">联网降级</span></span>'
+          : `<span class="hint"> · <span style="color:#38BDF8">联网 ${webInfo.hits} 条 · ${webInfo.ms}ms${webInfo.cached ? ' · 缓存' : ''}</span></span>`)
+        : '';
       // 回答语言：把「模型原始标记 + 判定后的语种」贴在答案开头，例如
       // （zh-CN 普通话）因为月亮绕着地球转… / （zh-HK 粤语）因为月亮绕住地球转…
       // 无标记时标注「推断」，提醒是粤语特征字兜底判出来的。
@@ -446,6 +477,7 @@
             <details style="margin-top:4px">
               <summary class="hint" style="cursor:pointer">完整请求 / 上下文</summary>
               <div class="hint" style="white-space:pre-wrap;margin-top:4px">【system 尾部】${esc((lr && lr.systemTail) || '（本次未记录）')}</div>
+              <div class="hint" style="white-space:pre-wrap;margin-top:4px">【联网资料】${esc(webLine(lr && lr.web))}</div>
               <div class="hint" style="white-space:pre-wrap;margin-top:4px">【上下文 ${(lr && lr.ctx ? lr.ctx.length : 0)} 条${lr && lr.langSwitched ? ' · 因语言切换已清空' : ''}】\n${esc(ctxLines || '（无）')}</div>
               <div class="hint" style="white-space:pre-wrap;margin-top:4px">【原始返回】${esc(h.answerRaw || '（未记录）')}</div>
             </details>
@@ -496,6 +528,7 @@
           ${badge}
           ${warnTag}
           ${cmdTag}
+          ${webTag}
         </summary>
         ${h.sttAltText ? `<div style="margin:6px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:baseline">
           <span class="hint">STT 对照：</span>
@@ -519,6 +552,13 @@
   }
 
   async function saveAiConfig() {
+    // 数字框留空时不能退回 0（0 会被服务端 clamp 成最小值，看起来像「填了没生效」）。
+    const aiNum = (id, dflt) => {
+      const raw = aiVal(id);
+      if (raw === '') return dflt;
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : dflt;
+    };
     const payload = {
       enabled: !!($('ai-enabled') && $('ai-enabled').checked),
       azureKey: aiVal('ai-azure-key'),
@@ -548,6 +588,12 @@
       queryStylePrompt: aiVal('ai-query-style'),
       cmdEnabled: !!($('ai-cmd-enabled') && $('ai-cmd-enabled').checked),
       cmdMaxActions: Number(aiVal('ai-cmd-max')) || 3,
+      llmTimeoutMs: aiNum('ai-llm-timeout', 12000),
+      webSearchMode: aiVal('ai-web-mode') || 'off',
+      webSearchUrl: aiVal('ai-web-url') || 'https://api.deepseek.com/v1/tools/search',
+      webSearchTimeoutMs: aiNum('ai-web-timeout', 3000),
+      webSearchMaxResults: aiNum('ai-web-max', 3),
+      webSearchCacheMin: aiNum('ai-web-cache', 10),
     };
     try {
       await api('/api/admin/ai-reply/config', { method: 'POST', body: JSON.stringify(payload) });
