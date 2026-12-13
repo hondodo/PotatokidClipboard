@@ -267,6 +267,29 @@ const OK_BODY = JSON.stringify({
     });
   });
 
+  // ===== 指令模式（cmdMode）下的注入：这是 oled-8.03 之后那个线上 bug 的回归测试 =====
+  // 早先 buildMessages 里写了「cmdMode 强制不搜」，导致 cmdEnabled 开着的家庭联网永不生效，
+  // 线上两条记录 web.used=false 而 cmdMode=true。这里锁住「照常搜 + 注入要压短并重申 JSON」。
+  await aok('cmdMode 下检索结果仍会被注入（不再被一刀切屏蔽）', async () => {
+    const blk = buildWebBlock({ used: true, hits: 2, text: '1. A：x\n2. B：y' }, 200, true);
+    assert.ok(blk.includes('【网络资料】'), '应注入资料段');
+    assert.ok(blk.includes('1. A：x'));
+  });
+
+  await aok('cmdMode 下资料被截短到 700 字以内（少给材料换格式稳定）', async () => {
+    const long = 'X'.repeat(2000);
+    const blk = buildWebBlock({ used: true, hits: 2, text: long }, 200, true);
+    assert.ok(blk.length < 1200, '总长应明显小于原始 2000 字，实际 ' + blk.length);
+  });
+
+  await aok('cmdMode 下重申「仍只输出 JSON」，防止看到长段落改成闲聊', async () => {
+    const blk = buildWebBlock({ used: true, hits: 1, text: '1. A：x' }, 200, true);
+    assert.ok(blk.includes('仍然必须只输出'), '应重申 JSON 格式要求');
+    // 普通问答不该有这句，否则白占 token
+    const plain = buildWebBlock({ used: true, hits: 1, text: '1. A：x' }, 200, false);
+    assert.ok(!plain.includes('仍然必须只输出'), '普通模式不该出现指令模式专用约束');
+  });
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })();
