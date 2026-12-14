@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.12";
+static const char *APP_VER             = "oled-8.13";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5092,8 +5092,36 @@ void aiParseReply(const String &raw) {
     }
     if (!count || (paged && count != min(5, totalPages))) return;
   }
-  // 确认是新应答：上一条还在播才停，避免 ampCur 引用错乱后重建 voiceList。
+  // oled-8.13：确认是新应答后先彻底清场。
+  // 后台推送留言走 AMP_SPEECH：按键打断只清本地 ampCur，未回报 done，服务端每 5s 重发
+  // 同一条留言；重发的留言占用 ampCur/stream，导致新回答以 AMP_SPEECH 身份错配收尾、
+  // 屏幕停在「回答正在准备…」。故回答抢占时：先记下被抢占的留言 id，无条件停播清场，
+  // 再补回报 done 让服务端删除该 job、停止重发。
+  // 注意回报必须在 ampStopPlay 之后入队——ampStopPlay 内部会 ampReqClear() 清掉队列。
+  char preemptedSpeech[40] = {0};
+  bool hadSpeech = false;
+  if (ampCur.kind == AMP_SPEECH && ampCur.id[0]) {
+    strncpy(preemptedSpeech, ampCur.id, sizeof(preemptedSpeech) - 1);
+    hadSpeech = true;
+  } else if (ampCur.kind == AMP_NONE && streamActive && streamKind == AMP_SPEECH && streamId[0]) {
+    // 留言仍在下载/预缓冲尚未起播：ampCur 为空，从在途流取 id。
+    strncpy(preemptedSpeech, streamId, sizeof(preemptedSpeech) - 1);
+    hadSpeech = true;
+  }
   if (voiceListMode == 3) aiAbort();
+  else if (ampCur.kind != AMP_NONE || streamActive || inboxBatchCount) {
+    // 留言/音乐占用播放通道（非应答）：一并停播清场，回答才能以 AMP_LIST 正确起播。
+    ampStopPlay();
+    cancelInboxBatch();
+  }
+  if (hadSpeech) {
+    AmpJob r;
+    r.type = AMPREQ_REPORT;
+    r.jobOk = true;               // 视为已处理，让服务端删除 job、停止重发
+    strncpy(r.id, preemptedSpeech, sizeof(r.id) - 1);
+    ampReqPush(r);
+    espEvent("[ai] preempt speech done id=%s", preemptedSpeech);
+  }
   aiContinuous = continuous; aiContinuousFailed = false;
   aiDurationMs = duration; aiWrittenFrames = 0;
   aiMemoryLog("before-parse");
@@ -5821,6 +5849,18 @@ static void ampFinishPlay(bool ok) {
       aiScheduleFollowup();
       showVoiceList();
     }
+  }
+  // oled-8.13 兜底：若非应答身份(留言/音乐)的音频在应答准备页下收尾，
+  // 上面的 AMP_LIST 分支不会执行 → aiShownPage 停在 -1、屏幕永远停在「回答正在准备…」。
+  // 正常回答以 AMP_LIST 起播时 aiBatchCount 已被清零，这里不会误触发。
+  if (j.kind != AMP_LIST && voiceListMode == 3 && aiBatchCount > 0
+      && recPhase == REC_IDLE && !recBusy) {
+    if (aiShownPage < 0) aiShownPage = voiceListSel;
+    aiReplyPlayFailed = true;
+    aiBatchCount = 0;
+    aiBatchPos = 0;
+    aiAnswerHoldUntil = millis() + 5000;
+    showVoiceList();
   }
 }
 
