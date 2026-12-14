@@ -1474,17 +1474,35 @@ mute_off｜取消静音
         }
     }
 
-    // 单句合成（失败只丢声音，不丢文字）。
+    // 所有设备共享单并发队列，避免一份多页回答同时打满供应商限流。
+    let ttsQueue = Promise.resolve();
     async function ttsPart(text, cfg, voice, lang) {
         const t = String(text || '').trim();
         const d = screenSafe(t);
-        try {
-            const mp3 = await tts(t, cfg, voice, lang);
-            return { t, d, u: saveAudio(mp3) };
-        } catch (e) {
-            log('[ai] 分句 TTS 失败: ' + e.message);
-            return { t, d, u: '' };
-        }
+        const queuedAt = Date.now();
+        const run = async () => {
+            let error = '';
+            for (let attempt = 0; attempt < 3; attempt++) {
+                // 排队与重试共用30秒启动预算；单次网络超时仍由tts实现控制。
+                if (Date.now() - queuedAt >= 30000) { error = '语音合成排队超时'; break; }
+                try {
+                    const mp3 = await tts(t, cfg, voice, lang);
+                    return { t, d, u: saveAudio(mp3), attempts: attempt + 1 };
+                } catch (e) {
+                    error = String(e.message || e);
+                    if (!/429|rate.limit|Too Many Requests/i.test(error) || attempt === 2) break;
+                    const delayMs = 600 * (attempt + 1);
+                    if (Date.now() - queuedAt + delayMs >= 30000) break;
+                    log('[ai] TTS限流，退避重试 attempt=' + (attempt + 1));
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+            }
+            log('[ai] 分句 TTS 失败: ' + error);
+            return { t, d, u: '', audioError: error.slice(0, 300) };
+        };
+        const pending = ttsQueue.then(run);
+        ttsQueue = pending.then(() => undefined, () => undefined);
+        return pending;
     }
 
     function publicConfig() {

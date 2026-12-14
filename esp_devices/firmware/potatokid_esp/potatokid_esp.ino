@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.06";
+static const char *APP_VER             = "oled-8.07";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -3027,10 +3027,37 @@ void handleServerVars() {
   if (ar >= 0) {
     int ac = lastPostResp.indexOf(':', ar);
     int as = ac >= 0 ? lastPostResp.indexOf('"', ac + 1) : -1;
-    int ae = as >= 0 ? lastPostResp.indexOf('"', as + 1) : -1;
-    if (as >= 0 && ae > as) {
-      String reply = lastPostResp.substring(as + 1, ae);
-      if (reply.length() > 0) aiParseReply(reply);
+    if (as >= 0) {
+      String reply;
+      bool complete = false;
+      for (unsigned int i = as + 1; i < lastPostResp.length(); i++) {
+        char c = lastPostResp[i];
+        if (c == '"') { complete = true; break; }
+        if (c != '\\') { reply += c; continue; }
+        if (++i >= lastPostResp.length()) break;
+        c = lastPostResp[i];
+        if (c == 'n') reply += '\n';
+        else if (c == 'r') reply += '\r';
+        else if (c == 't') reply += '\t';
+        else if (c == 'b') reply += '\b';
+        else if (c == 'f') reply += '\f';
+        else if (c == '"' || c == '\\' || c == '/') reply += c;
+        else if (c == 'u' && i + 4 < lastPostResp.length()) {
+          uint16_t code = 0; bool valid = true;
+          for (int k = 0; k < 4; k++) {
+            char h = lastPostResp[++i];
+            int v = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+            if (v < 0) { valid = false; break; }
+            code = (code << 4) | v;
+          }
+          if (!valid || (code >= 0xD800 && code <= 0xDFFF)) break;
+          if (code < 0x80) reply += (char)code;
+          else if (code < 0x800) { reply += (char)(0xC0 | (code >> 6)); reply += (char)(0x80 | (code & 63)); }
+          else { reply += (char)(0xE0 | (code >> 12)); reply += (char)(0x80 | ((code >> 6) & 63)); reply += (char)(0x80 | (code & 63)); }
+        } else break;
+      }
+      // 非法/不完整JSON留给纯文本轮询重取，不登记已处理序号。
+      if (complete && reply.length()) aiParseReply(reply);
     }
   }
 
@@ -5035,9 +5062,14 @@ void aiPlayNext() {
   showVoiceList();
   if (it.url.length() == 0) {
     // 只有文字没有音频：按字数停留（至少 2 秒），由主循环 aiTick 推进。
-    uint32_t hold = (uint32_t)it.name.length() * 180;
-    if (hold < 2000) hold = 2000;
-    if (hold > 12000) hold = 12000;
+    uint32_t chars = 0;
+    for (unsigned int i = 0; i < it.name.length(); i++) {
+      uint8_t c = (uint8_t)it.name[i];
+      if ((c & 0xC0) != 0x80 && c != '\n' && c != '\r') chars++;
+    }
+    uint32_t hold = chars * 180;
+    if (hold < 2500) hold = 2500;
+    if (hold > 6000) hold = 6000;
     aiTextHoldUntil = millis() + hold;
     return;
   }
@@ -6550,7 +6582,7 @@ static void showVoiceList() {
     const VoiceItem &it = voiceList[aiShownPage];
     u8g2.clearBuffer();
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-    u8g2.drawUTF8(3, 11, aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中"));
+    u8g2.drawUTF8(3, 11, it.url.length() == 0 ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中")));
     char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
     u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, page);
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
