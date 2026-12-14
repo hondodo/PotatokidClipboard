@@ -63,6 +63,19 @@ const OK_BODY = JSON.stringify({
 });
 
 (async () => {
+  ok('OLED 分页：每页三行每行最多十字符，长句不丢字', () => {
+    const { splitScreenPages } = require('../server/ai_reply');
+    const text = '当前温度20度，目标温度42度，预热没有开启，仅凭这些状态无法确认是否可以直接洗澡。';
+    const pages = splitScreenPages(text);
+    assert.strictEqual(pages.join('').replace(/\n/g, ''), text);
+    for (const p of pages) {
+      assert.ok(p.split('\n').length <= 3);
+      for (const line of p.split('\n')) assert.ok(Array.from(line).length <= 10);
+    }
+    const huge = splitScreenPages('长'.repeat(1000));
+    assert.strictEqual(huge.length, 10);
+    assert.ok(huge[9].includes('继续追问'));
+  });
   // ===== 脱敏 =====
   ok('脱敏抹掉家庭称谓', () => {
     const s = sanitizeSearchQuery('我家宝宝今天在幼儿园学了什么');
@@ -102,6 +115,41 @@ const OK_BODY = JSON.stringify({
   ok('auto 对天气不触发（本机已有权威数据）', () => {
     assert.strictEqual(shouldSearchWeb('明天天气怎么样', 'auto'), false);
     assert.strictEqual(shouldSearchWeb('今天气温几度', 'auto'), false);
+  });
+  for (const mode of ['auto', 'always']) {
+    ok(mode + ' 截图中的 HA/天气查询禁止公网检索', () => {
+      for (const q of [
+        '我准备出门了，呃，现在帮我看看设备有哪些要关的',
+        '你能看到投影仪有没有开呢',
+        '现在热水器能直接洗澡了吗',
+        '热水器现在多少度',
+        '今天要带雨伞吗', '今天要不要带伞',
+        '现在帮我关闭所有灯', '客厅现在还有哪些设备没关',
+        '明天天气怎么样', '今天适合晾衣服吗', '今天穿什么',
+      ]) assert.strictEqual(shouldSearchWeb(q, mode), false, q);
+    });
+    ok(mode + ' 公共产品信息仍可搜索', () => {
+      for (const q of ['最新热水器价格', '最新投影仪评测', '热水器温度安全标准最新规定']) {
+        assert.strictEqual(shouldSearchWeb(q, mode), true, q);
+      }
+    });
+  }
+  await aok('本地问题在改写和 HTTP 请求之前返回', async () => {
+    let calls = 0;
+    await withMockServer((req, res) => {
+      calls += 1; res.end(OK_BODY);
+    }, async (url) => {
+      for (const mode of ['auto', 'always']) {
+        const cfg = baseCfg(url, { webSearchMode: mode, webSearchRewrite: true, deepseekUrl: url });
+        for (const q of ['热水器现在多少度', '今天要带雨伞吗']) {
+          const result = await searchWeb(q, cfg, () => {}, true);
+          assert.strictEqual(result.used, false);
+          assert.strictEqual(result.ms, 0);
+          assert.strictEqual(result.text, '');
+        }
+      }
+      assert.strictEqual(calls, 0, '不得调用改写或搜索接口');
+    });
   });
   ok('空问题不触发', () => {
     assert.strictEqual(shouldSearchWeb('   ', 'always'), false);

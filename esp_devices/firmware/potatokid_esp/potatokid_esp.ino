@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.04";
+static const char *APP_VER             = "oled-8.05";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -492,6 +492,12 @@ String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任�
 String aiRemoteSeen;          // 领取前标记；服务端领取一次即消费，重启也不重录
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
+uint32_t aiAnswerHoldUntil = 0;
+uint32_t musicScreenUntil = 0;
+bool aiUploading = false;
+int aiShownPage = -1;
+uint16_t aiMicLevel = 0;
+char musicScreenName[128] = {0};
 bool musicOwnsAmp = false;
 uint32_t musicOwnEpoch = 0;
 volatile bool musicPendingHit = false;
@@ -4618,6 +4624,19 @@ static void drawRecCapture() {
   // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
   // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
   if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
+  if (recIsAi && !aiRemoteCapture) {
+    if (!oledOk || screenOff) return;
+    u8g2.clearBuffer(); drawStatusBar();
+    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+    u8g2.drawUTF8(3, 25, "你说，我在听");
+    u8g2.drawFrame(3, 31, 122, 6);
+    if (aiMicLevel) u8g2.drawBox(4, 32, aiMicLevel, 4);
+    u8g2.drawUTF8(3, 49, aiVadAuto ? "说完自动提交" : "再按一次提交");
+    u8g2.setFont(u8g2_font_6x10_tf);
+    snprintf(subBuf, sizeof(subBuf), "%.1fs / %ds", elapsed / 1000.0f, recMaxSec);
+    u8g2.drawStr(3, 62, subBuf); scrScrollRows = 0; u8g2.sendBuffer();
+    return;
+  }
   oledShow(aiRemoteCapture ? "远程现场录音"
              : (recIsAi ? (aiVadAuto ? "聆听中…" : "提问中…") : (recIsKws ? "采集中" : "录音中")),
            String(mainBuf), String(subBuf),
@@ -4654,7 +4673,12 @@ void kwsStepCapture() {
     size_t frames = got / 4;
     if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
-    for (size_t f = 0; f < frames; f++) dst[f] = raw[f * 2];
+    uint32_t level = 0;
+    for (size_t f = 0; f < frames; f++) {
+      dst[f] = raw[f * 2];
+      level += abs((int)dst[f]);
+    }
+    if (recIsAi && frames) aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
     recCapLen += frames * 2;
   }
   // 智能提问（自动检测静音提交）：说完就收尾。检测到一直没说话时直接丢弃，
@@ -4808,6 +4832,9 @@ void aiTalkToggle(bool autoSilence) {
 
 // 中断：录音中丢弃 / 应答播放中停播 / 思考中清等待态。
 void aiAbort() {
+  aiAnswerHoldUntil = 0;
+  musicScreenUntil = 0;
+  aiShownPage = -1;
   bool wasPending = aiPendingUntil != 0;
   aiPendingUntil = 0;          // 思考中按中断：撤掉占屏，回主界面
   aiPollHit = false;           // 丢掉在途的快速轮询结果，别让已中断的应答又弹出来
@@ -4869,7 +4896,8 @@ void aiUploadCapture() {
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   aiWaitSec = audioMs / 1000;
   aiWaitStartAt = millis();
-  drawThinking();   // 立刻进「思考中」，不等上传返回
+  aiUploading = true;
+  drawThinking();   // 上传阶段与服务端等待阶段明确区分
   if (deviceId.isEmpty()) buildDeviceId();
   String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
              + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
@@ -4894,6 +4922,7 @@ void aiUploadCapture() {
   recCapLen = 0;
   recBusy = false;
   recIsAi = false;
+  aiUploading = false;
   if (!ok) {
     // 上传失败：toast 提示（服务端未生成应答，本地给即时反馈）。
     oledToast("提问", "发送失败", "检查网络后重试", 3000);
@@ -4973,6 +5002,16 @@ void aiParseReply(const String &raw) {
   // oled-7.96：先执行本条应答附带的本机动作（音量/静音），再开播，
   // 这样「大声一点」的确认语本身就用上了新音量。
   aiApplyReplySys(sid);
+  aiAnswerHoldUntil = 0;
+  aiShownPage = -1;
+  if (voiceList[0].name.startsWith("@music:")) {
+    voiceList[0].name.substring(7).toCharArray(musicScreenName, sizeof(musicScreenName));
+    voiceListMode = 0; voiceListCount = 0; aiBatchCount = 0; aiLastCount = 0;
+    musicScreenUntil = millis() + 15000;
+    toastUntil = 0;
+    oledShow("我的音乐", musicScreenName, "正在准备…");
+    return;
+  }
   voiceListCount = n;
   voiceListMode = 3;
   aiBatchCount = n;
@@ -4989,7 +5028,9 @@ void aiPlayNext() {
   if (voiceListMode != 3 || aiBatchPos >= aiBatchCount) return;
   voiceListSel = (int)aiBatchPos;
   const VoiceItem &it = voiceList[voiceListSel];
-  showVoiceList();   // 显示当前句文字（超长走 oledShow 跑马灯）
+  // 有音频时保留上一页，直到播放任务实际进入起播状态；纯文字页立即显示。
+  if (it.url.length() == 0) aiShownPage = voiceListSel;
+  showVoiceList();
   if (it.url.length() == 0) {
     // 只有文字没有音频：按字数停留（至少 2 秒），由主循环 aiTick 推进。
     uint32_t hold = (uint32_t)it.name.length() * 180;
@@ -5025,8 +5066,8 @@ void aiTick() {
   } else {
     aiBatchCount = 0;
     aiBatchPos = 0;
-    voiceListMode = 0;
-    drawMain();
+    aiAnswerHoldUntil = millis() + 5000;
+    showVoiceList();
   }
 }
 
@@ -5488,8 +5529,8 @@ static void ampFinishPlay(bool ok) {
     } else {
       aiBatchCount = 0;
       aiBatchPos = 0;
-      voiceListMode = 0;
-      drawMain();
+      aiAnswerHoldUntil = millis() + 5000;
+      showVoiceList();
     }
   }
 }
@@ -6502,10 +6543,33 @@ static void showVoiceList() {
   // 智能应答：句子文字是主角，放第 2 行走跑马灯；序号放第 3 行。
   if (voiceListMode == 3) {
     if (!voiceListCount) { oledShow("智能应答", "列表为空", ""); return; }
-    const VoiceItem &it = voiceList[voiceListSel];
-    oledShow("智能应答", it.name,
-             String(voiceListSel + 1) + "/" + String(voiceListCount) + " · 播放中",
-             "中断键可停止");
+    if (!oledOk || screenOff) return;
+    if (aiShownPage < 0) { oledShow("稍等", "回答正在准备…", ""); return; }
+    const VoiceItem &it = voiceList[aiShownPage];
+    u8g2.clearBuffer(); drawStatusBar();
+    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+    // 服务端分页；旧服务端文本也按真实像素宽度安全换行，不再横向滚动。
+    char line[64] = {0}; size_t used = 0; int row = 0;
+    const char *s = it.name.c_str();
+    while (*s && row < 3) {
+      uint8_t c = (uint8_t)*s;
+      int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+      if (*s == '\n') {
+        u8g2.drawUTF8(3, 25 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
+      }
+      if (used + n >= sizeof(line)) break;
+      memcpy(line + used, s, n); line[used + n] = 0;
+      if (used && u8g2.getUTF8Width(line) > 122) {
+        line[used] = 0; u8g2.drawUTF8(3, 25 + row++ * 13, line);
+        used = 0; line[0] = 0; continue;
+      }
+      used += n; s += n;
+    }
+    if (used && row < 3) u8g2.drawUTF8(3, 25 + row * 13, line);
+    char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
+    u8g2.drawUTF8(3, 63, aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "正在说" : "稍等"));
+    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(100, 63, page);
+    scrScrollRows = 0; u8g2.sendBuffer();
     return;
   }
   const char *title = (voiceListMode == 1) ? "本机录音" : "新留言";
@@ -6896,8 +6960,8 @@ void drawRecSession() {
 // 几处调用点加条件，仍有一条路径把「思考中」冲回主界面（用户实测 21:02）。
 void drawThinking() {
   uint32_t waited = aiWaitStartAt ? (millis() - aiWaitStartAt) / 1000UL : 0;
-  oledShow("思考中…", "已发送 " + String(aiWaitSec) + " 秒",
-           "已等待 " + String(waited) + " 秒");
+  oledShow(aiUploading ? "正在发送你的话…" : "稍等，我来看看",
+           aiUploading ? "" : (waited >= 5 ? "已等待 " + String(waited) + " 秒" : ""), "");
 }
 
 void drawMain() {
@@ -6925,6 +6989,10 @@ void drawMain() {
   // 中断/超时（aiPendingUntil 清零）。放在页面与固件提示之前，避免 OTA 提示等抢占。
   if (aiPendingUntil && (int32_t)(aiPendingUntil - millis()) > 0) {
     drawThinking();
+    return;
+  }
+  if (musicScreenUntil && (int32_t)(musicScreenUntil - millis()) > 0) {
+    oledShow("我的音乐", musicScreenName, ampUiState == 2 ? "正在播放" : "正在准备…");
     return;
   }
   if (fwAvailable) {
@@ -8849,6 +8917,8 @@ void loop() {
           strncpy(request.id, ("mu" + job).c_str(), sizeof(request.id) - 1);
           strncpy(request.url, raw.substring(q + 1, r).c_str(), sizeof(request.url) - 1);
           if (ampReqPush(request)) {
+            raw.substring(r + 1).toCharArray(musicScreenName, sizeof(musicScreenName));
+            musicScreenUntil = millis() + 15000;
             musicSeenJob = job;
             musicOwnsAmp = true;
             musicOwnEpoch = ampEpoch;
@@ -8961,20 +9031,32 @@ void loop() {
       // 智能应答：主角是「当前句文字」，不能被通用「语音/播放中」盖掉。
       // 每次状态变化重画当前句；播完(st=0)交由 ampFinishPlay 推进/回主界面。
       toastUntil = 0;
+      if (st == 2) aiShownPage = voiceListSel;
       if (st != 0) showVoiceList();
+    }
+    else if (musicOwnsAmp || String(ampCur.id).startsWith("mu")) {
+      toastUntil = 0;
+      if (st == 2) musicScreenUntil = millis() + 3000;
+      drawMain();
     }
     else if (st == 1) oledToast("语音", "下载中…", "", 60000);
     else if (st == 2) oledToast("语音", "播放中", "", 60000);
     else { toastUntil = 0; drawMain(); }
   }
 
+  if (aiAnswerHoldUntil && (int32_t)(millis() - aiAnswerHoldUntil) >= 0) {
+    aiAnswerHoldUntil = 0; voiceListMode = 0; drawMain();
+  }
+  if (musicScreenUntil && (int32_t)(millis() - musicScreenUntil) >= 0) {
+    musicScreenUntil = 0; drawMain();
+  }
   static uint32_t lastDraw = 0;
   // 「思考中」等待期：保持占屏，超时自动退出（心跳 20s，留 75s 兜底）。
   if (aiPendingUntil) {
     if (millis() > aiPendingUntil) {
       aiPendingUntil = 0;
       toastUntil = 0;
-      drawMain();          // 超时没等到应答：回主界面，别一直卡在思考中
+      oledToast("暂未收到回答", "请稍后重试", "", 3000);
     }
   }
   if (toastUntil && millis() > toastUntil) {

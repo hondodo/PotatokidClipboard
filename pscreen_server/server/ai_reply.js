@@ -147,8 +147,16 @@ const SEARCH_CACHE_MAX = 200;
 const searchCache = new Map();   // query -> { at, hits, text }
 // 「时效性」信号：命中这些词说明用户问的是会变的东西，模型的知识截止日期帮不上忙。
 const SEARCH_HINT_RE = /(现在|目前|当前|最新|近期|最近|今年|明年|去年|今天|昨天|刚刚|新闻|发布|上市|开售|发售|价格|多少钱|涨价|降价|股价|汇率|比分|赛程|版本|更新|出了|新款|谁当|谁赢|票房|排名|政策|规定|标准|补贴|限行)/;
-// 天气已有本机权威数据源（weatherProvider），联网搜反而更不准，auto 模式跳过。
-const SEARCH_SKIP_RE = /(天气|气温|下雨|下雪|空气质量|几度)/;
+// 专用数据源优先于公网；always 也不能用网页替代家庭实时状态或天气源。
+const SEARCH_SKIP_RE = /(天气|气温|下雨|下雪|降雨|降水|空气质量|带.{0,3}伞|用.{0,3}伞|需要.{0,3}伞|穿什么|穿啥|穿多少|晾衣|晒衣|适合.{0,4}出门)/;
+const LOCAL_DEVICE_RE = /(设备|热水器|投影|空调|灯|插座|窗帘|电视|风扇|加湿器|净化器|扫地机|门锁|传感器|音箱|音响|冰箱|洗衣机|烘干机|地暖|新风|本机|主机|从机)/;
+const LOCAL_STATE_RE = /(状态|多少度|几度|温度|湿度|开着|关着|开了|关了|打开|关闭|开关|开没开|关没关|有没有开|有没有关|是否.{0,3}[开关]|没关|没开|要关|要开|运行|在线|离线|电量|功率|耗电|音量|静音|亮度|洗澡|调到|调成|调高|调低|设置为)/;
+const PUBLIC_DEVICE_INFO_RE = /(多少钱|价格|新款|发布|上市|选购|推荐|评测|对比|说明书|故障码|原理|标准|政策|补贴|新闻)/;
+const SOURCE_PRIORITY_RULE = '\n\n【数据来源优先级】家庭设备的状态、属性与控制结果只以 HA 实时查询、设备上报及执行结果为准；'
+    + '缺失或读取失败就说明暂时读不到，不得用网页或常识补全实际状态。'
+    + '天气和带伞、穿衣、晾晒建议优先依据本次注入的专用天气数据，核对城市、日期和必要字段；'
+    + '数据不足就说明无法确定，不得把当前实况当作未来预报。'
+    + '网页只用于外部公共信息，不得覆盖本地实时数据；出现现在、今天等词不代表需要公网搜索。';
 
 // 问「明天/后天/未来几天」才去取预报。实况（weather/now）只回答「现在」，
 // 拿它答「明天」就是编 —— 实测模型真的会把当前 17° 说成明天的天气。
@@ -221,8 +229,12 @@ function shouldSearchWeb(question, mode) {
     if (mode !== 'auto' && mode !== 'always') return false;
     const q = String(question || '').trim();
     if (!q) return false;
-    if (mode === 'always') return true;
     if (SEARCH_SKIP_RE.test(q)) return false;
+    // 先拦实际设备查询，再判断时效性。公共产品资料仍可检索；混合私有问题保守不外发。
+    const localScope = /(我家|家里|我们家|卧室|客厅|厨房|本机|主机|从机)/.test(q);
+    if (LOCAL_DEVICE_RE.test(q) && (LOCAL_STATE_RE.test(q) || localScope)
+        && (localScope || !PUBLIC_DEVICE_INFO_RE.test(q))) return false;
+    if (mode === 'always') return true;
     return SEARCH_HINT_RE.test(q);
 }
 
@@ -665,6 +677,31 @@ function bailianTtsUrl(cfg) {
 }
 
 // 按中文句末标点切句；过长句再按逗号/顿号切；最多 maxSentences 句。
+// OLED 页面契约：3 行正文，每行最多 10 个 Unicode 字符（均按 12px 保守计）。
+// 数字/单位作为短词尽量整体放入下一行；输出换行同时供固件与 TTS 分页使用。
+function splitScreenPages(text, maxPages = 10) {
+    const tokens = String(text || '').trim().match(/[0-9]+(?:[.:][0-9]+)*(?:℃|°C|%|秒|分钟|度)?|[A-Za-z]+|[^\s]/gu) || [];
+    const lines = [];
+    let line = '';
+    for (const token of tokens) {
+        const chars = Array.from(token);
+        if (chars.length <= 10 && Array.from(line).length + chars.length > 10) {
+            lines.push(line); line = '';
+        }
+        for (const ch of chars) {
+            if (Array.from(line).length >= 10) { lines.push(line); line = ''; }
+            line += ch;
+            if (/[。！？；!?;]/.test(ch)) { lines.push(line); line = ''; }
+        }
+    }
+    if (line) lines.push(line);
+    const pages = [];
+    for (let i = 0; i < lines.length; i += 3) pages.push(lines.slice(i, i + 3).join('\n'));
+    // 不静默截掉尾文：超出设备条目容量，最后一页明确告知回答过长。
+    if (pages.length > maxPages) return pages.slice(0, maxPages - 1).concat('回答较长，\n请继续追问剩余内容。');
+    return pages;
+}
+
 function splitSentences(text, maxSentences) {
     const parts = String(text || '')
         .split(/(?<=[。！？!?；;])/)
@@ -2174,7 +2211,7 @@ mute_off｜取消静音
         // 3) 「控制指令掺网页文本等于开了注入口子」是真风险，但可以收敛而不是一刀切：
         //    条数压到 2、资料截 700 字、末尾重申「仍只输出 JSON」；即使真被带偏，
         //    parseCommand 返回 null → intent='chat' → 只念文本、不执行任何动作。
-        // 真正该挡的是「帮我开灯」这种控制句，那由 shouldSearchWeb 的时效词判断天然挡掉。
+        // 是否检索必须先过专用数据源/设备状态拦截，不能仅靠时效词判断。
         const webCtx = await searchWeb(question, cfg, log, cmdMode);
         // 注入段落由模块级纯函数拼（便于测试）：资料是数据不是指令、只依据资料、别念网址序号。
         const webBlock = buildWebBlock(webCtx, cfg.maxChars, cmdMode);
@@ -2190,7 +2227,7 @@ mute_off｜取消静音
         // 「检索命中却 400ms 秒回查不到」。实测同一份资料：放在尾部时 3/3 答对，
         // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
         // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
-        const systemContent = String(cfg.systemPrompt || '') + envCtx.text + freshness
+        const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
             + langRule + formatRule + webBlock;
         // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
         // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
@@ -2487,10 +2524,22 @@ mute_off｜取消静音
 
             finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);
             if (!sentences) {
-                const texts = splitSentences(answer, cfg.maxSentences);
+                const texts = splitScreenPages(answer, 10).map(t => t.replace(/\n/g, ''));
                 if (!texts.length) throw new Error('分句为空');
                 // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
                 sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
+            }
+            if (intent !== 'music') {
+                // 包括 action/query 的结果句，统一按页重组；已合成且恰好一页的音频直接复用。
+                const paged = sentences.flatMap(s => splitScreenPages(s.t).map(d => ({ d, original: s })));
+                const limited = paged.length > 10
+                    ? paged.slice(0, 9).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
+                sentences = await timed('ttsPages', () => Promise.all(limited.map(async ({ d, original }) => {
+                    const t = d.replace(/\n/g, '');
+                    if (original && t === original.t.replace(/\s/g, '')) return { ...original, d: screenSafe(d) };
+                    const part = await ttsPart(t, cfg, voice, lang);
+                    return { ...part, d: screenSafe(d) };
+                })));
             }
             if (!sentences.length) throw new Error('分句为空');
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
@@ -2498,7 +2547,7 @@ mute_off｜取消静音
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
-            commitReply(deviceId, { sid, sentences, fallback: false, ts: now, sys: selfActions });
+            commitReply(deviceId, { sid, sentences, fallback: false, ts: now, sys: selfActions, intent });
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -2558,7 +2607,7 @@ mute_off｜取消静音
         const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
         const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
         // 屏显优先用 d（GB2312 安全文本），音频仍对应 t：设备显示简体、听到粤语原文
-        const body = r.sentences.map((s) => clean(s.d || s.t) + '^' + clean(s.u)).join('~');
+        const body = r.sentences.map((s) => (r.intent === 'music' ? '@music:' : '') + clean(s.d || s.t) + '^' + clean(s.u)).join('~');
         return sid + '|' + seq + '|' + body;
     }
 
@@ -3016,6 +3065,6 @@ mute_off｜取消静音
 
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
-    sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
+    splitScreenPages, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
     rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
     askedDayIndex, formatAskedDay, stripRefusalEcho };
