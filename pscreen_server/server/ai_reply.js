@@ -2639,14 +2639,28 @@ mute_off｜取消静音
             }
             if (intent !== 'music') {
                 // 包括 action/query 的结果句，统一按页重组；已合成且恰好一页的音频直接复用。
-                const paged = sentences.flatMap(s => splitScreenPages(s.t).map(d => ({ d, original: s })));
+                // 先按原文切语音页，再按最终屏显文字排版；转换扩字时细分原文，绝不改朗读语言。
+                const displayPages = (text, original) => {
+                    const t = text.replace(/\s/g, '');
+                    const pages = splitScreenPages(screenSafe(t));
+                    if (pages.length <= 1) return [{ t, d: pages[0] || '', original }];
+                    const chars = Array.from(t);
+                    let cut = Math.floor(chars.length / 2);
+                    for (let k = cut; k > Math.floor(chars.length / 4); k--) {
+                        if (/[，。！？；、]/.test(chars[k - 1])) { cut = k; break; }
+                    }
+                    if (cut < 1) return [{ t, d: pages[0], original }];
+                    return displayPages(chars.slice(0, cut).join(''), original)
+                        .concat(displayPages(chars.slice(cut).join(''), original));
+                };
+                const paged = sentences.flatMap(s => splitScreenPages(s.t).flatMap(d => displayPages(d, s)));
                 const limited = paged.length > 10
                     ? paged.slice(0, 9).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
-                sentences = await timed('ttsPages', () => Promise.all(limited.map(async ({ d, original }) => {
-                    const t = d.replace(/\n/g, '');
-                    if (original && t === original.t.replace(/\s/g, '')) return { ...original, d: screenSafe(d) };
+                sentences = await timed('ttsPages', () => Promise.all(limited.map(async ({ d, t: spoken, original }) => {
+                    const t = spoken || d.replace(/\n/g, '');
+                    if (original && t === original.t.replace(/\s/g, '')) return { ...original, d };
                     const part = await ttsPart(t, cfg, voice, lang);
-                    return { ...part, d: screenSafe(d) };
+                    return { ...part, d };
                 })));
             }
             if (!sentences.length) throw new Error('分句为空');

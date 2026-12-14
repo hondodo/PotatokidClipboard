@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.10";
+static const char *APP_VER             = "oled-8.11";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4408,7 +4408,7 @@ static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：
 static const float    AI_VAD_HP_HZ      = 100.0f;
 // 开局守卫：上电瞬态（直流台阶）必然把前几个窗口顶过阈值，这段时间只学噪声底，
 // 不累计开口命中。7.97/7.98 的每条录音都在 105ms 被误判成「开口」。
-static const uint32_t AI_VAD_GUARD_MS   = 300;
+static const uint32_t AI_VAD_GUARD_MS   = 40; // 仅隔离首个硬件瞬态窗口，不拿开场语音标定底噪
 // 采集期每秒打一行 [vad] stat，事后按现场对阈值。
 static const uint32_t AI_VAD_STAT_MS    = 1000;
 // aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话。
@@ -4447,7 +4447,7 @@ static void aiVadArm(bool autoMode) {
   aiVadStatAt = 0;
   aiVadAccN = 0;
   aiVadAccSq = 0.0f;
-  aiVadNoise = 0.0f;
+  aiVadNoise = 25.0f; // 保守初值；只在低能量背景窗口更新，开场人声不抬高门限
   aiVadHpY = 0.0f;
   aiVadHpX = 0;
   aiVadHpInit = false;
@@ -4485,12 +4485,12 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     }
     if (!aiVadSpeech) {
       if (wall < AI_VAD_GUARD_MS) {
-        // 开局守卫：只取这段时间最小的窗口当噪声底，不累计开口命中。
-        if (aiVadNoise <= 0.0f || rms < aiVadNoise) aiVadNoise = rms;
+        // 首窗不参与噪声学习，防止用户一按就说话污染背景估计。
         aiVadHits = 0;
       } else if (rms > thr) {
         if (++aiVadHits >= AI_VAD_SPEECH_WIN) {
           aiVadSpeech = true;
+          aiVadSpeechMs = (uint32_t)aiVadHits * 40; // 补计确认开口的候选窗口
           aiVadSilentSince = 0;
           espEvent("[vad] speech rms=%d noise=%d thr=%d at=%ums",
                    (int)rms, (int)aiVadNoise, (int)thr, (unsigned)wall);
@@ -4498,9 +4498,9 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       } else {
         aiVadHits = 0;
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
-        aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
+        if (rms < thr * 0.6f) aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
       }
-    } else if (rms > thr) {
+    } else if (rms > thr * 0.75f) { // 已确认讲话用较低保持门限，保留轻声尾音
       aiVadSilentSince = 0;
       if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
     } else if (!aiVadSilentSince) {
