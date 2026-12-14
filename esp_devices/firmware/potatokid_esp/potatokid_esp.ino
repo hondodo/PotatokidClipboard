@@ -3348,6 +3348,8 @@ static const char *gestureLabelOf(const char *gesture) {
 
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
+  aiAnswerHoldUntil = 0;
+  musicScreenUntil = 0;
   // oled-7.67：物理键也进事件日志，和 433 键一样能查到「按了哪个键、映射成什么」。
   espEvent("[key] btn=%d g=%s act=%s busy=%d phase=%d cap=%d", slot,
            gesture ? gesture : "single", act.c_str(),
