@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.07";
+static const char *APP_VER             = "oled-8.08";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -493,6 +493,13 @@ String aiRemoteSeen;          // 领取前标记；服务端领取一次即消�
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
 uint32_t aiAnswerHoldUntil = 0;
+bool aiContinuous = false;
+bool aiContinuousFailed = false;
+uint32_t aiPageMs[10] = {0};
+uint32_t aiDurationMs = 0;
+volatile uint32_t aiWrittenFrames = 0; // 有效 PCM，不计缓冲不足时补的零
+uint32_t aiMemLogAt = 0;
+static void aiMemoryLog(const char *stage);
 uint32_t musicScreenUntil = 0;
 bool aiUploading = false;
 int aiShownPage = -1;
@@ -4861,6 +4868,8 @@ void aiTalkToggle(bool autoSilence) {
 
 // 中断：录音中丢弃 / 应答播放中停播 / 思考中清等待态。
 void aiAbort() {
+  if (aiContinuous) aiMemoryLog("abort");
+  aiContinuous = false; aiContinuousFailed = false;
   aiAnswerHoldUntil = 0;
   musicScreenUntil = 0;
   aiShownPage = -1;
@@ -4984,8 +4993,14 @@ static void aiApplyReplySys(uint32_t sid) {
 
 // 解析心跳下发的应答清单：sid|seq|text^url~text^url~...
 // 只接受更新的 seq（防重启/乱序重播）；填入 voiceList(mode=3)，逐句连播。
+static void aiMemoryLog(const char *stage) {
+  espEvent("[ai-mem] sid=%u stage=%s heap=%u min=%u max=%u psram=%u frames=%u",
+      (unsigned)aiSid, stage, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+      (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getFreePsram(), (unsigned)aiWrittenFrames);
+}
+
 void aiParseReply(const String &raw) {
-  if (raw.length() == 0) return;
+  if (raw.length() == 0 || raw.length() > 6000) return;
   int p1 = raw.indexOf('|');
   if (p1 < 0) return;
   int p2 = raw.indexOf('|', p1 + 1);
@@ -4997,9 +5012,36 @@ void aiParseReply(const String &raw) {
   // 心跳都把正在播的句子掐断一次——现场就是「第一句/第三句播 1.5~18s 后跳回
   // 主界面」，而事件日志里只有一条 [ai] reply（被判重 return 的那次不打日志）。
   if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期：直接忽略，绝不动播放
+  // 新协议先完整校验，再中止旧播放；不额外复制字幕对象。
+  bool continuous = raw.substring(p2 + 1).startsWith("@cont:");
+  int audioEnd = -1, audioStart = -1;
+  uint32_t duration = 0;
+  if (continuous) {
+    audioStart = raw.indexOf('^', p2 + 7);
+    audioEnd = raw.indexOf('^', audioStart + 1);
+    if (audioStart < 0 || audioEnd < 0 || audioEnd - audioStart > 180) return;
+    duration = raw.substring(p2 + 7, audioStart).toInt();
+    if (!duration || duration > 180000) return;
+    int at = audioEnd + 1, count = 0;
+    uint32_t previous = 0;
+    while (at < (int)raw.length()) {
+      int end = raw.indexOf('~', at); if (end < 0) end = raw.length();
+      int colon = raw.indexOf(':', at);
+      if (colon <= at || colon >= end || ++count > 10) return;
+      for (int k = at; k < colon; k++) if (raw[k] < '0' || raw[k] > '9') return;
+      uint32_t ms = raw.substring(at, colon).toInt();
+      if ((count == 1 && ms != 0) || (count > 1 && ms <= previous) || ms >= duration) return;
+      previous = ms; at = end + 1;
+    }
+    if (!count) return;
+  }
   // 确认是新应答：上一条还在播才停，避免 ampCur 引用错乱后重建 voiceList。
   if (voiceListMode == 3) aiAbort();
-  String body = raw.substring(p2 + 1);
+  aiContinuous = continuous; aiContinuousFailed = false;
+  aiDurationMs = duration; aiWrittenFrames = 0;
+  aiMemoryLog("before-parse");
+  String mergedUrl = continuous ? raw.substring(audioStart + 1, audioEnd) : "";
+  String body = raw.substring(continuous ? audioEnd + 1 : p2 + 1);
   // 逐句切分：~ 分句，^ 分文字与 URL。
   int n = 0;
   int pos = 0;
@@ -5011,6 +5053,12 @@ void aiParseReply(const String &raw) {
     int caret = seg.indexOf('^');
     String text = caret >= 0 ? seg.substring(0, caret) : seg;
     String url  = caret >= 0 ? seg.substring(caret + 1) : "";
+    if (continuous) {
+      int colon = seg.indexOf(':');
+      aiPageMs[n] = seg.substring(0, colon).toInt();
+      text = seg.substring(colon + 1);
+      url = n == 0 ? mergedUrl : "";
+    }
     text.trim(); url.trim();
     VoiceItem &it = voiceList[n];
     it.id = "";
@@ -5048,6 +5096,8 @@ void aiParseReply(const String &raw) {
   aiBatchPos = 0;
   voiceListSel = 0;
   voiceListAt = millis();
+  aiMemLogAt = millis();
+  aiMemoryLog("parsed");
   aiPlayNext();
   espEvent("[ai] reply sid=%u seq=%u sentences=%d", (unsigned)sid, (unsigned)seq, n);
 }
@@ -5074,6 +5124,11 @@ void aiPlayNext() {
     return;
   }
   aiTextHoldUntil = 0;
+  if (aiContinuous && (!streamRing || !streamTaskH || !ampI2sTaskH)) {
+    aiContinuousFailed = true; aiBatchCount = 0;
+    aiAnswerHoldUntil = millis() + 5000;
+    aiMemoryLog("stream-unavailable"); showVoiceList(); return;
+  }
   AmpJob req;
   req.type = AMPREQ_DOWNLOAD;
   req.kind = AMP_LIST;
@@ -5090,6 +5145,24 @@ void aiPlayNext() {
 // 主循环 tick：纯文字句（无音频）到点自动推进；不阻塞、不分配。
 void aiTick() {
   if (voiceListMode != 3 || aiBatchCount == 0) return;
+  if (aiContinuous) {
+    if (millis() - aiMemLogAt >= 5000) { aiMemLogAt = millis(); aiMemoryLog("playing"); }
+    if (ampUiState == 2 && ampRate) {
+      // I2S write 返回是提交完成，不是扬声器时间；扣除默认 DMA 队列的保守上界。
+      // 只累计有效 PCM，网络欠载补零不推进字幕。现场日志用于核对实际偏移。
+      uint32_t frames = aiWrittenFrames;
+      uint32_t dmaFrames = 6 * 240;
+      uint32_t ms = (uint32_t)((uint64_t)(frames > dmaFrames ? frames - dmaFrames : 0) * 1000 / ampRate);
+      int page = 0;
+      while (page + 1 < voiceListCount && ms >= aiPageMs[page + 1]) page++;
+      if (page != aiShownPage) {
+        aiShownPage = page; voiceListSel = page;
+        espEvent("[ai-page] sid=%u page=%d ms=%u target=%u", (unsigned)aiSid, page + 1, (unsigned)ms, (unsigned)aiPageMs[page]);
+        showVoiceList();
+      }
+    }
+    return;
+  }
   if (aiTextHoldUntil == 0) return;          // 当前句是音频句，由 ampFinishPlay 推进
   if (millis() < aiTextHoldUntil) return;
   if (recBusy || recPhase != REC_IDLE) return;
@@ -5432,6 +5505,7 @@ static bool ampStartStream(const AmpJob &j) {
   diagEofReason = 0;
   // oled-7.50 节拍诊断：从第一帧写入开始计时（diagPlayStartMs=0 表示尚未写第一帧）
   diagPlayFrames = 0;
+  aiWrittenFrames = 0;
   diagPlayStartMs = 0;
   diagMaxWriteGapMs = 0;
   diagSlowWrites = 0;
@@ -5557,6 +5631,15 @@ static void ampFinishPlay(bool ok) {
   // 仅文字句（无 URL）不经过这里，由主循环 aiTick 延时推进。
   if (j.kind == AMP_LIST && voiceListMode == 3 && aiBatchCount > 0
       && recPhase == REC_IDLE && !recBusy) {
+    if (aiContinuous) {
+      aiContinuousFailed = !ok;
+      if (ok) { aiShownPage = voiceListCount - 1; voiceListSel = aiShownPage; }
+      aiBatchCount = 0; aiBatchPos = 0;
+      aiAnswerHoldUntil = millis() + 5000;
+      aiMemoryLog(ok ? "finished" : "failed");
+      showVoiceList();
+      return;
+    }
     aiBatchPos++;
     if (aiBatchPos < aiBatchCount && aiBatchPos < (uint32_t)voiceListCount) {
       aiPlayNext();
@@ -6259,7 +6342,7 @@ void ampI2sTask(void *) {
         continue;
       }
       emptySince = millis();                  // 有数据，重置空等计时
-      streamRead(mono, 256, ampCh);
+      size_t validFrames = streamRead(mono, 256, ampCh);
       for (uint32_t k = 0; k < 256; k++) {
         int32_t v = (int32_t)mono[k] * ampVolume / 100;
         if (v > 32767) v = 32767;
@@ -6272,7 +6355,9 @@ void ampI2sTask(void *) {
         xSemaphoreGive(ampI2sMux);
         break;
       }
-      i2sAmp.write((uint8_t *)out, 256 * 4);
+      size_t written = i2sAmp.write((uint8_t *)out, 256 * 4);
+      aiWrittenFrames += (uint32_t)min(validFrames, written / 4);
+      if (written != 256 * 4) { streamFail = true; ampI2sStarved = true; }
       xSemaphoreGive(ampI2sMux);
 
       // 节拍诊断（写入节奏现在由本任务保证，不再受主循环影响）
@@ -6582,7 +6667,7 @@ static void showVoiceList() {
     const VoiceItem &it = voiceList[aiShownPage];
     u8g2.clearBuffer();
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-    u8g2.drawUTF8(3, 11, it.url.length() == 0 ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中")));
+    u8g2.drawUTF8(3, 11, aiContinuousFailed ? "播放中断" : ((!aiContinuous && it.url.length() == 0) ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中"))));
     char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
     u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, page);
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);

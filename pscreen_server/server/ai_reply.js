@@ -1822,6 +1822,73 @@ mute_off｜取消静音
         return res.body;
     }
 
+    // 连续回答使用 PCM WAV，避免 MP3 编码延迟/填充造成字幕固定偏移。
+    // 只裁掉超长边界静音，保留每侧最多 120ms；不动句内停顿。
+    async function mergeAnswerAudio(sentences) {
+        if (!sentences.length || sentences.length > 10 || sentences.some(s => !s.u)) {
+            return { error: 'missing-audio' };
+        }
+        const started = Date.now();
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-join-'));
+        const chunks = [], starts = [];
+        let samples = 0;
+        const run = (args) => new Promise((resolve, reject) => {
+            const child = spawn(FFMPEG_BIN, args, { stdio: ['ignore', 'ignore', 'pipe'],
+                env: { ...process.env, LD_LIBRARY_PATH: ['/opt/pk-audio-tools/lib', process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') } });
+            let error = '', settled = false;
+            const timer = setTimeout(() => { child.kill('SIGKILL'); }, Math.max(1, 15000 - (Date.now() - started)));
+            child.stderr.on('data', b => { error = (error + b.toString()).slice(-1000); });
+            const finish = e => { if (settled) return; settled = true; clearTimeout(timer); e ? reject(e) : resolve(); };
+            child.on('error', finish);
+            child.on('close', code => finish(code === 0 ? null : new Error('audio join decode: ' + error)));
+        });
+        try {
+            for (let i = 0; i < sentences.length; i++) {
+                if (Date.now() - started >= 15000) throw new Error('audio join deadline');
+                const name = path.basename(sentences[i].u);
+                if (!/^[a-f0-9]{24}\.mp3$/.test(name)) throw new Error('invalid audio source');
+                const output = path.join(tmp, i + '.pcm');
+                await run(['-v', 'error', '-y', '-i', path.join(audioDir, name), '-t', '121',
+                    '-ar', '24000', '-ac', '1', '-f', 's16le', output]);
+                const pcm = fs.readFileSync(output);
+                if (!pcm.length || pcm.length % 2 || pcm.length > 120 * 48000) throw new Error('audio segment size limit');
+                const count = pcm.length / 2, threshold = 100, pad = 2880;
+                // 10ms RMS 窗口，避免以单个过零点作为静音边界。
+                const active = off => {
+                    let sum = 0, n = Math.min(240, count - off);
+                    for (let k = 0; k < n; k++) { const v = pcm.readInt16LE((off + k) * 2); sum += v * v; }
+                    return n && sum / n >= threshold * threshold;
+                };
+                let first = 0, last = count;
+                while (first + 240 < count && !active(first)) first += 240;
+                while (last - 240 > first && !active(last - 240)) last -= 240;
+                const lo = Math.max(0, first - pad), hi = Math.min(count, last + pad);
+                if (hi <= lo || first >= count - 240) throw new Error('silent audio segment');
+                starts.push(Math.round(samples * 1000 / 24000));
+                chunks.push(pcm.subarray(lo * 2, hi * 2));
+                samples += hi - lo;
+                if (samples > 24000 * 180) throw new Error('answer duration limit');
+            }
+            const data = Buffer.concat(chunks), header = Buffer.alloc(44);
+            header.write('RIFF', 0); header.writeUInt32LE(data.length + 36, 4); header.write('WAVEfmt ', 8);
+            header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(1, 22);
+            header.writeUInt32LE(24000, 24); header.writeUInt32LE(48000, 28);
+            header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34); header.write('data', 36);
+            header.writeUInt32LE(data.length, 40);
+            const wav = Buffer.concat([header, data]);
+            const name = crypto.createHash('sha1').update(wav).digest('hex').slice(0, 24) + '.wav';
+            fs.writeFileSync(path.join(audioDir, name), wav);
+            return { u: '/api/device/esp/ai-reply/audio/' + name, starts, durationMs: Math.round(samples * 1000 / 24000),
+                bytes: wav.length, mergeMs: Date.now() - started, rate: 24000 };
+        } catch (e) {
+            log('[ai-join] fallback: ' + e.message);
+            return { error: e.message, mergeMs: Date.now() - started };
+        } finally {
+            for (const name of fs.readdirSync(tmp)) { try { fs.unlinkSync(path.join(tmp, name)); } catch (_) {} }
+            try { fs.rmdirSync(tmp); } catch (_) {}
+        }
+    }
+
     function saveAudio(buf) {
         const sha = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 24);
         const name = sha + '.mp3';
@@ -2039,7 +2106,7 @@ mute_off｜取消静音
     function pruneAudio() {
         try {
             const files = fs.readdirSync(audioDir)
-                .filter((n) => /^[a-f0-9]{24}\.mp3$/i.test(n))
+                .filter((n) => /^[a-f0-9]{24}\.(mp3|wav)$/i.test(n))
                 .map((n) => ({ n, t: fs.statSync(path.join(audioDir, n)).mtimeMs }))
                 .sort((a, b) => b.t - a.t);
             for (const item of files.slice(AUDIO_KEEP)) {
@@ -2579,13 +2646,16 @@ mute_off｜取消静音
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
                 + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 无标记')
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
+            const continuous = intent !== 'music' && sentences.length > 1
+                ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
+            if (continuous) log('[ai-join] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(continuous));
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
-            commitReply(deviceId, { sid, sentences, fallback: false, ts: now, sys: selfActions, intent });
+            commitReply(deviceId, { sid, sentences, continuous, fallback: false, ts: now, sys: selfActions, intent });
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
-                deviceId, sid, question, answer, sentences, fallback: false, error: '',
+                deviceId, sid, question, answer, sentences, continuous, fallback: false, error: '',
                 lang, voice, marked: mark.marked,
                 // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
                 sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
@@ -2640,6 +2710,12 @@ mute_off｜取消静音
         const sid = String(r.sid || 0).replace(/[^0-9]/g, '');
         const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
         const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
+        // 只向已上报 8.08+ 的固件下发新协议；旧设备保留逐段音频。
+        const version = /^oled-(\d+)\.(\d+)$/.exec(String(commandMachineOf(deviceId)?.appVersion || ''));
+        if (r.continuous?.u && version && (+version[1] > 8 || (+version[1] === 8 && +version[2] >= 8))) {
+            const pages = r.sentences.map((s, i) => r.continuous.starts[i] + ':' + clean(s.d || s.t)).join('~');
+            return sid + '|' + seq + '|@cont:' + r.continuous.durationMs + '^' + r.continuous.u + '^' + pages;
+        }
         // 屏显优先用 d（GB2312 安全文本），音频仍对应 t：设备显示简体、听到粤语原文
         const body = r.sentences.map((s) => (r.intent === 'music' ? '@music:' : '') + clean(s.d || s.t) + '^' + clean(s.u)).join('~');
         return sid + '|' + seq + '|' + body;
@@ -2831,10 +2907,10 @@ mute_off｜取消静音
 
     app.get('/api/device/esp/ai-reply/audio/:name', (req, res) => {
         const name = String(req.params.name || '');
-        if (!/^[a-f0-9]{24}\.mp3$/i.test(name)) return res.status(404).end();
+        if (!/^[a-f0-9]{24}\.(mp3|wav)$/i.test(name)) return res.status(404).end();
         const file = path.join(audioDir, name);
         if (!fs.existsSync(file)) return res.status(404).end();
-        res.type('audio/mpeg');
+        res.type(name.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg');
         res.set('Cache-Control', 'public, max-age=86400');
         return res.sendFile(file);
     });
