@@ -264,6 +264,11 @@
       if (seq !== aiCmdLoadSeq || sel.value !== id) return;
       aiWaItems = wrapperData.items || [];
       aiWaGrants = new Map((allow.wrapperActions || []).map((g) => [g.id, g]));
+      const followup = allow.followup || {};
+      $('ai-followup-enabled').checked = followup.enabled === true;
+      $('ai-followup-strategy').value = followup.strategy || 'model';
+      $('ai-followup-turns').value = followup.maxTurns || 3;
+      $('ai-followup-delay').value = followup.delayMs || 500;
       aiCmdLoadedId = id;
       aiCmdDirty = false;
       if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
@@ -331,7 +336,9 @@
     for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = true;
     try {
       const saved = await api('/api/admin/ai-reply/commands/' + encodeURIComponent(id), {
-        method: 'POST', body: JSON.stringify({ scenes, reads, wrapperActions: [...aiWaGrants.values()] }),
+        method: 'POST', body: JSON.stringify({ scenes, reads, wrapperActions: [...aiWaGrants.values()],
+          followup: { enabled: $('ai-followup-enabled').checked, strategy: $('ai-followup-strategy').value,
+            maxTurns: Number($('ai-followup-turns').value), delayMs: Number($('ai-followup-delay').value) } }),
       });
       aiCmdDirty = false;
       if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
@@ -637,6 +644,7 @@
   function bindAiReplyOnce() {
     if (aiReplyBound) return;
     aiReplyBound = true;
+    $('ai-followup-panel')?.addEventListener('input', () => { aiCmdDirty = true; });
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
     $('ai-reload-btn')?.addEventListener('click', loadAiReply);
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);

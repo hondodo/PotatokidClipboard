@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.09";
+static const char *APP_VER             = "oled-8.10";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -493,6 +493,11 @@ String aiRemoteSeen;          // 领取前标记；服务端领取一次即消�
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
 uint32_t aiAnswerHoldUntil = 0;
+bool aiFollowMode = false, aiFollowOpening = false, aiFollowLocal = false;
+uint8_t aiFollowUsed = 0, aiFollowMax = 0;
+uint32_t aiFollowAt = 0, aiFollowDelay = 500;
+bool aiReplyPlayFailed = false;
+static void aiScheduleFollowup();
 bool aiContinuous = false;
 bool aiContinuousFailed = false;
 uint32_t aiPageMs[10] = {0};
@@ -3382,6 +3387,7 @@ static const char *gestureLabelOf(const char *gesture) {
 
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
+  aiFollowAt = 0; aiFollowMax = 0;
   aiAnswerHoldUntil = 0;
   musicScreenUntil = 0;
   // oled-7.67：物理键也进事件日志，和 433 键一样能查到「按了哪个键、映射成什么」。
@@ -4849,7 +4855,9 @@ void aiTalkToggle(bool autoSilence) {
     return;
   }
   // 新提问：中断正在进行的应答播放，递增会话号。
+  uint8_t used = aiFollowOpening ? aiFollowUsed : 0;
   aiAbort();
+  aiFollowUsed = used; aiFollowMode = autoSilence; aiFollowLocal = true;
   aiAutoStopAt = 0;   // oled-8.03：已开启新一轮提问，上一轮的补按保护作废
   aiSid++;
   prefs.begin("cfg", false);
@@ -4868,6 +4876,7 @@ void aiTalkToggle(bool autoSilence) {
 
 // 中断：录音中丢弃 / 应答播放中停播 / 思考中清等待态。
 void aiAbort() {
+  aiFollowAt = 0; aiFollowMax = 0; aiFollowLocal = false; aiReplyPlayFailed = false;
   if (aiContinuous) aiMemoryLog("abort");
   aiContinuous = false; aiContinuousFailed = false;
   aiAnswerHoldUntil = 0;
@@ -4980,14 +4989,21 @@ void aiUploadCapture() {
 static void aiApplyReplySys(uint32_t sid) {
   if (deviceId.length() == 0) return;
   String body;
-  if (!getText("/api/device/esp/ai-reply/sys?deviceId=" + deviceId + "&sid=" + String(sid), body)) return;
+  aiFollowMax = 0;
+  if (!getText("/api/device/esp/ai-reply/sys?deviceId=" + deviceId + "&sid=" + String(sid) + "&followup=1", body)) return;
   body.trim();
-  for (int i = 0; i < 4 && body.length(); i++) {
+  for (int i = 0; i < 8 && body.length(); i++) {
     int comma = body.indexOf(',');
     String act = comma >= 0 ? body.substring(0, comma) : body;
     body = comma >= 0 ? body.substring(comma + 1) : String();
     act.trim();
-    if (act.length() && applySysActionLocal(act)) espEvent("[ai] self-action %s", act.c_str());
+    if (act.startsWith("followup:")) {
+      int p = act.indexOf(':', 9);
+      if (p > 9) {
+        aiFollowMax = constrain(act.substring(9, p).toInt(), 0, 5);
+        aiFollowDelay = constrain(act.substring(p + 1).toInt(), 300, 2000);
+      }
+    } else if (act.length() && applySysActionLocal(act)) espEvent("[ai] self-action %s", act.c_str());
   }
 }
 
@@ -5143,7 +5159,24 @@ void aiPlayNext() {
 }
 
 // 主循环 tick：纯文字句（无音频）到点自动推进；不阻塞、不分配。
+static void aiScheduleFollowup() {
+  if (!aiFollowLocal || aiRemoteCapture || aiReplyPlayFailed || !aiFollowMax || aiFollowUsed >= aiFollowMax) return;
+  aiFollowAt = millis() + aiFollowDelay;
+  aiAnswerHoldUntil = 0;
+  espEvent("[ai-follow] scheduled sid=%u used=%u max=%u delay=%u vad=%d", (unsigned)aiSid,
+      aiFollowUsed, aiFollowMax, (unsigned)aiFollowDelay, aiFollowMode);
+}
+
 void aiTick() {
+  if (aiFollowAt && (int32_t)(millis() - aiFollowAt) >= 0) {
+    aiFollowAt = 0;
+    if (!recBusy && recPhase == REC_IDLE && !ampBusy() && voiceListMode == 3 && aiFollowLocal) {
+      aiFollowUsed++; aiFollowOpening = true;
+      aiTalkToggle(aiFollowMode);
+      aiFollowOpening = false;
+      espEvent("[ai-follow] opened sid=%u turn=%u recording=%d", (unsigned)aiSid, aiFollowUsed, recBusy);
+    }
+  }
   if (voiceListMode != 3 || aiBatchCount == 0) return;
   if (aiContinuous) {
     if (millis() - aiMemLogAt >= 5000) { aiMemLogAt = millis(); aiMemoryLog("playing"); }
@@ -5632,12 +5665,14 @@ static void ampFinishPlay(bool ok) {
   // 仅文字句（无 URL）不经过这里，由主循环 aiTick 延时推进。
   if (j.kind == AMP_LIST && voiceListMode == 3 && aiBatchCount > 0
       && recPhase == REC_IDLE && !recBusy) {
+    if (!ok) aiReplyPlayFailed = true;
     if (aiContinuous) {
       aiContinuousFailed = !ok;
       if (ok) { aiShownPage = voiceListCount - 1; voiceListSel = aiShownPage; }
       aiBatchCount = 0; aiBatchPos = 0;
       aiAnswerHoldUntil = millis() + 5000;
       aiMemoryLog(ok ? "finished" : "failed");
+      if (ok) aiScheduleFollowup();
       showVoiceList();
       return;
     }
@@ -5648,6 +5683,7 @@ static void ampFinishPlay(bool ok) {
       aiBatchCount = 0;
       aiBatchPos = 0;
       aiAnswerHoldUntil = millis() + 5000;
+      aiScheduleFollowup();
       showVoiceList();
     }
   }
@@ -6852,6 +6888,7 @@ static void markInboxRead(const String &msgId) {
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
 bool handleRecAction(const String &act) {
+  aiFollowAt = 0; aiFollowMax = 0;
   // oled-7.67：动作级日志——守卫拒绝、状态冲突都能在后台看到。
   espEvent("[key] act=%s busy=%d phase=%d cap=%d", act.c_str(),
            recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);

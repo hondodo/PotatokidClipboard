@@ -1038,7 +1038,11 @@ function attachAiReply(app, opts) {
             reads.push({ entityId, name, attr });
             if (reads.length >= MAX_CMD_READS) break;
         }
-        return { scenes, reads, wrapperActions: wrapperAuth.normalizeGrants(src.wrapperActions) };
+        const f = src.followup || {};
+        const followup = { enabled: f.enabled === true, strategy: f.strategy === 'always' ? 'always' : 'model',
+            maxTurns: Math.max(1, Math.min(5, Math.round(Number(f.maxTurns) || 3))),
+            delayMs: Math.max(300, Math.min(2000, Math.round(Number(f.delayMs) || 500))) };
+        return { scenes, reads, followup, wrapperActions: wrapperAuth.normalizeGrants(src.wrapperActions) };
     }
 
     function commandsOf(deviceId) {
@@ -2329,7 +2333,10 @@ mute_off｜取消静音
         // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
         // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
-            + langRule + formatRule + webBlock;
+            + langRule + formatRule + webBlock
+            + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
+                ? '\n连续问答：在JSON增加布尔字段listenNext。仅在打招呼、明确追问或需要用户澄清时为true；完整答复、执行完控制、播放音乐、告别或用户要求结束时为false。禁止仅为续聊而添加无意义追问。缺省false。'
+                : '');
         // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
         // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
         const historyForModel = webCtx.text ? stripRefusalEcho(history) : history;
@@ -2651,7 +2658,9 @@ mute_off｜取消静音
             if (continuous) log('[ai-join] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(continuous));
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
-            commitReply(deviceId, { sid, sentences, continuous, fallback: false, ts: now, sys: selfActions, intent });
+            const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
+            const listenNext = !ended && intent === 'chat' && cmdObj?.listenNext === true;
+            commitReply(deviceId, { sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent });
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -2949,11 +2958,18 @@ mute_off｜取消静音
         const id = safeDeviceId ? safeDeviceId(rawId) : String(rawId).replace(/[^A-Za-z0-9_-]/g, '');
         if (!id) return res.end('');
         const r = readReplies()[id];
-        if (!r || !Array.isArray(r.sys) || !r.sys.length) return res.end('');
+        if (!r) return res.end('');
         const wantSid = String(req.query.sid || '').replace(/[^0-9]/g, '');
         const gotSid = String(r.sid || '').replace(/[^0-9]/g, '');
         if (wantSid && wantSid !== gotSid) return res.end('');
-        return res.end(r.sys.map((a) => normalizeSelfAction(a)).filter(Boolean).join(','));
+        const actions = (r.sys || []).map((a) => normalizeSelfAction(a)).filter(Boolean);
+        if (req.query.followup === '1') {
+            const f = commandsOf(id).followup;
+            const allowed = f.enabled && !r.fallback && !r.ended && r.intent === 'chat'
+                && r.sentences?.every(s => !!s.u) && (f.strategy === 'always' || r.listenNext === true);
+            actions.push('followup:' + (allowed ? f.maxTurns : 0) + ':' + f.delayMs);
+        }
+        return res.end(actions.join(','));
     });
 
     // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。

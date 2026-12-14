@@ -1040,7 +1040,15 @@
         <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
           <span class="hint">语音来源主机</span>
           <select id="ai-cmd-dev"><option value="">选择 ESP 主机</option></select>
-          <button class="btn small primary" id="ai-cmd-save" type="button">保存该设备白名单</button>
+          <button class="btn small primary" id="ai-cmd-save" type="button">保存该设备设置与白名单</button>
+          <div class="card" id="ai-followup-panel">
+            <h3>连续问答（当前主机）</h3>
+            <label><input type="checkbox" id="ai-followup-enabled"> 回答后自动再次聆听</label>
+            <label>续听策略 <select id="ai-followup-strategy"><option value="model">仅模型建议时（需开启指令模式）</option><option value="always">每次正常聊天回答后</option></select></label>
+            <label>最多自动续听次数 <input id="ai-followup-turns" type="number" min="1" max="5" value="3"></label>
+            <label>播完后的开麦延迟（毫秒） <input id="ai-followup-delay" type="number" min="300" max="2000" step="100" value="500"></label>
+            <p class="hint">默认关闭；沿用首次按键的纯手动或实验性VAD＋手动模式，不改变提交逻辑。音乐、控制、失败及明确结束时不续听。设置在下一次回答领取时生效。</p>
+          </div>
           <span class="hint" id="ai-cmd-status">—</span>
         </div>
         <div id="ai-cmd-tabs" style="display:flex;gap:8px;margin:12px 0" role="tablist">
@@ -1209,7 +1217,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261214rewrite"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261214followup810"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>
   <script src="admin_js/99-boot.js?v=20261212branchcount"></script>
