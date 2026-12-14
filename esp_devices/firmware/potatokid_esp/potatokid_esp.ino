@@ -5403,6 +5403,7 @@ static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch) {
   taskENTER_CRITICAL(&streamMux);
   uint32_t used = streamHead - streamTail;
   if (used > wantBytes) used = wantBytes;
+  used -= used % (ch * 2);        // 网络块可为奇数字节，残留必须留给下一帧，不能丢掉造成错位
   uint32_t t = streamTail % STREAM_CAP;
   uint32_t first = STREAM_CAP - t;
   if (first > used) first = used;
@@ -6319,7 +6320,8 @@ void ampI2sTask(void *) {
     while (ampI2sRun && ampI2sOpen && ampStreaming && !streamAbort
            && !recBusy && recPhase == REC_IDLE) {
       uint32_t used = streamUsed();
-      if (!used) {
+      if (used < (uint32_t)ampCh * 2) {
+        if (streamEof && used) { streamFail = true; } // 截断 PCM 不当作成功
         if (streamEof && !streamFail) break;  // 下载收齐且缓冲空 → 正常播完
         // oled-7.62：streamTask 重试耗尽后的真失败，立即收尾，不等兜底。
         if (streamFail) {
@@ -9165,7 +9167,9 @@ void loop() {
   }
 
   if (aiAnswerHoldUntil && (int32_t)(millis() - aiAnswerHoldUntil) >= 0) {
-    aiAnswerHoldUntil = 0; voiceListMode = 0; drawMain();
+    aiAnswerHoldUntil = 0; voiceListMode = 0;
+    if (aiContinuous) aiMemoryLog("idle");
+    aiContinuous = false; drawMain();
   }
   if (musicScreenUntil && (int32_t)(millis() - musicScreenUntil) >= 0) {
     musicScreenUntil = 0; drawMain();
