@@ -1088,6 +1088,8 @@
     const screenOnSec = Number((espDevDraft.screen || {}).onSeconds) || 0;
     const volNum = Number(espDevDraft && espDevDraft.volume);
     const voiceVol = Number.isFinite(volNum) ? Math.max(0, Math.min(100, volNum)) : 70;
+    // 设备上报的实际音量：与配置值不同时在滑块后面提示，方便看出设备本地调过。
+    const volNow = Number.isFinite(Number(espDevDraft && espDevDraft.volNow)) ? Number(espDevDraft.volNow) : null;
     // 单条录音上限（设备级）：10/20/30 秒。
     const recSecVal = [10, 20, 30].includes(Number(espDevDraft && espDevDraft.recSec))
       ? Number(espDevDraft.recSec) : 30;
@@ -1438,7 +1440,7 @@
         </div>
         <div class="esp-field-row"><label>语音音量</label>
           <input type="range" id="esp-voice-vol" min="0" max="100" step="5" value="${voiceVol}" style="flex:1">
-          <span class="hint" id="esp-voice-vol-val">${voiceVol}%</span>
+          <span class="hint" id="esp-voice-vol-val">${voiceVol}%${volNow !== null && volNow !== voiceVol ? ` · 设备实际 ${volNow}%` : ''}</span>
         </div>
         <div class="esp-field-row"><label>录音时长</label>
           <select id="esp-voice-recsec">
@@ -2561,6 +2563,8 @@
       screen: Object.assign({ onSeconds: 0 }, cfg.screen || {}),
       // 语音播放音量（设备级）：0~100，随心跳下发。
       volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 70,
+      // 设备上次心跳上报的实际音量（0=静音）：和配置值不同就说明设备本地调过。
+      volNow: Number.isFinite(Number(cfg.volNow)) ? Number(cfg.volNow) : null,
       // 单条录音上限（设备级）：10/20/30 秒。
       recSec: [10, 20, 30].includes(Number(cfg.recSec)) ? Number(cfg.recSec) : 30,
       // 语音家长（设备级）：家长端语音留言的可见范围。

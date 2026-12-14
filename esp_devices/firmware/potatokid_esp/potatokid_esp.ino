@@ -315,7 +315,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.13";
+// oled-8.14：音量双向同步——本地按键/语音改的音量落盘 NVS，并把「已应用的后台
+//           时间戳 + 本地是否改过」随心跳上报；后台据此要么跟随设备实际值，要么在
+//           管理员另存音量时用新时间戳下发。修「调到 10，重启又被后台值顶回去」。
+static const char *APP_VER             = "oled-8.14";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -568,6 +571,11 @@ static int inboxBatchPos = 0;
 static const uint32_t AMP_POLL_MS   = 8000;   // 每 8 秒问一次有没有要播的语音
 static const uint32_t AMP_MAX_BYTES = 1536 * 1024;
 int ampVolume = 70;                // 软件音量 0~100，后台可配，随心跳下发
+// oled-8.14：音量双向同步。ampVolAt 是「已应用的后台音量时间戳（秒）」，后台每次
+// 手动保存音量都会换一个新时间戳，设备只在时间戳变化时才接受 vol；本地调过的值
+// 落盘 NVS 并用 ampVolLocal 标记，下次心跳上报 volLocal=1 让后台跟着改成实际值。
+uint32_t ampVolAt = 0xFFFFFFFF;    // 0xFFFFFFFF = 还没应用过任何后台音量
+bool ampVolLocal = false;
 volatile uint8_t ampUiState = 0;   // 0 空闲 / 1 下载中 / 2 播放中（主循环负责刷屏）
 volatile uint32_t ampUiSeq = 0;
 I2SClass i2sAmp;
@@ -1745,6 +1753,10 @@ void loadCreds() {
   if (screenColor < 0 || screenColor > 2) screenColor = 0;
   recMaxSec = prefs.getInt("recsec", 30);
   if (recMaxSec != 10 && recMaxSec != 20 && recMaxSec != 30) recMaxSec = 30;
+  // 音量持久化：重启先用自己的值，再按后台时间戳决定要不要接受后台值。
+  ampVolume = prefs.getInt("vol", 70);
+  if (ampVolume < 0 || ampVolume > 100) ampVolume = 70;
+  ampVolAt = prefs.getUInt("volat", 0xFFFFFFFF);
   kwsWordsVer = prefs.getUInt("kwsv", 0);
   kwsWordCount = prefs.getUChar("kwsn", 0);
   if (kwsWordCount > KWS_WORD_MAX) kwsWordCount = 0;
@@ -2290,6 +2302,10 @@ void reportToServer(bool isRegister) {
   // oled-8.01：本机当前实际软件音量（0=静音），与后台下发的配置值 vol 区分。
   // 服务端存成 espVolNow，供语音问「现在音量多少」时注入模型上下文；本地 vol_set 后下一轮心跳即刷新。
   body += ",\"volNow\":" + String(ampVolume);
+  // oled-8.14：已应用的后台音量时间戳（秒）+ 本地是否改过。后台据此决定
+  // 「设备为准」还是「后台为准」——volLocal=1 且时间戳一致时后台跟随设备值。
+  body += ",\"volAt\":" + String(ampVolAt == 0xFFFFFFFF ? 0 : ampVolAt);
+  body += ",\"volLocal\":" + String(ampVolLocal ? 1 : 0);
   body += ",\"runMode\":" + String((int)runMode);
   // 当前连续自愈次数：后台用来判断「这台设备最近是不是一直在崩」。
   body += ",\"hangCount\":" + String((unsigned long)gScene.hangTotal);
@@ -2840,15 +2856,36 @@ void handleServerVars() {
   }
 
   // 语音音量（0~100）：跟心跳下发，改完最迟 60 秒生效，不需要重启。
-  // 只认后台改过的新值：每轮心跳都带同一个 vol，若无条件覆盖，本地音量键
-  // 调完 20 秒就会被心跳打回原值。
+  // oled-8.14：改成按「后台时间戳」判断，不再看值本身有没有变。
+  // 旧逻辑用 lastServerVol 去重，重启后它是 -1，第一个心跳就把本地调好的音量
+  // 顶回后台旧值；现在只要后台没重新保存过（volAt 未变）就保持本机音量。
   int vp = lastPostResp.indexOf("\"vol\"");
+  int vtp = lastPostResp.indexOf("\"volAt\"");
   if (vp >= 0) {
     int vc = lastPostResp.indexOf(':', vp);
     if (vc >= 0) {
       static int lastServerVol = -1;
-      int v = constrain(lastPostResp.substring(vc + 1).toInt(), 0, 100);
-      if (v != lastServerVol) { lastServerVol = v; ampVolume = v; }
+      bool hasAt = vtp > vp;
+      int v = constrain(lastPostResp.substring(vc + 1, hasAt ? vtp : lastPostResp.length()).toInt(), 0, 100);
+      uint32_t at = 0;
+      if (hasAt) {
+        int tc = lastPostResp.indexOf(':', vtp);
+        if (tc >= 0) at = (uint32_t)strtoul(lastPostResp.substring(tc + 1).c_str(), nullptr, 10);
+      }
+      // 有后台时间戳时只认时间戳（后台每次手动保存都换新戳）；老后台没有这个字段
+      // 就退回旧规则「值变了才应用」，保证升级过渡期行为不变。
+      bool apply = hasAt ? (at != ampVolAt) : (v != lastServerVol);
+      if (apply) {
+        if (hasAt) ampVolAt = at;
+        ampVolume = v;
+        ampVolLocal = false;
+        prefs.begin("cfg", false);
+        prefs.putInt("vol", ampVolume);
+        if (hasAt) prefs.putUInt("volat", ampVolAt);
+        prefs.end();
+        Serial.printf("[cfg] vol <- server: vol=%d at=%u\n", ampVolume, (unsigned)ampVolAt);
+      }
+      lastServerVol = v;
     }
   }
 
@@ -3324,6 +3361,15 @@ void checkRemoteConfig() {
   PTK_RESTART(__LINE__);
 }
 
+// 本地调过音量：落盘 + 打标记，下次心跳让后台把配置值改成实际值（oled-8.14）。
+// 不落盘的话重启会被后台旧值顶回去，这正是 8.13 之前「调完重启又变回来」的原因。
+static void ampVolMarkLocal() {
+  ampVolLocal = true;
+  prefs.begin("cfg", false);
+  prefs.putInt("vol", ampVolume);
+  prefs.end();
+}
+
 // 本地执行系统动作（翻页/回首页/音量），返回 true 表示已处理。
 // 物理按键和 433 遥控共用这一套规则，避免两处各写一遍。
 bool applySysActionLocal(const String &act) {
@@ -3344,6 +3390,7 @@ bool applySysActionLocal(const String &act) {
     if (v < 0 || v > 100) return false;
     if (v == 0 && ampVolume > 0) mutePrev = ampVolume;
     ampVolume = v;
+    ampVolMarkLocal();
     Serial.printf("[sys] vol_set: vol=%d\n", ampVolume);
     oledToast("音量", String(ampVolume), ampVolume == 0 ? "静音" : "");
     return true;
@@ -3360,6 +3407,7 @@ bool applySysActionLocal(const String &act) {
       mutePrev = 0;
     }
     Serial.printf("[sys] %s: vol=%d\n", act.c_str(), ampVolume);
+    ampVolMarkLocal();
     oledToast("音量", String(ampVolume), (act == "mute" && ampVolume == 0) ? "静音" : "");
     return true;
   }

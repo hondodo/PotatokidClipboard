@@ -4475,6 +4475,15 @@ function attachAdmin(app, options = {}) {
             && Number.isFinite(Number(body.volNow))) {
             machine.espVolNow = Math.max(0, Math.min(100, Math.round(Number(body.volNow))));
         }
+        // oled-8.14：设备本地改过音量（volLocal=1）就以设备为准，把配置值改成实际值，
+        // 这样重启后下发的是 10 而不是后台旧值。要求设备回报的 volAt 与后台一致：
+        // 不一致说明后台刚下发的新值设备还没应用，这时不能拿设备旧值反覆盖后台。
+        if ((body.volLocal === 1 || body.volLocal === true) && machine.espVolNow !== null
+            && machine.espVolNow !== undefined
+            && Number(body.volAt) === Math.floor((Number(machine.espVolumeAt) || 0) / 1000)) {
+            const nextVolume = normalizeEspVolume(machine.espVolNow);
+            if (nextVolume !== normalizeEspVolume(machine.espVolume)) machine.espVolume = nextVolume;
+        }
         // oled-7.75：上次死亡现场。固件只在开机后前 3 次心跳里带，同一 seq 会重复到 3 次，
         // 这里保留首次落库的 at（真正的开机时刻），避免被后两次覆盖成「晚 40 秒」。
         if (body.prev && typeof body.prev === 'object') {
@@ -4592,6 +4601,9 @@ function attachAdmin(app, options = {}) {
                 cfgVer: normalizeEspCfg(machine.espCfg).ver,
                 // 语音播放音量（0~100）：跟心跳一起下发，改完最多 60 秒生效，不重启设备。
                 vol: normalizeEspVolume(machine.espVolume),
+                // oled-8.14 音量时间戳（秒）：设备只在它变化时才应用 vol，本地调过
+                // 的音量不会被每轮心跳打回后台旧值（老固件忽略该字段，行为不变）。
+                volAt: Math.floor((Number(machine.espVolumeAt) || 0) / 1000),
                 // 单条录音上限（秒）：10/20/30。
                 recSec: normalizeEspRecSec(machine.espRecSec),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
@@ -7144,6 +7156,9 @@ function attachAdmin(app, options = {}) {
             screen: normalizeEspScreen(machine.espScreen),
             // 语音播放音量（0~100）。
             volume: normalizeEspVolume(machine.espVolume),
+            // 设备上次心跳上报的实际音量（0=静音）；与 volume 不同说明设备本地调过。
+            volNow: Number.isFinite(Number(machine.espVolNow)) && machine.espVolNow !== null && machine.espVolNow !== ''
+                ? Math.max(0, Math.min(100, Math.round(Number(machine.espVolNow)))) : null,
             // 单条录音上限（秒）：10/20/30。
             recSec: normalizeEspRecSec(machine.espRecSec),
             // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
@@ -7179,8 +7194,14 @@ function attachAdmin(app, options = {}) {
             machines[id].espScreen = normalizeEspScreen(body.screen);
         }
         // 语音音量（设备级）；没传时保留原值。
+        // oled-8.14：只有真的改过才换时间戳——每次保存都换的话，设备本地调的音量
+        // 会被下一次保存顶掉；时间戳不变，设备就继续用自己的值。
         if (body.volume !== undefined) {
-            machines[id].espVolume = normalizeEspVolume(body.volume);
+            const nextVolume = normalizeEspVolume(body.volume);
+            if (nextVolume !== normalizeEspVolume(machines[id].espVolume)) {
+                machines[id].espVolumeAt = Date.now();
+            }
+            machines[id].espVolume = nextVolume;
         }
         // 单条录音上限（设备级）；没传时保留原值。
         if (body.recSec !== undefined) {
