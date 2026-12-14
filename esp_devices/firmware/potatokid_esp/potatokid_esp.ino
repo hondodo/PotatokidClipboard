@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.03";
+static const char *APP_VER             = "oled-8.04";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
