@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.05";
+static const char *APP_VER             = "oled-8.06";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -6548,29 +6548,30 @@ static void showVoiceList() {
     if (!oledOk || screenOff) return;
     if (aiShownPage < 0) { oledShow("稍等", "回答正在准备…", ""); return; }
     const VoiceItem &it = voiceList[aiShownPage];
-    u8g2.clearBuffer(); drawStatusBar();
+    u8g2.clearBuffer();
+    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+    u8g2.drawUTF8(3, 11, aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中"));
+    char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
+    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, page);
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
     // 服务端分页；旧服务端文本也按真实像素宽度安全换行，不再横向滚动。
     char line[64] = {0}; size_t used = 0; int row = 0;
     const char *s = it.name.c_str();
-    while (*s && row < 3) {
+    while (*s && row < 4) {
       uint8_t c = (uint8_t)*s;
       int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
       if (*s == '\n') {
-        u8g2.drawUTF8(3, 25 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
+        u8g2.drawUTF8(3, 24 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
       }
       if (used + n >= sizeof(line)) break;
       memcpy(line + used, s, n); line[used + n] = 0;
       if (used && u8g2.getUTF8Width(line) > 122) {
-        line[used] = 0; u8g2.drawUTF8(3, 25 + row++ * 13, line);
+        line[used] = 0; u8g2.drawUTF8(3, 24 + row++ * 13, line);
         used = 0; line[0] = 0; continue;
       }
       used += n; s += n;
     }
-    if (used && row < 3) u8g2.drawUTF8(3, 25 + row * 13, line);
-    char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
-    u8g2.drawUTF8(3, 63, aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "正在说" : "稍等"));
-    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(100, 63, page);
+    if (used && row < 4) u8g2.drawUTF8(3, 24 + row * 13, line);
     scrScrollRows = 0; u8g2.sendBuffer();
     return;
   }

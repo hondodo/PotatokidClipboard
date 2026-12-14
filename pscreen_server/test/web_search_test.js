@@ -63,15 +63,19 @@ const OK_BODY = JSON.stringify({
 });
 
 (async () => {
-  ok('OLED 分页：每页三行每行最多十字符，长句不丢字', () => {
+  ok('OLED 分页：每页四行像素预算，长句不丢字', () => {
     const { splitScreenPages } = require('../server/ai_reply');
     const text = '当前温度20度，目标温度42度，预热没有开启，仅凭这些状态无法确认是否可以直接洗澡。';
     const pages = splitScreenPages(text);
     assert.strictEqual(pages.join('').replace(/\n/g, ''), text);
     for (const p of pages) {
-      assert.ok(p.split('\n').length <= 3);
-      for (const line of p.split('\n')) assert.ok(Array.from(line).length <= 10);
+      assert.ok(p.split('\n').length <= 4);
+      for (const line of p.split('\n')) assert.ok(Array.from(line).reduce((n,c) => n + (c.codePointAt(0) < 128 ? 8 : 12), 0) <= 120);
     }
+    assert.strictEqual(splitScreenPages('今天是2026年12月14日，星期一。农历冬月初六。').length, 1);
+    assert.strictEqual(splitScreenPages('短句。短句。短句。短句。').length, 1);
+    const numeric = splitScreenPages('当前温度20度，目标温度42度。');
+    assert.ok(numeric.every(p => !p.includes('4\n2')));
     const huge = splitScreenPages('长'.repeat(1000));
     assert.strictEqual(huge.length, 10);
     assert.ok(huge[9].includes('继续追问'));

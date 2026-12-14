@@ -677,27 +677,43 @@ function bailianTtsUrl(cfg) {
 }
 
 // 按中文句末标点切句；过长句再按逗号/顿号切；最多 maxSentences 句。
-// OLED 页面契约：3 行正文，每行最多 10 个 Unicode 字符（均按 12px 保守计）。
-// 数字/单位作为短词尽量整体放入下一行；输出换行同时供固件与 TTS 分页使用。
+// OLED 4行×120px。ASCII按保守8px、其他字符12px预算，固件再按字库实际宽度复核。
+// 行换行不切音频；只有整页放不下才寻找自然停顿。数字/单位短词不跨行拆。
 function splitScreenPages(text, maxPages = 10) {
-    const tokens = String(text || '').trim().match(/[0-9]+(?:[.:][0-9]+)*(?:℃|°C|%|秒|分钟|度)?|[A-Za-z]+|[^\s]/gu) || [];
-    const lines = [];
-    let line = '';
-    for (const token of tokens) {
-        const chars = Array.from(token);
-        if (chars.length <= 10 && Array.from(line).length + chars.length > 10) {
-            lines.push(line); line = '';
+    const tokens = String(text || '').trim().match(/[0-9]+(?:[.:][0-9]+)*(?:℃|°C|%|秒|分钟|度|年|月|日)?|[A-Za-z]+|[^\s]/gu) || [];
+    const width = s => Array.from(s).reduce((n, c) => n + (c.codePointAt(0) < 128 ? 8 : 12), 0);
+    const units = tokens.flatMap(t => width(t) <= 120 ? [t] : Array.from(t));
+    const layout = items => {
+        const lines = []; let line = '', px = 0;
+        for (const t of items) {
+            const w = width(t);
+            if (px + w > 120 && line) { lines.push(line); line = ''; px = 0; }
+            line += t; px += w;
         }
-        for (const ch of chars) {
-            if (Array.from(line).length >= 10) { lines.push(line); line = ''; }
-            line += ch;
-            if (/[。！？；!?;]/.test(ch)) { lines.push(line); line = ''; }
-        }
-    }
-    if (line) lines.push(line);
+        if (line) lines.push(line);
+        return lines;
+    };
     const pages = [];
-    for (let i = 0; i < lines.length; i += 3) pages.push(lines.slice(i, i + 3).join('\n'));
-    // 不静默截掉尾文：超出设备条目容量，最后一页明确告知回答过长。
+    let start = 0;
+    while (start < units.length) {
+        let end = start;
+        while (end < units.length && layout(units.slice(start, end + 1)).length <= 4) end++;
+        if (end < units.length) {
+            const candidates = [];
+            for (let i = start + 1; i <= end; i++) {
+                if (/[。！？；!?;，,、]$/.test(units[i - 1]) && layout(units.slice(start, i)).length >= 2) candidates.push(i);
+            }
+            if (candidates.length) {
+                // 优先完整句边界；剩余不足一行时往前移边界，避免几字尾页。
+                const full = candidates.filter(i => /[。！？；!?;]$/.test(units[i - 1]));
+                const eligible = full.length ? full : candidates;
+                end = eligible[eligible.length - 1];
+                if (layout(units.slice(end)).length <= 1 && candidates.length > 1) end = candidates[candidates.length - 2];
+            }
+        }
+        pages.push(layout(units.slice(start, end)).join('\n'));
+        start = end;
+    }
     if (pages.length > maxPages) return pages.slice(0, maxPages - 1).concat('回答较长，\n请继续追问剩余内容。');
     return pages;
 }
