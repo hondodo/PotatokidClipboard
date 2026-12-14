@@ -86,6 +86,100 @@ test('数量限制先抽样且执行沿用预览队列，变更授权拒绝执�
     assert.throws(() => s.plan('esp1', { ...cmd, limit: 3, repeat: 'all' }), /循环/);
     d.grants.esp1.playlists = []; assert.throws(() => s.execute('esp1', input, 'voice', preview), /授权/);
 });
+test('单首队列主动换歌创建不同歌曲任务，旧回执无效，自然结束仍只播一首', () => {
+    const { s, d } = setup(); d.grants.esp1.tracks = [a, b];
+    s.execute('esp1', { op: 'play', source: 'all', order: 'shuffle', limit: 1 });
+    for (let i = 0; i < 4; i++) {
+        const old = s.current('esp1');
+        const result = s.execute('esp1', { op: 'next' });
+        const now = s.current('esp1');
+        assert.equal(result.stopped, false); assert.equal(result.count, 1);
+        assert.notEqual(now.trackId, old.trackId); assert.notEqual(now.job, old.job);
+        assert.equal(s.done('esp1', old.job, false), false);
+    }
+    s.done('esp1', s.current('esp1').job, true);
+    assert.equal(s.current('esp1').stopped, true);
+});
+test('换歌只使用原列表的实时授权歌曲，不越界选择其他授权来源', () => {
+    const { s, d, cmd } = setup(); d.grants.esp1.tracks = [b];
+    s.execute('esp1', { ...cmd, limit: 1 });
+    assert.equal(s.execute('esp1', { op: 'next' }).message, '没有其他可播放的歌曲');
+    assert.equal(s.current('esp1').stopped, true);
+    d.playlists[0].tracks.push(b);
+    s.execute('esp1', { ...cmd, limit: 1 });
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, false);
+    assert.equal(s.current('esp1').trackId, b);
+    d.playlists[0].tracks = [b];
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, true);
+});
+test('候选撤权或文件不存在不会被换歌重新下发，停止有明确提示', () => {
+    const { s, d } = setup(); d.grants.esp1.tracks = [a, b];
+    s.execute('esp1', { op: 'play', source: 'all', limit: 1 });
+    d.grants.esp1.tracks = [a];
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, true);
+    const missing = createMusicService({ read: () => d, write: () => {}, machineOf: () => ({}), fileExists: id => id === a });
+    d.grants.esp1.tracks = [a, b];
+    missing.execute('esp1', { op: 'play', source: 'all', limit: 1 });
+    assert.equal(missing.execute('esp1', { op: 'next' }).stopped, true);
+    s.execute('esp1', { op: 'play', source: 'all', limit: 1 });
+    assert.equal(s.execute('esp1', { op: 'stop' }).message, '音乐已停止');
+});
+test('音乐停止和耗尽按普通文字下发，只有真正待播放才进入准备页', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../server/ai_reply.js'), 'utf8');
+    const reply = { sid: 1, seq: 1, intent: 'music', sentences: [{ d: '音乐已停止', u: '' }] };
+    const context = { readReplies: () => ({ esp1: reply }), traceDelivery: () => {}, commandMachineOf: () => ({ appVersion: 'oled-8.11' }) };
+    vm.createContext(context);
+    vm.runInContext(source.slice(source.indexOf('    function replyFor('), source.indexOf('    function clearReply(')), context);
+    for (const playing of [false, undefined, true]) {
+        reply.musicPlaying = playing;
+        assert.equal(context.replyFor('esp1').includes('@music:'), playing === true);
+    }
+});
+test('排除歌单与歌曲先于抽样，跨歌单同曲也排除，不足如实提示', () => {
+    const { s, d } = setup();
+    const c = 'd'.repeat(24), q = 'e'.repeat(24);
+    d.tracks.push({ id: c, name: 'C' });
+    d.playlists.push({ id: q, name: 'Other', tracks: [a, b, c] });
+    d.grants.esp1.playlists.push(q);
+    const cmd = { op: 'play', source: 'all', order: 'shuffle', limit: 3, excludePlaylists: [p], excludeTracks: [b] };
+    const preview = s.preview('esp1', cmd);
+    assert.deepEqual(preview.tracks, [c]);
+    const result = s.execute('esp1', cmd, 'voice', preview);
+    assert.match(result.message, /只有1首/); assert.equal(s.current('esp1').trackId, c);
+    assert.deepEqual(result.excludePlaylists, [p]);
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, true);
+});
+test('换歌继承排除且实时检查歌单成员，自然完成不突破数量', () => {
+    const { s, d } = setup(); const c = 'd'.repeat(24);
+    d.tracks.push({ id: c, name: 'C' }); d.grants.esp1.tracks = [b, c];
+    const cmd = { op: 'play', source: 'all', limit: 1, excludePlaylists: [p] };
+    s.execute('esp1', cmd); assert.equal(s.current('esp1').trackId, b);
+    s.execute('esp1', { op: 'next' }); assert.equal(s.current('esp1').trackId, c);
+    s.execute('esp1', { op: 'next' }); assert.equal(s.current('esp1').trackId, b);
+    s.done('esp1', s.current('esp1').job, true); assert.equal(s.current('esp1').stopped, true);
+    s.execute('esp1', cmd); d.playlists[0].tracks.push(c);
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, true);
+});
+test('全部被排除时停止旧播放并准确提示，不放宽条件', () => {
+    const { s } = setup();
+    s.execute('esp1', { op: 'play', source: 'all' });
+    const old = s.current('esp1').job;
+    const result = s.execute('esp1', { op: 'play', source: 'all', excludePlaylists: [p] });
+    assert.equal(result.count, 0); assert.equal(result.stopped, true);
+    assert.equal(result.message, '排除后没有可播放的歌曲');
+    assert.notEqual(s.current('esp1').job, old);
+});
+test('排除参数严格校验且预览后歌单成员变化阻止执行', () => {
+    const { s, d } = setup(); d.grants.esp1.tracks = [b];
+    const cmd = { op: 'play', source: 'all', excludePlaylists: [p] };
+    for (const excludeTracks of ['bad', [42], ['invalid'], Array(1001).fill(a)]) {
+        assert.throws(() => s.normalize({ ...cmd, excludeTracks }), /排除条件/);
+    }
+    assert.throws(() => s.plan('esp1', { ...cmd, excludeTracks: ['f'.repeat(24)] }), /未授权/);
+    assert.throws(() => s.normalize({ op: 'next', excludeTracks: [a] }), /只允许/);
+    const preview = s.preview('esp1', cmd); d.playlists[0].tracks.push(b);
+    assert.throws(() => s.execute('esp1', cmd, 'voice', preview), /已变化/);
+});
 test('动态列表授权只属于具体主机', () => {
     const { s, d, cmd } = setup();
     assert.equal(s.catalog('esp1').tracks.length, 1);

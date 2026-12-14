@@ -96,7 +96,8 @@ const DEFAULT_CONFIG = () => ({
     sttEngine: 'azure',
     sensevoiceUrl: 'http://100.83.142.107:8765/transcribe',
     maxChars: 200,        // 回答字数上限（驱动 deepseek max_tokens 与文本截断）
-    maxSentences: 8,      // 最多分几句（设备逐句播）
+    maxSentences: 8,      // 旧配置保留兼容
+    maxPages: 10,         // oled-8.12+ 分批字幕总页数上限
     ctxRounds: 6,         // 保留最近几轮问答
     idleTimeoutMin: 10,   // 会话空闲超时（分钟），超过自动开新会话
     systemPrompt: '你是小朋友的语音助手，回答要简短、亲切、口语化，尽量一句话说完，不要使用列表、编号或特殊符号。',
@@ -917,6 +918,7 @@ function attachAiReply(app, opts) {
     const commandMachineOf = typeof machineOf === 'function' ? machineOf : () => null;
 
     function clampCfg(cfg) {
+        cfg.maxPages = Math.min(30, Math.max(1, Math.floor(Number(cfg.maxPages) || 10)));
         cfg.maxChars = Math.min(1000, Math.max(40, Number(cfg.maxChars) || 200));
         cfg.maxSentences = Math.min(MAX_REPLY_SENTENCES, Math.max(1, Number(cfg.maxSentences) || 8));
         cfg.ctxRounds = Math.min(20, Math.max(0, Number(cfg.ctxRounds) || 0));
@@ -1141,6 +1143,7 @@ ${readLines}
 音乐播放仅限当前提问主机，不允许指定其他设备或URL。可用目录：${JSON.stringify(music ? music.catalog(deviceId) : { tracks: [], playlists: [] })}
 音乐格式：{"intent":"music","say":"简短回应","music":{"op":"play","source":"track或playlist或all","id":"目录中的ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"}}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
+排除条件已支持：play可添加excludeTracks:["目录中的歌曲ID"]和excludePlaylists:["目录中的歌单ID"]，不排除时省略。不要儿歌、不要圣诞歌等要求应匹配目录的“儿歌”“Christmas”等歌单，source=all，并把相应歌单ID放入excludePlaylists；排除指定歌曲用excludeTracks。服务端会先排除再选歌，歌单成员即使也在其他歌单中仍排除。只按目录已有歌曲/歌单匹配，不猜曲风、不编造ID；找不到对应分类时chat澄清，不能忽略条件直接随机。历史回答声称不支持排除已经过时，以本规则为准。用户说“换另外三首，不要儿歌”等带数量或新筛选条件的请求，使用新的play和limit及排除参数，不用next。候选不足时服务端报告实际数量，禁止承诺一定凑够。已有排除条件下仅说“再换一首”用next，服务端自动保留条件。
 下一首/上一首/停止使用 music:{"op":"next或previous或stop"}，不携带其他字段。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
 
 本机系统动作（只对当前提问主机生效，禁止指向其它设备）：
@@ -1829,7 +1832,7 @@ mute_off｜取消静音
     // 连续回答使用 PCM WAV，避免 MP3 编码延迟/填充造成字幕固定偏移。
     // 只裁掉超长边界静音，保留每侧最多 120ms；不动句内停顿。
     async function mergeAnswerAudio(sentences) {
-        if (!sentences.length || sentences.length > 10 || sentences.some(s => !s.u)) {
+        if (!sentences.length || sentences.length > 30 || sentences.some(s => !s.u)) {
             return { error: 'missing-audio' };
         }
         const started = Date.now();
@@ -2531,7 +2534,7 @@ mute_off｜取消静音
                 if (!music) throw new Error('音乐功能不可用');
                 const result = music.execute(deviceId, cmdObj.music, 'voice');
                 cmdResults = [result];
-                answer = result.op === 'play' ? '已提交播放：' + result.name : '音乐指令已提交';
+                answer = result.message;
                 cmdStatus = answer;
                 echo = JSON.stringify({ intent: 'music', say: answer, music: cmdObj.music });
                 // Music owns the playback channel; do not enqueue a competing TTS answer.
@@ -2631,8 +2634,10 @@ mute_off｜取消静音
             }
 
             finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);
+            const fw = String(commandMachineOf(deviceId)?.appVersion || '').match(/oled-(\d+)\.(\d+)/);
+            const pageLimit = fw && (+fw[1] > 8 || (+fw[1] === 8 && +fw[2] >= 12)) ? cfg.maxPages : Math.min(10, cfg.maxPages);
             if (!sentences) {
-                const texts = splitScreenPages(answer, 10).map(t => t.replace(/\n/g, ''));
+                const texts = splitScreenPages(answer, pageLimit).map(t => t.replace(/\n/g, ''));
                 if (!texts.length) throw new Error('分句为空');
                 // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
                 sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
@@ -2654,8 +2659,8 @@ mute_off｜取消静音
                         .concat(displayPages(chars.slice(cut).join(''), original));
                 };
                 const paged = sentences.flatMap(s => splitScreenPages(s.t).flatMap(d => displayPages(d, s)));
-                const limited = paged.length > 10
-                    ? paged.slice(0, 9).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
+                const limited = paged.length > pageLimit
+                    ? paged.slice(0, pageLimit - 1).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
                 sentences = await timed('ttsPages', () => Promise.all(limited.map(async ({ d, t: spoken, original }) => {
                     const t = spoken || d.replace(/\n/g, '');
                     if (original && t === original.t.replace(/\s/g, '')) return { ...original, d };
@@ -2669,12 +2674,18 @@ mute_off｜取消静音
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             const continuous = intent !== 'music' && sentences.length > 1
                 ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
+            // Legacy per-segment fallback cannot carry >10 entries; make truncation explicit.
+            if (!continuous?.u && sentences.length > 10) {
+                const notice = '连续语音暂不可用，请继续追问剩余内容。';
+                sentences = sentences.slice(0, 9).concat({ t: notice, d: notice, u: '' });
+            }
             if (continuous) log('[ai-join] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(continuous));
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
             const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
             const listenNext = !ended && intent === 'chat' && cmdObj?.listenNext === true;
-            commitReply(deviceId, { sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent });
+            commitReply(deviceId, { sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent,
+                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false });
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -2736,11 +2747,13 @@ mute_off｜取消静音
         // 只向已上报 8.08+ 的固件下发新协议；旧设备保留逐段音频。
         const version = /^oled-(\d+)\.(\d+)$/.exec(String(commandMachineOf(deviceId)?.appVersion || ''));
         if (r.continuous?.u && version && (+version[1] > 8 || (+version[1] === 8 && +version[2] >= 8))) {
-            const pages = r.sentences.map((s, i) => r.continuous.starts[i] + ':' + clean(s.d || s.t)).join('~');
-            return sid + '|' + seq + '|@cont:' + r.continuous.durationMs + '^' + r.continuous.u + '^' + pages;
+            const batched = +version[1] > 8 || (+version[1] === 8 && +version[2] >= 12);
+            const pages = r.sentences.slice(0, batched ? 5 : 10).map((s, i) => r.continuous.starts[i] + ':' + clean(s.d || s.t)).join('~');
+            return sid + '|' + seq + (batched ? '|@page:' : '|@cont:') + r.continuous.durationMs + '^' + r.continuous.u + '^'
+                + (batched ? r.sentences.length + '^' : '') + pages;
         }
         // 屏显优先用 d（GB2312 安全文本），音频仍对应 t：设备显示简体、听到粤语原文
-        const body = r.sentences.map((s) => (r.intent === 'music' ? '@music:' : '') + clean(s.d || s.t) + '^' + clean(s.u)).join('~');
+        const body = r.sentences.slice(0, 10).map((s) => (r.intent === 'music' && r.musicPlaying === true ? '@music:' : '') + clean(s.d || s.t) + '^' + clean(s.u)).join('~');
         return sid + '|' + seq + '|' + body;
     }
 
@@ -2860,13 +2873,13 @@ mute_off｜取消静音
             if (!cfg.cmdEnabled || !test.plan.valid) throw new Error('当前不允许执行该测试');
             if (test.plan.intent === 'music') {
                 const result = music.execute(test.id, test.parsed.music, 'voice', test.plan.music);
-                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: `本机音乐指令已提交，队列共${result.count}首`, verification: '使用预览中的同一队列；执行前已重新校验授权与候选歌曲。' });
+                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: result.message, verification: '使用预览中的同一队列；执行前已重新校验授权与候选歌曲。' });
             }
             const fresh = await textTestPlan(test.parsed, test.id, cfg);
             if (!fresh.valid || JSON.stringify(fresh) !== JSON.stringify(test.plan)) throw new Error('授权或目标定义已变化，请重新解析');
             if (fresh.intent === 'music') {
                 const result = music.execute(test.id, test.parsed.music, 'voice');
-                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: '本机音乐指令已提交', verification: '会在所选主机真实播放；请查看设备播放日志。' });
+                return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: result.message, verification: '会在所选主机真实播放；请查看设备播放日志。' });
             }
             if (fresh.intent === 'device') {
                 return jsonOk(res, {
@@ -2965,6 +2978,17 @@ mute_off｜取消静音
 
     // 应答附带的本机系统动作（音量/静音）：固件拿到应答后、开播前来取一次。
     // 单独一个接口而不是拼进 aiReply，老固件才不会把动作当成一句话播出来。
+    // Five subtitle pages per request; sid/seq prevent a newer answer leaking into an old stream.
+    app.get('/api/device/esp/ai-reply/pages', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const r = readReplies()[String(req.query.deviceId || '')];
+        const start = Number(req.query.start);
+        if (!r?.continuous?.u || String(r.sid) !== String(req.query.sid) || String(r.seq) !== String(req.query.seq)
+            || !Number.isInteger(start) || start < 0 || start >= r.sentences.length || start % 5 !== 0) return res.status(404).end();
+        const pages = r.sentences.slice(start, start + 5).map((s, i) => r.continuous.starts[start + i] + ':'
+            + String(s.d || s.t || '').replace(/[|~^]/g, ' ').slice(0, 120)).join('~');
+        res.type('text/plain').send(r.sid + '|' + r.seq + '|' + start + '|' + pages);
+    });
     app.get('/api/device/esp/ai-reply/sys', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
         res.type('text/plain');

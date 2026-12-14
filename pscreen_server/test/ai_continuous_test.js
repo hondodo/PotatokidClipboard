@@ -47,7 +47,7 @@ vm.runInContext(source.slice(source.indexOf('    async function mergeAnswerAudio
     assert(Math.abs(r.durationMs - (wav.length - 44) / 48) <= 1);
     assert.equal((await context.merge([s, { u: '' }])).error, 'missing-audio');
     assert((await context.merge([{ u: '../bad.mp3' }])).error);
-    assert.equal((await context.merge(Array(11).fill(s))).error, 'missing-audio');
+    assert.equal((await context.merge(Array(31).fill(s))).error, 'missing-audio');
     const replyFn = source.slice(source.indexOf('    function replyFor('), source.indexOf('    function clearReply('));
     let version = 'oled-8.07';
     Object.assign(context, { readReplies: () => ({ test: { sid: 1, seq: 2, sentences: [s, s, s], continuous: r } }),
@@ -55,6 +55,26 @@ vm.runInContext(source.slice(source.indexOf('    async function mergeAnswerAudio
     vm.runInContext(replyFn + '\nthis.reply = replyFor;', context);
     assert(!context.reply('test').includes('@cont:'));
     version = 'oled-8.08'; assert(context.reply('test').startsWith('1|2|@cont:'));
+    const long = { sid: 7, seq: 7, sentences: Array.from({ length: 13 }, (_, i) => ({ d: '页' + i })),
+        continuous: { u: '/audio.wav', durationMs: 13000, starts: Array.from({ length: 13 }, (_, i) => i * 1000) } };
+    context.readReplies = () => ({ test: long });
+    version = 'oled-8.12';
+    assert(context.reply('test').startsWith('7|7|@page:13000^/audio.wav^13^'));
+    assert.equal(context.reply('test').split('~').length, 5);
+    version = 'oled-8.11'; assert.equal(context.reply('test').split('~').length, 10);
+    let handler;
+    context.app = { get: (_path, fn) => { handler = fn; } };
+    vm.runInContext(source.slice(source.indexOf("    app.get('/api/device/esp/ai-reply/pages'"), source.indexOf("    app.get('/api/device/esp/ai-reply/sys'")), context);
+    const response = () => ({ code: 200, body: '', setHeader() {}, status(n) { this.code = n; return this; }, end() {}, type() { return this; }, send(s) { this.body = s; } });
+    for (const start of [0, 5, 10]) {
+        const res = response(); handler({ query: { deviceId: 'test', sid: '7', seq: '7', start: String(start) } }, res);
+        assert.equal(res.code, 200); assert(res.body.startsWith('7|7|' + start + '|'));
+        assert.equal(res.body.split('~').length, Math.min(5, 13 - start));
+    }
+    for (const query of [{ sid: '6', seq: '7', start: '5' }, { sid: '7', seq: '6', start: '5' }, { sid: '7', seq: '7', start: '1' }, { sid: '7', seq: '7', start: '15' }]) {
+        const res = response(); handler({ query: { deviceId: 'test', ...query } }, res); assert.equal(res.code, 404);
+    }
+    console.log('PASS batched subtitles, five-page bounds, stale sid/seq and old firmware protocol');
     console.log('PASS real audio merge, silence bounds, WAV sample timeline, missing/invalid/oversize fallback, old/new protocol');
     console.log(JSON.stringify(r));
 })().catch(e => { console.error(e); process.exitCode = 1; }).finally(() => {

@@ -990,7 +990,7 @@
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">回答与会话</h3>
             <label>回答字数上限<input id="ai-max-chars" type="number" min="40" max="1000" style="margin-top:3px"></label>
-            <label>最多分几句<input id="ai-max-sent" type="number" min="1" max="12" style="margin-top:6px"></label>
+            <label>最多显示页数<input id="ai-max-sent" type="number" min="1" max="30" style="margin-top:6px"><span class="hint">8.12起字幕每批5页；旧固件最多10页。连续音频仍限180秒。</span></label>
             <label>上下文轮数（0=单轮）<input id="ai-ctx" type="number" min="0" max="20" style="margin-top:6px"></label>
             <label>会话空闲超时（分钟）<input id="ai-idle" type="number" min="1" max="1440" style="margin-top:6px"></label>
             <label>模型生成超时（毫秒，含重试）<input id="ai-llm-timeout" type="number" min="3000" max="60000" step="1000" style="margin-top:6px"></label>
@@ -1217,7 +1217,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261214followup810"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261214pages812"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>
   <script src="admin_js/99-boot.js?v=20261212branchcount"></script>

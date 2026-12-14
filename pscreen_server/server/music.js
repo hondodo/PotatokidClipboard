@@ -51,7 +51,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
     }
     function normalize(input) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
-        const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit'];
+        const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
         if (Object.keys(input).some(k => !keys.includes(k))) throw new Error('音乐指令不允许目标设备或额外参数');
         const op = input.op;
         if (!['play', 'next', 'previous', 'stop'].includes(op)) throw new Error('不支持的音乐操作');
@@ -67,7 +67,16 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000)) throw new Error('播放数量必须是1至1000的整数');
         if (source === 'track' && input.limit !== undefined && input.limit !== 1) throw new Error('指定单曲只能播放一首');
         if (input.limit !== undefined && repeat !== 'none') throw new Error('限定首数时不能同时循环播放');
-        return { op, source, id, order, repeat, ...(input.limit === undefined ? {} : { limit: input.limit }) };
+        const exclusions = {};
+        for (const key of ['excludeTracks', 'excludePlaylists']) {
+            if (input[key] === undefined) continue;
+            if (!Array.isArray(input[key]) || input[key].length > 1000 || input[key].some(v => typeof v !== 'string' || !ID.test(v))) throw new Error('排除条件必须是有效歌曲或歌单ID数组');
+            exclusions[key] = [...new Set(input[key])];
+        }
+        return { op, source, id, order, repeat, ...(input.limit === undefined ? {} : { limit: input.limit }), ...exclusions };
+    }
+    function excludedTracks(cmd, d) {
+        return new Set([...(cmd.excludeTracks || []), ...d.playlists.filter(p => (cmd.excludePlaylists || []).includes(p.id)).flatMap(p => p.tracks)]);
     }
     function plan(deviceId, input, origin = 'voice') {
         host(deviceId);
@@ -87,6 +96,8 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
             return { cmd, tracks: [], name: '' };
         }
         const allowed = origin === 'voice' ? catalog(deviceId) : d;
+        if ((cmd.excludeTracks || []).some(id => !allowed.tracks.some(t => t.id === id)) ||
+            (cmd.excludePlaylists || []).some(id => !allowed.playlists.some(p => p.id === id))) throw new Error('排除目标不存在或未授权');
         let tracks, name;
         if (cmd.source === 'track') {
             const track = allowed.tracks.find(t => t.id === cmd.id);
@@ -102,11 +113,15 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         }
         tracks = tracks.filter(id => d.tracks.some(t => t.id === id) && fileExists(id));
         if (!tracks.length) throw new Error('没有可播放的歌曲');
+        const excluded = excludedTracks(cmd, d);
+        tracks = [...new Set(tracks)].filter(id => !excluded.has(id));
         return { cmd, tracks, name };
     }
     function eligible(deviceId, s, id) {
         const d = db();
-        if (!d.tracks.some(t => t.id === id) || !fileExists(id)) return false;
+        if (!d.tracks.some(t => t.id === id) || !fileExists(id) || excludedTracks(s.cmd, d).has(id)) return false;
+        // If an excluded playlist disappears, fail closed rather than forget its membership.
+        if ((s.cmd.excludePlaylists || []).some(id => !d.playlists.some(p => p.id === id))) return false;
         if (s.cmd.source === 'playlist' && !d.playlists.some(p => p.id === s.cmd.id && p.tracks.includes(id))) return false;
         if (s.origin === 'voice') {
             const c = catalog(deviceId);
@@ -144,12 +159,33 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         if (p.cmd.op === 'play') {
             const selected = prepared || preview(deviceId, input, origin);
             const queue = selected.tracks.slice();
-            if (!queue.length || new Set(queue).size !== queue.length || queue.some(id => !p.tracks.includes(id)) || queue.length !== Math.min(p.cmd.limit ?? p.tracks.length, p.tracks.length)) throw new Error('预览队列无效，请重新解析');
+            if (new Set(queue).size !== queue.length || queue.some(id => !p.tracks.includes(id)) || queue.length !== Math.min(p.cmd.limit ?? p.tracks.length, p.tracks.length)) throw new Error('预览队列无效，请重新解析');
             s = { cmd: p.cmd, queue, origin, index: 0, job: uid(), stopped: false, name: p.name };
             sessions.set(deviceId, s); select(deviceId, s, 0);
         } else if (p.cmd.op === 'stop') { s.stopped = true; s.job = uid(); }
-        else select(deviceId, s, p.cmd.op === 'next' ? 1 : -1);
-        return { ok: true, name: s.name, op: p.cmd.op, count: s.queue.length, stopped: s.stopped };
+        else {
+            const previousTrack = s.queue[s.index];
+            // Voice control must keep enforcing live grants, even for a button-created queue.
+            if (origin === 'voice') s.origin = 'voice';
+            select(deviceId, s, p.cmd.op === 'next' ? 1 : -1);
+            // Explicit next is not natural completion: at the end, choose a different
+            // song from the original live source. Never expand natural playback limits.
+            if (p.cmd.op === 'next' && s.stopped) {
+                let candidates = [];
+                try { candidates = plan(deviceId, s.cmd, s.origin).tracks.filter(id => id !== previousTrack); }
+                catch (_) { /* Deleted/revoked/empty source stays stopped. */ }
+                if (candidates.length) {
+                    const id = candidates[s.cmd.order === 'shuffle' ? crypto.randomInt(candidates.length) : 0];
+                    s.queue = [id]; s.index = 0; s.stopped = false;
+                    select(deviceId, s, 0);
+                }
+            }
+        }
+        const message = s.stopped
+            ? (p.cmd.op === 'stop' ? '音乐已停止' : p.cmd.op === 'play' ? '排除后没有可播放的歌曲' : p.cmd.op === 'previous' ? '没有上一首可播放的歌曲' : '没有其他可播放的歌曲')
+            : p.cmd.op === 'play' ? (p.cmd.limit && s.queue.length < p.cmd.limit ? '符合条件的歌曲只有' + s.queue.length + '首，已提交播放' : '已提交播放：' + s.name) : '正在切换歌曲';
+        return { ok: true, name: s.name, op: p.cmd.op, count: s.queue.length, stopped: s.stopped, message,
+            excludeTracks: s.cmd.excludeTracks || [], excludePlaylists: s.cmd.excludePlaylists || [] };
     }
     function current(deviceId) {
         host(deviceId);

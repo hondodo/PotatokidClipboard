@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.11";
+static const char *APP_VER             = "oled-8.12";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -501,6 +501,18 @@ static void aiScheduleFollowup();
 bool aiContinuous = false;
 bool aiContinuousFailed = false;
 uint32_t aiPageMs[10] = {0};
+bool aiPaged = false;
+uint32_t aiSubtitleSid = 0;
+int aiPageTotal = 0, aiPageBase = 0;
+String aiPagedUrl;
+// Fixed mailbox shared only under this lock; network task never mutates display strings.
+portMUX_TYPE aiPageMux = portMUX_INITIALIZER_UNLOCKED;
+char aiPageMailbox[2048] = {0};
+uint32_t aiPageEpoch = 0, aiPageRequestEpoch = 0, aiPageRequestSid = 0, aiPageRequestSeq = 0;
+int aiPageRequestStart = -1;
+bool aiPageMailReady = false;
+static void aiSubtitleNet();
+static void aiSubtitleTick(uint32_t ms);
 uint32_t aiDurationMs = 0;
 volatile uint32_t aiWrittenFrames = 0; // 有效 PCM，不计缓冲不足时补的零
 uint32_t aiMemLogAt = 0;
@@ -4879,6 +4891,10 @@ void aiAbort() {
   aiFollowAt = 0; aiFollowMax = 0; aiFollowLocal = false; aiReplyPlayFailed = false;
   if (aiContinuous) aiMemoryLog("abort");
   aiContinuous = false; aiContinuousFailed = false;
+  aiPaged = false; aiPagedUrl = "";
+  portENTER_CRITICAL(&aiPageMux);
+  aiPageEpoch++; aiPageRequestStart = -1; aiPageMailReady = false;
+  portEXIT_CRITICAL(&aiPageMux);
   aiAnswerHoldUntil = 0;
   musicScreenUntil = 0;
   aiShownPage = -1;
@@ -4911,6 +4927,22 @@ void aiAbort() {
 
 // 重播：用缓存的清单原文重建 voiceList 并从第一句播。
 void aiReplay() {
+  if (aiPaged && aiPagedUrl.length()) {
+    if (recBusy || recPhase != REC_IDLE) { oledToast("重播应答", "请先处理当前操作"); return; }
+    ampStopPlay();
+    String pages;
+    if (!getText("/api/device/esp/ai-reply/pages?deviceId=" + deviceId + "&sid=" + String(aiSubtitleSid)
+        + "&seq=" + String(aiLastSeq) + "&start=0", pages)) {
+      oledToast("重播应答", "字幕已过期或网络异常"); return;
+    }
+    String prefix = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|0|";
+    if (!pages.startsWith(prefix) || pages.length() > 2048) return;
+    String raw = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|@page:" + String(aiDurationMs)
+        + "^" + aiPagedUrl + "^" + String(aiPageTotal) + "^" + pages.substring(prefix.length());
+    uint32_t savedSeq = aiLastSeq; aiLastSeq = 0;
+    aiParseReply(raw); aiLastSeq = savedSeq;
+    return;
+  }
   if (voiceListMode == 3) ampStopPlay();
   // 不缓存清单原文（省内部堆）：播放结束只清 mode/count，voiceList 前 aiLastCount 项保留。
   if (aiLastCount == 0 || aiLastCount > (uint32_t)voiceListCount) {
@@ -5029,7 +5061,9 @@ void aiParseReply(const String &raw) {
   // 主界面」，而事件日志里只有一条 [ai] reply（被判重 return 的那次不打日志）。
   if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期：直接忽略，绝不动播放
   // 新协议先完整校验，再中止旧播放；不额外复制字幕对象。
-  bool continuous = raw.substring(p2 + 1).startsWith("@cont:");
+  bool paged = raw.substring(p2 + 1).startsWith("@page:");
+  bool continuous = paged || raw.substring(p2 + 1).startsWith("@cont:");
+  int pageStart = -1, totalPages = 0;
   int audioEnd = -1, audioStart = -1;
   uint32_t duration = 0;
   if (continuous) {
@@ -5038,7 +5072,14 @@ void aiParseReply(const String &raw) {
     if (audioStart < 0 || audioEnd < 0 || audioEnd - audioStart > 180) return;
     duration = raw.substring(p2 + 7, audioStart).toInt();
     if (!duration || duration > 180000) return;
-    int at = audioEnd + 1, count = 0;
+    pageStart = audioEnd + 1;
+    if (paged) {
+      int end = raw.indexOf('^', pageStart); if (end < 0) return;
+      totalPages = raw.substring(pageStart, end).toInt();
+      if (totalPages < 1 || totalPages > 30) return;
+      pageStart = end + 1;
+    }
+    int at = pageStart, count = 0;
     uint32_t previous = 0;
     while (at < (int)raw.length()) {
       int end = raw.indexOf('~', at); if (end < 0) end = raw.length();
@@ -5049,7 +5090,7 @@ void aiParseReply(const String &raw) {
       if ((count == 1 && ms != 0) || (count > 1 && ms <= previous) || ms >= duration) return;
       previous = ms; at = end + 1;
     }
-    if (!count) return;
+    if (!count || (paged && count != min(5, totalPages))) return;
   }
   // 确认是新应答：上一条还在播才停，避免 ampCur 引用错乱后重建 voiceList。
   if (voiceListMode == 3) aiAbort();
@@ -5057,7 +5098,12 @@ void aiParseReply(const String &raw) {
   aiDurationMs = duration; aiWrittenFrames = 0;
   aiMemoryLog("before-parse");
   String mergedUrl = continuous ? raw.substring(audioStart + 1, audioEnd) : "";
-  String body = raw.substring(continuous ? audioEnd + 1 : p2 + 1);
+  aiPaged = paged; aiPageBase = 0; aiPageTotal = totalPages; aiSubtitleSid = sid;
+  aiPagedUrl = paged ? mergedUrl : "";
+  portENTER_CRITICAL(&aiPageMux);
+  aiPageEpoch++; aiPageRequestStart = -1; aiPageMailReady = false;
+  portEXIT_CRITICAL(&aiPageMux);
+  String body = raw.substring(continuous ? pageStart : p2 + 1);
   // 逐句切分：~ 分句，^ 分文字与 URL。
   int n = 0;
   int pos = 0;
@@ -5167,6 +5213,91 @@ static void aiScheduleFollowup() {
       aiFollowUsed, aiFollowMax, (unsigned)aiFollowDelay, aiFollowMode);
 }
 
+static void aiSubtitleNet() {
+  static uint32_t epoch = 0, last = 0;
+  static int previousStart = -1, attempts = 0;
+  uint32_t e, sid, seq; int start; bool ready;
+  portENTER_CRITICAL(&aiPageMux);
+  e = aiPageRequestEpoch; sid = aiPageRequestSid; seq = aiPageRequestSeq;
+  start = aiPageRequestStart; ready = aiPageMailReady;
+  portEXIT_CRITICAL(&aiPageMux);
+  if (start < 0 || ready || !netEnabled || otaInProgress || WiFi.status() != WL_CONNECTED) return;
+  if (epoch != e || previousStart != start) { epoch = e; previousStart = start; attempts = 0; last = 0; }
+  if (attempts >= 3 || (last && millis() - last < 2000)) return;
+  // Audio owns the bandwidth when less than ~1s of PCM is buffered.
+  if (ampUiState == 2 && !streamEof && streamUsed() < 48000) return;
+  last = millis(); attempts++;
+  WiFiClient client; HTTPClient http;
+  String url = serverBase + "/api/device/esp/ai-reply/pages?deviceId=" + deviceId
+      + "&sid=" + String(sid) + "&seq=" + String(seq) + "&start=" + String(start);
+  if (!http.begin(client, url)) return;
+  http.setConnectTimeout(1000); http.setTimeout(1200);
+  int code = http.GET(); String body;
+  int length = http.getSize();
+  if (code == 200 && length > 0 && length < (int)sizeof(aiPageMailbox)) body = http.getString();
+  http.end();
+  portENTER_CRITICAL(&aiPageMux);
+  if (e == aiPageEpoch && start == aiPageRequestStart && body.length() && body.length() < sizeof(aiPageMailbox)) {
+    body.toCharArray(aiPageMailbox, sizeof(aiPageMailbox)); aiPageMailReady = true;
+  }
+  portEXIT_CRITICAL(&aiPageMux);
+  espEvent("[ai-sub] sid=%u start=%d attempt=%d http=%d bytes=%u", (unsigned)sid, start, attempts, code, (unsigned)body.length());
+}
+
+static void aiSubtitleTick(uint32_t ms) {
+  if (!aiPaged) return;
+  bool ready;
+  portENTER_CRITICAL(&aiPageMux); ready = aiPageMailReady; portEXIT_CRITICAL(&aiPageMux);
+  if (ready && voiceListCount <= 5) {
+    // Keep the mailbox owned until parsing finishes; producer cannot overwrite it.
+    String body(aiPageMailbox);
+    int p1 = body.indexOf('|'), p2 = body.indexOf('|', p1 + 1), p3 = body.indexOf('|', p2 + 1);
+    int start = p3 > 0 ? body.substring(p2 + 1, p3).toInt() : -1;
+    bool valid = p1 > 0 && p2 > p1 && p3 > p2
+        && (uint32_t)body.substring(0, p1).toInt() == aiSubtitleSid
+        && (uint32_t)body.substring(p1 + 1, p2).toInt() == aiLastSeq
+        && start == aiPageBase + voiceListCount;
+    int count = 0, pos = p3 + 1; uint32_t previous = aiPageMs[voiceListCount - 1];
+    while (valid && pos < (int)body.length()) {
+      int end = body.indexOf('~', pos); if (end < 0) end = body.length();
+      int colon = body.indexOf(':', pos);
+      if (colon <= pos || colon >= end || ++count > 5) { valid = false; break; }
+      for (int k = pos; k < colon; k++) if (body[k] < '0' || body[k] > '9') valid = false;
+      uint32_t at = body.substring(pos, colon).toInt();
+      if (at <= previous || at >= aiDurationMs || end - colon > 480) valid = false;
+      previous = at; pos = end + 1;
+    }
+    valid = valid && count == min(5, aiPageTotal - start);
+    if (valid) {
+      pos = p3 + 1;
+      while (pos < (int)body.length()) {
+        int end = body.indexOf('~', pos); if (end < 0) end = body.length();
+        int colon = body.indexOf(':', pos); int n = voiceListCount++;
+        aiPageMs[n] = body.substring(pos, colon).toInt();
+        voiceList[n] = VoiceItem(); voiceList[n].name = body.substring(colon + 1, end);
+        pos = end + 1;
+      }
+    }
+    portENTER_CRITICAL(&aiPageMux); aiPageMailReady = false; aiPageRequestStart = -1; portEXIT_CRITICAL(&aiPageMux);
+  }
+  // Release the consumed batch only once the next batch is actually due.
+  if (voiceListCount > 5 && ms >= aiPageMs[5]) {
+    int count = voiceListCount - 5;
+    for (int i = 0; i < count; i++) { voiceList[i] = voiceList[i + 5]; aiPageMs[i] = aiPageMs[i + 5]; }
+    for (int i = count; i < 10; i++) voiceList[i] = VoiceItem();
+    voiceListCount = count; aiPageBase += 5; aiShownPage = -1;
+  }
+  if (voiceListCount <= 5 && aiPageBase + voiceListCount < aiPageTotal
+      && ms >= aiPageMs[min(2, voiceListCount - 1)]) {
+    portENTER_CRITICAL(&aiPageMux);
+    if (aiPageRequestStart < 0 && !aiPageMailReady) {
+      aiPageRequestEpoch = aiPageEpoch; aiPageRequestSid = aiSubtitleSid;
+      aiPageRequestSeq = aiLastSeq; aiPageRequestStart = aiPageBase + voiceListCount;
+    }
+    portEXIT_CRITICAL(&aiPageMux);
+  }
+}
+
 void aiTick() {
   if (aiFollowAt && (int32_t)(millis() - aiFollowAt) >= 0) {
     aiFollowAt = 0;
@@ -5186,6 +5317,7 @@ void aiTick() {
       uint32_t frames = aiWrittenFrames;
       uint32_t dmaFrames = 6 * 240;
       uint32_t ms = (uint32_t)((uint64_t)(frames > dmaFrames ? frames - dmaFrames : 0) * 1000 / ampRate);
+      aiSubtitleTick(ms);
       int page = 0;
       while (page + 1 < voiceListCount && ms >= aiPageMs[page + 1]) page++;
       if (page != aiShownPage) {
@@ -5668,6 +5800,9 @@ static void ampFinishPlay(bool ok) {
     if (!ok) aiReplyPlayFailed = true;
     if (aiContinuous) {
       aiContinuousFailed = !ok;
+      portENTER_CRITICAL(&aiPageMux);
+      aiPageEpoch++; aiPageRequestStart = -1; aiPageMailReady = false;
+      portEXIT_CRITICAL(&aiPageMux);
       if (ok) { aiShownPage = voiceListCount - 1; voiceListSel = aiShownPage; }
       aiBatchCount = 0; aiBatchPos = 0;
       aiAnswerHoldUntil = millis() + 5000;
@@ -6712,7 +6847,7 @@ static void showVoiceList() {
     u8g2.clearBuffer();
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
     u8g2.drawUTF8(3, 11, aiContinuousFailed ? "播放中断" : ((!aiContinuous && it.url.length() == 0) ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中"))));
-    char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1, voiceListCount);
+    char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1 + (aiPaged ? aiPageBase : 0), aiPaged ? aiPageTotal : voiceListCount);
     u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, page);
     u8g2.setFont(u8g2_font_wqy12_t_gb2312);
     // 服务端分页；旧服务端文本也按真实像素宽度安全换行，不再横向滚动。
@@ -7828,6 +7963,7 @@ void netTask(void *) {
     // 功放请求：处理主循环投递的下载/回报（列表播放、预取、speech done）。
     // netTask 只做 HTTP，不碰 I2S；播放由主循环分块写。
     serviceAmpRequests();
+    aiSubtitleNet();
     // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
     // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
     if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
