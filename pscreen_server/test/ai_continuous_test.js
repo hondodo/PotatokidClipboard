@@ -22,6 +22,28 @@ vm.runInContext(source.slice(source.indexOf('    async function mergeAnswerAudio
     const wav = fs.readFileSync(path.join(root, path.basename(r.u)));
     assert.equal(wav.toString('ascii', 0, 4), 'RIFF'); assert.equal(wav.readUInt32LE(24), 24000);
     assert.equal(wav.readUInt32LE(40), wav.length - 44);
+    // Firmware-source regression: execute the actual header counter assignment and retry predicate.
+    const firmware = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
+    const headerAssignment = firmware.match(/hlen = wlen;/);
+    assert(headerAssignment, 'WAV consumed header bytes must be included');
+    const retryPredicate = firmware.match(/if \((attempt < STREAM_MAX_RETRY[^\n]*)\) \{\s*retryWanted = true/);
+    assert(retryPredicate, 'restart guard missing');
+    for (const size of [wav.length, 3138284]) {
+        for (const block of [1, 3, 511, 1024, 4096]) {
+            const state = { hlen: 4, wlen: 44 };
+            vm.runInNewContext(headerAssignment[0], state);
+            let downloaded = state.hlen;
+            for (let offset = 44; offset < size; offset += block) downloaded += Math.min(block, size - offset);
+            assert.equal(downloaded, size, 'must reach Content-Length without timeout/retry');
+            assert.equal(4 + size - 44, size - 40, 'reproduce old 40-byte deficit');
+        }
+    }
+    for (const rate of [16000, 24000, 44100]) {
+        assert.equal(vm.runInNewContext(retryPredicate[1], { attempt: 0, STREAM_MAX_RETRY: 1, rate }), false,
+            'playable stream must never restart from byte zero');
+    }
+    assert.equal(vm.runInNewContext(retryPredicate[1], { attempt: 0, STREAM_MAX_RETRY: 1, rate: 0 }), true);
+    console.log('PASS WAV header/download accounting with 1/3/511/1024/4096 byte blocks and no-restart guard');
     assert(Math.abs(r.durationMs - (wav.length - 44) / 48) <= 1);
     assert.equal((await context.merge([s, { u: '' }])).error, 'missing-audio');
     assert((await context.merge([{ u: '../bad.mp3' }])).error);

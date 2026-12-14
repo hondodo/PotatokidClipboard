@@ -315,7 +315,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           3) 8 秒取消改看累计说话时长（< 300ms 就丢弃）：旧条件写在
 //              「还没判成开口」里，一旦误判就再也退不出去，只能录满 30 秒。
 //           另加每秒一行 [vad] stat 便于现场核对。
-static const char *APP_VER             = "oled-8.08";
+static const char *APP_VER             = "oled-8.09";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -6155,6 +6155,7 @@ void ampStreamTask(void *) {
               break;
             }
             streamRate = rate; streamCh = channels;
+            hlen = wlen; // 已消费完整 WAV 头；否则下载总数永远比 Content-Length 少40字节
             if (wlen > dataOff) streamWrite(header + dataOff, wlen - dataOff);
           }
         } else {
@@ -6185,7 +6186,8 @@ void ampStreamTask(void *) {
         gotHeader = (rate != 0);
         // oled-7.48：用 Content-Length 判断下载完成，不再依赖 net->connected()。
         contentLen = http.getSize();
-        downloaded = (uint32_t)hlen;   // 已嗅探的 4 字节也算
+        downloaded = (uint32_t)hlen;   // MP3嗅探4字节；WAV包含完整已消费文件头
+        diagDownloadBytes = downloaded;
         while (!streamAbort && streamActive && myEpoch == streamEpoch) {
           size_t avail = net->available();
           if (avail) {
@@ -6234,8 +6236,10 @@ void ampStreamTask(void *) {
             // 没有可读字节：优先用内容长度判断完成（最可靠）。
             if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
             if (millis() - lastData > STALL_MS) {
-              if (attempt < STREAM_MAX_RETRY) {
-                retryWanted = true;              // oled-7.61：自动重试一次
+              // 一旦识别出音频格式，主循环可能随时起播；禁止重新GET从头追加。
+              // 用本次局部rate而非跨任务ampUiState，避免起播竞态导致偷偷重播。
+              if (attempt < STREAM_MAX_RETRY && rate == 0) {
+                retryWanted = true;              // 仅尚未产生可播放音频时允许从头重试
               } else {
                 // oled-7.62：重试耗尽必须显式置失败标志。否则 ampI2sTask 因
                 // streamEof 正常收尾时 ok=!ampI2sStarved 会判成功、误标已读。
@@ -6243,7 +6247,9 @@ void ampStreamTask(void *) {
                 if (myEpoch == streamEpoch) streamFail = true;
                 espEvent("[stream] stalled %us dl=%u/%lld final=%d",
                          (unsigned)(STALL_MS / 1000), downloaded,
-                         (long long)contentLen, (int)(attempt >= STREAM_MAX_RETRY));
+                         (long long)contentLen, 1);
+                if (rate) espEvent("[stream] no-restart id=%s rate=%u dl=%u/%lld", streamId,
+                    (unsigned)rate, downloaded, (long long)contentLen);
               }
               break;
             }
