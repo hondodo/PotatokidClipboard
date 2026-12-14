@@ -74,6 +74,19 @@
     }
     .pill strong { color: var(--text); font-weight: 600; }
 
+    /* 采集词条：操作始终归属于有边界的单张卡片，不随动作字段换行漂移。 */
+    #kws-words-body { display: grid; gap: var(--space-3); }
+    .kws-word-card { padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-2); min-width: 0; }
+    .kws-word-card:focus-within { border-color: var(--accent); }
+    .kws-word-head { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+    .kws-word-fields { display: flex; flex: 1 1 280px; gap: var(--space-2); min-width: 0; flex-wrap: wrap; }
+    .kws-word-fields label { display: grid; gap: var(--space-1); flex: 1 1 120px; min-width: 0; color: var(--muted); font-size: var(--fs-sm); }
+    .kws-word-fields label:last-child { flex-grow: 2; }
+    .kws-word-ops { display: flex; flex: 0 0 auto; gap: var(--space-2); margin-left: auto; }
+    .kws-word-action { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--line); }
+    .kws-word-action-fields { display: flex; flex: 1 1 260px; gap: var(--space-2); flex-wrap: wrap; min-width: 0; }
+    .kws-word-action-fields > select, .kws-word-action-fields > input { flex: 1 1 180px; width: auto; max-width: 100%; min-width: 0; }
+
     .btn {
       border: 1px solid var(--line); border-radius: 10px; padding: 9px 14px;
       background: rgba(255, 255, 255, .04); color: var(--text); font-size: 13px;

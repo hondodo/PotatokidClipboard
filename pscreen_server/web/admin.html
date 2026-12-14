@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>薯仔管理页</title>
   <link rel="stylesheet" href="shared.css">
-  <link rel="stylesheet" href="admin.css?v=20261212branchcount">
+  <link rel="stylesheet" href="admin.css?v=20261214kwhithittest">
 </head>
 <body>
 <div class="app">
@@ -781,6 +781,36 @@
           <button class="btn small" id="kws-reload-btn" type="button">重新加载</button>
         </div>
       </div>
+
+      <div class="card" style="margin-bottom:12px" id="kws-analyze-card">
+        <div class="panel-head" style="margin-bottom:8px">
+          <div>
+            <h3 style="margin:0">命中日志分析 · 误触 vs 主动唤醒</h3>
+            <p class="hint" style="margin:4px 0 0">日志只记录命中行、不标注真伪。先点「开始测试」去喊几次唤醒词、再点「结束测试」，这段窗口内的命中算「主动唤醒」，其余时间所有命中算「误触」。不打分点时全部按误触统计。</p>
+            <p class="hint" id="kws-hit-meta" style="margin:4px 0 0">打点状态：—</p>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+          <label>测试词
+            <select id="kws-hit-label" style="display:block;margin-top:4px"></select>
+          </label>
+          <label>统计范围
+            <select id="kws-hit-days" style="display:block;margin-top:4px">
+              <option value="1">今天</option>
+              <option value="3">近 3 天</option>
+              <option value="7" selected>近 7 天</option>
+              <option value="14">近 14 天</option>
+              <option value="30">近 30 天</option>
+            </select>
+          </label>
+          <button class="btn small" id="kws-hit-start" type="button">● 开始测试</button>
+          <button class="btn small" id="kws-hit-stop" type="button">■ 结束测试</button>
+          <button class="btn small primary" id="kws-hit-analyze" type="button">开始分析</button>
+          <button class="btn small" id="kws-hit-clear" type="button">清空打点</button>
+        </div>
+        <div id="kws-hit-result"></div>
+      </div>
+
       <div class="card" style="margin-bottom:12px">
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
           <label>批量导入 WAV
@@ -1178,7 +1208,7 @@
   <script src="admin_js/12-smart.js?v=20261212branchcount"></script>
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
-  <script src="admin_js/14-kws.js?v=20261212branchcount"></script>
+  <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
   <script src="admin_js/15-ai-reply.js?v=20261214rewrite"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261212branchcount"></script>

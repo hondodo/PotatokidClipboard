@@ -8,7 +8,7 @@
 | tv端 | `potatokid_screen`（源码在 `pscreen/potatokid_screen`） |
 | 本地服务 / 数据服务 | `pscreen_server/server` |
 | 应用服务 | `app_server` |
-| 本地部署 | `ssh 100.83.142.107` 这台机，部署目录 `services/tools/` |
+| 本地部署 | `ssh 100.83.142.107` 这台机，部署目录 `services/tools/` 不做生产部署了，现在生产部署在aliyun 这台机只做备份的语音转文字服务 |
 | 远程部署 / yuntu部署 | `ssh yuntu` 这台机 |
 | 阿里云生产机 / aliyun | `ssh aliyun` = `8.163.140.176`，pscreen_server 生产服务 |
 | 阿里云测试机 / aliyun-test | `ssh aliyun-test` = `8.148.177.121`（原 aliyun），测试/回退机，HA 仍在此机 |

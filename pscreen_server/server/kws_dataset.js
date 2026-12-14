@@ -197,6 +197,110 @@ function buildZip(entries) {
     return Buffer.concat([...locals, ...centrals, eocd]);
 }
 
+// ===== KWS 命中日志分析（误触 vs 主动唤醒） =====
+// 日志行：{"serverAt":1797206518001,"deviceId":"...","t":30040806,"s":"[kws] hit wake conf=0.70 act=- dsp=43ms nn=2ms"}
+// 打点窗口内 + 测试标签 = 主动唤醒（真）；其余全部算误触。时间基准统一用服务端 Date.now()，
+// 与日志里的 serverAt 同源；不要用设备 uptime 字段 t。
+const KWS_HIT_RE = /\[kws\]\s+hit\s+(\S+)\s+conf=([0-9.]+)/;
+
+function listEspLogFiles(espLogDir, days) {
+  const out = [];
+  let names = [];
+  try { names = fs.readdirSync(espLogDir); } catch (_error) { return out; }
+  const cutoff = new Date();
+  cutoff.setHours(0, 0, 0, 0);
+  cutoff.setDate(cutoff.getDate() - (Math.max(1, Number(days) || 7) - 1));
+  const pad = (n) => String(n).padStart(2, '0');
+  const cutoffStr = `${cutoff.getFullYear()}-${pad(cutoff.getMonth() + 1)}-${pad(cutoff.getDate())}`;
+  for (const name of names) {
+    const m = /^events-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
+    if (!m || m[1] < cutoffStr) continue;
+    out.push({ date: m[1], path: path.join(espLogDir, name) });
+  }
+  out.sort((a, b) => a.date.localeCompare(b.date));
+  return out;
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return null;
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+}
+
+function analyzeKwsHits(espLogDir, hitState, days, testLabel) {
+  const windows = (hitState && Array.isArray(hitState.windows)) ? hitState.windows : [];
+  const label = testLabel || 'wake';
+  const bins = [];
+  for (let lo = 0.50; lo < 0.999; lo += 0.05) {
+    bins.push({ lo: Math.round(lo * 100) / 100, hi: Math.round((lo + 0.05) * 100) / 100, real: 0, wrong: 0 });
+  }
+  const daily = [];
+  const devices = {};
+  const realConf = [];
+  const wrongConf = [];
+  let total = 0, real = 0, wrong = 0, wakeWrong = 0, lines = 0;
+  const files = listEspLogFiles(espLogDir, days);
+  for (const f of files) {
+    let content = '';
+    try { content = fs.readFileSync(f.path, 'utf8'); } catch (_error) { continue; }
+    const day = { date: f.date, total: 0, real: 0, wrong: 0, wakeWrong: 0 };
+    for (const line of content.split('\n')) {
+      if (!line || line.indexOf('[kws] hit ') < 0) continue;
+      lines++;
+      let obj;
+      try { obj = JSON.parse(line); } catch (_error) { continue; }
+      const m = KWS_HIT_RE.exec(obj.s || '');
+      if (!m) continue;
+      const hitLabel = m[1];
+      const conf = parseFloat(m[2]);
+      if (!isFinite(conf)) continue;
+      const at = Number(obj.serverAt) || 0;
+      const inWindow = windows.some((w) => at >= Number(w.start) && at <= Number(w.end));
+      const isReal = inWindow && hitLabel === label;
+      const bucket = isReal ? 'real' : 'wrong';
+      total++; day.total++;
+      if (isReal) { real++; day.real++; realConf.push(conf); }
+      else {
+        wrong++; day.wrong++; wrongConf.push(conf);
+        if (hitLabel === 'wake') { wakeWrong++; day.wakeWrong++; }
+      }
+      const bi = Math.min(bins.length - 1, Math.max(0, Math.floor((conf - 0.50) / 0.05)));
+      bins[bi][bucket]++;
+      const dev = obj.deviceId || '-';
+      if (!devices[dev]) devices[dev] = { id: dev, real: 0, wrong: 0 };
+      devices[dev][bucket]++;
+    }
+    daily.push(day);
+  }
+  realConf.sort((a, b) => a - b);
+  wrongConf.sort((a, b) => a - b);
+  const deviceList = Object.values(devices).sort((a, b) => (b.wrong - a.wrong) || (b.real - a.real));
+  const realMed = percentile(realConf, 0.5);
+  const wrongMed = percentile(wrongConf, 0.5);
+  const wrongP95 = percentile(wrongConf, 0.95);
+  const realP05 = percentile(realConf, 0.05);
+  const separable = realConf.length >= 3 && wrongConf.length >= 3 && wrongP95 !== null && realP05 !== null && wrongP95 < realP05;
+  return {
+    meta: {
+      days: Math.max(1, Number(days) || 7), files: files.map((f) => f.date), windows,
+      testLabel: label, lines, generatedAt: Date.now(),
+    },
+    total, real, wrong, wakeWrong,
+    ratio: {
+      realPct: total ? Math.round(real / total * 1000) / 10 : 0,
+      wrongPct: total ? Math.round(wrong / total * 1000) / 10 : 0,
+    },
+    bins, daily, devices: deviceList,
+    conf: {
+      realMedian: realMed, wrongMedian: wrongMed, wrongP95, realP05,
+      realMin: realConf.length ? realConf[0] : null,
+      realMax: realConf.length ? realConf[realConf.length - 1] : null,
+      wrongMin: wrongConf.length ? wrongConf[0] : null,
+      wrongMax: wrongConf.length ? wrongConf[wrongConf.length - 1] : null,
+    },
+    separable,
+  };
+}
+
 function attachKwsDataset(app, opts) {
     const {
         adminDir,
@@ -222,6 +326,9 @@ function attachKwsDataset(app, opts) {
     const wavDir = path.join(datasetDir, 'wav');
     const manifestFile = path.join(datasetDir, 'manifest.json');
     const wordsFile = path.join(datasetDir, 'kwsWords.json');
+    // 命中分析：打点窗口状态 + 日志目录（服务端与 my-server 同机，日志就在 datas/esp_log）。
+    const hittestFile = path.join(datasetDir, 'kwsHittest.json');
+    const espLogDir = opts.espLogDir || path.join(adminDir, '..', 'esp_log');
     fs.mkdirSync(wavDir, { recursive: true });
 
     function readManifest() {
@@ -465,6 +572,72 @@ function attachKwsDataset(app, opts) {
         }
     });
 
+    // ---------------- 命中日志分析：主动唤醒打点 + 误触统计 ----------------
+    // 打点状态落 datas/admin/kws_dataset/kwsHittest.json：
+    //   { windows:[{start,end,label}], active:{start,label}|null }
+    // start/stop 用服务端 Date.now()，与日志 serverAt 同源，避免设备时钟漂移。
+    function readHittest() {
+        const raw = readJson(hittestFile, null);
+        return {
+            windows: (raw && Array.isArray(raw.windows)) ? raw.windows : [],
+            active: (raw && raw.active && Number(raw.active.start)) ? raw.active : null,
+        };
+    }
+    function saveHittest(state) { writeJson(hittestFile, state); }
+    function pruneHittest(state) {
+        // 只保留最近 30 天窗口，避免状态无限增长。
+        const cutoff = Date.now() - 30 * 86400 * 1000;
+        state.windows = state.windows.filter((w) => Number(w.end || w.start) >= cutoff);
+        return state;
+    }
+
+    app.get('/api/admin/kws/hittest', requireAdmin, (req, res) => {
+        try { return jsonOk(res, readHittest()); }
+        catch (error) { return jsonFail(res, `读取打点状态失败：${error.message}`); }
+    });
+
+    app.post('/api/admin/kws/hittest/start', requireAdmin, (req, res) => {
+        try {
+            const label = KWS_LABELS[String((req.body && req.body.label) || 'wake')] ? String(req.body.label) : 'wake';
+            const state = pruneHittest(readHittest());
+            state.active = { start: Date.now(), label };
+            saveHittest(state);
+            log(`[kws] 命中分析打点开始 label=${label}`);
+            return jsonOk(res, state, '打点已开始，现在去喊唤醒词，喊完点结束');
+        } catch (error) { return jsonFail(res, `开始打点失败：${error.message}`); }
+    });
+
+    app.post('/api/admin/kws/hittest/stop', requireAdmin, (req, res) => {
+        try {
+            const state = pruneHittest(readHittest());
+            if (!state.active) return jsonFail(res, '当前没有进行中的打点');
+            const end = Date.now();
+            if (end - Number(state.active.start) < 200) return jsonFail(res, '打点时间太短，请至少喊完一句');
+            state.windows.push({ start: Number(state.active.start), end, label: state.active.label || 'wake' });
+            state.active = null;
+            saveHittest(state);
+            log(`[kws] 命中分析打点结束，窗口数=${state.windows.length}`);
+            return jsonOk(res, state, '打点已结束，这段窗口内的命中会算作主动唤醒');
+        } catch (error) { return jsonFail(res, `结束打点失败：${error.message}`); }
+    });
+
+    app.post('/api/admin/kws/hittest/clear', requireAdmin, (req, res) => {
+        try { saveHittest({ windows: [], active: null }); return jsonOk(res, { windows: [], active: null }, '打点记录已清空'); }
+        catch (error) { return jsonFail(res, `清空打点失败：${error.message}`); }
+    });
+
+    // GET /api/admin/kws/hitanalyze?days=7&label=wake
+    app.get('/api/admin/kws/hitanalyze', requireAdmin, (req, res) => {
+        try {
+            const days = Math.max(1, Math.min(60, Number(req.query.days) || 7));
+            const label = KWS_LABELS[String(req.query.label || 'wake')] ? String(req.query.label) : 'wake';
+            const state = readHittest();
+            const result = analyzeKwsHits(espLogDir, state, days, label);
+            result.hittest = state;
+            return jsonOk(res, result);
+        } catch (error) { return jsonFail(res, `分析命中日志失败：${error.message}`); }
+    });
+
     // ---------------- 设备侧采集上传（免 admin 登录，deviceId 校验） ----------------
     // 固件走这条：POST /api/device/kws/sample?deviceId=xx&label=c1&ms=1000
     // body = 裸 WAV（44 字节头 + PCM）。与留言通道 esp/audio 完全隔离。
@@ -512,7 +685,7 @@ function attachKwsDataset(app, opts) {
 
     // oled-哑巴显示：供 ESP 普通页模板取各词实时条数（只读，不改数据）。
     const readStats = () => statsFrom(readManifest());
-    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords, readStats };
+    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords, readStats, analyzeKwsHits };
 }
 
-module.exports = { attachKwsDataset, KWS_LABELS, buildZip };
+module.exports = { attachKwsDataset, KWS_LABELS, buildZip, analyzeKwsHits };
