@@ -4,6 +4,7 @@
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(path.join(__dirname, '../server/ai_reply.js'), 'utf8');
+const { planReplyPages, prepareChunkedReply } = require('../server/ai_reply');
 
 const slack = {
     commandMachineOf: () => ({ appVersion: version }),
@@ -139,10 +140,66 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     assert(!pr.body.includes('\n'), '/pages must strip CR/LF from subtitle');
     assert(pr.body.includes('5000:第六句'), 'pages newline deleted not spaced: ' + pr.body.slice(0, 90));
 
+    // 4c2. Incremental synthesis: next block not yet ready -> /pages must return 202 pending,
+    //      never 200 with zero timestamps (firmware would burn retries on invalid at<=prev).
+    const partial = streamReply();
+    partial.sentences = Array.from({ length: 15 }, (_, i) => s('句' + (i + 1)));
+    partial.continuous.starts = [0, 900, 1800, 2700, 3600];
+    partial.streamMeta.starts = [0, 900, 1800, 2700, 3600]; // block 1 starts not filled yet
+    replies = { esp1: partial };
+    pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '5' } }, pr);
+    assert.equal(pr.code, 202, 'pages for un-synthesized chunk must be 202 pending');
+
     // 4. Source-level check: background merge accumulates base from prior block durations.
-    assert(/reduce\(\(s, c\) => s \+ \(c\.durationMs \|\| 0\), 0\)/.test(source), 'chunk base offset accumulation missing');
-    assert(/streamMeta\.starts\[i \* STREAM_CHUNK_PAGES \+ k\]/.test(source), 'per-block page timeline write missing');
+    assert(/chunks\.reduce\(\(sum, c\) => sum \+ \(c\.durationMs \|\| 0\), 0\)/.test(source), 'chunk base offset accumulation missing');
+    assert(/streamMeta\.starts\[baseIdx \+ k\]/.test(source), 'per-block page timeline write missing');
     assert(source.indexOf("    app.get('/api/device/esp/ai-reply/chunk'") > 0, 'chunk route missing');
+    // 真·首块即播：分块分支必须先走 prepareChunkedReply（只合成/合并首块），后台 runRest
+    // 必须在 commit/history 完成后才启动；提交前不得再出现全量 texts.map TTS。
+    const streamFlow = source.slice(source.indexOf('const streamOn = intent'), source.indexOf('// Legacy per-segment fallback'));
+    assert(/prepareChunkedReply\(sentences/.test(streamFlow), 'stream flow must use prepareChunkedReply');
+    assert(/startBackground = \(\) =>/.test(streamFlow) && /inc\.runRest\(\)/.test(streamFlow), 'rest blocks must run in background via runRest');
+    const beforeCommit = source.slice(source.indexOf('const streamOn = intent'), source.indexOf('commitReply(deviceId, Object.assign({ sid, sentences, continuous'));
+    assert(!/Promise\.all\(texts\.map/.test(beforeCommit), 'must not synthesize all pages before commit');
+    assert(source.indexOf('if (startBackground) startBackground();') > source.indexOf('commitReply(deviceId, Object.assign({ sid, sentences, continuous'), 'background rest must start after commit');
+
+    // followup（/sys）在应答到达瞬间就要判定；分块应答后续页尚未合成，不能按 every(u) 拒绝。
+    assert(/const allAudio = r\.streamMeta\?\.streaming \? r\.sentences\?\.length > 0 : r\.sentences\?\.every\(s => !!s\.u\)/.test(source),
+        'streaming followup must not require all sentences synthesized yet');
+
+    // 4a. Pure planning: page texts are decided before any TTS; already-synthesized pages keep audio.
+    const plannedNew = planReplyPages([{ t: '第一页内容' }, { t: '第二页内容' }], 10);
+    assert.equal(plannedNew.length, 2);
+    assert(plannedNew.every(p => p.t && p.d && !p.u), 'pre-TTS pages stay synth-pending');
+    const plannedOld = planReplyPages([{ t: '你好', d: '你好', u: '/a.mp3' }, { t: '世界', d: '世界', u: '/b.mp3' }], 10);
+    assert.equal(plannedOld[0].u, '/a.mp3');
+    assert.equal(plannedOld[1].u, '/b.mp3');
+
+    // 4b. Incremental timing: first block (5 pages) synth+merge only; rest is NOT synthesized
+    //     until runRest() after commit. Proves "只请求前5页TTS" ordering on real helper.
+    const events = [];
+    const plan12 = Array.from({ length: 12 }, (_, i) => ({ t: '页' + i, d: '页' + i }));
+    const inc = await prepareChunkedReply(plan12, {
+        blockSize: 5,
+        synthesizeBlock: async (block, idx) => {
+            events.push('synth' + idx + ':' + block.length);
+            return block.map((slot) => Object.assign({}, slot, { u: '/audio/b' + idx + '.mp3' }));
+        },
+        merge: async (block, idx) => {
+            events.push('merge' + idx);
+            return { u: '/audio/chunk' + idx + '.wav', durationMs: 1000, starts: block.map((_, k) => k * 200) };
+        },
+        onBlock: async (i, block) => { events.push('onBlock' + i + ':' + block.length); return true; },
+        isCancelled: () => false,
+        onError: (e) => { throw e; },
+    });
+    assert.equal(inc.blockCount, 3);
+    assert.deepEqual(events, ['synth0:5', 'merge0'], 'before commit only first 5 pages are synthesized/merged');
+    assert.equal(inc.first.length, 5);
+    assert.equal(inc.firstMerged.u, '/audio/chunk0.wav');
+    await inc.runRest();
+    assert.deepEqual(events, ['synth0:5', 'merge0', 'synth1:5', 'merge1', 'onBlock1:5', 'synth2:2', 'merge2', 'onBlock2:2'],
+        'background synthesizes remaining blocks one by one after first commit');
 
     // 5. Regression: streamMeta must be persisted as a NESTED object. replyFor/chunk/background
     //    merge all read r.streamMeta.*; Object.assign(reply, streamMeta) flattens it away on disk,
@@ -187,5 +244,5 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     seqCtx.commit('d', { sid: 1666617943, sentences: [{ u: '/c' }] });
     assert(store.d.seq > seqBeforeClear, 'seq must not fall back after reply cleared (independent water-mark)');
 
-    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200, nested commit + uint32 sid + decoupled monotonic seq + no-fallback watermark');
+    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200, nested commit + uint32 sid + decoupled monotonic seq + no-fallback watermark + incremental first-5-only TTS ordering');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

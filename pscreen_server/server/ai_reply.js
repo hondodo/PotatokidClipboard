@@ -731,6 +731,71 @@ function splitScreenPages(text, maxPages = 10) {
     return pages;
 }
 
+// 把「原始语音页」（聊天文本占位 {t} 或指令路径已合成 {t,d,u,...}）排成最终屏显页计划。
+// 纯文本阶段完成切页/截断，不需要先全量合成：
+// - 已合成且未被显示拆页复用的页保留 audio 字段（u/ttsTiming/...）；
+// - 其余页只带 {t,d}，由调用方按块增量合成（首块先合先发，其余后台补）。
+// 这就是「只合成前 5 页就开口」的前提：总页数/每页文字在合成前已确定。
+function planReplyPages(rawSentences, pageLimit) {
+    const displayPages = (text, original) => {
+        const t = text.replace(/\s/g, '');
+        const pages = splitScreenPages(screenSafe(t));
+        if (pages.length <= 1) return [{ t, d: pages[0] || '', original }];
+        const chars = Array.from(t);
+        let cut = Math.floor(chars.length / 2);
+        for (let k = cut; k > Math.floor(chars.length / 4); k--) {
+            if (/[，。！？；、]/.test(chars[k - 1])) { cut = k; break; }
+        }
+        if (cut < 1) return [{ t, d: pages[0], original }];
+        return displayPages(chars.slice(0, cut).join(''), original)
+            .concat(displayPages(chars.slice(cut).join(''), original));
+    };
+    const paged = rawSentences.flatMap(s => splitScreenPages(s.t).flatMap(d => displayPages(d, s)));
+    const limited = paged.length > pageLimit
+        ? paged.slice(0, pageLimit - 1).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
+    return limited.map(({ d, t: spoken, original }) => {
+        const t = spoken || d.replace(/\n/g, '');
+        if (original && original.u && t === original.t.replace(/\s/g, '')) return { ...original, d };
+        return { t, d };
+    });
+}
+
+// 分块增量合成/合并调度（供真实流程与测试共用）：
+// prepare 只 await 首块（前 blockSize 页）的合成与合并，立即返回给调用方 commit；
+// runRest() 才在后台逐块合成+合并第 2..N 块，每块完成回调 onBlock 写回 streamMeta。
+// 调用方在首块 commit 之前不会触发任何后续块 TTS 请求。
+async function prepareChunkedReply(plan, opts) {
+    const size = opts.blockSize || 5;
+    const blockCount = Math.ceil(plan.length / size);
+    const blockOf = (i) => plan.slice(i * size, (i + 1) * size);
+    const first = await opts.synthesizeBlock(blockOf(0), 0);
+    const firstMerged = await opts.merge(first, 0);
+    return {
+        blockCount,
+        first,
+        firstMerged,
+        runRest() {
+            return (async () => {
+                for (let i = 1; i < blockCount; i++) {
+                    if (opts.isCancelled?.()) break;
+                    try {
+                        const block = await opts.synthesizeBlock(blockOf(i), i);
+                        if (opts.isCancelled?.()) break;
+                        const merged = await opts.merge(block, i);
+                        if (opts.isCancelled?.()) break;
+                        const keep = opts.onBlock ? await opts.onBlock(i, block, merged) : true;
+                        if (keep === false) break;
+                    } catch (e) {
+                        if (opts.isCancelled?.()) break;
+                        if (opts.onError) await opts.onError(e, i); else throw e;
+                        break;
+                    }
+                }
+            })();
+        },
+    };
+}
+
 function splitSentences(text, maxSentences) {
     const parts = String(text || '')
         .split(/(?<=[。！？!?；;])/)
@@ -1538,6 +1603,9 @@ mute_off｜取消静音
     };
     const questionScope = new AsyncLocalStorage();
     const activeQuestions = new Map();
+    // 分块应答的后台续合任务（scope 同请求）：新提问到达时必须连同后台 TTS 一起取消，
+    // 否则旧应答会在后台继续抢占百炼并发3的名额，拖慢新问题。
+    const streamBackgrounds = new Map();
     async function ttsPart(text, cfg, voice, lang) {
         const t = String(text || '').trim();
         const d = screenSafe(t);
@@ -2565,6 +2633,8 @@ mute_off｜取消静音
     async function processQuestion(deviceId, sid, wav, inject) {
         const previous = activeQuestions.get(deviceId);
         if (previous) previous.cancelled = true;
+        const previousBg = streamBackgrounds.get(deviceId);
+        if (previousBg) { previousBg.cancelled = true; streamBackgrounds.delete(deviceId); }
         const scope = { deviceId, sid, segment: 0, cancelled: false };
         activeQuestions.set(deviceId, scope);
         Object.values(ttsSchedulers).forEach(scheduler => scheduler.cancelPending());
@@ -2577,6 +2647,7 @@ mute_off｜取消静音
 
     async function processQuestionInner(deviceId, sid, wav, inject) {
         const cfg = readConfig();
+        const runScope = questionScope.getStore();
         let question = '';
         const begunAt = Date.now();
         const qid = begunAt.toString(36) + '-' + (Number(sid) || 0);
@@ -2823,78 +2894,98 @@ mute_off｜取消静音
             finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);
             const fw = String(commandMachineOf(deviceId)?.appVersion || '').match(/oled-(\d+)\.(\d+)/);
             const pageLimit = fw && (+fw[1] > 8 || (+fw[1] === 8 && +fw[2] >= 12)) ? cfg.maxPages : Math.min(10, cfg.maxPages);
-            if (!sentences) {
-                const texts = splitScreenPages(answer, pageLimit).map(t => t.replace(/\n/g, ''));
-                if (!texts.length) throw new Error('分句为空');
-                // Promise.all 保持原文顺序；实际并发与频率由各引擎的调度器控制。
-                sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
-            }
-            if (intent !== 'music') {
+            if (intent === 'music') {
+                if (!sentences) {
+                    const texts = splitScreenPages(answer, pageLimit).map(t => t.replace(/\n/g, ''));
+                    if (!texts.length) throw new Error('分句为空');
+                    sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
+                }
+            } else {
+                const rawPages = sentences || (() => {
+                    const texts = splitScreenPages(answer, pageLimit).map(t => t.replace(/\n/g, ''));
+                    if (!texts.length) throw new Error('分句为空');
+                    return texts.map(t => ({ t }));
+                })();
                 // 包括 action/query 的结果句，统一按页重组；已合成且恰好一页的音频直接复用。
                 // 先按原文切语音页，再按最终屏显文字排版；转换扩字时细分原文，绝不改朗读语言。
-                const displayPages = (text, original) => {
-                    const t = text.replace(/\s/g, '');
-                    const pages = splitScreenPages(screenSafe(t));
-                    if (pages.length <= 1) return [{ t, d: pages[0] || '', original }];
-                    const chars = Array.from(t);
-                    let cut = Math.floor(chars.length / 2);
-                    for (let k = cut; k > Math.floor(chars.length / 4); k--) {
-                        if (/[，。！？；、]/.test(chars[k - 1])) { cut = k; break; }
-                    }
-                    if (cut < 1) return [{ t, d: pages[0], original }];
-                    return displayPages(chars.slice(0, cut).join(''), original)
-                        .concat(displayPages(chars.slice(cut).join(''), original));
-                };
-                const paged = sentences.flatMap(s => splitScreenPages(s.t).flatMap(d => displayPages(d, s)));
-                const limited = paged.length > pageLimit
-                    ? paged.slice(0, pageLimit - 1).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
-                sentences = await timed('ttsPages', () => Promise.all(limited.map(async ({ d, t: spoken, original }) => {
-                    const t = spoken || d.replace(/\n/g, '');
-                    if (original && t === original.t.replace(/\s/g, '')) return { ...original, d };
-                    const part = await ttsPart(t, cfg, voice, lang);
-                    return { ...part, d };
-                })));
+                // 关键：这里只做纯文本分页，不提前合成全部页——分块分支只合成首块即开口。
+                sentences = planReplyPages(rawPages, pageLimit);
             }
             if (!sentences.length) throw new Error('分句为空');
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
                 + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 无标记')
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
-            // oled-9.1+ 分块续播：首块合好即提交，设备开口；后续块在播放期间后台续合。
-            // 老固件仍走整篇 WAV（continuous.u），协议与行为完全不变。
+            // oled-9.1+ 分块续播：首块（前5页）合成完即合并提交，设备开口；
+            // 第2..N 块仍在后台逐块合成+合并，边播边补齐。老固件仍走整篇 WAV。
             const streamOn = intent !== 'music' && supportsStreamChunks(deviceId) && sentences.length > STREAM_CHUNK_PAGES;
-            let continuous = null, streamMeta = null;
+            let continuous = null, streamMeta = null, startBackground = null;
             if (streamOn) {
-                const blockCount = Math.ceil(sentences.length / STREAM_CHUNK_PAGES);
-                const blocks = [];
-                for (let i = 0; i < blockCount; i++) blocks.push(sentences.slice(i * STREAM_CHUNK_PAGES, (i + 1) * STREAM_CHUNK_PAGES));
-                const first = await timed('mergeAudio', () => mergeAnswerAudio(blocks[0]));
-                if (!first.u) throw new Error('首块合成失败: ' + (first.error || 'unknown'));
-                continuous = { u: first.u, starts: first.starts.slice(), durationMs: first.durationMs };
-                streamMeta = { streaming: true, chunkTotal: blockCount, chunkReady: 1,
-                    chunks: [{ u: first.u, durationMs: first.durationMs }],
-                    starts: first.starts.slice(), totalMs: first.durationMs };
-                // 后续块完成后逐块累加全局时间轴：每块 begins 于前面各块时长之和。
-                const finishRest = async () => {
-                    for (let i = 1; i < blockCount; i++) {
-                        if (questionScope.getStore()?.cancelled) break;
-                        const part = await mergeAnswerAudio(blocks[i]);
+                const inc = await prepareChunkedReply(sentences, {
+                    blockSize: STREAM_CHUNK_PAGES,
+                    synthesizeBlock: (block, idx) => {
+                        const run = () => Promise.all(block.map(async slot => {
+                            if (slot.u) return slot;
+                            const part = await ttsPart(slot.t, cfg, voice, lang);
+                            return Object.assign({}, part, { d: slot.d });
+                        }));
+                        return idx === 0 ? timed('tts', run) : run();
+                    },
+                    merge: (block, idx) => idx === 0
+                        ? timed('mergeAudio', () => mergeAnswerAudio(block)) : mergeAnswerAudio(block),
+                    isCancelled: () => !!runScope?.cancelled,
+                    onBlock: async (i, block, part) => {
                         const cur = readReplies()[deviceId];
-                        if (!cur || String(cur.sid) !== String(sid) || !cur.streamMeta) break;
-                        const base = cur.streamMeta.chunks.reduce((s, c) => s + (c.durationMs || 0), 0);
+                        if (!cur || String(cur.sid) !== String(sid) || !cur.streamMeta) return false;
+                        const baseIdx = i * STREAM_CHUNK_PAGES;
+                        block.forEach((item, k) => {
+                            sentences[baseIdx + k] = item;
+                            if (cur.sentences && baseIdx + k < cur.sentences.length) cur.sentences[baseIdx + k] = item;
+                        });
+                        // 后续块完成后逐块累加全局时间轴：每块 begins 于前面各块时长之和。
+                        const base = cur.streamMeta.chunks.reduce((sum, c) => sum + (c.durationMs || 0), 0);
                         cur.streamMeta.chunks[i] = part.u ? { u: part.u, durationMs: part.durationMs } : { error: part.error || 'failed' };
-                        part.starts.forEach((st, k) => { cur.streamMeta.starts[i * STREAM_CHUNK_PAGES + k] = base + st; });
-                        cur.streamMeta.totalMs = base + (part.durationMs || 0);
+                        if (part.u) {
+                            part.starts.forEach((st, k) => { cur.streamMeta.starts[baseIdx + k] = base + st; });
+                            cur.streamMeta.totalMs = base + part.durationMs;
+                        }
                         cur.streamMeta.chunkReady = i + 1;
                         if (part.error) log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' block=' + i + ' failed: ' + part.error);
+                        else log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' block=' + i + ' ready chunkReady=' + (i + 1));
                         const all = readReplies();
                         all[deviceId] = cur;
                         saveReplies(all);
-                    }
+                        return true;
+                    },
+                    onError: (e, i) => {
+                        if (e?.message === 'TTS_CANCELLED') return;
+                        log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' block=' + i + ' error: ' + e.message);
+                    },
+                });
+                inc.first.forEach((item, k) => { sentences[k] = item; });
+                const first = inc.firstMerged;
+                if (!first.u) throw new Error('首块合成失败: ' + (first.error || 'unknown'));
+                continuous = { u: first.u, starts: first.starts.slice(), durationMs: first.durationMs };
+                streamMeta = { streaming: true, chunkTotal: inc.blockCount, chunkReady: 1,
+                    chunks: [{ u: first.u, durationMs: first.durationMs }],
+                    starts: first.starts.slice(), totalMs: first.durationMs };
+                // commit/history 完成后再启动后台，保证设备拿到首块时后台才开跑后续块。
+                startBackground = () => {
+                    const bgScope = runScope || questionScope.getStore();
+                    streamBackgrounds.set(deviceId, bgScope);
+                    log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' firstReady blocks=' + inc.blockCount + ' chunk0Ms=' + first.durationMs);
+                    inc.runRest()
+                        .catch(e => { if (e?.message !== 'TTS_CANCELLED') log('[ai-chunk] background: ' + e.message); })
+                        .finally(() => { if (streamBackgrounds.get(deviceId) === bgScope) streamBackgrounds.delete(deviceId); });
                 };
-                setImmediate(() => finishRest().catch(e => log('[ai-chunk] background: ' + e.message)));
-                log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' firstReady blocks=' + blockCount + ' chunk0Ms=' + first.durationMs);
             } else {
+                if (intent !== 'music' && sentences.some(slot => !slot.u)) {
+                    sentences = await timed('tts', () => Promise.all(sentences.map(async slot => {
+                        if (slot.u) return slot;
+                        const part = await ttsPart(slot.t, cfg, voice, lang);
+                        return Object.assign({}, part, { d: slot.d });
+                    })));
+                }
                 continuous = intent !== 'music' && sentences.length > 1
                     ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
             }
@@ -2939,6 +3030,7 @@ mute_off｜取消静音
                 llmReq: ctx.debug,
             }, qMedia, qTrim));
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
+            if (startBackground) startBackground();
         } catch (e) {
             if (questionScope.getStore()?.cancelled || e.message === 'TTS_CANCELLED') {
                 log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' cancelled totalMs=' + totalMs());
@@ -3315,6 +3407,13 @@ mute_off｜取消静音
         // 与 replyFor 首屏取 streamMeta.starts 保持同一口径；非分块 reply 无 streamMeta 时回落 continuous.starts。
         const starts = r.streamMeta?.streaming && Array.isArray(r.streamMeta.starts)
             ? r.streamMeta.starts : r.continuous.starts;
+        // 真·增量合成后，请求的页可能还属于后台尚未合成完的块：starts 里还没有时间戳。
+        // 这时不能回 200 带 0 时间戳（固件会判 at<=previous 丢弃并白白耗掉 3 次重试），
+        // 回 202 pending 让固件稍后重取；块合并完成写入 starts 后自然 200。
+        if (r.streamMeta?.streaming) {
+            const end = Math.min(start + 5, r.sentences.length);
+            for (let i = start; i < end; i++) if (starts[i] === undefined || starts[i] === null) return res.status(202).end('pending');
+        }
         const pages = r.sentences.slice(start, start + 5).map((s, i) => (starts[start + i] || 0) + ':'
             + String(s.d || s.t || '').replace(/[|~^]/g, ' ').replace(/[\r\n]/g, '').slice(0, 120)).join('~');
         res.type('text/plain').send(r.sid + '|' + r.seq + '|' + start + '|' + pages);
@@ -3348,8 +3447,11 @@ mute_off｜取消静音
         const actions = (r.sys || []).map((a) => normalizeSelfAction(a)).filter(Boolean);
         if (req.query.followup === '1') {
             const f = commandsOf(id).followup;
+            // 分块续播应答在首块提交时后续页尚未合成（u 为空，后台逐块补齐）；
+            // followup 在应答刚到时就取，不能按「每句都已有 u」判定，否则长回答永远禁跟问。
+            const allAudio = r.streamMeta?.streaming ? r.sentences?.length > 0 : r.sentences?.every(s => !!s.u);
             const allowed = f.enabled && !r.fallback && !r.ended && r.intent === 'chat'
-                && r.sentences?.every(s => !!s.u) && (f.strategy === 'always' || r.listenNext === true);
+                && allAudio && (f.strategy === 'always' || r.listenNext === true);
             actions.push('followup:' + (allowed ? f.maxTurns : 0) + ':' + f.delayMs);
         }
         return res.end(actions.join(','));
@@ -3622,6 +3724,6 @@ mute_off｜取消静音
 
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl, speakVoiceFor,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
-    splitScreenPages, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
+    splitScreenPages, planReplyPages, prepareChunkedReply, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
     rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
     askedDayIndex, formatAskedDay, stripRefusalEcho };
