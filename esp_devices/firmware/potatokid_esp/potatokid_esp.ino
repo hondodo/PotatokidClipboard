@@ -319,7 +319,8 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           时间戳 + 本地是否改过」随心跳上报；后台据此要么跟随设备实际值，要么在
 //           管理员另存音量时用新时间戳下发。修「调到 10，重启又被后台值顶回去」。
 // oled-9.0：提醒与闹钟——speech URL 携带 rem/sm 标记，闹钟响铃态支持任意键/指定键停止。
-static const char *APP_VER             = "oled-9.0";
+// oled-9.1：分块续播——首块即播，后续块在播放期间串行写进同一 ring，块间零停顿。
+static const char *APP_VER             = "oled-9.1";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -630,6 +631,17 @@ static SemaphoreHandle_t streamGo = nullptr;         // 主循环/netTask → st
 // 后旧任务继续用旧 URL 把尾巴写进新 ring」的竞态（第二次接着播零点几秒）。
 static volatile uint32_t streamEpoch = 0;
 
+// oled-9.1 分块续播：服务端首块即下发，后续块在播放期间按需领取。
+// streamTask 下完块 N 后若还有块 N+1 且已就绪，不置 streamEof，继续把 N+1 写进
+// 同一个 ring；ampI2sTask 全程不停、ring 不清、帧数连续 → 块间零停顿。
+// 只有最后一块（或后续块失败/超时）才置 streamEof 收尾。
+static bool     aiStreamMode = false;            // 本次应答是否走分块续播
+static uint32_t aiStreamSid = 0, aiStreamSeq = 0;
+static uint8_t  aiChunkIdx = 0;                  // 当前正在下的块序号（0-based）
+static uint8_t  aiChunkTotal = 0;                // 总块数
+static char     aiStreamId[40] = {0};            // 续块共用的播放 id（ai<seq>）
+static uint8_t  aiChunkFailReason = 0;           // 0=无 1=超时 2=领取失败 3=HTTP错
+
 // oled-7.48 播放诊断：随心跳上报，用来定位「只播一小节/很快/卡顿」真因，不猜。
 // 全部为累计快照，ampStartStream 时清零；跨任务读取无需精确，够定位即可。
 static volatile uint32_t diagDecodedFrames = 0;       // mp3Drain 成功解出的帧数
@@ -742,6 +754,7 @@ static size_t streamWrite(const uint8_t *src, size_t len);
 static size_t streamRead(int16_t *dst, uint32_t frames, uint8_t ch);
 static bool ampStartStream(const AmpJob &j);
 void ampStreamTask(void *);
+static int aiFetchChunk(uint8_t idx, String &urlOut);  // oled-9.1 分块续播：领取第 idx 块 URL
 void ampI2sTask(void *);   // oled-7.51：专职流式 I2S 写入的高优先级任务
 // 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
 void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
@@ -4987,6 +5000,7 @@ void aiAbort() {
   aiFollowAt = 0; aiFollowMax = 0; aiFollowLocal = false; aiReplyPlayFailed = false;
   if (aiContinuous) aiMemoryLog("abort");
   aiContinuous = false; aiContinuousFailed = false;
+  aiStreamMode = false; aiChunkIdx = 0; aiChunkTotal = 0; aiChunkFailReason = 0;
   aiPaged = false; aiPagedUrl = "";
   portENTER_CRITICAL(&aiPageMux);
   aiPageEpoch++; aiPageRequestStart = -1; aiPageMailReady = false;
@@ -5157,12 +5171,34 @@ void aiParseReply(const String &raw) {
   // 主界面」，而事件日志里只有一条 [ai] reply（被判重 return 的那次不打日志）。
   if (seq == 0 || seq <= aiLastSeq) return;   // 已处理过 / 过期：直接忽略，绝不动播放
   // 新协议先完整校验，再中止旧播放；不额外复制字幕对象。
-  bool paged = raw.substring(p2 + 1).startsWith("@page:");
+  // oled-9.1 @stream: totalMs^chunkTotal^chunkReady^totalPages^chunk0url^ms:text~...
+  //   首屏 5 页，与 @page: 相同；音频分块在 streamTask 内串行续写到同一 ring。
+  bool streamMode = raw.substring(p2 + 1).startsWith("@stream:");
+  bool paged = raw.substring(p2 + 1).startsWith("@page:") || streamMode;
   bool continuous = paged || raw.substring(p2 + 1).startsWith("@cont:");
   int pageStart = -1, totalPages = 0;
   int audioEnd = -1, audioStart = -1;
   uint32_t duration = 0;
-  if (continuous) {
+  uint8_t chunkTotal = 0, chunkReady = 0;
+  String firstChunkUrl;
+  if (streamMode) {
+    // @stream: 体的字段顺序：duration ^ chunkTotal ^ chunkReady ^ totalPages ^ url ^ pages
+    int f1 = raw.indexOf('^', p2 + 8);
+    int f2 = f1 < 0 ? -1 : raw.indexOf('^', f1 + 1);
+    int f3 = f2 < 0 ? -1 : raw.indexOf('^', f2 + 1);
+    int f4 = f3 < 0 ? -1 : raw.indexOf('^', f3 + 1);
+    int f5 = f4 < 0 ? -1 : raw.indexOf('^', f4 + 1);
+    if (f1 < 0 || f2 < 0 || f3 < 0 || f4 < 0 || f5 < 0) return;
+    duration = raw.substring(p2 + 8, f1).toInt();
+    chunkTotal = raw.substring(f1 + 1, f2).toInt();
+    chunkReady = raw.substring(f2 + 1, f3).toInt();
+    totalPages = raw.substring(f3 + 1, f4).toInt();
+    firstChunkUrl = raw.substring(f4 + 1, f5);
+    if (!duration || duration > 180000 || chunkTotal < 1 || chunkTotal > 30
+        || chunkReady < 1 || chunkReady > chunkTotal || totalPages < 1 || totalPages > 30
+        || !firstChunkUrl.length() || firstChunkUrl.length() > 200) return;
+    audioStart = f4; audioEnd = f5; pageStart = f5 + 1;
+  } else if (continuous) {
     audioStart = raw.indexOf('^', p2 + 7);
     audioEnd = raw.indexOf('^', audioStart + 1);
     if (audioStart < 0 || audioEnd < 0 || audioEnd - audioStart > 180) return;
@@ -5221,7 +5257,14 @@ void aiParseReply(const String &raw) {
   aiContinuous = continuous; aiContinuousFailed = false;
   aiDurationMs = duration; aiWrittenFrames = 0;
   aiMemoryLog("before-parse");
-  String mergedUrl = continuous ? raw.substring(audioStart + 1, audioEnd) : "";
+  String mergedUrl = streamMode ? firstChunkUrl : (continuous ? raw.substring(audioStart + 1, audioEnd) : "");
+  // oled-9.1：初始化分块续播状态（切条/打断时 aiAbort 会清零，见下）。
+  aiStreamMode = streamMode;
+  aiStreamSid = sid; aiStreamSeq = seq;
+  aiChunkIdx = 0; aiChunkTotal = streamMode ? chunkTotal : 0;
+  aiChunkFailReason = 0;
+  String aiId = "ai" + String(seq);
+  strncpy(aiStreamId, aiId.c_str(), sizeof(aiStreamId) - 1); aiStreamId[sizeof(aiStreamId) - 1] = 0;
   aiPaged = paged; aiPageBase = 0; aiPageTotal = totalPages; aiSubtitleSid = sid;
   aiPagedUrl = paged ? mergedUrl : "";
   portENTER_CRITICAL(&aiPageMux);
@@ -6364,6 +6407,40 @@ static void releasePrefetchIfReady(uint32_t dl) {
            (unsigned)(millis() - prefetchBlockedAt));
 }
 
+// oled-9.1：领取第 idx 块音频 URL。返回 true 且 urlOut 写入相对 URL。
+// 202=还没合好（调用方稍后重试）；410=该块合成失败；404/其它=应答失效，放弃续播。
+// 在 streamTask 内同步调用（独立任务，不阻塞主循环/心跳）。
+static int aiFetchChunk(uint8_t idx, String &urlOut) {
+  if (!netEnabled || WiFi.status() != WL_CONNECTED) return -1;  // 网络不可用，稍后重试
+  String url = serverBase + "/api/device/esp/ai-reply/chunk?deviceId=" + deviceId
+      + "&sid=" + String(aiStreamSid) + "&seq=" + String(aiStreamSeq) + "&idx=" + String(idx);
+  WiFiClient client;
+  HTTPClient http;
+  if (!http.begin(client, url)) return -1;
+  http.setConnectTimeout(1200); http.setTimeout(1500);
+  int code = http.GET();
+  String body;
+  if (code == 200) {
+    int len = http.getSize();
+    if (len > 0 && len < 512) body = http.getString();
+  }
+  http.end();
+  if (code == 200 && body.length()) {
+    // body: sid|seq|idx|url
+    int p1 = body.indexOf('|'), p2 = body.indexOf('|', p1 + 1), p3 = body.indexOf('|', p2 + 1);
+    if (p3 > 0 && body.substring(0, p1) == String(aiStreamSid)
+        && body.substring(p1 + 1, p2) == String(aiStreamSeq)
+        && body.substring(p2 + 1, p3) == String(idx)) {
+      urlOut = body.substring(p3 + 1);
+      if (urlOut.length() && urlOut.length() < 384) return 1;   // 就绪
+    }
+    return -2;                                                   // 内容校验失败
+  }
+  if (code == 202) return 0;    // pending
+  if (code == 410) return 2;    // failed
+  return -2;                    // 404/其它：应答失效
+}
+
 void ampStreamTask(void *) {
   for (;;) {
     if (streamGo) xSemaphoreTake(streamGo, portMAX_DELAY);
@@ -6384,8 +6461,10 @@ void ampStreamTask(void *) {
         ? String(url) : serverBase + String(url);
 
     // oled-7.61 断流自动重试：整个下载流程最多跑 STREAM_MAX_RETRY+1 遍。
+    // oled-9.1：分块续播时，每块各自享有 STREAM_MAX_RETRY+1 遍重试（attempt 在续块时归零）。
     // 注意所有失败/收尾分支在写全局标志前都要确认 myEpoch 仍有效。
-    for (uint8_t attempt = 0; attempt <= STREAM_MAX_RETRY; attempt++) {
+    uint8_t attempt = 0;
+    while (attempt <= STREAM_MAX_RETRY) {
       if (myEpoch != streamEpoch || !streamActive || streamAbort) break;
 
       WiFiClient client;
@@ -6611,6 +6690,7 @@ void ampStreamTask(void *) {
         espEvent("[stream] retry %u/%u id=%s dl=%u", (unsigned)(attempt + 1),
                  (unsigned)(STREAM_MAX_RETRY + 1), streamId, downloaded);
         vTaskDelay(pdMS_TO_TICKS(250));
+        attempt++;                  // while 循环：手动递增，等价于原 for 的 attempt++
         continue;                   // 下一次 attempt：重新 GET 同一 URL
       }
 
@@ -6631,11 +6711,41 @@ void ampStreamTask(void *) {
           noProgress = 0;
         }
       }
-      streamEof = true;             // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
       releasePrefetchIfReady(downloaded);   // oled-7.73：下载完成才放行预取
-      espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u",
+      espEvent("[stream] done %s id=%s dl=%u/%lld frames=%u eof=%u chunk=%u/%u",
                isMp3 ? "mp3" : "wav", streamId, downloaded, (long long)contentLen,
-               (unsigned)diagDecodedFrames, (unsigned)diagEofReason);
+               (unsigned)diagDecodedFrames, (unsigned)diagEofReason,
+               aiStreamMode ? (unsigned)(aiChunkIdx + 1) : 0, aiStreamMode ? (unsigned)aiChunkTotal : 0);
+
+      // oled-9.1 分块续播：非最后一块时，领取下一块写进同一个 ring，不置 streamEof。
+      // 后台还在合成时服务端回 202，这里最多等约 12s（远小于当前块播放时长）；
+      // 代次变化/打断则立即放弃。下一块失败(410)/失效(404)时置失败收尾，绝不清空在播的 ring。
+      if (aiStreamMode && (aiChunkIdx + 1) < aiChunkTotal) {
+        String nextUrl;
+        int fr = -1;
+        uint32_t fetchStart = millis();
+        while (aiChunkIdx + 1 < aiChunkTotal && myEpoch == streamEpoch
+               && streamActive && !streamAbort && millis() - fetchStart < 12000) {
+          fr = aiFetchChunk(aiChunkIdx + 1, nextUrl);
+          if (fr == 1) break;                       // 就绪
+          if (fr == 2 || fr == -2) break;           // 失败/失效，不再等
+          vTaskDelay(pdMS_TO_TICKS(300));           // 0=pending 或 -1=网络暂不可用
+        }
+        if (fr == 1 && myEpoch == streamEpoch && streamActive && !streamAbort) {
+          aiChunkIdx++;
+          strncpy(url, nextUrl.c_str(), sizeof(streamUrlSnap) - 1);
+          url[sizeof(streamUrlSnap) - 1] = 0;
+          full = (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)
+              ? String(url) : serverBase + String(url);
+          attempt = 0;                              // 每块独立重试预算；while 顶部会重新校验代次
+          espEvent("[stream] chunk-next idx=%u url=%.100s", (unsigned)aiChunkIdx, url);
+          continue;                                 // 下载下一块，续写同一个 ring
+        }
+        // 领取失败/超时：把已下好的部分作为本次应答的结尾，标记原因后正常收尾。
+        aiChunkFailReason = (fr == 2 || fr == -2) ? 2 : 1;
+        espEvent("[stream] chunk-fetch-fail reason=%u idx=%u", (unsigned)aiChunkFailReason, (unsigned)(aiChunkIdx + 1));
+      }
+      streamEof = true;             // ampI2sTask 播完缓冲后置 ampPlayDone 收尾
       break;                        // 本条完成，退出重试循环
     }
   }

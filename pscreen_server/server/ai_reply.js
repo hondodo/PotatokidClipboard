@@ -1517,6 +1517,15 @@ mute_off｜取消静音
         }
     }
 
+    // oled-9.1 分块续播：每块页数，以及支持该协议的最低固件版本。
+    // 分块后每块是独立 WAV（带 Content-Length），固件把后续块写进同一个 ring，
+    // 块间不 end I2S、不重新攒预缓冲；字幕时间轴按块内偏移（每块从 0 计）。
+    const STREAM_CHUNK_PAGES = 5;
+    function supportsStreamChunks(deviceId) {
+        const v = /^oled-(\d+)\.(\d+)$/.exec(String(commandMachineOf(deviceId)?.appVersion || ''));
+        return !!v && (+v[1] > 9 || (+v[1] === 9 && +v[2] >= 1));
+    }
+
     // Provider budgets are independent; limits cover this service process only.
     const ttsSchedulers = {
         bailian: createTtsScheduler({ concurrency: 3, rpm: 180 }),
@@ -2533,20 +2542,20 @@ mute_off｜取消静音
     }
 
     // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。
-    async function processQuestion(deviceId, sid, wav) {
+    async function processQuestion(deviceId, sid, wav, inject) {
         const previous = activeQuestions.get(deviceId);
         if (previous) previous.cancelled = true;
         const scope = { deviceId, sid, segment: 0, cancelled: false };
         activeQuestions.set(deviceId, scope);
         Object.values(ttsSchedulers).forEach(scheduler => scheduler.cancelPending());
         try {
-            return await questionScope.run(scope, () => processQuestionInner(deviceId, sid, wav));
+            return await questionScope.run(scope, () => processQuestionInner(deviceId, sid, wav, inject));
         } finally {
             if (activeQuestions.get(deviceId) === scope) activeQuestions.delete(deviceId);
         }
     }
 
-    async function processQuestionInner(deviceId, sid, wav) {
+    async function processQuestionInner(deviceId, sid, wav, inject) {
         const cfg = readConfig();
         let question = '';
         const begunAt = Date.now();
@@ -2596,7 +2605,10 @@ mute_off｜取消静音
                 log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' trim '
                     + qTrim.trimBeforeMs + 'ms -> ' + qTrim.trimAfterMs + 'ms');
             }
-            const sttRes = await timed('stt', () => stt(sttWav, cfg));
+            // 后台「分块续播实测」注入文本：跳过 STT，其余链路（LLM/TTS/分块/下发）与真实提问完全一致。
+            const sttRes = inject
+                ? { text: inject.text, lang: inject.lang || 'zh-CN', engine: 'admin-inject' }
+                : await timed('stt', () => stt(sttWav, cfg));
             question = sttRes.text;
             // 语种在「提问侧」就定下来（STT 声学检测最可信），后面直接把语言指令
             // 交给 DeepSeek，而不是等模型自己猜、再拿回答去反推音色。
@@ -2828,8 +2840,44 @@ mute_off｜取消静音
                 + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 无标记')
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
             if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
-            const continuous = intent !== 'music' && sentences.length > 1
-                ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
+            // oled-9.1+ 分块续播：首块合好即提交，设备开口；后续块在播放期间后台续合。
+            // 老固件仍走整篇 WAV（continuous.u），协议与行为完全不变。
+            const streamOn = intent !== 'music' && supportsStreamChunks(deviceId) && sentences.length > STREAM_CHUNK_PAGES;
+            let continuous = null, streamMeta = null;
+            if (streamOn) {
+                const blockCount = Math.ceil(sentences.length / STREAM_CHUNK_PAGES);
+                const blocks = [];
+                for (let i = 0; i < blockCount; i++) blocks.push(sentences.slice(i * STREAM_CHUNK_PAGES, (i + 1) * STREAM_CHUNK_PAGES));
+                const first = await timed('mergeAudio', () => mergeAnswerAudio(blocks[0]));
+                if (!first.u) throw new Error('首块合成失败: ' + (first.error || 'unknown'));
+                continuous = { u: first.u, starts: first.starts.slice(), durationMs: first.durationMs };
+                streamMeta = { streaming: true, chunkTotal: blockCount, chunkReady: 1,
+                    chunks: [{ u: first.u, durationMs: first.durationMs }],
+                    starts: first.starts.slice(), totalMs: first.durationMs };
+                // 后续块完成后逐块累加全局时间轴：每块 begins 于前面各块时长之和。
+                const finishRest = async () => {
+                    for (let i = 1; i < blockCount; i++) {
+                        if (questionScope.getStore()?.cancelled) break;
+                        const part = await mergeAnswerAudio(blocks[i]);
+                        const cur = readReplies()[deviceId];
+                        if (!cur || String(cur.sid) !== String(sid) || !cur.streamMeta) break;
+                        const base = cur.streamMeta.chunks.reduce((s, c) => s + (c.durationMs || 0), 0);
+                        cur.streamMeta.chunks[i] = part.u ? { u: part.u, durationMs: part.durationMs } : { error: part.error || 'failed' };
+                        part.starts.forEach((st, k) => { cur.streamMeta.starts[i * STREAM_CHUNK_PAGES + k] = base + st; });
+                        cur.streamMeta.totalMs = base + (part.durationMs || 0);
+                        cur.streamMeta.chunkReady = i + 1;
+                        if (part.error) log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' block=' + i + ' failed: ' + part.error);
+                        const all = readReplies();
+                        all[deviceId] = cur;
+                        saveReplies(all);
+                    }
+                };
+                setImmediate(() => finishRest().catch(e => log('[ai-chunk] background: ' + e.message)));
+                log('[ai-chunk] device=' + deviceId + ' sid=' + sid + ' firstReady blocks=' + blockCount + ' chunk0Ms=' + first.durationMs);
+            } else {
+                continuous = intent !== 'music' && sentences.length > 1
+                    ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
+            }
             // Legacy per-segment fallback cannot carry >10 entries; make truncation explicit.
             if (!continuous?.u && sentences.length > 10) {
                 const notice = '连续语音暂不可用，请继续追问剩余内容。';
@@ -2841,8 +2889,8 @@ mute_off｜取消静音
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
             const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
             const listenNext = !ended && intent === 'chat' && cmdObj?.listenNext === true;
-            commitReply(deviceId, { sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent,
-                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false });
+            commitReply(deviceId, Object.assign({ sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent,
+                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false }, streamMeta || {}));
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -2905,6 +2953,13 @@ mute_off｜取消静音
         const sid = String(r.sid || 0).replace(/[^0-9]/g, '');
         const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
         const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
+        // oled-9.1+ 分块续播协议：首块音频随应答下发，设备在播放期间按需取后续块。
+        if (r.streamMeta?.streaming && r.continuous?.u && supportsStreamChunks(deviceId)) {
+            // 首屏只带前 5 页，与 @page: 一致；后续页沿用 /pages 预取，字幕逻辑不变。
+            const pages = r.sentences.slice(0, 5).map((s, i) => (r.streamMeta.starts[i] || 0) + ':' + clean(s.d || s.t)).join('~');
+            return sid + '|' + seq + '|@stream:' + r.streamMeta.totalMs + '^' + r.streamMeta.chunkTotal
+                + '^' + r.streamMeta.chunkReady + '^' + r.sentences.length + '^' + r.continuous.u + '^' + pages;
+        }
         // 只向已上报 8.08+ 的固件下发新协议；旧设备保留逐段音频。
         const version = /^oled-(\d+)\.(\d+)$/.exec(String(commandMachineOf(deviceId)?.appVersion || ''));
         if (r.continuous?.u && version && (+version[1] > 8 || (+version[1] === 8 && +version[2] >= 8))) {
@@ -3220,6 +3275,21 @@ mute_off｜取消静音
             + String(s.d || s.t || '').replace(/[|~^]/g, ' ').slice(0, 120)).join('~');
         res.type('text/plain').send(r.sid + '|' + r.seq + '|' + start + '|' + pages);
     });
+    // oled-9.1+ 分块续播：播放期间按需领取第 idx 块音频（0-based）。
+    // 带 sid/seq 校验，防止旧应答的块串进新流；块还没合好回 202 让设备稍后重试；
+    // 块合成失败回 410 让设备走降级（跳过该块，字幕仍按时间轴前进）。
+    app.get('/api/device/esp/ai-reply/chunk', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const r = readReplies()[String(req.query.deviceId || '')];
+        const idx = Number(req.query.idx);
+        if (!r?.streamMeta?.streaming || !Number.isInteger(idx) || idx < 1 || idx >= r.streamMeta.chunkTotal
+            || String(r.sid) !== String(req.query.sid) || String(r.seq) !== String(req.query.seq)
+            || !supportsStreamChunks(String(req.query.deviceId || ''))) return res.status(404).end();
+        const block = r.streamMeta.chunks[idx];
+        if (!block) return res.status(202).end('pending');
+        if (!block.u) return res.status(410).end('failed');
+        return res.type('text/plain').send(r.sid + '|' + r.seq + '|' + idx + '|' + block.u);
+    });
     app.get('/api/device/esp/ai-reply/sys', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
         res.type('text/plain');
@@ -3252,6 +3322,37 @@ mute_off｜取消静音
         });
         return true;
     }
+
+    // oled-9.1 分块续播实测：把后台输入的长文本当作已识别问题，走完整 LLM/TTS/分块/下发链路。
+    // 目的只在真机日志对照，故必须是在线且已升级 9.1+ 的 ESP 主机；注入不影响 STT 之外的任何环节。
+    app.post('/api/admin/ai-reply/text-ask', requireAdmin, (req, res) => {
+        const cfg = readConfig();
+        if (!cfg.enabled) return jsonFail(res, '智能应答未开启，请先开启');
+        const id = safeDeviceId(String(req.body?.deviceId || ''));
+        const machine = commandMachineOf(id);
+        if (!id || !machine || !/^esp/i.test(id)) return jsonFail(res, '请选择有效的 ESP 主机');
+        const m = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
+        if (!m || (+m[1] < 9 || (+m[1] === 9 && +m[2] < 1)))
+            return jsonFail(res, '该主机固件不支持分块续播，请先升级到 oled-9.1 或更新版本');
+        if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
+            return jsonFail(res, '设备近期未上报，请确认在线后再实测');
+        const question = String(req.body?.text || '').trim();
+        if (!question || question.length > 500) return jsonFail(res, '请输入 1 至 500 字问题');
+        const lang = String(req.body?.lang || '') === 'zh-HK' ? 'zh-HK' : 'zh-CN';
+        // 设备解析要求 seq 单调递增；毫秒时间戳天然大于历史 seq。
+        const sid = Date.now();
+        // 最小合法 16k/mono WAV（0.02s 静音）供 saveQuestionMedia/trim 路径使用（注入时不做 STT）。
+        const silent = Buffer.alloc(44 + 640, 0);
+        silent.write('RIFF', 0); silent.writeUInt32LE(silent.length - 8, 4); silent.write('WAVEfmt ', 8);
+        silent.writeUInt32LE(16, 16); silent.writeUInt16LE(1, 20); silent.writeUInt16LE(1, 22);
+        silent.writeUInt32LE(16000, 24); silent.writeUInt32LE(32000, 28);
+        silent.writeUInt16LE(2, 32); silent.writeUInt16LE(16, 34); silent.write('data', 36); silent.writeUInt32LE(640, 40);
+        // 异步执行，不阻塞响应；processQuestion 内部已全量 try/catch。
+        processQuestion(id, sid, silent, { text: question, lang }).catch((e) => log('[ai-ask] 未捕获异常: ' + e.message));
+        log('[ai-ask] device=' + id + ' sid=' + sid + ' injected len=' + question.length);
+        return jsonOk(res, { sid, device: id, lang,
+            hint: '记录此 sid，在设备日志按该 sid 筛 [stream] chunk-next 与 [play] end；块间 und 应为 0、gap 应较小' });
+    });
 
     // 调试/管理：查看某设备最近应答与会话轮数。
     app.get('/api/admin/ai-reply/status/:deviceId', requireAdmin, (req, res) => {

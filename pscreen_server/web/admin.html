@@ -1123,6 +1123,16 @@
           <span class="hint">经确认后让主机开麦录音，检测到说完即自动上传提问；一直不说话约 8 秒后自动取消，最长 30 秒。忙碌拒绝，90 秒未领取取消。需 oled-8.00 或更新固件</span>
           <span class="hint" id="ai-test-status"></span>
         </div>
+        <details style="margin:10px 0;padding:12px;border:1px solid var(--border);border-radius:8px">
+          <summary style="cursor:pointer;font-weight:600">分块续播实测（oled-9.1+）</summary>
+          <p class="hint">用一段长文本走完整链路（LLM + TTS + 分块合成 + 下发设备），把文本当作已识别的问题直接提问。用于对照真机日志：记下本次 sid，在设备日志里筛该 sid 的 [stream] chunk-next / [play] end 事件，看块间是否出现 und（断供）或 gap（主循环卡顿）。老固件不会走分块，请确认主机已升级到 oled-9.1。</p>
+          <textarea id="ai-ask-input" rows="3" maxlength="500" placeholder="粘贴一段会生成长回答的问题，例如：请背诵《春江花月夜》并逐句讲解" style="width:100%;box-sizing:border-box" aria-label="实测问题"></textarea>
+          <div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap;align-items:center">
+            <button id="ai-ask-btn" type="button" class="btn primary">下发实测提问</button>
+            <span class="hint" id="ai-ask-status" role="status"></span>
+          </div>
+          <div id="ai-ask-result" style="overflow-wrap:anywhere"></div>
+        </details>
         <div id="ai-history-list"></div>
         <audio id="ai-audio" style="display:none"></audio>
       </div>
@@ -1234,7 +1244,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261215aiworkspace"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261215chunkstream"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261215rempreview"></script>

@@ -935,6 +935,25 @@
       } catch (e) { $('ai-text-test-status').textContent = '执行未完成：' + e.message + '。请先核对设备，勿盲目重复执行。'; }
       finally { $('ai-text-test-parse').disabled = false; }
     });
+    $('ai-ask-btn')?.addEventListener('click', async () => {
+      const btn = $('ai-ask-btn');
+      const dev = $('ai-test-dev')?.value || '';
+      const text = $('ai-ask-input')?.value.trim() || '';
+      if (!dev) { toast('请先在上方选择测试主机', 'err'); return; }
+      if (!text) { toast('请输入要实测的问题文本', 'err'); return; }
+      if (!confirm('将把这段文本当作提问下发给主机 ' + dev + '，真实走 LLM + 语音合成并播放。主机需已升级 oled-9.1+。确认继续？')) return;
+      btn.disabled = true;
+      $('ai-ask-status').textContent = '已下发，正在走完整链路（识别已跳过，LLM + TTS + 分块合成）…';
+      $('ai-ask-result').textContent = '';
+      try {
+        const result = await api('/api/admin/ai-reply/text-ask', { method: 'POST', body: JSON.stringify({ deviceId: dev, text }) });
+        $('ai-ask-status').textContent = '已下发，sid=' + result.sid + '（' + result.lang + '）';
+        $('ai-ask-result').innerHTML = testSection('真机日志对照', result.hint)
+          + testSection('本次请求', { sid: result.sid, device: result.device, question: text });
+        toast('已下发，请观察设备播放并在日志中按 sid 对照', 'ok');
+      } catch (e) { $('ai-ask-status').textContent = '下发失败：' + e.message; }
+      finally { btn.disabled = false; }
+    });
     $('ai-history-reload')?.addEventListener('click', () => { aiRefreshHistory(); });
     $('ai-history-dev')?.addEventListener('change', () => { aiRefreshHistory(); });
     $('ai-history-clear')?.addEventListener('click', async () => {
