@@ -1146,10 +1146,16 @@ function attachAiReply(app, opts) {
 【提醒与闹钟】当前设备可见的条目（id 原样使用，不得编造）：
 ${reminderLines}
 - 查询「有哪些闹钟/提醒」：{"intent":"reminder","say":"简短回应","reminder":{"op":"list"}}
-- 新建：{"intent":"reminder","say":"...","reminder":{"op":"create","kind":"alarm|reminder","name":"名称","at":"HH:MM","days":[1,2,3,4,5],"text":"播报内容"}}
+- 新建（一次性提醒示例）：{"intent":"reminder","say":"好的，到点提醒你。","reminder":{"op":"create","kind":"reminder","name":"喝水提醒","at":"11:30","text":"该喝水啦","repeatMode":"once"}}
+- 新建（周期性示例）：{"intent":"reminder","say":"好的，工作日早上叫你。","reminder":{"op":"create","kind":"alarm","name":"起床闹钟","at":"07:00","text":"起床啦","days":[1,2,3,4,5]}}
 - 修改时间/内容：{"intent":"reminder","say":"...","reminder":{"op":"update","id":"上面的id","at":"HH:MM","text":"..."}}
 - 删除/开启/关闭/跳过本次：op 取 delete / enable / disable / skip，带 id。
-- 时间解析：用户说「明早七点半」→ at=07:30、「工作日」→ days=[1,2,3,4,5]、「每天」→ days=[0,1,2,3,4,5,6]。用户没给具体时间时用 chat 追问，不得编造。
+- 【重复周期铁律，必须遵守】
+  · 提醒（kind=reminder）：用户没有明确说「每天」「工作日」「每周几/哪几天」时，一律建成【只响一次】——必须带 "repeatMode":"once"，且不要输出 days。只有用户明确给了重复日，才按下面的 days 规则建周期性提醒。
+  · 闹钟（kind=alarm）：用户没有明确说重复日（既没说每天/工作日，也没说每周几/哪几天）时，禁止直接 create！必须用 chat 追问，say 里问「这个闹钟是每天响，还是固定星期几响？」，并带 "listenNext":true；等用户下一轮回答后再按回答建 create。只有用户一开口就明确了重复日，才直接 create。闹钟同样支持只响一次（用户说「就这一次/明天早上叫我一次」→ "repeatMode":"once"，不带 days）。
+  · 追问示例：{"intent":"chat","say":"这个闹钟每天响，还是固定星期几响？","listenNext":true}。追问时不要同时创建任何提醒/闹钟。
+- days 取值：每天=[0,1,2,3,4,5,6]、工作日=[1,2,3,4,5]、周末=[0,6]、周三=[3]、周一三五=[1,3,5]（0=周日，1=周一…6=周六）。给了 days 就不要再带 repeatMode。
+- 时间解析：用户说「明早七点半」→ at=07:30。用户没给具体时间时用 chat 追问（带 listenNext:true），不得编造。
 - 删除或修改必须复述确认：say 里写清「已删除X」「已把X改到Y」，让用户在播报里能听出改了什么。
 
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
@@ -2897,6 +2903,16 @@ mute_off｜取消静音
             if (rm.name) target.name = String(rm.name).slice(0, 40);
             if (rm.at) target.at = String(rm.at).slice(0, 5);
             if (rm.text) target.text = String(rm.text).slice(0, 60);
+            // 重复周期：让后台文字测试能核对「一次性 / 每天 / 星期几」，与真实执行口径一致。
+            if (rm.repeatMode === 'once' || rm.onceDate) {
+                target.repeat = '仅一次' + (typeof rm.onceDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rm.onceDate) ? `（${rm.onceDate}）` : '（当天）');
+            } else if (Array.isArray(rm.days) && rm.days.length) {
+                const wk = ['日', '一', '二', '三', '四', '五', '六'];
+                const ds = [...new Set(rm.days.map(Number))].filter((d) => d >= 0 && d <= 6).sort();
+                target.repeat = ds.length === 7 ? '每天' : ds.length === 5 && ds.join(',') === '1,2,3,4,5' ? '工作日' : '每周' + ds.map((d) => wk[d]).join('');
+            } else {
+                target.repeat = '（未指定重复，服务端按默认处理）';
+            }
             return {
                 intent: 'reminder', valid: true, targets: [target], reads: [],
                 message: '提醒操作校验通过；尚未执行，真实执行会改动该主机的提醒配置',
