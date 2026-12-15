@@ -320,7 +320,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           管理员另存音量时用新时间戳下发。修「调到 10，重启又被后台值顶回去」。
 // oled-9.0：提醒与闹钟——speech URL 携带 rem/sm 标记，闹钟响铃态支持任意键/指定键停止。
 // oled-9.1：分块续播——首块即播，后续块在播放期间串行写进同一 ring，块间零停顿。
-static const char *APP_VER             = "oled-9.1";
+// oled-9.2：心跳应答的 sid/seq 用 strtoul 按 uint32 解析——测试台/远端注入的 sid 可达
+//           2147483648（>INT32_MAX），String::toInt() 会饱和成 2147483647，既过不了判重、
+//           又对不上服务端，导致设备收而不播。纯解析替换，不碰播放/OTA/心跳路径。
+static const char *APP_VER             = "oled-9.2";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5163,8 +5166,12 @@ void aiParseReply(const String &raw) {
   if (p1 < 0) return;
   int p2 = raw.indexOf('|', p1 + 1);
   if (p2 < 0) return;
-  uint32_t sid = (uint32_t)raw.substring(0, p1).toInt();
-  uint32_t seq = (uint32_t)raw.substring(p1 + 1, p2).toInt();
+  // oled-9.2：必须用 32 位无符号解析。String::toInt() 是 32 位有符号，
+  // 测试台/远端注入的 sid 可达 2147483648（>INT32_MAX）会饱和成 2147483647，
+  // 既触发 seq<=aiLastSeq 误判重、又与服务端下发的 sid 对不上而收而不播。
+  // 用 substring 临时串的 c_str() 直接喂 strtoul，不新增常驻缓冲区。
+  uint32_t sid = (uint32_t)strtoul(raw.substring(0, p1).c_str(), nullptr, 10);
+  uint32_t seq = (uint32_t)strtoul(raw.substring(p1 + 1, p2).c_str(), nullptr, 10);
   // oled-7.89：判重必须放在停播之前。心跳每 20s 会把「同一条应答」重复下发
   // （replies.json 保留到下次提问），旧顺序先 aiAbort 再判 seq，于是每次重复
   // 心跳都把正在播的句子掐断一次——现场就是「第一句/第三句播 1.5~18s 后跳回
@@ -5420,9 +5427,11 @@ static void aiSubtitleTick(uint32_t ms) {
     String body(aiPageMailbox);
     int p1 = body.indexOf('|'), p2 = body.indexOf('|', p1 + 1), p3 = body.indexOf('|', p2 + 1);
     int start = p3 > 0 ? body.substring(p2 + 1, p3).toInt() : -1;
+    // oled-9.2：同样按 uint32 解析 sid/seq，否则大 sid 饱和后与 aiSubtitleSid 对不上，
+    // 分页字幕校验失败丢弃——与心跳主链路保持同一解析口径。
     bool valid = p1 > 0 && p2 > p1 && p3 > p2
-        && (uint32_t)body.substring(0, p1).toInt() == aiSubtitleSid
-        && (uint32_t)body.substring(p1 + 1, p2).toInt() == aiLastSeq
+        && (uint32_t)strtoul(body.substring(0, p1).c_str(), nullptr, 10) == aiSubtitleSid
+        && (uint32_t)strtoul(body.substring(p1 + 1, p2).c_str(), nullptr, 10) == aiLastSeq
         && start == aiPageBase + voiceListCount;
     int count = 0, pos = p3 + 1; uint32_t previous = aiPageMs[voiceListCount - 1];
     while (valid && pos < (int)body.length()) {

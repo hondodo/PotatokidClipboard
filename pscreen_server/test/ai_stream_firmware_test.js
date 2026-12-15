@@ -8,8 +8,15 @@ const fw = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/pota
 const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
-    // Version gate must be bumped so server only sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.1"/, 'firmware version not bumped to oled-9.1');
+    // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
+    has(/APP_VER\s*=\s*"oled-9\.[12]"/, 'firmware version below oled-9.1');
+
+    // oled-9.2: heartbeat sid/seq must be parsed as uint32 via strtoul, not 32-bit signed toInt.
+    // 2147483648 (INT32_MAX+1) would saturate to 2147483647 and fail dedup / sid match.
+    has(/uint32_t sid = \(uint32_t\)strtoul\(raw\.substring\(0, p1\)\.c_str\(\), nullptr, 10\)/, 'reply sid not parsed with strtoul');
+    has(/uint32_t seq = \(uint32_t\)strtoul\(raw\.substring\(p1 \+ 1, p2\)\.c_str\(\), nullptr, 10\)/, 'reply seq not parsed with strtoul');
+    has(/strtoul\(body\.substring\(0, p1\)\.c_str\(\), nullptr, 10\) == aiSubtitleSid/, 'subtitle-page sid not parsed with strtoul');
+    has(/strtoul\(body\.substring\(p1 \+ 1, p2\)\.c_str\(\), nullptr, 10\) == aiLastSeq/, 'subtitle-page seq not parsed with strtoul');
 
     // Protocol recognition + field extraction.
     has(/streamMode = raw\.substring\(p2 \+ 1\)\.startsWith\("@stream:"\)/, '@stream: not recognized');
@@ -48,5 +55,5 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // Explicit forward declaration for Arduino auto-prototype safety.
     has(/static int aiFetchChunk\(uint8_t idx, String &urlOut\);\s*\/\/ oled-9\.1/, 'aiFetchChunk forward declaration missing');
 
-    console.log('PASS firmware oled-9.1 static consistency: protocol, state, fetch, seamless ring continuation, version gate');
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
