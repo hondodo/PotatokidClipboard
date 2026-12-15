@@ -107,7 +107,11 @@
   }
 
   function remStatusText(r) {
-    if (!r.enabled) return '已停用';
+    if (!r.enabled) {
+      // 一次性条目响过后服务端会自动置 enabled=false，这里明确标「已完成」。
+      if (r.repeatMode === 'once' && r.lastFiredAt) return '已完成（一次性）';
+      return '已停用';
+    }
     if (r.lastResult === 'failed') return '上次触发失败';
     // 提醒数据写的是 lastFiredAt，不是 smart 场景的 lastRunAt。
     // 之前误判 lastRunAt 导致已触发的条目一直显示「还没触发过」。

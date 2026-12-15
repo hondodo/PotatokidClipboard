@@ -6322,7 +6322,7 @@ function attachAdmin(app, options = {}) {
     }
 
     /** 触发一条提醒/闹钟：合成序列 → 入队 → 记结果。串行化避免多条同时触发抢 ffmpeg。 */
-    function fireReminder(item) {
+    function fireReminder(item, opts = {}) {
         const spec = reminderStore.playSpec(item);
         const run = reminderSeq.then(async () => {
             const built = await buildReminderSequence(spec, {
@@ -6360,7 +6360,7 @@ function attachAdmin(app, options = {}) {
                 durationMs: built.durationMs,
             });
             try { fs.rmSync(built.file, { force: true }); } catch (_) {}
-            reminderStore.writeResult(item.id, { ok: true });
+            reminderStore.writeResult(item.id, { ok: true, trial: opts.trial === true });
             console.log(`[reminders] 触发「${item.name}」→ ${device}（${item.kind}/${spec.stopMode}）`);
         });
         reminderSeq = run.catch((e) => console.error('[reminders] 触发异常:', e.message));
@@ -6418,7 +6418,7 @@ function attachAdmin(app, options = {}) {
         const item = reminderStore.find(String(req.params.id));
         if (!item) return jsonFail(res, '提醒/闹钟不存在');
         if (!item.deviceId) return jsonFail(res, '该条目未绑定设备，无法试播');
-        try { await fireReminder(item); return jsonOk(res, { ok: true }, '已加入播放队列'); }
+        try { await fireReminder(item, { trial: true }); return jsonOk(res, { ok: true }, '已加入播放队列'); }
         catch (e) { return jsonFail(res, e.message); }
     });
     app.put('/api/admin/reminders/settings', requireAdmin, (req, res) => {

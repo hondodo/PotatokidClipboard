@@ -336,8 +336,13 @@ function createRemindersStore({ adminDir, readJson, writeJson, log = () => {} })
         const d = data();
         const item = d.reminders.find((r) => r.id === id);
         if (!item) return;
+        const ok = !(result && result.ok === false);
+        const trial = !!(result && result.trial);
         item.lastFiredAt = Date.now();
-        item.lastResult = result && result.ok === false ? 'failed' : 'ok';
+        item.lastResult = ok ? 'ok' : 'failed';
+        // 一次性提醒/闹钟真正到点响过之后自动停用，避免开关仍亮着让人以为还会再响。
+        // 试播（trial）不算完成，不能把还没到点的一次性提醒提前停用。
+        if (ok && !trial && item.repeatMode === 'once') item.enabled = false;
         item.nextAt = computeNextAt(item);
         save(d);
     }

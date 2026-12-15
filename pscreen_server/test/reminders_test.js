@@ -1,8 +1,11 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const {
-    normalizeReminder, shouldFire, computeNextAt, playSpec,
+    createRemindersStore, normalizeReminder, shouldFire, computeNextAt, playSpec,
     clockKey, weekdayOf, dateKeyOf, validAt, validDays,
 } = require('../server/reminders');
 
@@ -98,4 +101,31 @@ test('computeNextAt：停用为空，单次过期为空', () => {
     assert.equal(computeNextAt(old, bj('2026-12-16T06:00:00')), '');
     const daily = normalizeReminder({ kind: 'alarm', at: '07:00' }, null);
     assert.equal(computeNextAt(daily, bj('2026-12-16T06:00:00')), '07:00');
+});
+
+test('一次性提醒：真实触发后自动停用，试播不会停用，周期提醒不受影响', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-rem-test-'));
+    try {
+        const store = createRemindersStore({
+            adminDir: dir,
+            readJson: (p, fallback) => fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fallback,
+            writeJson: (p, value) => fs.writeFileSync(p, JSON.stringify(value)),
+        });
+        const once = store.create({
+            kind: 'reminder', name: '一次性', at: '12:34', repeatMode: 'once',
+            onceDate: '2026-12-15', text: '到点啦', deviceId: 'd1', enabled: true,
+        });
+        store.writeResult(once.id, { ok: true, trial: true });
+        assert.equal(store.find(once.id).enabled, true, '试播不应提前停用一次性提醒');
+        store.writeResult(once.id, { ok: true });
+        assert.equal(store.find(once.id).enabled, false, '真实触发后应自动停用');
+
+        const daily = store.create({
+            kind: 'alarm', name: '每天', at: '07:00', repeatMode: 'daily', enabled: true,
+        });
+        store.writeResult(daily.id, { ok: true });
+        assert.equal(store.find(daily.id).enabled, true, '周期闹钟继续生效');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
