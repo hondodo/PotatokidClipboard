@@ -98,11 +98,12 @@
           <span class="smart-arrow">→</span>
           <span class="smart-then">${remEsc(r.text || '（无播报内容）')}</span>
         </div>
-        <div class="smart-card-desc" style="color:var(--muted-foreground)">
+        <div class="smart-card-desc rem-params" data-act="edit" title="点此调整响铃次数、停顿秒数、铃声等" style="color:var(--muted-foreground);cursor:pointer">
           ${r.kind === 'alarm' ? `持续 ${Math.round((r.durationSec || 300) / 60)} 分钟` : `响 ${r.repeat || 3} 次`}
           · 停顿 ${r.gapSec || 0} 秒
           · 铃声 ${ring ? remEsc(ring.name) : '无'}
           · 设备 ${remEsc(remMachineName(r.deviceId))}
+          <span class="rem-params-edit" style="color:var(--accent);margin-left:6px;white-space:nowrap">✎ 调整</span>
         </div>
         <div class="smart-card-foot">
           <button class="btn small" type="button" data-act="try">试播</button>
@@ -160,12 +161,12 @@
           <div class="field" data-days><span>星期</span><div class="row gap-2">${REM_DAYS.map(([v, n]) => `<label><input type="checkbox" data-day="${v}"${days.includes(v) ? ' checked' : ''}> ${n}</label>`).join('')}</div></div>
           <div class="field" data-once hidden><span>日期</span><input type="date" data-f="onceDate" value="${remEsc(onceDate)}"></div>
           <label class="field"><span>播报内容（TTS）</span><input type="text" data-f="text" value="${remEsc(src.text || '')}" maxlength="200"></label>
+          ${k === 'alarm'
+            ? `<label class="field"><span>持续分钟（闹钟循环总时长）</span><input type="number" data-f="durationMin" min="1" max="15" value="${Math.round((src.durationSec || 300) / 60)}"></label>`
+            : `<label class="field"><span>响几次（提醒播报次数）</span><input type="number" data-f="repeat" min="1" max="20" value="${Number(src.repeat || 3)}"></label>`}
+          <label class="field"><span>停顿秒数（每轮之间）</span><input type="number" data-f="gapSec" min="0" max="60" value="${Number(src.gapSec != null ? src.gapSec : 3)}"></label>
           <label class="field"><span>铃声</span><select data-f="ringId">${ringOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.ringId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
           <label class="field"><span>目标设备</span><select data-f="deviceId">${machineOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.deviceId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
-          <label class="field"><span>停顿秒数</span><input type="number" data-f="gapSec" min="0" max="60" value="${Number(src.gapSec != null ? src.gapSec : 3)}"></label>
-          ${k === 'alarm'
-            ? `<label class="field"><span>持续分钟</span><input type="number" data-f="durationMin" min="1" max="15" value="${Math.round((src.durationSec || 300) / 60)}"></label>`
-            : `<label class="field"><span>响几次</span><input type="number" data-f="repeat" min="1" max="20" value="${Number(src.repeat || 3)}"></label>`}
         </div>
         <div class="dialog-foot">
           <button class="btn" type="button" data-cancel>取消</button>
