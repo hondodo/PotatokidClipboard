@@ -161,17 +161,6 @@ const SOURCE_PRIORITY_RULE = '\n\n【数据来源优先级】家庭设备的状�
     + '数据不足就说明无法确定，不得把当前实况当作未来预报。'
     + '网页只用于外部公共信息，不得覆盖本地实时数据；出现现在、今天等词不代表需要公网搜索。';
 
-// 讲解类放开「简短」限制：家长 systemPrompt 与 cmdMode 提示词都要求简短、尽量一句话说完，
-// 导致用户要「赏析/解析/逐句讲意思」时模型也回「太长、做不到」，实测连拒 4 次（sid 1666617942~946）。
-// 固定注入、不进 cfg.systemPrompt（那是家长自己维护的文本，会被整段覆盖）。
-// 只放开「讲解/分析」类，不放开「原文照搬/全文默写/逐字背诵」——后者仍按版权与安全规则处理。
-// 位置：拼在 formatRule 之后（盖过其上方的「简短」措辞）、webBlock 之前（联网资料仍留最末）。
-const EXPLAIN_LENGTH_RULE = '\n\n【讲解类可以展开】当用户要求讲解、赏析、解析、分析、逐句讲意思、'
-    + '解释某段文字/某句诗、讲故事、科普解释时（如「赏析」「解析」「讲讲意思」「分析一下」「这是什么意思」「给我讲讲」），'
-    + '这类是讲解请求，不受「简短、尽量一句话说完」限制：say 要分段展开、讲清楚，可以写长一些，'
-    + '多个小点之间用句号或分号分隔，仍不要用列表编号或特殊符号。'
-    + '但「整篇默写/原文照搬/逐字背诵全文」不算讲解，遇到这类仍按版权与安全规则婉拒，并主动提议改成讲解或赏析。';
-
 // 问「明天/后天/未来几天」才去取预报。实况（weather/now）只回答「现在」，
 // 拿它答「明天」就是编 —— 实测模型真的会把当前 17° 说成明天的天气。
 // 所以只要问题里出现这些词，就把 daily 预报一起注入，没有对应日期则要求它明说查不到。
@@ -2460,7 +2449,7 @@ mute_off｜取消静音
         // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
         // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
-            + langRule + formatRule + EXPLAIN_LENGTH_RULE + webBlock
+            + langRule + formatRule + webBlock
             + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
                 ? '\n连续问答：在JSON增加布尔字段listenNext。仅在打招呼、明确追问或需要用户澄清时为true；完整答复、执行完控制、播放音乐、告别或用户要求结束时为false。禁止仅为续聊而添加无意义追问。缺省false。'
                 : '');
@@ -3613,5 +3602,5 @@ mute_off｜取消静音
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl, speakVoiceFor,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     splitScreenPages, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
-    rewriteSearchQuery, FRESHNESS_RULE, SOURCE_PRIORITY_RULE, EXPLAIN_LENGTH_RULE, needsForecast, formatForecastText,
+    rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
     askedDayIndex, formatAskedDay, stripRefusalEcho };
