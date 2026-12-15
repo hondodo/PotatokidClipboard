@@ -9,7 +9,7 @@ const slack = {
     commandMachineOf: () => ({ appVersion: version }),
     readReplies: () => replies,
     traceDelivery: () => {},
-    clean: (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120),
+    clean: (s) => String(s || '').replace(/[|~^]/g, ' ').replace(/[\r\n]/g, '').slice(0, 120),
 };
 let version = 'oled-9.0';
 let replies = {};
@@ -96,6 +96,26 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '5' } }, pr);
     assert.equal(pr.code, 200);
     assert(pr.body.split('|')[3].startsWith('3500:'), 'legacy reply uses continuous.starts[5]=3500');
+
+    // 4c. Newlines from LLM-generated subtitle text must be DELETED, not replaced by a space.
+    //     "茅草都\n卷走了" -> "茅草都卷走了" (no mid-word gap on the OLED). Bug: "卷" wrapped alone.
+    version = 'oled-9.1';
+    const nlReply = streamReply();
+    nlReply.sentences[0] = s('茅草都\n卷走了');
+    replies = { esp1: nlReply };
+    raw = ctx.reply('esp1');
+    assert(!raw.includes('\n') && !raw.includes('\r'), 'replyFor must strip CR/LF from subtitle');
+    assert(raw.includes('0:茅草都卷走了'), 'newline deleted not spaced: ' + raw.slice(0, 90));
+    // /pages continuation applies the same treatment on later pages.
+    const nlFull = streamReply();
+    nlFull.sentences = Array.from({ length: 15 }, (_, i) => s(i === 5 ? '第\n六句' : '句' + (i + 1)));
+    nlFull.continuous.starts = [0, 900, 1800, 2700, 3600];
+    nlFull.streamMeta.starts = Array.from({ length: 15 }, (_, i) => i * 1000);
+    replies = { esp1: nlFull };
+    pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '5' } }, pr);
+    assert.equal(pr.code, 200);
+    assert(!pr.body.includes('\n'), '/pages must strip CR/LF from subtitle');
+    assert(pr.body.includes('5000:第六句'), 'pages newline deleted not spaced: ' + pr.body.slice(0, 90));
 
     // 4. Source-level check: background merge accumulates base from prior block durations.
     assert(/reduce\(\(s, c\) => s \+ \(c\.durationMs \|\| 0\), 0\)/.test(source), 'chunk base offset accumulation missing');

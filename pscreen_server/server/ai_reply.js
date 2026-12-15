@@ -2975,7 +2975,9 @@ mute_off｜取消静音
         if (channel) traceDelivery(deviceId, r, channel);
         const sid = String(r.sid || 0).replace(/[^0-9]/g, '');
         const seq = String(r.seq || 0).replace(/[^0-9]/g, '');
-        const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').slice(0, 120);
+        // 屏显文本里模型分句自带的 \n\r 直接删除（不换成空格）：中文行内换行换成空格会在字中间留缝，
+        // 例如「茅草都\n卷走了」应显示「茅草都卷走了」。协议分隔符 |~^ 仍替换为空格避免破坏协议。
+        const clean = (s) => String(s || '').replace(/[|~^]/g, ' ').replace(/[\r\n]/g, '').slice(0, 120);
         // oled-9.1+ 分块续播协议：首块音频随应答下发，设备在播放期间按需取后续块。
         if (r.streamMeta?.streaming && r.continuous?.u && supportsStreamChunks(deviceId)) {
             // 首屏只带前 5 页，与 @page: 一致；后续页沿用 /pages 预取，字幕逻辑不变。
@@ -3301,7 +3303,7 @@ mute_off｜取消静音
         const starts = r.streamMeta?.streaming && Array.isArray(r.streamMeta.starts)
             ? r.streamMeta.starts : r.continuous.starts;
         const pages = r.sentences.slice(start, start + 5).map((s, i) => (starts[start + i] || 0) + ':'
-            + String(s.d || s.t || '').replace(/[|~^]/g, ' ').slice(0, 120)).join('~');
+            + String(s.d || s.t || '').replace(/[|~^]/g, ' ').replace(/[\r\n]/g, '').slice(0, 120)).join('~');
         res.type('text/plain').send(r.sid + '|' + r.seq + '|' + start + '|' + pages);
     });
     // oled-9.1+ 分块续播：播放期间按需领取第 idx 块音频（0-based）。
