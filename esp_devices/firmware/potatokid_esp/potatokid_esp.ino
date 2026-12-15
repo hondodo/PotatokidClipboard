@@ -323,7 +323,9 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.2：心跳应答的 sid/seq 用 strtoul 按 uint32 解析——测试台/远端注入的 sid 可达
 //           2147483648（>INT32_MAX），String::toInt() 会饱和成 2147483647，既过不了判重、
 //           又对不上服务端，导致设备收而不播。纯解析替换，不碰播放/OTA/心跳路径。
-static const char *APP_VER             = "oled-9.2";
+// oled-9.3：修复 @stream: duration 截取偏移（p2+8 冒号 → p2+9 数字）。旧值 toInt=0
+//           触发 !duration return，长回答（>5句走分块）收到后静默丢弃、不开播。
+static const char *APP_VER             = "oled-9.3";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5190,13 +5192,16 @@ void aiParseReply(const String &raw) {
   String firstChunkUrl;
   if (streamMode) {
     // @stream: 体的字段顺序：duration ^ chunkTotal ^ chunkReady ^ totalPages ^ url ^ pages
-    int f1 = raw.indexOf('^', p2 + 8);
+    // oled-9.3 修复：@stream: 共 8 字符（p2+1 .. p2+8），数字从 p2+9 起。
+    // 旧代码用 p2+8 截取 duration 会带上冒号 ":93170"，toInt() 得 0 触发
+    // `if (!duration) return`，导致长回答（>5句）收到后静默丢弃、不开播。
+    int f1 = raw.indexOf('^', p2 + 9);
     int f2 = f1 < 0 ? -1 : raw.indexOf('^', f1 + 1);
     int f3 = f2 < 0 ? -1 : raw.indexOf('^', f2 + 1);
     int f4 = f3 < 0 ? -1 : raw.indexOf('^', f3 + 1);
     int f5 = f4 < 0 ? -1 : raw.indexOf('^', f4 + 1);
     if (f1 < 0 || f2 < 0 || f3 < 0 || f4 < 0 || f5 < 0) return;
-    duration = raw.substring(p2 + 8, f1).toInt();
+    duration = raw.substring(p2 + 9, f1).toInt();
     chunkTotal = raw.substring(f1 + 1, f2).toInt();
     chunkReady = raw.substring(f2 + 1, f3).toInt();
     totalPages = raw.substring(f3 + 1, f4).toInt();

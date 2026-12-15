@@ -9,7 +9,20 @@ const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
     // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.[12]"/, 'firmware version below oled-9.1');
+    has(/APP_VER\s*=\s*"oled-9\.[123]"/, 'firmware version below oled-9.1');
+
+    // oled-9.3: @stream: field extraction must start at p2+9, NOT p2+8.
+    // "@stream:" is 8 chars (p2+1..p2+8), so the duration digits begin at p2+9.
+    // Using p2+8 yields ":93170" -> toInt()==0 -> `if (!duration) return` -> silent drop.
+    has(/duration = raw\.substring\(p2 \+ 9, f1\)\.toInt\(\)/, '@stream duration offset wrong (must be p2+9, not p2+8)');
+    has(/int f1 = raw\.indexOf\('\^', p2 \+ 9\)/, '@stream first separator search offset should align to p2+9');
+    // f1..f5 must form a forward chain: each searches from the PREVIOUS index +1.
+    // A typo like `int f4 = ...indexOf('^', f4+1)` self-references an uninitialized
+    // variable (UB) and silently breaks parsing — must be caught here, not in a diff review.
+    has(/int f2 = f1 < 0 \? -1 : raw\.indexOf\('\^', f1 \+ 1\)/, 'f2 must chain from f1');
+    has(/int f3 = f2 < 0 \? -1 : raw\.indexOf\('\^', f2 \+ 1\)/, 'f3 must chain from f2');
+    has(/int f4 = f3 < 0 \? -1 : raw\.indexOf\('\^', f3 \+ 1\)/, 'f4 must chain from f3 (self-reference f4 is UB)');
+    has(/int f5 = f4 < 0 \? -1 : raw\.indexOf\('\^', f4 \+ 1\)/, 'f5 must chain from f4');
 
     // oled-9.2: heartbeat sid/seq must be parsed as uint32 via strtoul, not 32-bit signed toInt.
     // 2147483648 (INT32_MAX+1) would saturate to 2147483647 and fail dedup / sid match.
@@ -55,5 +68,52 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // Explicit forward declaration for Arduino auto-prototype safety.
     has(/static int aiFetchChunk\(uint8_t idx, String &urlOut\);\s*\/\/ oled-9\.1/, 'aiFetchChunk forward declaration missing');
 
-    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, version gate');
+    // ------------------------------------------------------------------
+    // oled-9.3 新增：把服务端真实生成的 @stream: 协议串喂进固件解析逻辑的
+    // JS 复刻，逐字段断言。静态"字符串在不在"检查无法捕获 p2+8/p2+9 这类
+    // 一位偏移错误——它必须靠"真协议串跑一遍解码"才能发现。
+    // 固件源码片段：f1=indexOf('^',p2+9); duration=substring(p2+9,f1).toInt()
+    // ------------------------------------------------------------------
+    const decodeStream = (raw) => {
+        const p1 = raw.indexOf('|');
+        const p2 = raw.indexOf('|', p1 + 1);
+        if (!raw.substring(p2 + 1).startsWith('@stream:')) return { streamMode: false };
+        // 与固件 oled-9.3 完全一致的偏移
+        const f1 = raw.indexOf('^', p2 + 9);
+        const f2 = f1 < 0 ? -1 : raw.indexOf('^', f1 + 1);
+        const f3 = f2 < 0 ? -1 : raw.indexOf('^', f2 + 1);
+        const f4 = f3 < 0 ? -1 : raw.indexOf('^', f3 + 1);
+        const f5 = f4 < 0 ? -1 : raw.indexOf('^', f4 + 1);
+        if ([f1, f2, f3, f4, f5].some((x) => x < 0)) return { streamMode: true, fail: 'sep' };
+        const toInt = (s) => { const m = /^\s*(\d+)/.exec(s); return m ? Number(m[1]) : 0; }; // 复刻 String::toInt
+        return {
+            streamMode: true,
+            duration: toInt(raw.substring(p2 + 9, f1)),
+            chunkTotal: toInt(raw.substring(f1 + 1, f2)),
+            chunkReady: toInt(raw.substring(f2 + 1, f3)),
+            totalPages: toInt(raw.substring(f3 + 1, f4)),
+            url: raw.substring(f4 + 1, f5),
+            pages: raw.substring(f5 + 1),
+        };
+    };
+    // 与线上真实协议同构：sid|seq|@stream:totalMs^chunkTotal^chunkReady^totalPages^url^ms:text~...
+    const sample = '2147483651|2147483651|@stream:93170^3^3^13^/api/device/esp/ai-reply/audio/ecab2de77bde3f65fbc60513.wav^0:第一句~9966:第二句~18732:第三句~28050:第四句~40626:第五句';
+    const d = decodeStream(sample);
+    assert.equal(d.streamMode, true, '@stream not recognized in simulated decode');
+    assert.equal(d.duration, 93170, `duration decode wrong: ${d.duration} (p2+8 冒号偏移会得 0)`);
+    assert.equal(d.chunkTotal, 3, 'chunkTotal decode wrong');
+    assert.equal(d.chunkReady, 3, 'chunkReady decode wrong');
+    assert.equal(d.totalPages, 13, 'totalPages decode wrong');
+    assert(d.url.startsWith('/api/device/esp/ai-reply/audio/'), 'first chunk url decode wrong');
+    assert(d.pages.startsWith('0:第一句'), 'subtitle pages decode wrong');
+    // 反例：确认旧的 p2+8 写法确实会解析成 0（证明这个测试对回归敏感）
+    const badDuration = (() => {
+        const p2 = sample.indexOf('|', sample.indexOf('|') + 1);
+        const f1 = sample.indexOf('^', p2 + 8);
+        const m = /^\s*(\d+)/.exec(sample.substring(p2 + 8, f1));
+        return m ? Number(m[1]) : 0;
+    })();
+    assert.equal(badDuration, 0, 'regression probe: old p2+8 offset should decode duration to 0');
+
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
