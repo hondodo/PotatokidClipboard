@@ -357,17 +357,73 @@
       if (fill) fill.style.width = '0%';
       if (progressTimers[kind]) { clearTimeout(progressTimers[kind]); progressTimers[kind] = 0; }
     };
+    // 预览播放：同一时刻只播一条；关闭弹窗 / 上传 / 删除时自动停播。
+    // 直接播服务端给的 url（同源接口带 cookie，绝对 URL 走 <audio> 不受 CORS 限制）。
+    let ringAudio = null;
+    let playingKey = '';
+    const resetPlayButtons = () => {
+      root.querySelectorAll('[data-ring-play]').forEach((b) => {
+        b.textContent = '▶';
+        b.classList.remove('ring-playing');
+        b.title = '预览播放';
+      });
+    };
+    const stopRingPreview = () => {
+      const audio = ringAudio;
+      ringAudio = null;   // 先置空：stop 时浏览器可能派发 error，避免误报
+      playingKey = '';
+      resetPlayButtons();
+      if (audio) {
+        try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (_) {}
+      }
+    };
+    const toggleRingPreview = (btn) => {
+      const kind = btn.dataset.ringPlay, id = btn.dataset.ringId;
+      const url = btn.dataset.ringUrl || '';
+      const key = `${kind}:${id}`;
+      if (!url) { toast('该铃声没有可播放文件', 'err'); return; }
+      if (playingKey === key) { stopRingPreview(); return; }
+      stopRingPreview();
+      const audio = new Audio();
+      audio.preload = 'auto';
+      audio.src = url;
+      audio.addEventListener('ended', () => { if (ringAudio === audio) stopRingPreview(); });
+      audio.addEventListener('error', () => {
+        if (ringAudio !== audio) return;
+        stopRingPreview();
+        toast('铃声预览失败', 'err');
+      });
+      ringAudio = audio;
+      playingKey = key;
+      btn.textContent = '⏸';
+      btn.classList.add('ring-playing');
+      btn.title = '停止预览';
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {
+          if (ringAudio !== audio) return;
+          stopRingPreview();
+          toast('无法播放该铃声', 'err');
+        });
+      }
+    };
+
     const close = () => {
+      stopRingPreview();
       Object.keys(progressTimers).forEach((k) => clearTimeout(progressTimers[k]));
       root.remove();
     };
     q('[data-close]').onclick = close; q('[data-cancel]').onclick = close;
 
     const renderLists = () => {
+      stopRingPreview();   // 列表重建会换掉按钮节点，先停播避免状态残留
       ['alarm', 'reminder'].forEach((kind) => {
         const list = (state.reminderRings[kind] || []);
         const box = q(`[data-ring-list="${kind}"]`);
         box.innerHTML = list.length ? list.map((r) => `<div class="row gap-2" style="align-items:center;padding:4px 0">
+          <button class="icon-btn ring-preview" type="button" data-ring-play="${kind}"
+            data-ring-id="${remEsc(r.id)}" data-ring-url="${remEsc(r.url || '')}"
+            title="预览播放" ${r.url ? '' : 'disabled'}>▶</button>
           <span>${remEsc(r.name)}</span>
           <span class="muted" style="font-size:12px">${Math.round((r.durationMs || 0) / 1000)}s</span>
           <button class="icon-btn danger" type="button" data-ring-del="${kind}" data-ring-id="${remEsc(r.id)}">×</button>
@@ -386,12 +442,14 @@
         if (!file) return toast('请选择音频文件', 'err');
         if (progressTimers[kind]) { clearTimeout(progressTimers[kind]); progressTimers[kind] = 0; }
         uploading.add(kind);
+        stopRingPreview();
         btn.disabled = true;
         btn.classList.add('is-busy');
         btn.textContent = '上传中…';
         fileEl.disabled = true;
         nameEl.disabled = true;
         root.querySelectorAll(`[data-ring-del="${kind}"]`).forEach((b) => { b.disabled = true; });
+        root.querySelectorAll(`[data-ring-play="${kind}"]`).forEach((b) => { b.disabled = true; });
         setProgress(kind, 3, '准备上传…');
         const form = new FormData();
         form.append('file', file);
@@ -419,16 +477,23 @@
           fileEl.disabled = false;
           nameEl.disabled = false;
           root.querySelectorAll(`[data-ring-del="${kind}"]`).forEach((b) => { b.disabled = false; });
+          root.querySelectorAll(`[data-ring-play="${kind}"]`).forEach((b) => { b.disabled = false; });
         }
       });
     });
-    // 用事件委托：renderLists() 会替换列表节点，直接绑定会让上传后的 × 失效。
+    // 用事件委托：renderLists() 会替换列表节点，直接绑定会让上传后的按钮失效。
     root.addEventListener('click', async (event) => {
+      const playBtn = event.target.closest('[data-ring-play]');
+      if (playBtn) {
+        if (!playBtn.disabled) toggleRingPreview(playBtn);
+        return;
+      }
       const btn = event.target.closest('[data-ring-del]');
       if (!btn || btn.disabled) return;
       const kind = btn.dataset.ringDel, id = btn.dataset.ringId;
       try {
         btn.disabled = true;
+        if (playingKey === `${kind}:${id}`) stopRingPreview();
         await api(`/api/admin/reminders/rings/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
         const data = await api('/api/admin/reminders');
         state.reminderRings = data.rings || state.reminderRings;

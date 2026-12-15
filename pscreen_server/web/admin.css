@@ -118,6 +118,7 @@
       line-height: 1; padding: 4px 8px; border-radius: 8px;
     }
     .icon-btn:hover { background: rgba(255, 255, 255, .07); color: var(--text); }
+    .icon-btn.ring-playing { color: var(--accent); background: rgba(95, 211, 196, .14); }
     .icon-btn:disabled { opacity: .3; cursor: not-allowed; }
     .icon-btn:disabled:hover { background: transparent; color: var(--muted); }
 
