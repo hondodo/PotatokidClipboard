@@ -9,7 +9,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
     // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.[1-8]"/, 'firmware version below oled-9.1');
+    has(/APP_VER\s*=\s*"oled-9\.[1-9]"/, 'firmware version below oled-9.1');
 
     // oled-9.3: @stream: field extraction must start at p2+9, NOT p2+8.
     // "@stream:" is 8 chars (p2+1..p2+8), so the duration digits begin at p2+9.
@@ -144,7 +144,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // oled-9.5 新增：分页字幕续页校验失败诊断。首播/重播都确定性卡 start=10，
     // 服务端数据逐字段合法却整批丢弃，必须靠失败日志打出各校验变量真值定位。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.[5678]"/, 'APP_VER not bumped to oled-9.5+');
+    has(/APP_VER\s*=\s*"oled-9\.[5-9]"/, 'APP_VER not bumped to oled-9.5+');
     // 诊断日志只在 !valid 分支打，成功路径不受影响（零新增常驻变量/Task/缓冲）。
     has(/if \(!valid\) \{\s*\n\s*espEvent\("\[ai-subchk\] %s sid=%u,%u seq=%u,%u/, 'ai-subchk diagnostic log missing or not gated by !valid');
     // 逐条件 why 标签齐全（每个校验条件都能在日志里区分）。
@@ -168,7 +168,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // oled-9.6 新增：分块续播时 aiDurationMs 是续合中间态，不能拿它卡字幕时间戳上限。
     // 诊断日志已坐实 sid=1666617958 卡 10/28 是 at>=aiDurationMs（71570>=71570）所致。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.[678]"/, 'APP_VER not bumped to oled-9.6+');
+    has(/APP_VER\s*=\s*"oled-9\.[6-9]"/, 'APP_VER not bumped to oled-9.6+');
     // at>=aiDurationMs 校验只在非分块（aiChunkTotal==0）时生效。
     has(/at >= aiDurationMs && aiChunkTotal == 0/, 'at>=aiDurationMs must be gated to non-chunked mode (aiChunkTotal==0)');
     // 分块标志 aiChunkTotal 仍在 parse/abort 正确维护，诊断日志仍保留。
@@ -181,7 +181,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // 改成「最长块×块数」上界（实测 51608×6=309648），旧阈值直接把整条应答 return
     // 丢弃，设备 poll hit=1 却一直停在思考屏。放宽后仍拒绝异常超大值。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.[78]"/, 'APP_VER not bumped to oled-9.7+');
+    has(/APP_VER\s*=\s*"oled-9\.[7-9]"/, 'APP_VER not bumped to oled-9.7+');
     assert(!/!duration \|\| duration > 180000/.test(fw), 'stale 180000 duration cap still present');
     const caps = fw.match(/duration > (\d+)/g) || [];
     assert.equal(caps.length, 2, 'expected exactly 2 duration caps (stream + continuous), got ' + caps.join(','));
@@ -196,7 +196,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // 执行 rec_ai_talk_silence 触发 ampStopPlay 只停了声，但没发 speech/done，
     // 服务端队列任务还在 → 约 25 秒后又重发同一闹钟（23:21 现场日志已证）。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.8"/, 'APP_VER not bumped to oled-9.8');
+    has(/APP_VER\s*=\s*"oled-9\.[89]"/, 'APP_VER not bumped to oled-9.8');
     const rfFn = fw.slice(fw.indexOf('static void handleRfCode(uint32_t code'),
         fw.indexOf('static uint32_t rfTallyCode'));
     assert(rfFn.includes('if (alarmRinging && alarmStopMode == 1)') && rfFn.includes('stopAlarmByKey("rf_any_key")'),
@@ -209,6 +209,34 @@ const has = (re, msg) => assert(re.test(fw), msg);
     assert(recFn.includes('if (stopAlarmByKey(act)) return true;'),
         'handleRecAction must guard alarm stop before executing any action');
 
+    // ------------------------------------------------------------------
+    // oled-9.9 新增：闹钟打断保底 + 音乐可停闹钟。
+    // 1) ampStopPlay() 统一按原 jobId 补报 done（放在 ampReqClear 之后入队）；
+    //    stopAlarmByKey 不再重复入队。录音/提问/重播/留言/音乐/新回答抢占全走这里。
+    // 2) 响铃时音乐 play/stop：先 ampStopPlay 停钟并报 done，再放音乐。
+    // ------------------------------------------------------------------
+    has(/APP_VER\s*=\s*"oled-9\.9"/, 'APP_VER not bumped to oled-9.9');
+    const stopStart = fw.indexOf('static void ampStopPlay() {');
+    assert(stopStart > 0, 'ampStopPlay definition not found');
+    const stopFn = fw.slice(stopStart, fw.indexOf('// 主循环每轮调用', stopStart));
+    assert(stopFn.includes('char stoppedAlarmId[sizeof(alarmJobId)]'), 'ampStopPlay must capture alarm jobId');
+    assert(stopFn.includes('strncpy(stoppedAlarmId, alarmJobId'), 'alarm jobId copy missing');
+    assert(stopFn.includes('espEvent("[alarm] ring off (stopped) id=%s"'), 'alarm stop log missing id');
+    assert(stopFn.indexOf('if (stoppedAlarmId[0])') > stopFn.indexOf('ampReqClear();'),
+        'alarm done report must be pushed AFTER ampReqClear (else cleared)');
+    assert(/AmpJob r;\s*r\.type = AMPREQ_REPORT;\s*r\.jobOk = true;/.test(stopFn), 'alarm done report body missing');
+    const byKeyStart = fw.indexOf('static bool stopAlarmByKey(const String &act) {');
+    const byKeyFn = fw.slice(byKeyStart, fw.indexOf('void onButtonPress', byKeyStart));
+    assert(byKeyFn.includes('ampStopPlay();'), 'stopAlarmByKey must call ampStopPlay');
+    assert(!byKeyFn.includes('AmpJob r;'), 'stopAlarmByKey must not double-report done (ampStopPlay does it)');
+    const musicStart = fw.indexOf('if (musicPendingHit &&');
+    const musicFn = fw.slice(musicStart, fw.indexOf('applyNetSnapshot();', musicStart));
+    assert(musicFn.includes('if (ownMusic || alarmRinging) ampStopPlay();'), 'music stop must also stop ringing alarm');
+    assert(musicFn.includes('const bool stoppedAlarmForMusic = alarmRinging;'), 'music play must preempt ringing alarm');
+    assert(musicFn.includes('|| ownMusic || stoppedAlarmForMusic'), 'music preempted-alarm play branch missing');
+    assert(fw.includes('if (hadSpeech && !alarmReportedByStop)'), 'aiParseReply must not double-report alarm done');
+    assert(fw.includes('if (alarmRinging) ampStopPlay();'), 'aiParseReply must stop alarm even in voiceListMode 3');
+
     // 日志长度必须能塞进 espEvent 的 200 字节 buf（vsnprintf 截到 199 字符）。
     // 用「真实字段量级」展开：sid/seq 是 uint32（10位），dur/prev/at 是毫秒（6~7位），
     // base/vc/tot/cnt 是页数（个位/十位）——不是把每个域都填成 10 位负数那种不现实上界。
@@ -220,5 +248,5 @@ const has = (re, msg) => assert(re.test(fw), msg);
         .replace(/%u/g, () => uVals[ui++]).replace(/%d/g, () => dVals[di++]);
     assert(worst.length < 200, `ai-subchk worst-case log ${worst.length} chars exceeds espEvent 199-char buf`);
 
-    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), ai-subchk diagnostic (9.5), duration cap raise (9.7), 433 any_key alarm stop (9.8), version gate');
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), ai-subchk diagnostic (9.5), duration cap raise (9.7), 433 any_key alarm stop (9.8), unified alarm interrupt done + music alarm preempt (9.9), version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -343,7 +343,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           「最长块时长×总块数」上界（实测 30 句 6 块 = 51608×6 = 309648ms），旧固件
 //           旧阈值 180000ms 直接 return 丢弃整条应答 → 设备 poll hit=1 却一直「等待」。
 //           同步把 @page/@cont 的 duration 上限也放宽，长回答（>3 分钟）不再被拒收。
-static const char *APP_VER             = "oled-9.8";
+static const char *APP_VER             = "oled-9.9";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -3514,15 +3514,8 @@ static bool stopAlarmByKey(const String &act) {
   strncpy(jobId, alarmJobId, sizeof(jobId) - 1);
   jobId[sizeof(jobId) - 1] = 0;
   espEvent("[alarm] stop by key act=%s stop=%u id=%s", act.c_str(), (unsigned)alarmStopMode, jobId);
-  ampStopPlay();   // 内部清 alarmRinging + 清队列
-  // ampStopPlay 之后才能入队回报（它会 ampReqClear）；带 ok=true，服务端删队列任务。
-  if (jobId[0]) {
-    AmpJob r;
-    r.type = AMPREQ_REPORT;
-    r.jobOk = true;
-    strncpy(r.id, jobId, sizeof(r.id) - 1);
-    ampReqPush(r);
-  }
+  // oled-9.9：ampStopPlay 内部统一补报原 jobId 的 done，不再在此重复入队。
+  ampStopPlay();
   oledToast("闹钟", "已停止", "", 2000);
   return true;
 }
@@ -5297,13 +5290,17 @@ void aiParseReply(const String &raw) {
     strncpy(preemptedSpeech, streamId, sizeof(preemptedSpeech) - 1);
     hadSpeech = true;
   }
-  if (voiceListMode == 3) aiAbort();
-  else if (ampCur.kind != AMP_NONE || streamActive || inboxBatchCount) {
-    // 留言/音乐占用播放通道（非应答）：一并停播清场，回答才能以 AMP_LIST 正确起播。
+  // oled-9.9：ampStopPlay 会统一补报闹钟 done，这里避免对同一 id 再报一次。
+  const bool alarmReportedByStop = alarmRinging;
+  if (voiceListMode == 3) {
+    aiAbort();
+    if (alarmRinging) ampStopPlay();
+  } else if (ampCur.kind != AMP_NONE || streamActive || inboxBatchCount || alarmRinging) {
+    // 留言/音乐/闹钟占用播放通道（非应答）：一并停播清场，回答才能以 AMP_LIST 正确起播。
     ampStopPlay();
     cancelInboxBatch();
   }
-  if (hadSpeech) {
+  if (hadSpeech && !alarmReportedByStop) {
     AmpJob r;
     r.type = AMPREQ_REPORT;
     r.jobOk = true;               // 视为已处理，让服务端删除 job、停止重发
@@ -6107,11 +6104,16 @@ static void ampStopPlay() {
   espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
            ampBusy() ? 1 : 0);
   musicOwnsAmp = false;
-  // oled-9.0：被打断时清闹钟响铃态；回报 done 由按键处理函数负责（见 stopAlarmByKey）。
+  char stoppedAlarmId[sizeof(alarmJobId)] = {0};
+  // oled-9.9：无论哪种停止模式（any_key/assigned_key/auto）或哪种打断入口
+  // （录音/提问/重播/留言/音乐/新回答抢占/远程），只要打断正在响的闹钟，
+  // 都在此处统一按原 jobId 补报 done，避免服务端每 5s 重发同一条闹钟。
+  // 回报必须放在下方 ampReqClear() 之后入队，否则会被清掉。
   if (alarmRinging) {
+    strncpy(stoppedAlarmId, alarmJobId, sizeof(stoppedAlarmId) - 1);
     alarmRinging = false;
     alarmJobId[0] = 0;
-    espEvent("[alarm] ring off (stopped)");
+    espEvent("[alarm] ring off (stopped) id=%s", stoppedAlarmId);
   }
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
   // oled-7.61：流代次自增——旧 streamTask 每轮自检到此值变化即静默退出，
@@ -6137,6 +6139,15 @@ static void ampStopPlay() {
   ampPrefPendingOn = false;            // oled-7.61：丢弃挂起的预取，切条后不再放行
   ampPrefPending = AmpJob();
   taskEXIT_CRITICAL(&ampPrefMux);
+  // oled-9.9：清完队列后再补报闹钟 done（带 ok=true，服务端删队列任务、不再重发）。
+  if (stoppedAlarmId[0]) {
+    AmpJob r;
+    r.type = AMPREQ_REPORT;
+    r.jobOk = true;
+    strncpy(r.id, stoppedAlarmId, sizeof(r.id) - 1);
+    ampReqPush(r);
+    espEvent("[alarm] report done id=%s", stoppedAlarmId);
+  }
   ampSetUi(0);
 }
 
@@ -9606,9 +9617,17 @@ void loop() {
           || String(ampCur.id).startsWith("mu");
       bool stop = raw.substring(p + 1) == "stop";
       if (stop) {
-        if (ownMusic) ampStopPlay();
+        // oled-9.9：响铃时收到音乐停止指令也按「停钟并报 done」处理。
+        if (ownMusic || alarmRinging) ampStopPlay();
         musicSeenJob = job;
-      } else if ((!ampBusy() && !streamActive && !voiceListMode) || ownMusic) {
+      } else {
+        // oled-9.9：响铃时点播音乐 = 先停闹钟并报 done（ampStopPlay 统一补报），再放音乐。
+        const bool stoppedAlarmForMusic = alarmRinging;
+        if (stoppedAlarmForMusic) {
+          espEvent("[music] preempt alarm for job=%s", job.c_str());
+          ampStopPlay();
+        }
+        if ((!ampBusy() && !streamActive && !voiceListMode) || ownMusic || stoppedAlarmForMusic) {
         int q = raw.indexOf('|', p + 1), r = q >= 0 ? raw.indexOf('|', q + 1) : -1;
         if (q > p && r > q && raw.substring(p + 1, q) == "play") {
           if (ownMusic) ampStopPlay();
@@ -9624,6 +9643,7 @@ void loop() {
             musicOwnEpoch = ampEpoch;
             espEvent("[music] start job=%s", job.c_str());
           }
+        }
         }
       }
     }
