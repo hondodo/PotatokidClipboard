@@ -161,6 +161,17 @@ const SOURCE_PRIORITY_RULE = '\n\n【数据来源优先级】家庭设备的状�
     + '数据不足就说明无法确定，不得把当前实况当作未来预报。'
     + '网页只用于外部公共信息，不得覆盖本地实时数据；出现现在、今天等词不代表需要公网搜索。';
 
+// 讲解类放开「简短」限制：家长 systemPrompt 与 cmdMode 提示词都要求简短、尽量一句话说完，
+// 导致用户要「赏析/解析/逐句讲意思」时模型也回「太长、做不到」，实测连拒 4 次（sid 1666617942~946）。
+// 固定注入、不进 cfg.systemPrompt（那是家长自己维护的文本，会被整段覆盖）。
+// 只放开「讲解/分析」类，不放开「原文照搬/全文默写/逐字背诵」——后者仍按版权与安全规则处理。
+// 位置：拼在 formatRule 之后（盖过其上方的「简短」措辞）、webBlock 之前（联网资料仍留最末）。
+const EXPLAIN_LENGTH_RULE = '\n\n【讲解类可以展开】当用户要求讲解、赏析、解析、分析、逐句讲意思、'
+    + '解释某段文字/某句诗、讲故事、科普解释时（如「赏析」「解析」「讲讲意思」「分析一下」「这是什么意思」「给我讲讲」），'
+    + '这类是讲解请求，不受「简短、尽量一句话说完」限制：say 要分段展开、讲清楚，可以写长一些，'
+    + '多个小点之间用句号或分号分隔，仍不要用列表编号或特殊符号。'
+    + '但「整篇默写/原文照搬/逐字背诵全文」不算讲解，遇到这类仍按版权与安全规则婉拒，并主动提议改成讲解或赏析。';
+
 // 问「明天/后天/未来几天」才去取预报。实况（weather/now）只回答「现在」，
 // 拿它答「明天」就是编 —— 实测模型真的会把当前 17° 说成明天的天气。
 // 所以只要问题里出现这些词，就把 daily 预报一起注入，没有对应日期则要求它明说查不到。
@@ -915,6 +926,7 @@ function attachAiReply(app, opts) {
     const configFile = path.join(dir, 'config.json');
     const sessionsFile = path.join(dir, 'sessions.json');
     const repliesFile = path.join(dir, 'replies.json');
+    const seqFile = path.join(dir, 'seq_state.json');   // 判重序号水位：与 replies.json 解耦，清 reply 不回落
     const historyFile = path.join(dir, 'history.json');
     const fallbackFile = path.join(dir, 'fallback.mp3');
     // 每台设备的语音指令白名单：{ deviceId: { scenes:[id], reads:[{entityId,name,attr}] } }
@@ -1527,6 +1539,10 @@ mute_off｜取消静音
     }
 
     // Provider budgets are independent; limits cover this service process only.
+    // 百炼并发上限=3（2026-12-15 生产实测：3路 3/3 成功；4路稳定 3/4、5路稳定 3/5，
+    // 多出的必返 429 Throttling.RateQuota）。真实约束是并发数，不是 rpm——rpm 180 从未生效。
+    // 故并发保持 3，不要提到 4/5；首块 5 句分两波、句4/5 排队 ~1.3s 是账号硬限所致，
+    // 想再降开口只能改调度结构（如错峰预合下一段），不能简单加并发。
     const ttsSchedulers = {
         bailian: createTtsScheduler({ concurrency: 3, rpm: 180 }),
         azure: createTtsScheduler({ concurrency: 1, rpm: 20 }),
@@ -2444,7 +2460,7 @@ mute_off｜取消静音
         // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
         // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
-            + langRule + formatRule + webBlock
+            + langRule + formatRule + EXPLAIN_LENGTH_RULE + webBlock
             + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
                 ? '\n连续问答：在JSON增加布尔字段listenNext。仅在打招呼、明确追问或需要用户澄清时为true；完整答复、执行完控制、播放音乐、告别或用户要求结束时为false。禁止仅为续聊而添加无意义追问。缺省false。'
                 : '');
@@ -2523,20 +2539,35 @@ mute_off｜取消静音
         };
     }
 
-    // 只允许更新的提问结果覆盖：设备中断后会换更大 sid 重问，
-    // 若旧的慢应答晚完成，不能把新应答冲掉（否则设备两侧都收不到）。
+    // seq 是设备端判重序号（固件 aiLastSeq，NVS 持久化），必须与 sid 解耦：
+    //  - sid = 提问会话号：真实按键提问用设备 aiSid（16 亿级），测试台注入用高位段，
+    //    两者数量级不同、互不可比；poll 只按 sid 匹配。
+    //  - seq = 判重序号：固件用 `seq <= aiLastSeq` 丢弃旧应答，必须全局单调递增。
+    // 历史坑：曾让 seq=sid，测试台注入 2147483651 把设备 aiseq 顶到 21 亿；此后真实
+    // 按键提问 sid=16 亿级 < aiseq，被设备判重丢弃 → 思考屏一直转、收而不播。
+    // 修复：seq 由服务端每条应答单调递增分配，与 sid 无关；保底越过历史污染线。
+    const SEQ_FLOOR = 2147483652; // > 已知设备 aiseq 污染值 2147483651（测试台历史注入）
+    function nextReplySeq(prev) {
+        // 水位取三者最大：历史落盘 reply.seq、独立 seq 状态文件、保底值。
+        // 独立文件保证「清掉测试残留 reply」后 seq 仍不低于设备 NVS 已存的 aiseq，
+        // 否则 seq 回落会被固件 `seq <= aiLastSeq` 当成旧应答丢弃。
+        let saved = 0;
+        try { saved = Number(JSON.parse(fs.readFileSync(seqFile, 'utf8')).seq) || 0; } catch (e) { /* 首次无文件 */ }
+        const prevSeq = Number(prev && prev.seq) || 0;
+        const next = Math.max(prevSeq + 1, saved + 1, SEQ_FLOOR);
+        try { writeJson(seqFile, { seq: next, ts: Date.now() }); } catch (e) { log('[ai] seq水位写入失败: ' + e.message); }
+        return next;
+    }
+    // 只允许更新的应答覆盖：新应答靠 commit 时分配的更大 seq 天然胜出。
+    // 慢应答晚完成时 processQuestion 的 cancel 已挡在前面，无需再用 sid 大小判断
+    // （那会误伤 sid 数量级更小但其实是新提问的真实应答）。
     function commitReply(deviceId, reply) {
         const replies = readReplies();
         const prev = replies[deviceId];
         const sid = Number(reply.sid) || 0;
-        const prevSid = Number(prev && prev.sid) || 0;
-        if (prev && sid < prevSid) {
-            log('[ai] ' + deviceId + ' 丢弃过期应答 sid=' + sid + ' < ' + prevSid);
-            return;
-        }
         reply.readyAt = Date.now();
-        log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' ready');
-        reply.seq = sid; // seq 直接用 sid，天然单调递增，设备只需比对一个数
+        reply.seq = nextReplySeq(prev);
+        log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' seq=' + reply.seq + ' ready');
         replies[deviceId] = reply;
         saveReplies(replies);
     }
@@ -3582,5 +3613,5 @@ mute_off｜取消静音
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl, speakVoiceFor,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     splitScreenPages, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
-    rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
+    rewriteSearchQuery, FRESHNESS_RULE, SOURCE_PRIORITY_RULE, EXPLAIN_LENGTH_RULE, needsForecast, formatForecastText,
     askedDayIndex, formatAskedDay, stripRefusalEcho };
