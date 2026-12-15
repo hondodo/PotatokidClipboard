@@ -649,6 +649,16 @@ function bailianVoiceFor(lang, cfg) {
     return cfg.bailianVoice || 'longanhuan_v3.1';
 }
 
+// 按引擎选音色（纯函数，供 speak 与提醒模块共用）。
+// 百炼引擎必须用百炼音色名，误传 Azure 音色名会触发 cosyvoice 400/411。
+function speakVoiceFor(cfg, lang) {
+    const l = lang || 'zh-CN';
+    if ((cfg && cfg.ttsEngine || 'azure') === 'bailian') return bailianVoiceFor(l, cfg || {});
+    return l === 'zh-HK'
+        ? ((cfg && cfg.ttsVoiceYue) || 'zh-HK-HiuMaanNeural')
+        : ((cfg && cfg.ttsVoice) || 'zh-CN-XiaoxiaoNeural');
+}
+
 // 百炼 TTS 请求体（纯函数，便于单测）。粤语传 language_hints，普通话不传。
 function buildBailianTtsBody(text, cfg, voice, lang) {
     const input = {
@@ -3290,14 +3300,16 @@ mute_off｜取消静音
         const t = String(text || '').trim();
         if (!t) throw new Error('文本为空');
         const l = lang || 'zh-CN';
-        const voice = l === 'zh-HK' ? (cfg.ttsVoiceYue || 'zh-HK-HiuMaanNeural') : (cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural');
+        // 音色按引擎选（纯函数 speakVoiceFor，见上方）：百炼必须用百炼音色，
+        // 误传 Azure 音色名（zh-CN-YunyangNeural）会被 cosyvoice 400/411 拒绝。
+        const voice = speakVoiceFor(cfg, l);
         return await tts(t, cfg, voice, l);
     }
 
     return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory, remoteTestFor, speak };
 }
 
-module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl,
+module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl, speakVoiceFor,
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     splitScreenPages, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
     rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,

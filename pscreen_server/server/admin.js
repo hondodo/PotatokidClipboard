@@ -6342,8 +6342,9 @@ function attachAdmin(app, options = {}) {
             });
             if (built.error || !built.file) {
                 reminderStore.writeResult(item.id, { ok: false });
-                console.error(`[reminders] 触发「${item.name}」失败：${built.error || '无输出'}`);
-                return;
+                const err = new Error(built.error || '合成无输出');
+                console.error(`[reminders] 触发「${item.name}」失败：${err.message}`);
+                throw err;   // 让试播接口如实返回失败；定时触发已被 tick 的 .catch 兜底
             }
             const device = item.deviceId || '';
             if (!device) {

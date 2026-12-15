@@ -1,7 +1,7 @@
 'use strict';
 // 百炼 TTS 请求构造单测（纯函数，不联网）。node test/bailian_tts_test.js
 const assert = require('assert');
-const { DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl } = require('../server/ai_reply');
+const { DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl, speakVoiceFor } = require('../server/ai_reply');
 
 const cfg = Object.assign(DEFAULT_CONFIG(), {
   bailianWorkspaceId: 'abc12345',
@@ -35,4 +35,15 @@ assert.ok(bailianTtsUrl(cfg3).includes('abc12345.ap-southeast-1.maas.aliyuncs.co
 assert.throws(() => bailianTtsUrl(Object.assign({}, cfg, { bailianWorkspaceId: '' })), /WorkspaceId/);
 assert.throws(() => bailianTtsUrl(Object.assign({}, cfg, { bailianWorkspaceId: 'bad id!@#' })), /格式/);
 
-console.log('bailian_tts_test: 6 assertions OK');
+// 回归：speak()/提醒模块必须按引擎选音色。百炼引擎下若误传 Azure 音色名
+// （zh-CN-YunyangNeural），百炼 cosyvoice 返回 400/411，提醒完全播不出来。
+const bjCfg = Object.assign({}, cfg, { ttsEngine: 'bailian' });
+assert.strictEqual(speakVoiceFor(bjCfg, 'zh-CN'), 'longanhuan_v3.1');
+assert.strictEqual(speakVoiceFor(bjCfg, 'zh-HK'), 'longanhuan_v3.1');
+assert.notStrictEqual(speakVoiceFor(bjCfg, 'zh-CN'), bjCfg.ttsVoice,
+  '百炼引擎不得选用 Azure 音色名');
+const azCfg = Object.assign({}, cfg, { ttsEngine: 'azure' });
+assert.strictEqual(speakVoiceFor(azCfg, 'zh-CN'), azCfg.ttsVoice);
+assert.strictEqual(speakVoiceFor(azCfg, 'zh-HK'), azCfg.ttsVoiceYue);
+
+console.log('bailian_tts_test: 11 assertions OK');
