@@ -3294,7 +3294,13 @@ mute_off｜取消静音
         const start = Number(req.query.start);
         if (!r?.continuous?.u || String(r.sid) !== String(req.query.sid) || String(r.seq) !== String(req.query.seq)
             || !Number.isInteger(start) || start < 0 || start >= r.sentences.length || start % 5 !== 0) return res.status(404).end();
-        const pages = r.sentences.slice(start, start + 5).map((s, i) => r.continuous.starts[start + i] + ':'
+        // 分块模式（oled-9.1+）下完整时间轴在 streamMeta.starts（全篇），
+        // continuous.starts 只有首块 5 个——若用它，start>=5 会拼出 "undefined:"，
+        // 设备固件校验时间戳必须是纯数字，整批丢弃 → 字幕永远停在首屏第 5 页（音频却正常续播）。
+        // 与 replyFor 首屏取 streamMeta.starts 保持同一口径；非分块 reply 无 streamMeta 时回落 continuous.starts。
+        const starts = r.streamMeta?.streaming && Array.isArray(r.streamMeta.starts)
+            ? r.streamMeta.starts : r.continuous.starts;
+        const pages = r.sentences.slice(start, start + 5).map((s, i) => (starts[start + i] || 0) + ':'
             + String(s.d || s.t || '').replace(/[|~^]/g, ' ').slice(0, 120)).join('~');
         res.type('text/plain').send(r.sid + '|' + r.seq + '|' + start + '|' + pages);
     });

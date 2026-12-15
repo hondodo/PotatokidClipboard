@@ -68,6 +68,35 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     r = res(); route({ query: { deviceId: 'esp1', sid: '9', seq: '9', idx: '1' } }, r);
     assert.equal(r.code, 404, 'old firmware must not use chunk route');
 
+    // 4b. /pages route: chunked reply must use streamMeta.starts (full timeline),
+    //     NOT continuous.starts (first block only). Regression for subtitle stuck at page 5
+    //     while audio keeps playing through chunks (sid 1666617954, 2026-12-15).
+    const pagesRoute = source.slice(source.indexOf("    app.get('/api/device/esp/ai-reply/pages'"),
+        source.indexOf("    app.get('/api/device/esp/ai-reply/chunk'"));
+    let pageFn;
+    const pctx = vm.createContext(Object.assign({ app: { get: (_p, fn) => { pageFn = fn; } } }, slack));
+    vm.runInContext(pagesRoute + '\nthis.pages = null;', pctx);
+    // Simulate real chunked reply: continuous.starts only 5 entries, streamMeta.starts full 15.
+    const full = streamReply();
+    full.sentences = Array.from({ length: 15 }, (_, i) => s('句' + (i + 1)));
+    full.continuous.starts = [0, 900, 1800, 2700, 3600];
+    full.streamMeta.starts = Array.from({ length: 15 }, (_, i) => i * 1000);
+    replies = { esp1: full };
+    let pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '5' } }, pr);
+    assert.equal(pr.code, 200, 'pages start=5 should be 200');
+    assert(!pr.body.includes('undefined'), 'start=5 must use streamMeta.starts, got: ' + pr.body.slice(0, 60));
+    assert(pr.body.split('|')[3].startsWith('5000:'), 'page 5 timestamp should be 5000: ' + pr.body.slice(0, 60));
+    pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '10' } }, pr);
+    assert.equal(pr.code, 200);
+    assert(!pr.body.includes('undefined'), 'start=10 must use streamMeta.starts');
+    assert(pr.body.split('|')[3].startsWith('10000:'), 'page 10 timestamp should be 10000:');
+    // Non-chunked reply without streamMeta still uses continuous.starts (backward compat).
+    replies = { esp1: { sid: 9, seq: 9, sentences: Array.from({ length: 10 }, (_, i) => s('句' + (i + 1))),
+        continuous: { u: '/a.wav', starts: Array.from({ length: 10 }, (_, i) => i * 700) } } };
+    pr = res(); pageFn({ query: { deviceId: 'esp1', sid: '9', seq: '9', start: '5' } }, pr);
+    assert.equal(pr.code, 200);
+    assert(pr.body.split('|')[3].startsWith('3500:'), 'legacy reply uses continuous.starts[5]=3500');
+
     // 4. Source-level check: background merge accumulates base from prior block durations.
     assert(/reduce\(\(s, c\) => s \+ \(c\.durationMs \|\| 0\), 0\)/.test(source), 'chunk base offset accumulation missing');
     assert(/streamMeta\.starts\[i \* STREAM_CHUNK_PAGES \+ k\]/.test(source), 'per-block page timeline write missing');
@@ -82,5 +111,39 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     // Regression: injection sid must stay inside uint32 so device toInt/strtoul round-trips.
     assert(/Date\.now\(\) >>> 0/.test(source), 'text-ask sid must be masked to uint32');
 
-    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200, nested commit + uint32 sid');
+    // Regression (critical): seq must be DECOUPLED from sid and globally monotonic.
+    // Bug: seq=sid meant a test-console injection with sid=2147483651 pushed the device's
+    // persisted aiLastSeq to 21e8; a later real button question (sid=16e8) was treated as
+    // stale by BOTH commitReply (`sid < prevSid`) and firmware (`seq <= aiLastSeq`) -> timeout.
+    const seqHelpers = source.slice(source.indexOf('    const SEQ_FLOOR ='), source.indexOf('    // 主流程'));
+    assert(/SEQ_FLOOR\s*=\s*2147483652/.test(seqHelpers), 'seq floor must clear known polluted aiseq 2147483651');
+    assert(!/reply\.seq\s*=\s*sid\b/.test(seqHelpers), 'seq must not be tied to sid');
+    assert(!/sid < prevSid/.test(seqHelpers), 'commitReply must not drop real questions by sid magnitude');
+    let store = {};
+    let seqDisk = null;   // mock 独立 seq 水位文件
+    const seqCtx = vm.createContext({
+        readReplies: () => store,
+        saveReplies: (d) => { store = d; },
+        fs: { readFileSync: () => { if (seqDisk === null) throw new Error('ENOENT'); return JSON.stringify(seqDisk); } },
+        writeJson: (_p, v) => { seqDisk = v; },
+        seqFile: '/mock/seq_state.json',
+        Date: Date, Number: Number, Math: Math, JSON: JSON,
+        log: () => {}, deviceId: 'd',
+    });
+    vm.runInContext(seqHelpers + '\nthis.commit = commitReply;', seqCtx);
+    // Scenario: injection (21e8 sid) first, then a REAL question with much smaller sid.
+    seqCtx.commit('d', { sid: 2147483651, sentences: [{ u: '/a' }] });
+    const seqAfterInject = store.d.seq;
+    seqCtx.commit('d', { sid: 1666617942, sentences: [{ u: '/b' }] });
+    const real = store.d;
+    assert(real.sid === 1666617942, 'real question sid must be kept verbatim for poll matching');
+    assert(real.seq > seqAfterInject, 'real question seq must be NEWER than injection seq despite smaller sid');
+    assert(real.seq >= 2147483652, 'seq must clear polluted device aiseq so firmware accepts it');
+    // Clearing the reply (prev=undefined) must NOT reset seq below what device already stored.
+    const seqBeforeClear = real.seq;
+    store = {}; // simulate operator clearing a stale test reply
+    seqCtx.commit('d', { sid: 1666617943, sentences: [{ u: '/c' }] });
+    assert(store.d.seq > seqBeforeClear, 'seq must not fall back after reply cleared (independent water-mark)');
+
+    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200, nested commit + uint32 sid + decoupled monotonic seq + no-fallback watermark');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
