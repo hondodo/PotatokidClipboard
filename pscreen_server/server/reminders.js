@@ -91,7 +91,14 @@ function normalizeReminder(src, existing) {
     if (typeof input.onceDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(input.onceDate)) onceDate = input.onceDate;
     // onceDate 与「每天重复」互斥：有单次日期就按单次处理。
     const repeatMode = onceDate ? 'once' : ((input.repeatMode === 'once') ? 'once' : 'daily');
-    if (repeatMode === 'once' && !onceDate) onceDate = dateKeyOf(new Date());
+    if (repeatMode === 'once' && !onceDate) {
+        // 未指定日期的一次性闹钟：若今天该时刻已过（如晚上说「明早七点」），自动落到
+        // 明天；否则会建成「今天已过期」条目，computeNextAt 为空、永远不触发。
+        const now = new Date();
+        onceDate = clockKey(now) >= at
+            ? dateKeyOf(new Date(now.getTime() + 24 * 60 * 60 * 1000))
+            : dateKeyOf(now);
+    }
 
     const out = {
         id: existing ? existing.id : makeId(kind),

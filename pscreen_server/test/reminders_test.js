@@ -217,3 +217,12 @@ test('update 合并原条目：未传铃声/重复周期时保留原值，不被
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('未指定日期的一次性闹钟自动落到下一次到达日（已过则明天，不再静默永不触发）', () => {
+    const now = new Date();
+    const atNow = clockKey(now);
+    const r = normalizeReminder({ kind: 'alarm', at: atNow, repeatMode: 'once' }, null);
+    assert.equal(r.onceDate, dateKeyOf(new Date(now.getTime() + 24 * 60 * 60 * 1000)),
+        'once alarm created at/after its HH:MM must land on tomorrow');
+    assert.equal(shouldFire(r, now, ''), false, 'expired same-minute entry must not fire silently later');
+});
