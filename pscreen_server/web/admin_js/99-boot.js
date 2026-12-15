@@ -59,12 +59,15 @@
         $('smart-body').innerHTML = `<div class="empty">加载失败：${esc(error.message)}</div>`;
       });
     }
-    // 提醒与闹钟：首次进入拉数据，事件委托只绑一次。
+    // 提醒与闹钟：每次进入都强制刷新，页面可见期间每 15 秒自动刷新。
     if (tab === 'reminders') {
       bindRemindersOnce();
-      loadReminders().catch((error) => {
+      loadReminders(true).catch((error) => {
         $('rem-body').innerHTML = `<div class="empty">加载失败：${esc(error.message)}</div>`;
       });
+      startReminderPoll();
+    } else {
+      stopReminderPoll();
     }
     // 语音训练集：首次进入才拉，事件委托只绑一次。
     if (tab === 'kws') {

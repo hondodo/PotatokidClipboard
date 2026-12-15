@@ -774,12 +774,12 @@
       <div class="panel-head">
         <div>
           <h2>提醒与闹钟</h2>
-          <p class="hint">定时提醒与闹钟，按设备下发到小屏播报；支持语音增删改查。</p>
+          <p class="hint">定时提醒与闹钟，按设备下发到小屏播报；支持语音增删改查。页面打开时每 15 秒自动刷新，也可点「立即刷新」手动拉取。</p>
         </div>
         <div class="row gap-2">
+          <button class="btn small" id="rem-reload" type="button" title="立刻从服务端重新拉取提醒列表与触发状态">立即刷新</button>
           <button class="btn small" id="rem-settings" type="button">停止方式设置</button>
           <button class="btn small" id="rem-rings" type="button">铃声库</button>
-          <button class="btn small" id="rem-reload" type="button">重新加载</button>
           <button class="btn small primary" id="rem-new-alarm" type="button">+ 闹钟</button>
           <button class="btn small primary" id="rem-new-reminder" type="button">+ 提醒</button>
         </div>
@@ -1238,8 +1238,8 @@
   <script src="admin_js/15-ai-reply.js?v=20261214pages812"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
-  <script src="admin_js/18-reminders.js?v=20261215remupload"></script>
-  <script src="admin_js/99-boot.js?v=20261215reminders"></script>
+  <script src="admin_js/18-reminders.js?v=20261215remautorefresh"></script>
+  <script src="admin_js/99-boot.js?v=20261215remautorefresh"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

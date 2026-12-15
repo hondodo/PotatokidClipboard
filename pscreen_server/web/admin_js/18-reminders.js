@@ -8,6 +8,7 @@
   state.reminderSettings = null;
   state.reminderRings = { alarm: [], reminder: [] };
   state.reminderMachines = null; // [{id,name}] 设备下拉
+  state.reminderPollTimer = 0;   // 提醒页可见时的自动刷新定时器
 
   const REM_DAYS = [
     [0, '日'], [1, '一'], [2, '二'], [3, '三'], [4, '四'], [5, '五'], [6, '六'],
@@ -55,13 +56,16 @@
     });
   }
 
-  async function loadReminderMachines() {
-    if (state.reminderMachines) return state.reminderMachines;
-    const data = await api('/api/admin/machines');
-    const list = (data && (data.machines || data.list || data)) || [];
-    state.reminderMachines = (Array.isArray(list) ? list : [])
-        .map((m) => ({ id: m.id || m.machineId, name: m.name || m.id || m.machineId }))
-        .filter((m) => m.id);
+  // 设备名与「设备状态」页同源：overview.machines + machineDisplay()。
+  // 优先级：设备备注 > 账号展示名 > 账号 id；绝不显示原始 key。
+  function loadReminderMachines() {
+    const machines = (state.overview && state.overview.machines) || [];
+    state.reminderMachines = machines.map((m) => ({
+      id: m.id,
+      name: typeof machineDisplay === 'function'
+        ? machineDisplay(m).name
+        : (m.name || m.commDisplayName || m.id),
+    })).filter((m) => m.id);
     return state.reminderMachines;
   }
 
@@ -72,12 +76,28 @@
 
   async function loadReminders(force = false) {
     if (state.reminders && !force) { renderReminders(); return; }
+    if (!state.overview) { try { await loadOverview(false); } catch (_) {} }
     const data = await api('/api/admin/reminders');
     state.reminders = data.reminders || [];
     state.reminderSettings = data.settings || { stopMode: 'any_key' };
     state.reminderRings = data.rings || { alarm: [], reminder: [] };
-    await loadReminderMachines().catch(() => {});
+    loadReminderMachines();
     renderReminders();
+  }
+
+  // 提醒页每 15 秒静默刷新一次：语音改了、到点触发后都能立刻反映到界面。
+  // 弹窗打开时跳过，避免用户正在编辑时被后台数据打断。
+  function startReminderPoll() {
+    if (state.reminderPollTimer) return;
+    state.reminderPollTimer = setInterval(() => {
+      if (state.tab !== 'reminders' || document.hidden || document.querySelector('.overlay')) return;
+      loadReminders(true).catch(() => {});
+    }, 15000);
+  }
+  function stopReminderPoll() {
+    if (!state.reminderPollTimer) return;
+    clearInterval(state.reminderPollTimer);
+    state.reminderPollTimer = 0;
   }
 
   function remTimeText(r) {
@@ -89,8 +109,9 @@
   function remStatusText(r) {
     if (!r.enabled) return '已停用';
     if (r.lastResult === 'failed') return '上次触发失败';
-    if (!r.lastRunAt) return '还没触发过';
-    if (!r.lastFiredAt) return '已启用';
+    // 提醒数据写的是 lastFiredAt，不是 smart 场景的 lastRunAt。
+    // 之前误判 lastRunAt 导致已触发的条目一直显示「还没触发过」。
+    if (!r.lastFiredAt) return '已启用，还没触发过';
     return `最近 ${new Date(r.lastFiredAt).toLocaleString('zh-CN', { hour12: false })} 已触发`;
   }
 
