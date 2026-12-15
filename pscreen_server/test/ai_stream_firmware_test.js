@@ -9,7 +9,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
     // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.[1234]"/, 'firmware version below oled-9.1');
+    has(/APP_VER\s*=\s*"oled-9\.[12345]"/, 'firmware version below oled-9.1');
 
     // oled-9.3: @stream: field extraction must start at p2+9, NOT p2+8.
     // "@stream:" is 8 chars (p2+1..p2+8), so the duration digits begin at p2+9.
@@ -28,8 +28,9 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // 2147483648 (INT32_MAX+1) would saturate to 2147483647 and fail dedup / sid match.
     has(/uint32_t sid = \(uint32_t\)strtoul\(raw\.substring\(0, p1\)\.c_str\(\), nullptr, 10\)/, 'reply sid not parsed with strtoul');
     has(/uint32_t seq = \(uint32_t\)strtoul\(raw\.substring\(p1 \+ 1, p2\)\.c_str\(\), nullptr, 10\)/, 'reply seq not parsed with strtoul');
-    has(/strtoul\(body\.substring\(0, p1\)\.c_str\(\), nullptr, 10\) == aiSubtitleSid/, 'subtitle-page sid not parsed with strtoul');
-    has(/strtoul\(body\.substring\(p1 \+ 1, p2\)\.c_str\(\), nullptr, 10\) == aiLastSeq/, 'subtitle-page seq not parsed with strtoul');
+    // oled-9.5：sid/seq 提取成 gotSid/gotSeq 局部变量（诊断日志要带真值），仍是 strtoul uint32 口径。
+    has(/uint32_t gotSid = p1 > 0 \? \(uint32_t\)strtoul\(body\.substring\(0, p1\)\.c_str\(\), nullptr, 10\)/, 'subtitle-page sid not parsed with strtoul into gotSid');
+    has(/uint32_t gotSeq = p2 > p1 \? \(uint32_t\)strtoul\(body\.substring\(p1 \+ 1, p2\)\.c_str\(\), nullptr, 10\)/, 'subtitle-page seq not parsed with strtoul into gotSeq');
 
     // Protocol recognition + field extraction.
     has(/streamMode = raw\.substring\(p2 \+ 1\)\.startsWith\("@stream:"\)/, '@stream: not recognized');
@@ -139,5 +140,40 @@ const has = (re, msg) => assert(re.test(fw), msg);
     assert.equal(rd.totalPages, 15, 'replay totalPages decode wrong');
     assert.equal(rd.pages, replayPages, 'replay subtitle pages carried over wrong');
 
-    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), version gate');
+    // ------------------------------------------------------------------
+    // oled-9.5 新增：分页字幕续页校验失败诊断。首播/重播都确定性卡 start=10，
+    // 服务端数据逐字段合法却整批丢弃，必须靠失败日志打出各校验变量真值定位。
+    // ------------------------------------------------------------------
+    has(/APP_VER\s*=\s*"oled-9\.5"/, 'APP_VER not bumped to oled-9.5');
+    // 诊断日志只在 !valid 分支打，成功路径不受影响（零新增常驻变量/Task/缓冲）。
+    has(/if \(!valid\) \{\s*\n\s*espEvent\("\[ai-subchk\] %s sid=%u,%u seq=%u,%u/, 'ai-subchk diagnostic log missing or not gated by !valid');
+    // 逐条件 why 标签齐全（每个校验条件都能在日志里区分）。
+    // 标签有的写在三元链（? "sid" / : "start"），有的写在赋值（why = "count"），
+    // 统一切出诊断块后按带引号的字面量查。
+    const diagBlock = fw.slice(fw.indexOf('const char *why = valid'), fw.indexOf('if (valid) {', fw.indexOf('const char *why = valid')));
+    for (const tag of ['struct', 'sid', 'seq', 'start', 'struct2', 'nondigit', 'atprev', 'atdur', 'len', 'count']) {
+        assert(diagBlock.includes('"' + tag + '"'), 'ai-subchk why tag missing: ' + tag);
+    }
+    // 关键真值都带上了（尤其 dur=aiDurationMs 是头号嫌疑、prev、at）。
+    for (const field of ['aiDurationMs', 'aiPageBase', 'voiceListCount', 'aiPageTotal', 'aiSubtitleSid', 'aiLastSeq', 'previous', 'badAt']) {
+        assert(fw.includes('(unsigned)' + field) || fw.includes(', ' + field + ','),
+            'ai-subchk missing truth field: ' + field);
+    }
+    // 成功路径等价性：循环内三条件仍是「任一不满足即 valid=false」，只是加了 why 归因；
+    // 且 previous/pos 推进与写入 voiceList 的逻辑没被改动。
+    has(/if \(at <= previous\)[\s\S]{0,120}at >= aiDurationMs[\s\S]{0,120}end - colon > 480/, 'subtitle validation conditions changed unexpectedly');
+    has(/aiPageMs\[n\] = body\.substring\(pos, colon\)\.toInt\(\)/, 'success-path subtitle write removed');
+
+    // 日志长度必须能塞进 espEvent 的 200 字节 buf（vsnprintf 截到 199 字符）。
+    // 用「真实字段量级」展开：sid/seq 是 uint32（10位），dur/prev/at 是毫秒（6~7位），
+    // base/vc/tot/cnt 是页数（个位/十位）——不是把每个域都填成 10 位负数那种不现实上界。
+    const fmt = '[ai-subchk] %s sid=%u,%u seq=%u,%u st=%d,%d base=%d vc=%d tot=%d cnt=%d,%d dur=%u prev=%u at=%u';
+    const uVals = ['1666617957', '2147483651', '1666617957', '2147483651', '204134', '113826', '113826'];
+    const dVals = ['-1', '10', '5', '5', '28', '0', '5'];
+    let ui = 0, di = 0;
+    const worst = fmt.replace('%s', 'nondigit')
+        .replace(/%u/g, () => uVals[ui++]).replace(/%d/g, () => dVals[di++]);
+    assert(worst.length < 200, `ai-subchk worst-case log ${worst.length} chars exceeds espEvent 199-char buf`);
+
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), ai-subchk diagnostic (9.5), version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

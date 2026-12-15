@@ -329,7 +329,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           用老 @page: 伪协议、音频只塞首块 wav、chunkTotal 归零 → 无 chunk-next。
 //           分块 reply 改构造 @stream: 伪协议（chunkTotal/chunkReady/totalPages/首块url），
 //           走回 chunk-next 续播全篇；非分块仍用 @page: 保持兼容。零新增常驻变量/Task/缓冲。
-static const char *APP_VER             = "oled-9.4";
+// oled-9.5：分页字幕续页校验失败诊断。现场首播/重播都确定性卡在 start=10（/pages 连取3次
+//           200 但字幕不翻页），服务端数据逐字段模拟校验全合法，却无法从现有日志判断是固件
+//           哪个条件挂掉。本版在 aiSubtitleTick 校验失败时打一条 [ai-subchk]，带 sid/seq/start/
+//           base/vc/total/count/dur/prev/at 真值，一次锁定根因。成功路径逻辑完全不变，仅
+//           栈上局部变量 + 现有 espEvent 日志通道，零新增常驻变量/Task/缓冲。
+static const char *APP_VER             = "oled-9.5";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5452,21 +5457,39 @@ static void aiSubtitleTick(uint32_t ms) {
     int start = p3 > 0 ? body.substring(p2 + 1, p3).toInt() : -1;
     // oled-9.2：同样按 uint32 解析 sid/seq，否则大 sid 饱和后与 aiSubtitleSid 对不上，
     // 分页字幕校验失败丢弃——与心跳主链路保持同一解析口径。
+    // oled-9.5：拆开逐条件记录 why，失败时打一条 [ai-subchk] 带真值，一次 OTA 锁定
+    // 「服务端数据逐字段合法却整批丢弃」的根因。成功路径写法与旧版等价；仅栈上局部变量。
+    uint32_t gotSid = p1 > 0 ? (uint32_t)strtoul(body.substring(0, p1).c_str(), nullptr, 10) : 0;
+    uint32_t gotSeq = p2 > p1 ? (uint32_t)strtoul(body.substring(p1 + 1, p2).c_str(), nullptr, 10) : 0;
     bool valid = p1 > 0 && p2 > p1 && p3 > p2
-        && (uint32_t)strtoul(body.substring(0, p1).c_str(), nullptr, 10) == aiSubtitleSid
-        && (uint32_t)strtoul(body.substring(p1 + 1, p2).c_str(), nullptr, 10) == aiLastSeq
+        && gotSid == aiSubtitleSid
+        && gotSeq == aiLastSeq
         && start == aiPageBase + voiceListCount;
+    const char *why = valid ? "-" : (p1 <= 0 || p2 <= p1 || p3 <= p2 ? "struct"
+        : gotSid != aiSubtitleSid ? "sid"
+        : gotSeq != aiLastSeq ? "seq" : "start");
     int count = 0, pos = p3 + 1; uint32_t previous = aiPageMs[voiceListCount - 1];
+    uint32_t badAt = 0;
     while (valid && pos < (int)body.length()) {
       int end = body.indexOf('~', pos); if (end < 0) end = body.length();
       int colon = body.indexOf(':', pos);
-      if (colon <= pos || colon >= end || ++count > 5) { valid = false; break; }
-      for (int k = pos; k < colon; k++) if (body[k] < '0' || body[k] > '9') valid = false;
+      if (colon <= pos || colon >= end || ++count > 5) { valid = false; why = "struct2"; break; }
+      bool digits = true;
+      for (int k = pos; k < colon; k++) if (body[k] < '0' || body[k] > '9') { digits = false; break; }
+      if (!digits) { valid = false; why = "nondigit"; badAt = body.substring(pos, colon).toInt(); break; }
       uint32_t at = body.substring(pos, colon).toInt();
-      if (at <= previous || at >= aiDurationMs || end - colon > 480) valid = false;
+      if (at <= previous) { valid = false; why = "atprev"; badAt = at; break; }
+      if (at >= aiDurationMs) { valid = false; why = "atdur"; badAt = at; break; }
+      if (end - colon > 480) { valid = false; why = "len"; badAt = at; break; }
       previous = at; pos = end + 1;
     }
-    valid = valid && count == min(5, aiPageTotal - start);
+    if (valid && count != min(5, aiPageTotal - start)) { valid = false; why = "count"; }
+    if (!valid) {
+      espEvent("[ai-subchk] %s sid=%u,%u seq=%u,%u st=%d,%d base=%d vc=%d tot=%d cnt=%d,%d dur=%u prev=%u at=%u",
+          why, (unsigned)gotSid, (unsigned)aiSubtitleSid, (unsigned)gotSeq, (unsigned)aiLastSeq,
+          start, aiPageBase + voiceListCount, aiPageBase, voiceListCount, aiPageTotal,
+          count, min(5, aiPageTotal - start), (unsigned)aiDurationMs, (unsigned)previous, (unsigned)badAt);
+    }
     if (valid) {
       pos = p3 + 1;
       while (pos < (int)body.length()) {
