@@ -6,7 +6,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'kws', 'ai-reply', 'music', 'config'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'reminders', 'kws', 'ai-reply', 'music', 'config'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -57,6 +57,13 @@
       bindSmartOnce();
       loadScenes().catch((error) => {
         $('smart-body').innerHTML = `<div class="empty">加载失败：${esc(error.message)}</div>`;
+      });
+    }
+    // 提醒与闹钟：首次进入拉数据，事件委托只绑一次。
+    if (tab === 'reminders') {
+      bindRemindersOnce();
+      loadReminders().catch((error) => {
+        $('rem-body').innerHTML = `<div class="empty">加载失败：${esc(error.message)}</div>`;
       });
     }
     // 语音训练集：首次进入才拉，事件委托只绑一次。

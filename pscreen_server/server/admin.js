@@ -29,6 +29,8 @@ const haCatalog = require('./ha_catalog');
 const deviceTypes = require('./deviceTypes');
 const haDeviceVisibility = require('./haDeviceVisibility');
 const { attachScenes } = require('./scenes');
+const { createRemindersStore } = require('./reminders');
+const { buildSequence: buildReminderSequence } = require('./reminders_audio');
 const { createEspSys, lunarText } = require('./esp_sys');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
@@ -2312,6 +2314,52 @@ function attachAdmin(app, options = {}) {
             .filter((s) => s && s.kind === 'manual' && !s.deletedAt)
             .map((s) => ({ id: s.id, name: s.name, actionTexts: s.actionTexts || [], definition: s.actions || [] })),
         runManualScene: (sceneId) => sceneEngine.run(sceneId, { reason: 'voice', force: true }),
+        // 提醒/闹钟（语音完整版）：store 在本函数更后面才创建，用惰性引用 app.locals。
+        listReminders: (deviceId) => {
+            const store = app.locals.reminderStore;
+            return store ? store.listForDevice(deviceId) : [];
+        },
+        applyReminder: (op, deviceId, payload) => {
+            const store = app.locals.reminderStore;
+            if (!store) return { ok: false, reason: '提醒模块未就绪' };
+            try {
+                if (op === 'list') return { ok: true, items: store.listForDevice(deviceId) };
+                if (op === 'create') {
+                    // 强制绑定到提问设备，模型给的 deviceId 一律忽略，防止跨设备建闹钟。
+                    const item = store.create({ ...payload, deviceId });
+                    return { ok: true, item, message: '已创建' };
+                }
+                if (op === 'update') {
+                    const existing = store.find(String(payload.id || ''));
+                    if (!existing) return { ok: false, reason: '提醒不存在' };
+                    if (existing.deviceId && existing.deviceId !== deviceId) return { ok: false, reason: '无权修改其它设备的提醒' };
+                    const item = store.update(String(payload.id || ''), { ...payload, deviceId: existing.deviceId });
+                    return { ok: true, item, message: '已修改' };
+                }
+                const owned = (id) => {
+                    const ex = store.find(String(id || ''));
+                    return ex && (!ex.deviceId || ex.deviceId === deviceId);
+                };
+                if (op === 'delete') {
+                    if (!owned(payload.id)) return { ok: false, reason: '提醒不存在或无权操作' };
+                    store.remove(String(payload.id));
+                    return { ok: true, message: '已删除' };
+                }
+                if (op === 'enable' || op === 'disable') {
+                    if (!owned(payload.id)) return { ok: false, reason: '提醒不存在或无权操作' };
+                    const item = store.setEnabled(String(payload.id), op === 'enable');
+                    return { ok: true, item, message: op === 'enable' ? '已开启' : '已关闭' };
+                }
+                if (op === 'skip') {
+                    if (!owned(payload.id)) return { ok: false, reason: '提醒不存在或无权操作' };
+                    store.skipOnce(String(payload.id));
+                    return { ok: true, message: '已跳过本次' };
+                }
+                return { ok: false, reason: '不支持的操作' };
+            } catch (e) {
+                return { ok: false, reason: e.message };
+            }
+        },
         listWrapperActions: async () => require('./voice_wrappers').buildCatalog(
             await haCatalogService.getCatalog(), deviceTypeService.list()),
         runWrapperAction: async (grant, isStillAllowed, runtimeValue) => {
@@ -6121,10 +6169,18 @@ function attachAdmin(app, options = {}) {
             writeSpeechJobs(jobs);
         }
         // 有 yuntu 直链就下发绝对地址（设备直连更快）；否则用本地兜底路径。
-        const url = (job.fileUrl && /^https?:\/\//i.test(job.fileUrl))
+        let url = (job.fileUrl && /^https?:\/\//i.test(job.fileUrl))
             ? job.fileUrl
             : `/api/device/esp/speech/file?id=${encodeURIComponent(job.id)}`
                 + `&deviceId=${encodeURIComponent(id)}`;
+        // 提醒/闹钟标记随 URL 下发（query 参数）。旧固件直接 GET（服务端忽略未知参数），
+        // 新固件从 URL 解析出闹钟态与停止方式。不扩展 `id|url` 文本格式，保证向后兼容。
+        if (job.reminder) {
+            const mark = `rem=${encodeURIComponent(job.reminder.kind || '')}`
+                + `&sm=${encodeURIComponent(job.reminder.stopMode || 'any_key')}`
+                + `&rid=${encodeURIComponent(job.reminder.id || '')}`;
+            url += (url.indexOf('?') >= 0 ? '&' : '?') + mark;
+        }
         if (String(req.query.format || '') === 'text') {
             return res.type('text/plain; charset=utf-8').send(`${job.id}|${url}`);
         }
@@ -6188,6 +6244,245 @@ function attachAdmin(app, options = {}) {
             pending: list.length,
         });
     });
+
+    // ============================================================ 提醒与闹钟（2026-12-15）
+    // 独立于「智能」自动化，用专门的 reminders 模块管理定时提醒/闹钟。
+    // 触发时合成「TTS+铃声+停顿」序列，入现有 speech 队列，设备照旧取走播放。
+    const reminderStore = createRemindersStore({
+        adminDir,
+        readJson,
+        writeJson,
+        log: (m) => console.log(m),
+    });
+
+    // ffmpeg 执行器：与 ai_reply 同一套工具路径。
+    const reminderFfmpeg = process.env.PK_ES_FFMPEG
+        || (fs.existsSync('/opt/pk-audio-tools/bin/ffmpeg') ? '/opt/pk-audio-tools/bin/ffmpeg' : 'ffmpeg');
+    let reminderSeq = Promise.resolve();
+    function runReminderFfmpeg(args) {
+        const child = require('child_process').spawn(reminderFfmpeg, args, {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            env: { ...process.env, LD_LIBRARY_PATH: ['/opt/pk-audio-tools/lib', process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') },
+        });
+        return new Promise((resolve, reject) => {
+            let err = '', settled = false;
+            const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (_) {} }, 60000);
+            child.stderr.on('data', (b) => { err = (err + b.toString()).slice(-1000); });
+            const done = (e) => { if (settled) return; settled = true; clearTimeout(timer); e ? reject(e) : resolve(); };
+            child.on('error', done);
+            child.on('close', (code) => done(code === 0 ? null : new Error('ffmpeg: ' + err)));
+        });
+    }
+
+    /** 把合成好的 mp3 入 speech 队列（重命名成规范文件名），能上 yuntu 就上。 */
+    async function enqueueReminderAudio(deviceId, mp3File, label, meta) {
+        const jobId = require('crypto').randomBytes(6).toString('hex');
+        const file = `speech_${jobId}.mp3`;
+        const dest = path.join(espSpeechDir, file);
+        fs.copyFileSync(mp3File, dest);
+        let fileUrl = '';
+        if (forward && readYuntuConfig().audioEnabled) {
+            try {
+                const result = await forward.mirrorAndWait(dest, `esp_speech/${deviceId}/${file}`);
+                if (result && result.id) {
+                    fileUrl = yuntuAudioUrl(result.id);
+                    try { fs.rmSync(dest, { force: true }); } catch (_) {}
+                }
+            } catch (error) {
+                console.warn('[reminders] 转发 yuntu 失败，保留本地副本:', error.message);
+            }
+        }
+        const jobs = readSpeechJobs();
+        const list = Array.isArray(jobs[deviceId]) ? jobs[deviceId] : [];
+        const job = {
+            id: jobId,
+            file: fileUrl ? '' : file,
+            fileUrl,
+            name: String(label || '提醒').slice(0, 40),
+            size: fs.existsSync(dest) ? fs.statSync(dest).size : 0,
+            rate: 44100,
+            channels: 1,
+            via: 'reminder',
+            createdAt: nowMs(),
+            state: 'queued',
+            updatedAt: nowMs(),
+            // 闹钟/提醒标记 + 停止方式 + 来源 id，固件据此进闹钟态/停止逻辑。
+            reminder: meta || null,
+        };
+        list.push(job);
+        while (list.length > ESP_SPEECH_KEEP) {
+            const old = list.shift();
+            if (old && ESP_SPEECH_FILE_RE.test(old.file || '')) {
+                try { fs.rmSync(path.join(espSpeechDir, old.file), { force: true }); } catch (_) {}
+            }
+        }
+        jobs[deviceId] = list;
+        writeSpeechJobs(jobs);
+        return job;
+    }
+
+    /** 触发一条提醒/闹钟：合成序列 → 入队 → 记结果。串行化避免多条同时触发抢 ffmpeg。 */
+    function fireReminder(item) {
+        const spec = reminderStore.playSpec(item);
+        const run = reminderSeq.then(async () => {
+            const built = await buildReminderSequence(spec, {
+                outDir: espSpeechDir,
+                tts: async (text, lang) => aiReply.speak(text, lang),
+                ringResolver: (ringId) => {
+                    const hit = ['alarm', 'reminder']
+                        .map((k) => reminderStore.ringList(k).find((r) => r.id === ringId))
+                        .find(Boolean);
+                    if (!hit) return null;
+                    // 铃声库音频存 datas/admin/reminders/rings/
+                    const f = path.join(adminDir, 'reminders', 'rings', path.basename(hit.url || ''));
+                    return { file: fs.existsSync(f) ? f : '', url: hit.url };
+                },
+                runFfmpeg: runReminderFfmpeg,
+                log: (m) => console.log(m),
+            });
+            if (built.error || !built.file) {
+                reminderStore.writeResult(item.id, { ok: false });
+                console.error(`[reminders] 触发「${item.name}」失败：${built.error || '无输出'}`);
+                return;
+            }
+            const device = item.deviceId || '';
+            if (!device) {
+                reminderStore.writeResult(item.id, { ok: false });
+                console.error(`[reminders] 「${item.name}」未绑定设备，跳过播放`);
+                try { fs.rmSync(built.file, { force: true }); } catch (_) {}
+                return;
+            }
+            await enqueueReminderAudio(device, built.file, item.name, {
+                id: item.id,
+                kind: item.kind,
+                stopMode: spec.stopMode,
+                durationMs: built.durationMs,
+            });
+            try { fs.rmSync(built.file, { force: true }); } catch (_) {}
+            reminderStore.writeResult(item.id, { ok: true });
+            console.log(`[reminders] 触发「${item.name}」→ ${device}（${item.kind}/${spec.stopMode}）`);
+        });
+        reminderSeq = run.catch((e) => console.error('[reminders] 触发异常:', e.message));
+        return run;
+    }
+
+    // 每分钟扫一次到期条目（分钟 key 去重在 store.shouldFire 内）。
+    const firedKeys = new Map();
+    const reminderTick = setInterval(() => {
+        try {
+            const now = new Date();
+            const key = `${require('./reminders').dateKeyOf(now)} ${require('./reminders').clockKey(now)}`;
+            for (const item of reminderStore.due(now)) {
+                if (firedKeys.get(item.id) === key) continue;
+                firedKeys.set(item.id, key);
+                fireReminder(item).catch(() => {});
+            }
+            // 清掉过期 key，防止 map 无限增长
+            if (firedKeys.size > 500) firedKeys.clear();
+        } catch (e) {
+            console.error('[reminders] tick 失败:', e.message);
+        }
+    }, 30 * 1000);
+    if (reminderTick.unref) reminderTick.unref();
+
+    // ---- 管理 API ----
+    app.get('/api/admin/reminders', requireAdmin, (req, res) => {
+        return jsonOk(res, {
+            reminders: reminderStore.list(),
+            settings: reminderStore.getSettings(),
+            rings: { alarm: reminderStore.ringList('alarm'), reminder: reminderStore.ringList('reminder') },
+        });
+    });
+    app.post('/api/admin/reminders', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.create(req.body || {}), '已创建'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.put('/api/admin/reminders/:id', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.update(String(req.params.id), req.body || {}), '已保存'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.delete('/api/admin/reminders/:id', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.remove(String(req.params.id)), '已删除'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.patch('/api/admin/reminders/:id/enabled', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.setEnabled(String(req.params.id), (req.body || {}).enabled), '已更新'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.post('/api/admin/reminders/:id/skip', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.skipOnce(String(req.params.id)), '已跳过本次'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.post('/api/admin/reminders/:id/try', requireAdmin, async (req, res) => {
+        const item = reminderStore.find(String(req.params.id));
+        if (!item) return jsonFail(res, '提醒/闹钟不存在');
+        if (!item.deviceId) return jsonFail(res, '该条目未绑定设备，无法试播');
+        try { await fireReminder(item); return jsonOk(res, { ok: true }, '已加入播放队列'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+    app.put('/api/admin/reminders/settings', requireAdmin, (req, res) => {
+        try { return jsonOk(res, reminderStore.setSettings(req.body || {}), '已保存'); }
+        catch (e) { return jsonFail(res, e.message); }
+    });
+
+    // ---- 铃声库上传/下载/删除（alarm / reminder 两组）----
+    const reminderRingUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+    const reminderRingDir = path.join(adminDir, 'reminders', 'rings');
+    fs.mkdirSync(reminderRingDir, { recursive: true });
+    app.post('/api/admin/reminders/rings/:kind', requireAdmin, reminderRingUpload.single('file'),
+        async (req, res) => {
+            const kind = String(req.params.kind || '');
+            if (!['alarm', 'reminder'].includes(kind)) return jsonFail(res, '铃声分组无效');
+            if (!req.file || !req.file.buffer) return jsonFail(res, '缺少音频文件');
+            try {
+                const prepared = await prepareEspAudio(req.file.buffer, { name: '铃声' });
+                const id = require('crypto').randomBytes(6).toString('hex');
+                const file = `ring_${kind}_${id}.mp3`;
+                fs.writeFileSync(path.join(reminderRingDir, file), prepared.buf);
+                let url = `/api/admin/reminders/rings/${kind}/${file}`;
+                if (forward && readYuntuConfig().audioEnabled) {
+                    try {
+                        const result = await forward.mirrorAndWait(path.join(reminderRingDir, file),
+                            `reminders/rings/${kind}/${file}`);
+                        if (result && result.id) url = yuntuAudioUrl(result.id);
+                    } catch (_) {}
+                }
+                const saved = reminderStore.addRing(kind, {
+                    id, name: String(req.query.name || req.file.originalname || '铃声').slice(0, 40),
+                    url, size: prepared.buf.length, durationMs: prepared.durationMs || 0,
+                });
+                return jsonOk(res, saved, '铃声已上传');
+            } catch (e) {
+                return jsonFail(res, `铃声处理失败：${e.message}`);
+            }
+        });
+    app.get('/api/admin/reminders/rings/:kind/:file', requireAdmin, (req, res) => {
+        const kind = String(req.params.kind || '');
+        const file = path.basename(String(req.params.file || ''));
+        if (!['alarm', 'reminder'].includes(kind) || !/^ring_[a-z]+_[a-f0-9]{12}\.mp3$/.test(file)) {
+            return res.status(404).end();
+        }
+        const f = path.join(reminderRingDir, file);
+        if (!fs.existsSync(f)) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('audio/mpeg');
+        return res.sendFile(f);
+    });
+    app.delete('/api/admin/reminders/rings/:kind/:id', requireAdmin, (req, res) => {
+        try {
+            const kind = String(req.params.kind || '');
+            const id = String(req.params.id || '');
+            const rings = reminderStore.ringList(kind);
+            const hit = rings.find((r) => r.id === id);
+            if (hit && /^ring_[a-z]+_[a-f0-9]{12}\.mp3$/.test(path.basename(hit.url || ''))) {
+                try { fs.rmSync(path.join(reminderRingDir, path.basename(hit.url)), { force: true }); } catch (_) {}
+            }
+            return jsonOk(res, reminderStore.removeRing(kind, id), '铃声已删除');
+        } catch (e) { return jsonFail(res, e.message); }
+    });
+
+    // 语音侧/设备侧复用：把 store 暴露给 ai_reply 注入（在 attachAiReply 之后补注入）。
+    app.locals.reminderStore = reminderStore;
 
     // ------------------------------------------------------------ ESP 事件日志后台化（oled-7.60）
     // 设备把关键串口行 + 播放开播/结束事件打包 POST 过来；按天写 jsonl，

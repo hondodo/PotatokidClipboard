@@ -58,6 +58,7 @@
       <button class="tab" type="button" data-tab="esp-devices">ESP 设备分类</button>
       <button class="tab" type="button" data-tab="device-placements">软硬件设备归属</button>
       <button class="tab" type="button" data-tab="smart">智能</button>
+      <button class="tab" type="button" data-tab="reminders">提醒与闹钟</button>
       <button class="tab" type="button" data-tab="kws">语音训练集</button>
       <button class="tab" type="button" data-tab="ai-reply">智能应答</button>
       <button class="tab" type="button" data-tab="music">我的音乐</button>
@@ -769,6 +770,23 @@
       <div id="smart-body"><div class="empty">加载中…</div></div>
     </section>
 
+    <section id="tab-reminders" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>提醒与闹钟</h2>
+          <p class="hint">定时提醒与闹钟，按设备下发到小屏播报；支持语音增删改查。</p>
+        </div>
+        <div class="row gap-2">
+          <button class="btn small" id="rem-settings" type="button">停止方式设置</button>
+          <button class="btn small" id="rem-rings" type="button">铃声库</button>
+          <button class="btn small" id="rem-reload" type="button">重新加载</button>
+          <button class="btn small primary" id="rem-new-alarm" type="button">+ 闹钟</button>
+          <button class="btn small primary" id="rem-new-reminder" type="button">+ 提醒</button>
+        </div>
+      </div>
+      <div id="rem-body"><div class="empty">加载中…</div></div>
+    </section>
+
     <section id="tab-kws" class="panel" hidden>
       <div class="panel-head">
         <div>
@@ -1219,8 +1237,9 @@
   <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
   <script src="admin_js/15-ai-reply.js?v=20261214pages812"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
-  <script src="admin_js/17-config.js?v=20261212branchcount"></script>
-  <script src="admin_js/99-boot.js?v=20261212branchcount"></script>
+  <script src="admin_js/17-config.js?v=20261215reminders"></script>
+  <script src="admin_js/18-reminders.js?v=20261215reminders"></script>
+  <script src="admin_js/99-boot.js?v=20261215reminders"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

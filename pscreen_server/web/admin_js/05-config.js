@@ -15,6 +15,8 @@
     ['vol_up', '音量 +'],
     ['vol_down', '音量 -'],
     ['mute', '静音（再按恢复）'],
+    // 停止提醒/闹钟：仅当全局停止方式为「指定按键停止」时生效（提醒与闹钟页设置）。
+    ['alarm_stop', '提醒和闹钟 · 停止提醒/闹钟'],
   ];
   const ESP_SYS_VALUES = new Set(ESP_SYS_ACTION_LABELS.map(([value]) => value));
 

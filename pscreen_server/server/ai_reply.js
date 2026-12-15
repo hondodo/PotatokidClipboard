@@ -881,6 +881,9 @@ function attachAiReply(app, opts) {
         // 语音指令控制的执行/读取能力由 admin.js 注入，ai_reply 本身不直接碰 HA/场景引擎。
         listManualScenes,
         runManualScene,
+        // 提醒/闹钟语音完整版（惰性注入，设备维度授权）
+        listReminders,
+        applyReminder,
         listWrapperActions,
         runWrapperAction,
         getStates,
@@ -914,6 +917,8 @@ function attachAiReply(app, opts) {
     const callKind = (id) => String(id).startsWith('wa_') ? 'wrapper' : 'scene';
     const commandSceneList = typeof listManualScenes === 'function' ? listManualScenes : () => [];
     const commandSceneRun = typeof runManualScene === 'function' ? runManualScene : null;
+    const reminderList = typeof listReminders === 'function' ? listReminders : () => [];
+    const reminderApply = typeof applyReminder === 'function' ? applyReminder : null;
     const commandGetStates = typeof getStates === 'function' ? getStates : null;
     const commandMachineOf = typeof machineOf === 'function' ? machineOf : () => null;
 
@@ -1120,9 +1125,22 @@ function attachAiReply(app, opts) {
                 return `${i + 1}. id=${r.entityId}｜名称=${r.name || r.entityId}${attr}`;
             }).join('\n')
             : '（无，当前设备没有授权读取任何状态）';
+        const reminders = typeof reminderList === 'function' ? (reminderList(deviceId) || []) : [];
+        const reminderLines = reminders.length
+            ? reminders.map((r) => `${r.id}｜${r.name}｜${r.kind === 'alarm' ? '闹钟' : '提醒'}｜${r.at}${r.enabled === false ? '（已停用）' : ''}`).join('\n')
+            : '（无）';
         return `\n\n【语音指令模式，必须遵守】
-你可以控制家庭设备、读取状态，也可以调整本机音量。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
+你可以控制家庭设备、读取状态、调整本机音量，也可以管理提醒/闹钟。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
 当前提问设备：${machineName}（${deviceId}）。
+
+【提醒与闹钟】当前设备可见的条目（id 原样使用，不得编造）：
+${reminderLines}
+- 查询「有哪些闹钟/提醒」：{"intent":"reminder","say":"简短回应","reminder":{"op":"list"}}
+- 新建：{"intent":"reminder","say":"...","reminder":{"op":"create","kind":"alarm|reminder","name":"名称","at":"HH:MM","days":[1,2,3,4,5],"text":"播报内容"}}
+- 修改时间/内容：{"intent":"reminder","say":"...","reminder":{"op":"update","id":"上面的id","at":"HH:MM","text":"..."}}
+- 删除/开启/关闭/跳过本次：op 取 delete / enable / disable / skip，带 id。
+- 时间解析：用户说「明早七点半」→ at=07:30、「工作日」→ days=[1,2,3,4,5]、「每天」→ days=[0,1,2,3,4,5,6]。用户没给具体时间时用 chat 追问，不得编造。
+- 删除或修改必须复述确认：say 里写清「已删除X」「已把X改到Y」，让用户在播报里能听出改了什么。
 
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
 ${sceneLines}
@@ -2504,7 +2522,7 @@ mute_off｜取消静音
             let intent = 'chat';
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
-                if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device') intent = wanted;
+                if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device' || wanted === 'reminder') intent = wanted;
             }
             let mark = { lang: '', text: '', marked: false };
             let answer = '';
@@ -2530,7 +2548,48 @@ mute_off｜取消静音
                 return s;
             };
 
-            if (cmdObj && intent === 'music') {
+            if (cmdObj && intent === 'reminder') {
+                // 提醒/闹钟增删改查：服务端按设备授权执行，确认语随应答播报。
+                if (!reminderApply) {
+                    intent = 'chat';
+                    answer = cmdPhrase(lang, '提醒功能暂时不可用', '提醒功能暫時唔可用');
+                    cmdStatus = answer;
+                } else {
+                    const rm = cmdObj.reminder && typeof cmdObj.reminder === 'object' ? cmdObj.reminder : {};
+                    const op = String(rm.op || '').trim();
+                    const allowedOps = ['list', 'create', 'update', 'delete', 'enable', 'disable', 'skip'];
+                    if (!allowedOps.includes(op)) {
+                        intent = 'chat';
+                        answer = cmdPhrase(lang, '这个提醒操作我不认识，没有执行', '呢個提醒操作我唔識，冇執行');
+                        cmdStatus = answer;
+                    } else {
+                        const outcome = reminderApply(op, deviceId, rm);
+                        if (!outcome || outcome.ok === false) {
+                            intent = 'chat';
+                            answer = cmdPhrase(lang, '提醒操作没成功：', '提醒操作冇成功：') + String(outcome && outcome.reason || '未知原因');
+                            cmdStatus = answer;
+                        } else {
+                            // 念出模型 say（要求它复述改了什么）；list 时补一条清单。
+                            let say = speak(cmdObj.say || outcome.message || '');
+                            if (op === 'list') {
+                                const items = outcome.items || [];
+                                const listText = items.length
+                                    ? items.map((r) => `${r.name}${r.at}`).join('、')
+                                    : cmdPhrase(lang, '目前没有提醒或闹钟', '而家冇提醒或鬧鐘');
+                                say = say ? `${say}。${listText}` : listText;
+                            }
+                            if (!say) say = outcome.message || cmdPhrase(lang, '好的', '好');
+                            const sayPart = await timed('ttsIntro', () => ttsPart(say, cfg, voice, lang));
+                            sentences = [sayPart];
+                            answer = say;
+                            cmdStatus = say;
+                            cmdCalls = [op];
+                            cmdResults = [{ id: op, ok: true }];
+                            echo = JSON.stringify({ intent: 'reminder', say, reminder: { op } }).slice(0, 300);
+                        }
+                    }
+                }
+            } else if (cmdObj && intent === 'music') {
                 if (!music) throw new Error('音乐功能不可用');
                 const result = music.execute(deviceId, cmdObj.music, 'voice');
                 cmdResults = [result];
@@ -3224,7 +3283,18 @@ mute_off｜取消静音
         return jsonOk(res, job ? { state: job.state, createdAt: job.createdAt, claimedAt: job.claimedAt || 0 } : null);
     });
 
-    return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory, remoteTestFor };
+    // 给「提醒与闹钟」模块复用：把一段文本合成 MP3（24k/48kbps mono），
+    // 走与智能应答同一套引擎（Azure SDK / 百炼）。失败直接抛错，由调用方降级。
+    async function speak(text, lang) {
+        const cfg = readConfig();
+        const t = String(text || '').trim();
+        if (!t) throw new Error('文本为空');
+        const l = lang || 'zh-CN';
+        const voice = l === 'zh-HK' ? (cfg.ttsVoiceYue || 'zh-HK-HiuMaanNeural') : (cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural');
+        return await tts(t, cfg, voice, l);
+    }
+
+    return { readConfig, publicConfig, replyFor, handleAiUpload, clearReply, readHistory, remoteTestFor, speak };
 }
 
 module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVoiceFor, bailianTtsUrl,

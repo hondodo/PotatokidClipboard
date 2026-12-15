@@ -318,7 +318,8 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-8.14：音量双向同步——本地按键/语音改的音量落盘 NVS，并把「已应用的后台
 //           时间戳 + 本地是否改过」随心跳上报；后台据此要么跟随设备实际值，要么在
 //           管理员另存音量时用新时间戳下发。修「调到 10，重启又被后台值顶回去」。
-static const char *APP_VER             = "oled-8.14";
+// oled-9.0：提醒与闹钟——speech URL 携带 rem/sm 标记，闹钟响铃态支持任意键/指定键停止。
+static const char *APP_VER             = "oled-9.0";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -622,6 +623,7 @@ static char streamUrl[384] = {0};
 static char streamId[40] = {0};
 static uint8_t streamKind = 0;  // AmpKind：不为 0 表示待播（AMP_NONE=0，枚举在下方定义）
 static uint32_t streamListSel = 0;
+static uint8_t streamRemKind = 0, streamRemStop = 0;  // oled-9.0 提醒/闹钟标记随流传递
 static SemaphoreHandle_t streamGo = nullptr;         // 主循环/netTask → streamTask 的启动信号
 // oled-7.61：流下载代次。切条/重播/录音打断时 ampStopPlay 自增，streamTask 每轮自检：
 // 若自己的快照代次已失效就立即放弃旧 URL 退出，杜绝「新请求把 streamAbort 改回 false
@@ -672,7 +674,16 @@ struct AmpJob {
   uint32_t epoch = 0;              // 下载请求所属纪元：录音打断后旧结果作废
   char     url[384] = {0};         // 待下载路径（yuntu 绝对地址够长）
   char     id[40] = {0};           // msgId（播完标已读）/ jobId（回报 done）
+  // oled-9.0 提醒/闹钟：从 speech URL 的 query 解析，随任务队列传到播放状态机。
+  uint8_t  remKind = 0;            // 0=普通语音 1=闹钟 2=提醒
+  uint8_t  remStop = 0;            // 0=无 1=any_key 2=assigned_key 3=auto
 };
+
+// 闹钟响铃态（主循环读写；仅在 AMP_SPEECH 且 remKind=闹钟时置位）。
+// any_key：任意按键停；assigned_key：仅 alarm_stop 动作停；auto：播完自停。
+static volatile bool     alarmRinging = false;
+static volatile uint8_t  alarmStopMode = 0;   // 同 remStop 编码
+static char              alarmJobId[40] = {0};
 static const int AMP_Q = 4;
 static AmpJob ampReq[AMP_Q];                 // 主循环 → netTask：下载 / 回报请求
 static volatile uint8_t ampReqHead = 0, ampReqTail = 0;
@@ -3372,6 +3383,7 @@ static void ampVolMarkLocal() {
 
 // 本地执行系统动作（翻页/回首页/音量），返回 true 表示已处理。
 // 物理按键和 433 遥控共用这一套规则，避免两处各写一遍。
+static bool stopAlarmByKey(const String &act);   // oled-9.0：定义在本函数之后，先声明
 bool applySysActionLocal(const String &act) {
   // 音量键：直接调本机软件音量，按下即生效，不用等心跳下发。
   // 静音记住静音前的值，再按一次恢复；音量键会解除静音。
@@ -3411,6 +3423,13 @@ bool applySysActionLocal(const String &act) {
     oledToast("音量", String(ampVolume), (act == "mute" && ampVolume == 0) ? "静音" : "");
     return true;
   }
+  // oled-9.0：停止提醒/闹钟（指定键停止模式下，按键动作绑 alarm_stop 时生效）。
+  if (act == "alarm_stop") {
+    if (alarmRinging) { stopAlarmByKey("alarm_stop"); return true; }
+    // 没在响铃时给个提示，而不是静默失败。
+    oledToast("闹钟", "当前没有响铃", "", 1500);
+    return true;
+  }
   if (act != "next_page" && act != "prev_page" && act != "home_page") return false;
   int target = currentPage;
   if (act == "next_page") {
@@ -3445,8 +3464,37 @@ static const char *gestureLabelOf(const char *gesture) {
   return "";
 }
 
+// oled-9.0：闹钟响铃时的按键停止。返回 true 表示本次按键已被消费。
+// - any_key：任意按键立即停 + 回报服务端 done（否则服务端每 5s 重发同一条）
+// - assigned_key：只有绑定了 alarm_stop 动作的按键才停
+// - auto：不响应按键停止
+static bool stopAlarmByKey(const String &act) {
+  if (!alarmRinging) return false;
+  bool shouldStop = false;
+  if (alarmStopMode == 1) shouldStop = true;                       // any_key
+  else if (alarmStopMode == 2 && act == "alarm_stop") shouldStop = true; // assigned_key
+  if (!shouldStop) return false;
+  char jobId[sizeof(alarmJobId)];
+  strncpy(jobId, alarmJobId, sizeof(jobId) - 1);
+  jobId[sizeof(jobId) - 1] = 0;
+  espEvent("[alarm] stop by key act=%s stop=%u id=%s", act.c_str(), (unsigned)alarmStopMode, jobId);
+  ampStopPlay();   // 内部清 alarmRinging + 清队列
+  // ampStopPlay 之后才能入队回报（它会 ampReqClear）；带 ok=true，服务端删队列任务。
+  if (jobId[0]) {
+    AmpJob r;
+    r.type = AMPREQ_REPORT;
+    r.jobOk = true;
+    strncpy(r.id, jobId, sizeof(r.id) - 1);
+    ampReqPush(r);
+  }
+  oledToast("闹钟", "已停止", "", 2000);
+  return true;
+}
+
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
+  // 闹钟响铃时先判停止，避免按键被当成翻页/HA 动作执行。
+  if (stopAlarmByKey(act)) return;
   aiFollowAt = 0; aiFollowMax = 0;
   aiAnswerHoldUntil = 0;
   musicScreenUntil = 0;
@@ -5597,6 +5645,17 @@ static void ampSetUi(uint8_t state) {
   ampUiSeq++;
 }
 
+// oled-9.0：起播一条 speech 时，若是闹钟/提醒则进入响铃态，供按键拦截用。
+static void armAlarmIfNeeded(const AmpJob &j) {
+  if (j.kind == AMP_SPEECH && j.remKind == 1) {
+    alarmRinging = true;
+    alarmStopMode = j.remStop;
+    strncpy(alarmJobId, j.id, sizeof(alarmJobId) - 1);
+    alarmJobId[sizeof(alarmJobId) - 1] = 0;
+    espEvent("[alarm] ring on id=%s stop=%u", alarmJobId, (unsigned)alarmStopMode);
+  }
+}
+
 static uint16_t ampLe16(const uint8_t *p) {
   return (uint16_t)(p[0] | (p[1] << 8));
 }
@@ -5724,6 +5783,7 @@ static bool ampStartPlay(AmpJob &j) {
   ampI2sNeedEnd = true;
   ampSetUi(2);                  // 屏幕：播放中
   postSpeechState(String(j.id), "playing");
+  armAlarmIfNeeded(j);
   return true;
 }
 
@@ -5780,6 +5840,7 @@ static bool ampStartStream(const AmpJob &j) {
   }
   ampSetUi(2);
   postSpeechState(String(j.id), "playing");
+  armAlarmIfNeeded(j);
   // oled-7.60 播放事件：开播一条，URL 截断到 120 字符够定位是哪条留言
   espEvent("[play] begin id=%s kind=%u sel=%u rate=%u ch=%u url=%.120s",
            j.id[0] ? j.id : "-", j.kind, (unsigned)j.listSel,
@@ -5806,6 +5867,12 @@ static void ampI2sClose() {
 // 播放完成：关 I2S、释放 WAV、按类型做收尾（已读标记 / speech done）。
 static void ampFinishPlay(bool ok) {
   AmpJob j = ampCur;
+  // oled-9.0：闹钟自然播完，清响铃态（auto/播完自停）。
+  if (j.remKind == 1 && alarmRinging) {
+    alarmRinging = false;
+    alarmJobId[0] = 0;
+    espEvent("[alarm] ring off (finished)");
+  }
   if (String(j.id).startsWith("mu")) musicOwnsAmp = false;
   // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
   // 避免它永远卡在 pending（后续 releasePrefetchIfReady 不会再被调用）。
@@ -5917,6 +5984,12 @@ static void ampStopPlay() {
   espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
            ampBusy() ? 1 : 0);
   musicOwnsAmp = false;
+  // oled-9.0：被打断时清闹钟响铃态；回报 done 由按键处理函数负责（见 stopAlarmByKey）。
+  if (alarmRinging) {
+    alarmRinging = false;
+    alarmJobId[0] = 0;
+    espEvent("[alarm] ring off (stopped)");
+  }
   ampEpoch++;                          // 让已在下载的旧请求/结果作废
   // oled-7.61：流代次自增——旧 streamTask 每轮自检到此值变化即静默退出，
   // 不再用旧 URL 把尾巴写进新 ring（第二次接着播零点几秒的根因）。
@@ -5964,6 +6037,8 @@ static void serviceAmpPlayback() {
       strncpy(j.id, streamId, sizeof(j.id) - 1);
       strncpy(j.url, streamUrl, sizeof(j.url) - 1);   // oled-7.61：补 URL，便于 begin 事件定位
       j.listSel = streamListSel;
+      j.remKind = streamRemKind;
+      j.remStop = streamRemStop;
       if (!ampStartStream(j)) {
         streamFail = true;
         streamActive = false;
@@ -6718,6 +6793,8 @@ static void serviceAmpRequests() {
       streamId[sizeof(streamId) - 1] = 0;
       streamKind = req.kind;
       streamListSel = req.listSel;
+      streamRemKind = req.remKind;
+      streamRemStop = req.remStop;
       streamEof = false;
       streamFail = false;
       streamAbort = false;
@@ -6773,6 +6850,37 @@ static void serviceAmpRequests() {
 }
 
 // netTask：问服务端有没有待播任务，有就投递下载请求（下载/播放都不占主循环）。
+// oled-9.0：从 speech URL 的 query 里取一个参数值（不分配内存，写进调用者 buf）。
+static void urlQueryVal(const String &url, const char *key, char *out, size_t cap) {
+  out[0] = 0;
+  int q = url.indexOf('?');
+  if (q < 0) return;
+  String query = url.substring(q + 1);
+  int start = 0;
+  while (start <= query.length()) {
+    int amp = query.indexOf('&', start);
+    if (amp < 0) amp = query.length();
+    String pair = query.substring(start, amp);
+    int eq = pair.indexOf('=');
+    if (eq > 0 && pair.substring(0, eq).equals(key)) {
+      String v = pair.substring(eq + 1);
+      // URL 解码：只处理 %XX（rid/rem/sm 都是简单值，够用）。
+      String dec;
+      for (int i = 0; i < (int)v.length(); i++) {
+        if (v.charAt(i) == '%' && i + 2 < (int)v.length()) {
+          char h[3] = { v.charAt(i + 1), v.charAt(i + 2), 0 };
+          dec += (char)strtol(h, nullptr, 16);
+          i += 2;
+        } else dec += v.charAt(i);
+      }
+      strncpy(out, dec.c_str(), cap - 1);
+      out[cap - 1] = 0;
+      return;
+    }
+    start = amp + 1;
+  }
+}
+
 static void pollSpeechPlayback() {
   if (PIN_I2S_AMP_BCLK < 0 || PIN_I2S_AMP_DIN < 0) return;   // 该板没有功放
   // oled-7.75：安全/救援模式停「服务端推来就自动响」这条路径（它要下载+解码+I2S，
@@ -6803,7 +6911,17 @@ static void pollSpeechPlayback() {
   req.kind = AMP_SPEECH;
   req.epoch = ampEpoch;   // oled-7.80：不填会被 serviceAmpRequests 的 epoch 校验整条丢弃
   strncpy(req.id, body.substring(0, bar).c_str(), sizeof(req.id) - 1);
-  strncpy(req.url, body.substring(bar + 1).c_str(), sizeof(req.url) - 1);
+  String speechUrl = body.substring(bar + 1);
+  strncpy(req.url, speechUrl.c_str(), sizeof(req.url) - 1);
+  // oled-9.0：解析提醒/闹钟标记（普通语音这两个参数不存在，保持 0）。
+  char vRem[16] = {0}, vSm[16] = {0};
+  urlQueryVal(speechUrl, "rem", vRem, sizeof(vRem));
+  urlQueryVal(speechUrl, "sm", vSm, sizeof(vSm));
+  if (strcmp(vRem, "alarm") == 0) req.remKind = 1;
+  else if (strcmp(vRem, "reminder") == 0) req.remKind = 2;
+  if (strcmp(vSm, "any_key") == 0) req.remStop = 1;
+  else if (strcmp(vSm, "assigned_key") == 0) req.remStop = 2;
+  else if (strcmp(vSm, "auto") == 0) req.remStop = 3;
   ampReqPush(req);
 }
 

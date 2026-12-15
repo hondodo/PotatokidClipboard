@@ -1,0 +1,388 @@
+'use strict';
+
+  // 「提醒与闹钟」页：定时提醒 / 闹钟的增删改查、启停、跳过、试播，
+  // 以及铃声库上传与全局停止方式设置。数据来自 /api/admin/reminders。
+  // 弹窗遵守后台铁律：dialog-head / dialog-body / dialog-foot 三段，内容塞 dialog-body。
+
+  state.reminders = null;
+  state.reminderSettings = null;
+  state.reminderRings = { alarm: [], reminder: [] };
+  state.reminderMachines = null; // [{id,name}] 设备下拉
+
+  const REM_DAYS = [
+    [0, '日'], [1, '一'], [2, '二'], [3, '三'], [4, '四'], [5, '五'], [6, '六'],
+  ];
+  const REM_STOP_MODES = [
+    ['any_key', '任意按键停止（闹钟响时按任意键立即停）'],
+    ['assigned_key', '仅指定按键停止（需在按键动作里绑定「停止提醒/闹钟」）'],
+    ['auto', '播完自动停止（不响应按键停止）'],
+  ];
+
+  function remEsc(s) { return esc(s); }
+
+  // FormData 上传单独走 fetch（api() 会强加 application/json）。
+  async function remUpload(url, form) {
+    const res = await fetch(url, { method: 'POST', credentials: 'same-origin', body: form });
+    let data = null;
+    try { data = await res.json(); } catch (_) {}
+    if (res.status === 401) { if (typeof showLogin === 'function') showLogin(); throw new Error('登录已过期'); }
+    if (!res.ok || (data && typeof data.code === 'number' && data.code !== 0)) {
+      throw new Error((data && data.msg) || `上传失败 (HTTP ${res.status})`);
+    }
+    return data ? data.data : null;
+  }
+
+  async function loadReminderMachines() {
+    if (state.reminderMachines) return state.reminderMachines;
+    const data = await api('/api/admin/machines');
+    const list = (data && (data.machines || data.list || data)) || [];
+    state.reminderMachines = (Array.isArray(list) ? list : [])
+        .map((m) => ({ id: m.id || m.machineId, name: m.name || m.id || m.machineId }))
+        .filter((m) => m.id);
+    return state.reminderMachines;
+  }
+
+  function remMachineName(id) {
+    const m = (state.reminderMachines || []).find((x) => x.id === id);
+    return m ? m.name : (id || '未指定');
+  }
+
+  async function loadReminders(force = false) {
+    if (state.reminders && !force) { renderReminders(); return; }
+    const data = await api('/api/admin/reminders');
+    state.reminders = data.reminders || [];
+    state.reminderSettings = data.settings || { stopMode: 'any_key' };
+    state.reminderRings = data.rings || { alarm: [], reminder: [] };
+    await loadReminderMachines().catch(() => {});
+    renderReminders();
+  }
+
+  function remTimeText(r) {
+    if (r.repeatMode === 'once') return `${r.onceDate || ''} ${r.at || ''}`.trim();
+    if (!r.days || r.days.length === 7) return `${r.at} 每天`;
+    return `${r.at} 周${(r.days || []).map((d) => REM_DAYS[d] ? REM_DAYS[d][1] : '').join('')}`;
+  }
+
+  function remStatusText(r) {
+    if (!r.enabled) return '已停用';
+    if (r.lastResult === 'failed') return '上次触发失败';
+    if (!r.lastRunAt) return '还没触发过';
+    if (!r.lastFiredAt) return '已启用';
+    return `最近 ${new Date(r.lastFiredAt).toLocaleString('zh-CN', { hour12: false })} 已触发`;
+  }
+
+  function renderReminders() {
+    const body = $('rem-body');
+    if (!body || !state.reminders) return;
+    const alarms = state.reminders.filter((r) => r.kind === 'alarm');
+    const remind = state.reminders.filter((r) => r.kind === 'reminder');
+    const modeText = (REM_STOP_MODES.find((m) => m[0] === (state.reminderSettings || {}).stopMode) || [])[1] || '任意按键停止';
+    const card = (r) => {
+      const failed = r.lastResult === 'failed';
+      const ring = (state.reminderRings[r.kind] || []).find((x) => x.id === r.ringId);
+      return `<div class="smart-card${r.enabled ? '' : ' off'}" data-id="${remEsc(r.id)}">
+        <div class="smart-card-head">
+          <label class="smart-switch" title="${r.enabled ? '点一下停用' : '点一下启用'}">
+            <input type="checkbox" data-act="toggle"${r.enabled ? ' checked' : ''}>
+            <span></span>
+          </label>
+          <strong title="${remEsc(r.name)}">${remEsc(r.name)}</strong>
+          <span class="smart-card-ops">
+            <button class="icon-btn" type="button" data-act="edit" title="编辑">✎</button>
+            <button class="icon-btn" type="button" data-act="copy" title="复制">⧉</button>
+            <button class="icon-btn danger" type="button" data-act="del" title="删除">×</button>
+          </span>
+        </div>
+        <div class="smart-card-desc">
+          <span class="smart-when">${remEsc(remTimeText(r))}</span>
+          <span class="smart-arrow">→</span>
+          <span class="smart-then">${remEsc(r.text || '（无播报内容）')}</span>
+        </div>
+        <div class="smart-card-desc" style="color:var(--muted-foreground)">
+          ${r.kind === 'alarm' ? `持续 ${Math.round((r.durationSec || 300) / 60)} 分钟` : `响 ${r.repeat || 3} 次`}
+          · 停顿 ${r.gapSec || 0} 秒
+          · 铃声 ${ring ? remEsc(ring.name) : '无'}
+          · 设备 ${remEsc(remMachineName(r.deviceId))}
+        </div>
+        <div class="smart-card-foot">
+          <button class="btn small" type="button" data-act="try">试播</button>
+          <button class="btn small" type="button" data-act="skip">跳过本次</button>
+          <span class="smart-status${failed ? ' failed' : ''}">${remEsc(remStatusText(r))}</span>
+        </div>
+      </div>`;
+    };
+    body.innerHTML = `
+      <div class="card smart-section">
+        <h3>停止方式 <span class="muted">全局统一：${remEsc(modeText)}</span></h3>
+      </div>
+      <div class="card smart-section">
+        <h3>闹钟</h3>
+        ${alarms.length ? `<div class="smart-manual-grid">${alarms.map(card).join('')}</div>` : '<div class="empty">还没有闹钟。点右上角「+ 闹钟」建一个。</div>'}
+      </div>
+      <div class="card smart-section">
+        <h3>定时提醒</h3>
+        ${remind.length ? `<div class="smart-manual-grid">${remind.map(card).join('')}</div>` : '<div class="empty">还没有提醒。点右上角「+ 提醒」建一个。</div>'}
+      </div>`;
+  }
+
+  function findReminder(id) {
+    return (state.reminders || []).find((r) => r.id === id) || null;
+  }
+
+  // -------- 编辑弹窗（三段结构） --------
+  function openReminderEditor(existing, kind) {
+    const src = existing || {};
+    const k = existing ? existing.kind : (kind === 'alarm' ? 'alarm' : 'reminder');
+    const at = src.at || '07:00';
+    const days = Array.isArray(src.days) && src.days.length ? src.days : [0, 1, 2, 3, 4, 5, 6];
+    const onceDate = src.onceDate || '';
+    const repeatMode = src.repeatMode || (onceDate ? 'once' : 'daily');
+    const rings = state.reminderRings[k] || [];
+    const machines = state.reminderMachines || [];
+    const ringOpts = [{ id: '', name: '（不用铃声，仅 TTS）' }].concat(rings);
+    const machineOpts = [{ id: '', name: '（未指定）' }].concat(machines);
+    const root = document.createElement('div');
+    root.innerHTML = `<div class="overlay">
+      <div class="card dialog" role="dialog" aria-modal="true">
+        <div class="dialog-head">
+          <h3>${existing ? '编辑' : '新建'}${k === 'alarm' ? '闹钟' : '提醒'}</h3>
+          <button class="icon-btn" type="button" data-close>×</button>
+        </div>
+        <div class="dialog-body">
+          <label class="field"><span>名称</span><input type="text" data-f="name" value="${remEsc(src.name || '')}" maxlength="40"></label>
+          <label class="field"><span>触发时间</span><input type="time" data-f="at" value="${remEsc(at)}"></label>
+          <div class="field"><span>重复</span>
+            <div class="row gap-2">
+              <label><input type="radio" name="rem-repeat" value="daily"${repeatMode !== 'once' ? ' checked' : ''}> 每天/指定星期</label>
+              <label><input type="radio" name="rem-repeat" value="once"${repeatMode === 'once' ? ' checked' : ''}> 仅一次（指定日期）</label>
+            </div>
+          </div>
+          <div class="field" data-days><span>星期</span><div class="row gap-2">${REM_DAYS.map(([v, n]) => `<label><input type="checkbox" data-day="${v}"${days.includes(v) ? ' checked' : ''}> ${n}</label>`).join('')}</div></div>
+          <div class="field" data-once hidden><span>日期</span><input type="date" data-f="onceDate" value="${remEsc(onceDate)}"></div>
+          <label class="field"><span>播报内容（TTS）</span><input type="text" data-f="text" value="${remEsc(src.text || '')}" maxlength="200"></label>
+          <label class="field"><span>铃声</span><select data-f="ringId">${ringOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.ringId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
+          <label class="field"><span>目标设备</span><select data-f="deviceId">${machineOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.deviceId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
+          <label class="field"><span>停顿秒数</span><input type="number" data-f="gapSec" min="0" max="60" value="${Number(src.gapSec != null ? src.gapSec : 3)}"></label>
+          ${k === 'alarm'
+            ? `<label class="field"><span>持续分钟</span><input type="number" data-f="durationMin" min="1" max="15" value="${Math.round((src.durationSec || 300) / 60)}"></label>`
+            : `<label class="field"><span>响几次</span><input type="number" data-f="repeat" min="1" max="20" value="${Number(src.repeat || 3)}"></label>`}
+        </div>
+        <div class="dialog-foot">
+          <button class="btn" type="button" data-cancel>取消</button>
+          <button class="btn primary" type="button" data-save>保存</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(root);
+    const q = (sel) => root.querySelector(sel);
+    const close = () => root.remove();
+    q('[data-close]').onclick = close;
+    q('[data-cancel]').onclick = close;
+    root.querySelector('.overlay').addEventListener('click', (e) => { if (e.target.classList.contains('overlay')) close(); });
+    const daysBox = q('[data-days]'), onceBox = q('[data-once]');
+    const sync = () => {
+      const once = root.querySelector('input[name="rem-repeat"]:checked').value === 'once';
+      daysBox.hidden = once; onceBox.hidden = !once;
+    };
+    root.querySelectorAll('input[name="rem-repeat"]').forEach((el) => el.addEventListener('change', sync));
+    sync();
+    q('[data-save]').addEventListener('click', async () => {
+      const val = (f) => { const el = q(`[data-f="${f}"]`); return el ? el.value : ''; };
+      const mode = root.querySelector('input[name="rem-repeat"]:checked').value;
+      const payload = {
+        kind: k,
+        name: val('name'),
+        at: val('at'),
+        repeatMode: mode,
+        text: val('text'),
+        ringId: val('ringId'),
+        deviceId: val('deviceId'),
+        gapSec: Number(val('gapSec')),
+        onceDate: mode === 'once' ? val('onceDate') : '',
+        days: mode === 'daily' ? Array.from(root.querySelectorAll('[data-day]:checked')).map((el) => Number(el.dataset.day)) : [],
+        enabled: existing ? existing.enabled : true,
+      };
+      if (k === 'alarm') payload.durationSec = Number(val('durationMin')) * 60;
+      else payload.repeat = Number(val('repeat'));
+      if (mode === 'once' && !payload.onceDate) return toast('请选择单次日期', 'err');
+      if (mode === 'daily' && !payload.days.length) return toast('至少选一个星期', 'err');
+      if (!payload.deviceId) return toast('请选择目标设备', 'err');
+      try {
+        if (existing) await api(`/api/admin/reminders/${encodeURIComponent(existing.id)}`, { method: 'PUT', body: JSON.stringify(payload) });
+        else await api('/api/admin/reminders', { method: 'POST', body: JSON.stringify(payload) });
+        root.remove();
+        state.reminders = null;
+        await loadReminders(true);
+        toast('已保存', 'ok');
+      } catch (error) { toast(error.message, 'err'); }
+    });
+  }
+
+  // 对外统一入口
+  function openReminder(existing, kind) { return openReminderEditor(existing, kind); }
+
+  // -------- 停止方式设置弹窗 --------
+  function openStopModeSettings() {
+    const cur = (state.reminderSettings || {}).stopMode || 'any_key';
+    const root = document.createElement('div');
+    root.innerHTML = `<div class="overlay">
+      <div class="card dialog" role="dialog" aria-modal="true">
+        <div class="dialog-head">
+          <h3>停止方式设置</h3>
+          <button class="icon-btn" type="button" data-close>×</button>
+        </div>
+        <div class="dialog-body">
+          <p class="hint">全局统一决定闹钟/提醒响铃时按键如何停止。改动对所有条目生效。</p>
+          ${REM_STOP_MODES.map(([v, label]) => `<label class="field"><input type="radio" name="rem-stop" value="${v}"${v === cur ? ' checked' : ''}> ${remEsc(label)}</label>`).join('')}
+        </div>
+        <div class="dialog-foot">
+          <button class="btn" type="button" data-cancel>取消</button>
+          <button class="btn primary" type="button" data-save>保存</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(root);
+    const q = (s) => root.querySelector(s);
+    const close = () => root.remove();
+    q('[data-close]').onclick = close; q('[data-cancel]').onclick = close;
+    q('[data-save]').addEventListener('click', async () => {
+      const stopMode = root.querySelector('input[name="rem-stop"]:checked').value;
+      try {
+        await api('/api/admin/reminders/settings', { method: 'PUT', body: JSON.stringify({ stopMode }) });
+        root.remove();
+        state.reminderSettings = { stopMode };
+        renderReminders();
+        toast('已保存', 'ok');
+      } catch (error) { toast(error.message, 'err'); }
+    });
+  }
+
+  // -------- 铃声库弹窗 --------
+  function openRingLibrary() {
+    const root = document.createElement('div');
+    root.innerHTML = `<div class="overlay">
+      <div class="card dialog wide" role="dialog" aria-modal="true">
+        <div class="dialog-head">
+          <h3>铃声库</h3>
+          <button class="icon-btn" type="button" data-close>×</button>
+        </div>
+        <div class="dialog-body" id="rem-ring-body">
+          <p class="hint">分「闹钟铃声」和「提醒铃声」两组上传；上传后自动转码为固件可播格式。</p>
+          ${['alarm', 'reminder'].map((kind) => `
+            <div class="card smart-section">
+              <h3>${kind === 'alarm' ? '闹钟铃声' : '提醒铃声'}</h3>
+              <div class="row gap-2" style="align-items:center;margin-bottom:8px">
+                <input type="file" accept="audio/*" data-ring-file="${kind}">
+                <input type="text" data-ring-name="${kind}" placeholder="铃声名称" maxlength="40">
+                <button class="btn small primary" type="button" data-ring-upload="${kind}">上传</button>
+              </div>
+              <div data-ring-list="${kind}"></div>
+            </div>`).join('')}
+        </div>
+        <div class="dialog-foot">
+          <button class="btn" type="button" data-cancel>关闭</button>
+        </div>
+      </div>
+    </div>`;
+    document.body.appendChild(root);
+    const q = (s) => root.querySelector(s);
+    const close = () => root.remove();
+    q('[data-close]').onclick = close; q('[data-cancel]').onclick = close;
+
+    const renderLists = () => {
+      ['alarm', 'reminder'].forEach((kind) => {
+        const list = (state.reminderRings[kind] || []);
+        const box = q(`[data-ring-list="${kind}"]`);
+        box.innerHTML = list.length ? list.map((r) => `<div class="row gap-2" style="align-items:center;padding:4px 0">
+          <span>${remEsc(r.name)}</span>
+          <span class="muted" style="font-size:12px">${Math.round((r.durationMs || 0) / 1000)}s</span>
+          <button class="icon-btn danger" type="button" data-ring-del="${kind}" data-ring-id="${remEsc(r.id)}">×</button>
+        </div>`).join('') : '<div class="empty">还没有铃声</div>';
+      });
+    };
+    renderLists();
+
+    root.querySelectorAll('[data-ring-upload]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const kind = btn.dataset.ringUpload;
+        const fileEl = q(`[data-ring-file="${kind}"]`);
+        const nameEl = q(`[data-ring-name="${kind}"]`);
+        const file = fileEl.files && fileEl.files[0];
+        if (!file) return toast('请选择音频文件', 'err');
+        const form = new FormData();
+        form.append('file', file);
+        try {
+          await remUpload(`/api/admin/reminders/rings/${kind}?name=${encodeURIComponent(nameEl.value || file.name)}`, form);
+          const data = await api('/api/admin/reminders');
+          state.reminderRings = data.rings || state.reminderRings;
+          fileEl.value = ''; nameEl.value = '';
+          renderLists();
+          toast('铃声已上传', 'ok');
+        } catch (error) { toast(error.message, 'err'); }
+      });
+    });
+    root.querySelectorAll('[data-ring-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const kind = btn.dataset.ringDel, id = btn.dataset.ringId;
+        try {
+          await api(`/api/admin/reminders/rings/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const data = await api('/api/admin/reminders');
+          state.reminderRings = data.rings || state.reminderRings;
+          renderLists();
+          toast('已删除', 'ok');
+        } catch (error) { toast(error.message, 'err'); }
+      });
+    });
+  }
+
+  function bindRemindersOnce() {
+    if (bindRemindersOnce.done) return;
+    bindRemindersOnce.done = true;
+    $('rem-reload').addEventListener('click', () => loadReminders(true).then(() => toast('已刷新', 'ok')).catch((e) => toast(e.message, 'err')));
+    $('rem-new-alarm').addEventListener('click', () => openReminder(null, 'alarm'));
+    $('rem-new-reminder').addEventListener('click', () => openReminder(null, 'reminder'));
+    $('rem-settings').addEventListener('click', openStopModeSettings);
+    $('rem-rings').addEventListener('click', openRingLibrary);
+    $('rem-body').addEventListener('click', async (event) => {
+      const trigger = event.target.closest('[data-act]');
+      if (!trigger) return;
+      if (trigger.dataset.act === 'toggle') return; // change 处理
+      const host = trigger.closest('[data-id]');
+      const item = host ? findReminder(host.dataset.id) : null;
+      if (!item) return;
+      const act = trigger.dataset.act;
+      try {
+        if (act === 'edit') return openReminder(item, item.kind);
+        if (act === 'copy') {
+          const copy = { ...item }; delete copy.id; delete copy.lastFiredAt; delete copy.lastResult;
+          copy.name = item.name + ' 副本';
+          await api('/api/admin/reminders', { method: 'POST', body: JSON.stringify(copy) });
+        } else if (act === 'del') {
+          if (!confirm(`确定删除「${item.name}」？`)) return;
+          await api(`/api/admin/reminders/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        } else if (act === 'skip') {
+          await api(`/api/admin/reminders/${encodeURIComponent(item.id)}/skip`, { method: 'POST', body: '{}' });
+        } else if (act === 'try') {
+          await api(`/api/admin/reminders/${encodeURIComponent(item.id)}/try`, { method: 'POST', body: '{}' });
+        }
+        state.reminders = null;
+        await loadReminders(true);
+        if (act !== 'copy') toast('已完成', 'ok');
+      } catch (error) { toast(error.message, 'err'); }
+    });
+    $('rem-body').addEventListener('change', async (event) => {
+      const input = event.target;
+      if (input.dataset.act !== 'toggle') return;
+      const host = input.closest('[data-id]');
+      const item = host ? findReminder(host.dataset.id) : null;
+      if (!item) return;
+      try {
+        await api(`/api/admin/reminders/${encodeURIComponent(item.id)}/enabled`, {
+          method: 'PATCH', body: JSON.stringify({ enabled: input.checked }),
+        });
+        item.enabled = input.checked;
+        renderReminders();
+        toast(input.checked ? '已启用' : '已停用', 'ok');
+      } catch (error) { toast(error.message, 'err'); input.checked = !input.checked; }
+    });
+  }
