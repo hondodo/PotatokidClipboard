@@ -9,7 +9,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
     // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.[1234567]"/, 'firmware version below oled-9.1');
+    has(/APP_VER\s*=\s*"oled-9\.[1-8]"/, 'firmware version below oled-9.1');
 
     // oled-9.3: @stream: field extraction must start at p2+9, NOT p2+8.
     // "@stream:" is 8 chars (p2+1..p2+8), so the duration digits begin at p2+9.
@@ -144,7 +144,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // oled-9.5 新增：分页字幕续页校验失败诊断。首播/重播都确定性卡 start=10，
     // 服务端数据逐字段合法却整批丢弃，必须靠失败日志打出各校验变量真值定位。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.[567]"/, 'APP_VER not bumped to oled-9.5+');
+    has(/APP_VER\s*=\s*"oled-9\.[5678]"/, 'APP_VER not bumped to oled-9.5+');
     // 诊断日志只在 !valid 分支打，成功路径不受影响（零新增常驻变量/Task/缓冲）。
     has(/if \(!valid\) \{\s*\n\s*espEvent\("\[ai-subchk\] %s sid=%u,%u seq=%u,%u/, 'ai-subchk diagnostic log missing or not gated by !valid');
     // 逐条件 why 标签齐全（每个校验条件都能在日志里区分）。
@@ -168,7 +168,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // oled-9.6 新增：分块续播时 aiDurationMs 是续合中间态，不能拿它卡字幕时间戳上限。
     // 诊断日志已坐实 sid=1666617958 卡 10/28 是 at>=aiDurationMs（71570>=71570）所致。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.[67]"/, 'APP_VER not bumped to oled-9.6+');
+    has(/APP_VER\s*=\s*"oled-9\.[678]"/, 'APP_VER not bumped to oled-9.6+');
     // at>=aiDurationMs 校验只在非分块（aiChunkTotal==0）时生效。
     has(/at >= aiDurationMs && aiChunkTotal == 0/, 'at>=aiDurationMs must be gated to non-chunked mode (aiChunkTotal==0)');
     // 分块标志 aiChunkTotal 仍在 parse/abort 正确维护，诊断日志仍保留。
@@ -181,7 +181,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
     // 改成「最长块×块数」上界（实测 51608×6=309648），旧阈值直接把整条应答 return
     // 丢弃，设备 poll hit=1 却一直停在思考屏。放宽后仍拒绝异常超大值。
     // ------------------------------------------------------------------
-    has(/APP_VER\s*=\s*"oled-9\.7"/, 'APP_VER not bumped to oled-9.7');
+    has(/APP_VER\s*=\s*"oled-9\.[78]"/, 'APP_VER not bumped to oled-9.7+');
     assert(!/!duration \|\| duration > 180000/.test(fw), 'stale 180000 duration cap still present');
     const caps = fw.match(/duration > (\d+)/g) || [];
     assert.equal(caps.length, 2, 'expected exactly 2 duration caps (stream + continuous), got ' + caps.join(','));
@@ -189,6 +189,25 @@ const has = (re, msg) => assert(re.test(fw), msg);
     assert(309648 < 900000, '509648-style ceiling must pass new cap');
     // 服务端上界确实可能超过旧上限：30句6块×51608ms=309648（现场失败值）
     assert(51608 * 6 === 309648);
+
+    // ------------------------------------------------------------------
+    // oled-9.8 新增：433 遥控按键也先判闹钟停止。旧版 stopAlarmByKey 只挂在
+    // onButtonPress（物理键），433 走 handleRfCode→handleRecAction 绕过：
+    // 执行 rec_ai_talk_silence 触发 ampStopPlay 只停了声，但没发 speech/done，
+    // 服务端队列任务还在 → 约 25 秒后又重发同一闹钟（23:21 现场日志已证）。
+    // ------------------------------------------------------------------
+    has(/APP_VER\s*=\s*"oled-9\.8"/, 'APP_VER not bumped to oled-9.8');
+    const rfFn = fw.slice(fw.indexOf('static void handleRfCode(uint32_t code'),
+        fw.indexOf('static uint32_t rfTallyCode'));
+    assert(rfFn.includes('if (alarmRinging && alarmStopMode == 1)') && rfFn.includes('stopAlarmByKey("rf_any_key")'),
+        '433 any_key alarm stop intercept missing in handleRfCode');
+    assert(/stopAlarmByKey\(resp\.substring\(4\)\)/.test(rfFn) && /stopAlarmByKey\(act\)/.test(rfFn),
+        '433 assigned_key alarm stop check missing on sys|/rec| branches');
+    const recStart = fw.indexOf('bool handleRecAction(const String &act) {');
+    assert(recStart > 0, 'handleRecAction definition not found');
+    const recFn = fw.slice(recStart, recStart + 400);
+    assert(recFn.includes('if (stopAlarmByKey(act)) return true;'),
+        'handleRecAction must guard alarm stop before executing any action');
 
     // 日志长度必须能塞进 espEvent 的 200 字节 buf（vsnprintf 截到 199 字符）。
     // 用「真实字段量级」展开：sid/seq 是 uint32（10位），dur/prev/at 是毫秒（6~7位），
@@ -201,5 +220,5 @@ const has = (re, msg) => assert(re.test(fw), msg);
         .replace(/%u/g, () => uVals[ui++]).replace(/%d/g, () => dVals[di++]);
     assert(worst.length < 200, `ai-subchk worst-case log ${worst.length} chars exceeds espEvent 199-char buf`);
 
-    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), ai-subchk diagnostic (9.5), duration cap raise (9.7), version gate');
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), ai-subchk diagnostic (9.5), duration cap raise (9.7), 433 any_key alarm stop (9.8), version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

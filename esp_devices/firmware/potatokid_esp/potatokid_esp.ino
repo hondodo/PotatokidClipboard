@@ -343,7 +343,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           「最长块时长×总块数」上界（实测 30 句 6 块 = 51608×6 = 309648ms），旧固件
 //           旧阈值 180000ms 直接 return 丢弃整条应答 → 设备 poll hit=1 却一直「等待」。
 //           同步把 @page/@cont 的 duration 上限也放宽，长回答（>3 分钟）不再被拒收。
-static const char *APP_VER             = "oled-9.7";
+static const char *APP_VER             = "oled-9.8";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -3694,6 +3694,13 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   espEvent("[key] rf=0x%s g=%s busy=%d phase=%d cap=%d", hex,
            gesture && gesture[0] ? gesture : "press",
            recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);
+  // oled-9.8：433 遥控也属于「任意键」。响铃时 any_key 模式直接停止并回报 done，
+  // 不再把按键当普通动作下发/执行（旧版绕过 stopAlarmByKey → 执行录音只 ampStopPlay、
+  // 不发 done 回报，服务端队列任务仍在，约 25 秒后又重发同一闹钟再次响铃）。
+  if (alarmRinging && alarmStopMode == 1) {
+    stopAlarmByKey("rf_any_key");
+    return;
+  }
   lastActivityAt = millis();
   wakeScreen();
   String resp;
@@ -3703,6 +3710,8 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   }
   resp.trim();
   if (resp.startsWith("sys|")) {
+    // oled-9.8：assigned_key 模式仅 alarm_stop 动作停止闹钟（any_key 已在上方拦截）。
+    if (stopAlarmByKey(resp.substring(4))) return;
     if (!applySysActionLocal(resp.substring(4))) {
       oledToast("433 遥控", String("0x") + hex, "动作无效");
     }
@@ -3712,6 +3721,8 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
   if (resp.startsWith("rec|")) {
     String act = resp.substring(4);
     act.trim();
+    // oled-9.8：433 触发的本地录音动作也先判闹钟停止，避免绕过停止逻辑把响铃清掉却不回报 done。
+    if (stopAlarmByKey(act)) return;
     // oled-7.67：记住该 code 的单击动作，采集中据此判断要不要立即放行停止。
     if (gesture && gesture[0] && !strcmp(gesture, "single")) {
       bool found = false;
@@ -7408,6 +7419,9 @@ static void markInboxRead(const String &msgId) {
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
 bool handleRecAction(const String &act) {
+  // oled-9.8：所有进入本地录音动作的路径（433/KWS/按键）统一兜底：
+  // 闹钟响铃时先按停止逻辑处理并回报 done，不让动作执行把响铃静默清掉。
+  if (stopAlarmByKey(act)) return true;
   aiFollowAt = 0; aiFollowMax = 0;
   // oled-7.67：动作级日志——守卫拒绝、状态冲突都能在后台看到。
   espEvent("[key] act=%s busy=%d phase=%d cap=%d", act.c_str(),

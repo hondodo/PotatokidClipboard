@@ -189,6 +189,9 @@
     const rings = state.reminderRings[k] || [];
     const machines = state.reminderMachines || [];
     const ringOpts = [{ id: '', name: '（不用铃声，仅 TTS）' }].concat(rings);
+    // 新建时默认选中对应铃声组第一首（后台有铃声就自动用）；编辑时尊重已保存值，
+    // 包括显式保存的空值（= 后台明确选择「不用铃声，仅 TTS」）。
+    const curRing = src.ringId != null ? String(src.ringId) : (rings[0] ? rings[0].id : '');
     const machineOpts = [{ id: '', name: '（未指定）' }].concat(machines);
     const root = document.createElement('div');
     root.innerHTML = `<div class="overlay">
@@ -213,7 +216,7 @@
             ? `<label class="field"><span>持续分钟（闹钟循环总时长）</span><input type="number" data-f="durationMin" min="1" max="15" value="${Math.round((src.durationSec || 300) / 60)}"></label>`
             : `<label class="field"><span>响几次（提醒播报次数）</span><input type="number" data-f="repeat" min="1" max="20" value="${Number(src.repeat || 3)}"></label>`}
           <label class="field"><span>停顿秒数（每轮之间）</span><input type="number" data-f="gapSec" min="0" max="60" value="${Number(src.gapSec != null ? src.gapSec : 3)}"></label>
-          <label class="field"><span>铃声</span><select data-f="ringId">${ringOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.ringId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
+          <label class="field"><span>铃声</span><select data-f="ringId">${ringOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === curRing ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
           <label class="field"><span>目标设备</span><select data-f="deviceId">${machineOpts.map((o) => `<option value="${remEsc(o.id)}"${o.id === (src.deviceId || '') ? ' selected' : ''}>${remEsc(o.name)}</option>`).join('')}</select></label>
         </div>
         <div class="dialog-foot">

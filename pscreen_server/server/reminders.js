@@ -187,6 +187,37 @@ function decorate(item, now = new Date()) {
     return { ...item, nextAt: computeNextAt(item, now) };
 }
 
+/**
+ * 铃声选择规则（用户 2026-12-15 确认）：
+ * - 未指定 ringId（语音创建/旧前端）：有对应铃声组就用第一首，没有才仅 TTS；
+ * - 明确传空字符串：后台明确选了「不用铃声，仅 TTS」→ 保持空；
+ * - 传了不存在的 id：回落对应组第一首（不静默丢铃声）；
+ * - update 未传 ringId：保留原值（fallback）。
+ */
+function pickRingId(d, kind, input, fallback = '') {
+    const rings = Array.isArray(d.rings && d.rings[kind]) ? d.rings[kind] : [];
+    const has = input && Object.prototype.hasOwnProperty.call(input, 'ringId')
+        && input.ringId !== undefined && input.ringId !== null;
+    if (has) {
+        const id = String(input.ringId).trim();
+        if (!id) return '';
+        if (rings.some((r) => r.id === id)) return id;
+        return rings.length ? rings[0].id : '';
+    }
+    if (fallback && rings.some((r) => r.id === fallback)) return fallback;
+    return rings.length ? rings[0].id : '';
+}
+
+/** 两条未删除条目是否「完全一样」（同一设备、名称、时间、文案、重复配置）。 */
+function sameReminder(a, b) {
+    if (!a || !b) return false;
+    if (a.kind !== b.kind || a.at !== b.at || a.name !== b.name || a.text !== b.text) return false;
+    if ((a.deviceId || '') !== (b.deviceId || '')) return false;
+    if (a.repeatMode !== b.repeatMode) return false;
+    if (a.repeatMode === 'once') return (a.onceDate || '') === (b.onceDate || '');
+    return (a.days || []).join(',') === (b.days || []).join(',');
+}
+
 function createRemindersStore({ adminDir, readJson, writeJson, log = () => {} }) {
     const file = path.join(adminDir, 'reminders.json');
     const empty = () => ({
@@ -246,12 +277,21 @@ function createRemindersStore({ adminDir, readJson, writeJson, log = () => {} })
     function create(src) {
         const d = data();
         if (d.reminders.filter((r) => !r.deletedAt).length >= MAX_REMINDERS) throw new Error('提醒/闹钟数量已达上限');
-        const item = normalizeReminder(src, null);
+        const input = src && typeof src === 'object' ? src : {};
+        const kind = input.kind === 'alarm' ? 'alarm' : 'reminder';
+        const item = normalizeReminder({ ...input, kind, ringId: pickRingId(d, kind, input) }, null);
+        // 去重：模型追问后用户答复「确认/是的」时可能重复 create 一次；同设备同名同时间
+        // 同内容同重复配置的未删除条目已存在时直接返回已有，不再新增第二条。
+        const hit = d.reminders.find((r) => !r.deletedAt && sameReminder(r, item));
+        if (hit) {
+            log(`已有相同${item.kind === 'alarm' ? '闹钟' : '提醒'}「${hit.name}」${hit.at}，不重复创建`);
+            return { ...decorate(hit), deduped: true };
+        }
         // id 防碰撞
         while (d.reminders.some((r) => r.id === item.id)) item.id = makeId(item.kind);
         d.reminders.push(item);
         save(d);
-        log(`新建${item.kind === 'alarm' ? '闹钟' : '提醒'}「${item.name}」${item.at}`);
+        log(`新建${item.kind === 'alarm' ? '闹钟' : '提醒'}「${item.name}」${item.at}${item.ringId ? ' ring=' + item.ringId : ''}`);
         return decorate(item);
     }
 
@@ -259,7 +299,12 @@ function createRemindersStore({ adminDir, readJson, writeJson, log = () => {} })
         const d = data();
         const idx = d.reminders.findIndex((r) => r.id === id && !r.deletedAt);
         if (idx < 0) throw new Error('提醒/闹钟不存在');
-        const merged = normalizeReminder(src, d.reminders[idx]);
+        const existing = d.reminders[idx];
+        const input = src && typeof src === 'object' ? src : {};
+        // 合并原条目：语音 update 常只带时间/文案，未传字段（铃声/重复周期/设备等）必须保留。
+        const withRing = { ...existing, ...input, kind: existing.kind,
+            ringId: pickRingId(d, existing.kind, input, existing.ringId) };
+        const merged = normalizeReminder(withRing, existing);
         d.reminders[idx] = merged;
         save(d);
         log(`更新提醒「${merged.name}」`);

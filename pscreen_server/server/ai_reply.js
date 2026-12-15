@@ -961,6 +961,7 @@ function attachAiReply(app, opts) {
         // 提醒/闹钟语音完整版（惰性注入，设备维度授权）
         listReminders,
         applyReminder,
+        listReminderRings,
         listWrapperActions,
         runWrapperAction,
         getStates,
@@ -997,6 +998,7 @@ function attachAiReply(app, opts) {
     const commandSceneRun = typeof runManualScene === 'function' ? runManualScene : null;
     const reminderList = typeof listReminders === 'function' ? listReminders : () => [];
     const reminderApply = typeof applyReminder === 'function' ? applyReminder : null;
+    const reminderRingList = typeof listReminderRings === 'function' ? listReminderRings : () => [];
     const commandGetStates = typeof getStates === 'function' ? getStates : null;
     const commandMachineOf = typeof machineOf === 'function' ? machineOf : () => null;
 
@@ -1207,6 +1209,9 @@ function attachAiReply(app, opts) {
         const reminderLines = reminders.length
             ? reminders.map((r) => `${r.id}｜${r.name}｜${r.kind === 'alarm' ? '闹钟' : '提醒'}｜${r.at}${r.enabled === false ? '（已停用）' : ''}`).join('\n')
             : '（无）';
+        const alarmRings = (reminderRingList('alarm') || []).map((r) => `${r.id}（${r.name}）`).join('、');
+        const remindRings = (reminderRingList('reminder') || []).map((r) => `${r.id}（${r.name}）`).join('、');
+        const ringLines = `闹钟铃声：${alarmRings || '（无）'}\n提醒铃声：${remindRings || '（无）'}`;
         return `\n\n【语音指令模式，必须遵守】
 你可以控制家庭设备、读取状态、调整本机音量，也可以管理提醒/闹钟。每次回答只输出一个 JSON 对象，不要输出解释、Markdown、代码块或 JSON 以外的任何字符。
 当前提问设备：${machineName}（${deviceId}）。
@@ -1218,13 +1223,17 @@ ${reminderLines}
 - 新建（周期性示例）：{"intent":"reminder","say":"好的，工作日早上叫你。","reminder":{"op":"create","kind":"alarm","name":"起床闹钟","at":"07:00","text":"起床啦","days":[1,2,3,4,5]}}
 - 修改时间/内容：{"intent":"reminder","say":"...","reminder":{"op":"update","id":"上面的id","at":"HH:MM","text":"..."}}
 - 删除/开启/关闭/跳过本次：op 取 delete / enable / disable / skip，带 id。
-- 【重复周期铁律，必须遵守】
-  · 提醒（kind=reminder）：用户没有明确说「每天」「工作日」「每周几/哪几天」时，一律建成【只响一次】——必须带 "repeatMode":"once"，且不要输出 days。只有用户明确给了重复日，才按下面的 days 规则建周期性提醒。
-  · 闹钟（kind=alarm）：用户没有明确说重复日（既没说每天/工作日，也没说每周几/哪几天）时，禁止直接 create！必须用 chat 追问，say 里问「这个闹钟是每天响，还是固定星期几响？」，并带 "listenNext":true；等用户下一轮回答后再按回答建 create。只有用户一开口就明确了重复日，才直接 create。闹钟同样支持只响一次（用户说「就这一次/明天早上叫我一次」→ "repeatMode":"once"，不带 days）。
-  · 追问示例：{"intent":"chat","say":"这个闹钟每天响，还是固定星期几响？","listenNext":true}。追问时不要同时创建任何提醒/闹钟。
+- 【创建规则，必须遵守】
+  · 用户已经说清时间（或时间+重复周期）就直接 create，并说「定好了，<名称> <时间>」；不要追问「是不是」「要不要确认」之类的话，也不要在已确定时反问重复周期。
+  · 只有时间缺失、或用户意图不明确时才用 chat 追问（带 "listenNext":true），不得编造时间。追问时不要同时创建任何提醒/闹钟。
+  · 用户回答「确认/是的/对」时：若列表里已有同名同时间同重复方式的条目，绝不再次 create，直接回复「已经定好了，…」。
+  · 提醒/闹钟未明确说「每天」「工作日」「每周几/哪几天」时，一律按【只响一次】：带 "repeatMode":"once"，不要输出 days。只有用户明确给了重复日，才按下面的 days 规则建周期性。
+  · create 的 say 固定用「定好了，<名称> <时间>」这种简短确认；列表里已存在同样条目时用「已经定好了，<名称> <时间>」。
 - days 取值：每天=[0,1,2,3,4,5,6]、工作日=[1,2,3,4,5]、周末=[0,6]、周三=[3]、周一三五=[1,3,5]（0=周日，1=周一…6=周六）。给了 days 就不要再带 repeatMode。
 - 时间解析：用户说「明早七点半」→ at=07:30。用户没给具体时间时用 chat 追问（带 listenNext:true），不得编造。
 - 删除或修改必须复述确认：say 里写清「已删除X」「已把X改到Y」，让用户在播报里能听出改了什么。
+- 【铃声规则】用户没提铃声时不要输出 ringId（服务端会自动用后台对应铃声组第一首；该组没有铃声才仅播报）。用户明确指定铃声时，只能填下面列表里存在的 id；用户明确说「不要铃声/只播报」时输出 "ringId":""。
+${ringLines}
 
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
 ${sceneLines}
@@ -2769,6 +2778,14 @@ mute_off｜取消静音
                         } else {
                             // 念出模型 say（要求它复述改了什么）；list 时补一条清单。
                             let say = speak(cmdObj.say || outcome.message || '');
+                            // 创建/已存在：用固定确认话术，避免模型追问或含糊带过。
+                            if (op === 'create' && outcome.item) {
+                                const nm = outcome.item.name || cmdPhrase(lang, '闹钟', '鬧鐘');
+                                const at = outcome.item.at || '';
+                                say = speak(outcome.deduped
+                                    ? cmdPhrase(lang, `已经定好了，${nm} ${at}`, `已經定好咗，${nm} ${at}`)
+                                    : cmdPhrase(lang, `定好了，${nm} ${at}`, `定好咗，${nm} ${at}`));
+                            }
                             if (op === 'list') {
                                 const items = outcome.items || [];
                                 const listText = items.length

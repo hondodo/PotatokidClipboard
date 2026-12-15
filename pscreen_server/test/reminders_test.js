@@ -129,3 +129,91 @@ test('一次性提醒：真实触发后自动停用，试播不会停用，周�
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('铃声绑定：有对应组铃声自动用第一首；明确空/空组仅TTS；无效id回落', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-rem-ring-'));
+    try {
+        const store = createRemindersStore({
+            adminDir: dir,
+            readJson: (p, fallback) => fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fallback,
+            writeJson: (p, value) => fs.writeFileSync(p, JSON.stringify(value)),
+        });
+        // 后台没有铃声：只能仅 TTS
+        const noRing = store.create({ kind: 'alarm', name: 'A', at: '07:00', text: '起床', deviceId: 'd1' });
+        assert.equal(noRing.ringId, '', 'empty ring library must leave ringId empty');
+
+        store.addRing('alarm', { id: 'ring_a1', name: '起床铃', url: '/api/admin/reminders/rings/alarm/ring_alarm_a1.mp3' });
+        store.addRing('alarm', { id: 'ring_a2', name: '第二首', url: '/api/admin/reminders/rings/alarm/ring_alarm_a2.mp3' });
+        // 语音创建不传 ringId → 自动绑定对应组第一首
+        const auto = store.create({ kind: 'alarm', name: 'B', at: '07:05', text: '起床', deviceId: 'd1' });
+        assert.equal(auto.ringId, 'ring_a1', 'alarm create without ringId must auto-bind first alarm ring');
+        // 提醒组没有铃声 → 仍仅 TTS
+        const remind = store.create({ kind: 'reminder', name: '喝水', at: '09:00', text: '喝水', deviceId: 'd1' });
+        assert.equal(remind.ringId, '', 'reminder group empty must stay TTS-only');
+        // 后台明确选择「不用铃声，仅 TTS」→ 显式空字符串保持为空
+        const explicit = store.create({ kind: 'alarm', name: 'C', at: '07:10', text: '起床', deviceId: 'd1', ringId: '' });
+        assert.equal(explicit.ringId, '', 'explicit ringId="" (backend opt-out) must stay empty');
+        // 指定存在的铃声 id → 用指定
+        const picked = store.create({ kind: 'alarm', name: 'D', at: '07:15', text: '起床', deviceId: 'd1', ringId: 'ring_a2' });
+        assert.equal(picked.ringId, 'ring_a2');
+        // 指定不存在的铃声 id → 回落对应组第一首，不静默失声
+        const invalid = store.create({ kind: 'alarm', name: 'E', at: '07:20', text: '起床', deviceId: 'd1', ringId: 'no-such-ring' });
+        assert.equal(invalid.ringId, 'ring_a1');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('重复创建去重：同名同时间同内容同重复配置只保留一条并标记 deduped', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-rem-dup-'));
+    try {
+        const store = createRemindersStore({
+            adminDir: dir,
+            readJson: (p, fallback) => fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fallback,
+            writeJson: (p, value) => fs.writeFileSync(p, JSON.stringify(value)),
+        });
+        const a = store.create({ kind: 'alarm', name: '夜晚提醒闹钟', at: '23:15', text: '夜晚十一点十五分啦',
+            repeatMode: 'once', deviceId: 'd1', enabled: true });
+        assert(!a.deduped);
+        const b = store.create({ kind: 'alarm', name: '夜晚提醒闹钟', at: '23:15', text: '夜晚十一点十五分啦',
+            repeatMode: 'once', deviceId: 'd1', enabled: true });
+        assert.equal(b.deduped, true, 'second identical create must be deduped');
+        assert.equal(b.id, a.id, 'deduped create must return the existing item');
+        assert.equal(store.list().filter((r) => r.name === '夜晚提醒闹钟').length, 1, 'duplicate must not be inserted');
+        // 不同时间/不同重复方式不算重复
+        const c = store.create({ kind: 'alarm', name: '夜晚提醒闹钟', at: '23:20', text: '夜晚十一点十五分啦',
+            repeatMode: 'once', deviceId: 'd1', enabled: true });
+        assert(!c.deduped);
+        const d = store.create({ kind: 'alarm', name: '夜晚提醒闹钟', at: '23:15', text: '夜晚十一点十五分啦',
+            days: [0, 1, 2, 3, 4, 5, 6], repeatMode: 'daily', deviceId: 'd1', enabled: true });
+        assert(!d.deduped, 'different repeat config is a distinct alarm');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('update 合并原条目：未传铃声/重复周期时保留原值，不被默认值覆盖', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-rem-upd-'));
+    try {
+        const store = createRemindersStore({
+            adminDir: dir,
+            readJson: (p, fallback) => fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : fallback,
+            writeJson: (p, value) => fs.writeFileSync(p, JSON.stringify(value)),
+        });
+        store.addRing('alarm', { id: 'ring_u1', name: '铃声', url: '/api/admin/reminders/rings/alarm/ring_alarm_u1.mp3' });
+        const a = store.create({ kind: 'alarm', name: '起床', at: '07:00', text: '起床啦',
+            days: [1, 2, 3, 4, 5], deviceId: 'd1', enabled: true });
+        assert.equal(a.ringId, 'ring_u1');
+        const u = store.update(a.id, { op: 'update', id: a.id, at: '07:30', text: '该起床啦' });
+        assert.equal(u.at, '07:30');
+        assert.equal(u.ringId, 'ring_u1', 'update without ringId must keep existing ring');
+        assert.deepEqual(u.days, [1, 2, 3, 4, 5], 'update without days must keep existing weekdays');
+        assert.equal(u.repeatMode, 'daily', 'update must not reset repeatMode');
+        assert.equal(u.text, '该起床啦');
+        // 明确传空 → 后台改为不用铃声
+        const u2 = store.update(a.id, { op: 'update', id: a.id, ringId: '' });
+        assert.equal(u2.ringId, '', 'explicit empty ringId on update means TTS only');
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

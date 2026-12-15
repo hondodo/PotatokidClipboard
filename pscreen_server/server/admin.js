@@ -2319,6 +2319,12 @@ function attachAdmin(app, options = {}) {
             const store = app.locals.reminderStore;
             return store ? store.listForDevice(deviceId) : [];
         },
+        listReminderRings: (kind) => {
+            const store = app.locals.reminderStore;
+            if (!store) return [];
+            return store.ringList(kind === 'reminder' ? 'reminder' : 'alarm')
+                .map((r) => ({ id: r.id, name: r.name }));
+        },
         applyReminder: (op, deviceId, payload) => {
             const store = app.locals.reminderStore;
             if (!store) return { ok: false, reason: '提醒模块未就绪' };
@@ -2327,6 +2333,7 @@ function attachAdmin(app, options = {}) {
                 if (op === 'create') {
                     // 强制绑定到提问设备，模型给的 deviceId 一律忽略，防止跨设备建闹钟。
                     const item = store.create({ ...payload, deviceId });
+                    if (item && item.deduped) return { ok: true, item, deduped: true, message: '已经定好了' };
                     return { ok: true, item, message: '已创建' };
                 }
                 if (op === 'update') {
