@@ -325,7 +325,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           又对不上服务端，导致设备收而不播。纯解析替换，不碰播放/OTA/心跳路径。
 // oled-9.3：修复 @stream: duration 截取偏移（p2+8 冒号 → p2+9 数字）。旧值 toInt=0
 //           触发 !duration return，长回答（>5句走分块）收到后静默丢弃、不开播。
-static const char *APP_VER             = "oled-9.3";
+// oled-9.4：修复长按「重播」分块应答只播首块 5 句就退出（卡 5/15）。aiReplay() 一直
+//           用老 @page: 伪协议、音频只塞首块 wav、chunkTotal 归零 → 无 chunk-next。
+//           分块 reply 改构造 @stream: 伪协议（chunkTotal/chunkReady/totalPages/首块url），
+//           走回 chunk-next 续播全篇；非分块仍用 @page: 保持兼容。零新增常驻变量/Task/缓冲。
+static const char *APP_VER             = "oled-9.4";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5052,8 +5056,22 @@ void aiReplay() {
     }
     String prefix = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|0|";
     if (!pages.startsWith(prefix) || pages.length() > 2048) return;
-    String raw = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|@page:" + String(aiDurationMs)
-        + "^" + aiPagedUrl + "^" + String(aiPageTotal) + "^" + pages.substring(prefix.length());
+    // oled-9.4：分块应答（aiChunkTotal>0，首播走 @stream:）重播时必须重建 @stream: 协议，
+    // 否则老 @page: 只塞首块 wav、chunkTotal 归零 → 没有 chunk-next → 播完首块 5 句就
+    // finished，字幕时间轴是全篇 15 页、音频只到 5 页 → 卡 5/15（20:18 长按重播实测）。
+    // chunkReady 填 aiChunkTotal 表示所有块后台早已合好，重播无需再等。
+    // pages 串（start=0 首屏 5 页，时间轴已由服务端 /pages 用 streamMeta.starts 修正）
+    // 对 @page: 与 @stream: 同为 "ms:text~..." 格式，可直接复用。
+    // 非分块 reply（aiChunkTotal==0）仍走老 @page:，保持兼容。
+    String raw;
+    if (aiChunkTotal > 0) {
+      raw = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|@stream:" + String(aiDurationMs)
+          + "^" + String(aiChunkTotal) + "^" + String(aiChunkTotal)
+          + "^" + String(aiPageTotal) + "^" + aiPagedUrl + "^" + pages.substring(prefix.length());
+    } else {
+      raw = String(aiSubtitleSid) + "|" + String(aiLastSeq) + "|@page:" + String(aiDurationMs)
+          + "^" + aiPagedUrl + "^" + String(aiPageTotal) + "^" + pages.substring(prefix.length());
+    }
     uint32_t savedSeq = aiLastSeq; aiLastSeq = 0;
     aiParseReply(raw); aiLastSeq = savedSeq;
     return;

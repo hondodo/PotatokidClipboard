@@ -9,7 +9,7 @@ const has = (re, msg) => assert(re.test(fw), msg);
 
 (async () => {
     // Version gate must be at least oled-9.1 so server sends @stream to capable firmware.
-    has(/APP_VER\s*=\s*"oled-9\.[123]"/, 'firmware version below oled-9.1');
+    has(/APP_VER\s*=\s*"oled-9\.[1234]"/, 'firmware version below oled-9.1');
 
     // oled-9.3: @stream: field extraction must start at p2+9, NOT p2+8.
     // "@stream:" is 8 chars (p2+1..p2+8), so the duration digits begin at p2+9.
@@ -115,5 +115,29 @@ const has = (re, msg) => assert(re.test(fw), msg);
     })();
     assert.equal(badDuration, 0, 'regression probe: old p2+8 offset should decode duration to 0');
 
-    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), version gate');
+    // ------------------------------------------------------------------
+    // oled-9.4 新增：长按「重播」分块应答必须重建 @stream: 协议（不是老 @page:）。
+    // 老实现把首块 wav 塞进 @page:、chunkTotal 归零 → 只播首块 5 句就 finished，
+    // 字幕卡 5/15。修复：aiChunkTotal>0 走 @stream:，chunkReady 填 aiChunkTotal，
+    // 复用 start=0 首屏 5 页（ms:text 格式对两种协议通用）；非分块回落 @page:。
+    // ------------------------------------------------------------------
+    has(/void aiReplay\(\)/, 'aiReplay() missing');
+    has(/if \(aiChunkTotal > 0\)[\s\S]{0,120}"\|@stream:" \+ String\(aiDurationMs\)/, 'replay does not build @stream: for chunked reply');
+    has(/\+ "\^" \+ String\(aiChunkTotal\) \+ "\^" \+ String\(aiChunkTotal\)/, 'replay chunkReady not set to chunkTotal (would wait forever)');
+    has(/\|@page:" \+ String\(aiDurationMs\)[\s\S]{0,120}aiPagedUrl \+ "\^" \+ String\(aiPageTotal\)/, 'replay non-chunked fallback @page: missing');
+
+    // 端到端：把重播重建的 @stream: 串喂进同一套解码器，确认能还原全篇块数/页数。
+    const replaySid = '1666617954', replaySeq = '2147483662';
+    const replayPages = '0:第一句~5876:第二句~14694:第三句~25078:第四句~27814:第五句';
+    const replayRaw = replaySid + '|' + replaySeq + '|@stream:' + '104832' + '^' + '3'
+        + '^' + '3' + '^' + '15' + '^' + '/api/device/esp/ai-reply/audio/first.wav' + '^' + replayPages;
+    const rd = decodeStream(replayRaw);
+    assert.equal(rd.streamMode, true, 'replayed raw not recognized as @stream:');
+    assert.equal(rd.duration, 104832, 'replay duration (full length) decode wrong');
+    assert.equal(rd.chunkTotal, 3, 'replay chunkTotal decode wrong (must be full 3, not 0)');
+    assert.equal(rd.chunkReady, 3, 'replay chunkReady decode wrong');
+    assert.equal(rd.totalPages, 15, 'replay totalPages decode wrong');
+    assert.equal(rd.pages, replayPages, 'replay subtitle pages carried over wrong');
+
+    console.log('PASS firmware oled-9.x static consistency: protocol, state, fetch, seamless ring continuation, uint32 sid/seq parse, @stream field decode (p2+9), replay @stream rebuild (9.4), version gate');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
