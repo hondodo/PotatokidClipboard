@@ -16,7 +16,7 @@ let replies = {};
 
 // Extract supportsStreamChunks + replyFor + chunk route verbatim from source.
 const guards = source.slice(source.indexOf('    const STREAM_CHUNK_PAGES ='), source.indexOf('    // Provider budgets'));
-const replyFn = source.slice(source.indexOf('    function replyFor('), source.indexOf('    function clearReply('));
+const replyFn = source.slice(source.indexOf('    function streamDurationCeiling('), source.indexOf('    function clearReply('));
 const chunkRoute = source.slice(source.indexOf("    app.get('/api/device/esp/ai-reply/chunk'"), source.indexOf("    app.get('/api/device/esp/ai-reply/sys'"));
 let route;
 const ctx = vm.createContext(Object.assign({ app: { get: (_p, fn) => { route = fn; } } }, slack));
@@ -38,14 +38,36 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     // 1. New firmware gets @stream protocol with first block URL and full page timeline.
     version = 'oled-9.1'; replies = { esp1: streamReply() };
     let raw = ctx.reply('esp1');
-    assert(raw.startsWith('9|9|@stream:5000^3^1^6^/audio/chunk0.wav^'), raw);
+    // duration must be the ceiling (maxChunk*chunkTotal=5000*3=15000), not the
+    // mid-merge totalMs=5000 — otherwise a subtitle at t>=5000 gets rejected.
+    assert(raw.startsWith('9|9|@stream:15000^3^1^6^/audio/chunk0.wav^'), raw);
     const pages = raw.split('^').pop().split('~');
     assert.equal(pages.length, 5, 'first screen carries 5 pages like @page:');
     assert.equal(pages[0], '0:甲');
     assert.equal(pages[4], '3600:戊');
 
+    // 1b. REGRESSION (sid=1666617958, card at 10/28): device grabbed reply mid-merge,
+    // when totalMs=71570 (blocks 0+1) exactly equalled starts[10]=71570. Firmware
+    // rejects subtitle at `at >= duration`, so page 10 froze. The ceiling must be
+    // >= the full timeline end even from this mid-merge snapshot.
+    const mid = streamReply();
+    mid.sentences = Array.from({ length: 28 }, (_, i) => s('句' + i));
+    mid.streamMeta.chunkTotal = 6;
+    mid.streamMeta.chunkReady = 2;
+    mid.streamMeta.chunks = [
+        { u: '/audio/chunk0.wav', durationMs: 39244 },
+        { u: '/audio/chunk1.wav', durationMs: 32326 },
+    ];
+    mid.streamMeta.totalMs = 71570; // = 39244+32326, mid-merge snapshot
+    mid.streamMeta.starts = Array.from({ length: 28 }, (_, i) => i * 2500); // last=67500-ish timeline
+    replies = { esp1: mid };
+    const midRaw = ctx.reply('esp1');
+    const midDuration = Number(midRaw.split('|')[2].split('^')[0].slice('@stream:'.length));
+    assert(midDuration > 71570, `mid-merge duration ${midDuration} must exceed frozen timestamp 71570`);
+    assert(midDuration >= 39244 * 6, `ceiling ${midDuration} must be maxChunk*chunkTotal`);
+
     // 2. Old firmware still receives legacy @page protocol, never @stream.
-    version = 'oled-9.0';
+    version = 'oled-9.0'; replies = { esp1: streamReply() };
     raw = ctx.reply('esp1');
     assert(raw.startsWith('9|9|@page:5000^/audio/chunk0.wav^6^'), raw);
     assert(!raw.includes('@stream'));

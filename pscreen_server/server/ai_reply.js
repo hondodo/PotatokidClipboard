@@ -2969,6 +2969,19 @@ mute_off｜取消静音
         log('[ai-trace] device=' + deviceId + ' sid=' + r.sid + ' delivery=' + channel
             + ' readyToSendMs=' + (r.readyAt ? Date.now() - r.readyAt : -1));
     }
+    // 分块续播 @stream: 的 duration 是固件校验字幕时间戳的上限（at >= duration 会被丢弃）。
+    // 后台逐块续合期间 totalMs 是「已合成块累计」的中间态，而 starts 已按全篇排好；
+    // 设备若恰好在续合中途取走 reply，会拿到 duration == 当前时间轴末端的快照，
+    // 导致后续页 at >= duration 被固件整批丢弃、字幕卡住（实测 sid=1666617958 卡 10/28，
+    // duration=71570=块0+1累计=starts[10]）。用「最长块时长 × 总块数」作上界：
+    // 各块时长之和恒 <= 最长块 × 块数，故无论续合到哪一步都不会低估全篇总时长。
+    function streamDurationCeiling(meta) {
+        const chunks = Array.isArray(meta?.chunks) ? meta.chunks : [];
+        let maxChunk = 0;
+        for (const c of chunks) maxChunk = Math.max(maxChunk, Number(c?.durationMs) || 0);
+        const total = Number(meta?.chunkTotal) || 0;
+        return Math.max(Number(meta?.totalMs) || 0, maxChunk * total);
+    }
     function replyFor(deviceId, channel = 'heartbeat') {
         const r = readReplies()[deviceId];
         if (!r || !Array.isArray(r.sentences) || !r.sentences.length) return '';
@@ -2982,7 +2995,7 @@ mute_off｜取消静音
         if (r.streamMeta?.streaming && r.continuous?.u && supportsStreamChunks(deviceId)) {
             // 首屏只带前 5 页，与 @page: 一致；后续页沿用 /pages 预取，字幕逻辑不变。
             const pages = r.sentences.slice(0, 5).map((s, i) => (r.streamMeta.starts[i] || 0) + ':' + clean(s.d || s.t)).join('~');
-            return sid + '|' + seq + '|@stream:' + r.streamMeta.totalMs + '^' + r.streamMeta.chunkTotal
+            return sid + '|' + seq + '|@stream:' + streamDurationCeiling(r.streamMeta) + '^' + r.streamMeta.chunkTotal
                 + '^' + r.streamMeta.chunkReady + '^' + r.sentences.length + '^' + r.continuous.u + '^' + pages;
         }
         // 只向已上报 8.08+ 的固件下发新协议；旧设备保留逐段音频。

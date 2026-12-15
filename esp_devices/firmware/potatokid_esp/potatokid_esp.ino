@@ -334,7 +334,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           哪个条件挂掉。本版在 aiSubtitleTick 校验失败时打一条 [ai-subchk]，带 sid/seq/start/
 //           base/vc/total/count/dur/prev/at 真值，一次锁定根因。成功路径逻辑完全不变，仅
 //           栈上局部变量 + 现有 espEvent 日志通道，零新增常驻变量/Task/缓冲。
-static const char *APP_VER             = "oled-9.5";
+// oled-9.6：分页字幕卡 10/28 修复（诊断日志已坐实根因）。分块续播时 @stream: 的 duration
+//           在后台逐块续合期间是「已合成块累计」的中间态（实测 sid=1666617958 设备拿到
+//           71570=块0+1累计），而字幕时间轴 starts 已按全篇排好、starts[10]=71570，
+//           固件校验 at>=aiDurationMs 把从第10页起的时间戳整批丢弃。分块模式(aiChunkTotal>0)
+//           下不再用 duration 卡时间戳上限（服务端另发上界，双保险）；非分块模式保留原校验。
+static const char *APP_VER             = "oled-9.6";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5479,7 +5484,10 @@ static void aiSubtitleTick(uint32_t ms) {
       if (!digits) { valid = false; why = "nondigit"; badAt = body.substring(pos, colon).toInt(); break; }
       uint32_t at = body.substring(pos, colon).toInt();
       if (at <= previous) { valid = false; why = "atprev"; badAt = at; break; }
-      if (at >= aiDurationMs) { valid = false; why = "atdur"; badAt = at; break; }
+      // oled-9.6：分块续播(aiChunkTotal>0)时 aiDurationMs 是续合中间态、可能是时间轴末端的
+      // 快照，不能拿它卡字幕时间戳上限（否则从第 N 页起全被丢弃，实测卡 10/28）。服务端
+      // 已改发全篇上界，这里再放宽做双保险；非分块 reply 保留原校验。
+      if (at >= aiDurationMs && aiChunkTotal == 0) { valid = false; why = "atdur"; badAt = at; break; }
       if (end - colon > 480) { valid = false; why = "len"; badAt = at; break; }
       previous = at; pos = end + 1;
     }
