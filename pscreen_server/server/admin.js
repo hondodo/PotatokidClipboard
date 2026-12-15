@@ -6437,7 +6437,19 @@ function attachAdmin(app, options = {}) {
             if (!req.file || !req.file.buffer) return jsonFail(res, '缺少音频文件');
             try {
                 const prepared = await prepareEspAudio(req.file.buffer, { name: '铃声' });
-                const id = require('crypto').randomBytes(6).toString('hex');
+                const ringName = String(req.query.name || req.file.originalname || '铃声').slice(0, 40);
+                // 同名同内容只保留一条：防止连点/多标签页重复上传生成一堆相同铃声。
+                const sha = crypto.createHash('sha256').update(prepared.buf).digest('hex');
+                const dup = reminderStore.ringList(kind).find((r) => {
+                    if (String(r.name || '') !== ringName || !r.url) return false;
+                    const oldFile = path.join(reminderRingDir, path.basename(String(r.url).split('?')[0]));
+                    if (!fs.existsSync(oldFile)) return false;
+                    try {
+                        return crypto.createHash('sha256').update(fs.readFileSync(oldFile)).digest('hex') === sha;
+                    } catch (_) { return false; }
+                });
+                if (dup) return jsonOk(res, dup, '同名同内容铃声已存在，未重复添加');
+                const id = crypto.randomBytes(6).toString('hex');
                 const file = `ring_${kind}_${id}.mp3`;
                 fs.writeFileSync(path.join(reminderRingDir, file), prepared.buf);
                 let url = `/api/admin/reminders/rings/${kind}/${file}`;
@@ -6449,7 +6461,7 @@ function attachAdmin(app, options = {}) {
                     } catch (_) {}
                 }
                 const saved = reminderStore.addRing(kind, {
-                    id, name: String(req.query.name || req.file.originalname || '铃声').slice(0, 40),
+                    id, name: ringName,
                     url, size: prepared.buf.length, durationMs: prepared.durationMs || 0,
                 });
                 return jsonOk(res, saved, '铃声已上传');

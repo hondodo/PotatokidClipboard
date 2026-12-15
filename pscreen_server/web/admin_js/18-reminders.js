@@ -20,16 +20,39 @@
 
   function remEsc(s) { return esc(s); }
 
-  // FormData 上传单独走 fetch（api() 会强加 application/json）。
-  async function remUpload(url, form) {
-    const res = await fetch(url, { method: 'POST', credentials: 'same-origin', body: form });
-    let data = null;
-    try { data = await res.json(); } catch (_) {}
-    if (res.status === 401) { if (typeof showLogin === 'function') showLogin(); throw new Error('登录已过期'); }
-    if (!res.ok || (data && typeof data.code === 'number' && data.code !== 0)) {
-      throw new Error((data && data.msg) || `上传失败 (HTTP ${res.status})`);
-    }
-    return data ? data.data : null;
+  // FormData 上传单独走 XHR（api() 会强加 application/json；fetch 拿不到上传进度）。
+  // 服务端转码任务没有独立进度接口，上传完成后用明确文案提示「正在转码」，
+  // 不能让用户以为按钮失效而重复点击。
+  function remUploadWithProgress(url, form, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url, true);
+      xhr.withCredentials = true;
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) { onProgress(5, '正在上传…'); return; }
+        const pct = Math.max(0, Math.min(100, Math.round(event.loaded / event.total * 100)));
+        onProgress(Math.min(90, Math.round(pct * 0.9)), `正在上传 ${pct}%`);
+      };
+      xhr.upload.onload = () => onProgress(92, '已上传，服务端转码中…');
+      xhr.onload = () => {
+        let data = null;
+        try { data = JSON.parse(xhr.responseText); } catch (_) {}
+        if (xhr.status === 401) {
+          if (typeof showLogin === 'function') showLogin();
+          reject(new Error('登录已过期'));
+          return;
+        }
+        if (xhr.status !== 200 || !data || data.code !== 0) {
+          reject(new Error((data && data.msg) || `上传失败 (HTTP ${xhr.status})`));
+          return;
+        }
+        onProgress(100, '上传完成');
+        resolve(data);
+      };
+      xhr.onerror = () => reject(new Error('上传失败：网络错误'));
+      xhr.ontimeout = () => reject(new Error('上传失败：请求超时'));
+      xhr.send(form);
+    });
   }
 
   async function loadReminderMachines() {
@@ -275,7 +298,11 @@
               <div class="row gap-2" style="align-items:center;margin-bottom:8px">
                 <input type="file" accept="audio/*" data-ring-file="${kind}">
                 <input type="text" data-ring-name="${kind}" placeholder="铃声名称" maxlength="40">
-                <button class="btn small primary" type="button" data-ring-upload="${kind}">上传</button>
+                <button class="btn small primary" type="button" data-ring-upload="${kind}" title="上传期间按钮会锁定，请勿重复点击">上传</button>
+              </div>
+              <div class="esp-upload-progress" data-ring-progress="${kind}" hidden>
+                <div class="esp-upload-track"><span data-ring-fill="${kind}"></span></div>
+                <div class="esp-upload-text" data-ring-text="${kind}">准备上传…</div>
               </div>
               <div data-ring-list="${kind}"></div>
             </div>`).join('')}
@@ -287,7 +314,28 @@
     </div>`;
     document.body.appendChild(root);
     const q = (s) => root.querySelector(s);
-    const close = () => root.remove();
+    const uploading = new Set();          // 每组同时只允许一个上传，防止连点生成重复铃声
+    const progressTimers = {};
+    const setProgress = (kind, pct, text) => {
+      const box = q(`[data-ring-progress="${kind}"]`);
+      if (!box) return;
+      box.hidden = false;
+      const fill = q(`[data-ring-fill="${kind}"]`);
+      if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+      const label = q(`[data-ring-text="${kind}"]`);
+      if (label) label.textContent = text;
+    };
+    const hideProgress = (kind) => {
+      const box = q(`[data-ring-progress="${kind}"]`);
+      if (box) box.hidden = true;
+      const fill = q(`[data-ring-fill="${kind}"]`);
+      if (fill) fill.style.width = '0%';
+      if (progressTimers[kind]) { clearTimeout(progressTimers[kind]); progressTimers[kind] = 0; }
+    };
+    const close = () => {
+      Object.keys(progressTimers).forEach((k) => clearTimeout(progressTimers[k]));
+      root.remove();
+    };
     q('[data-close]').onclick = close; q('[data-cancel]').onclick = close;
 
     const renderLists = () => {
@@ -306,33 +354,63 @@
     root.querySelectorAll('[data-ring-upload]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const kind = btn.dataset.ringUpload;
+        if (uploading.has(kind)) return;
         const fileEl = q(`[data-ring-file="${kind}"]`);
         const nameEl = q(`[data-ring-name="${kind}"]`);
         const file = fileEl.files && fileEl.files[0];
         if (!file) return toast('请选择音频文件', 'err');
+        if (progressTimers[kind]) { clearTimeout(progressTimers[kind]); progressTimers[kind] = 0; }
+        uploading.add(kind);
+        btn.disabled = true;
+        btn.classList.add('is-busy');
+        btn.textContent = '上传中…';
+        fileEl.disabled = true;
+        nameEl.disabled = true;
+        root.querySelectorAll(`[data-ring-del="${kind}"]`).forEach((b) => { b.disabled = true; });
+        setProgress(kind, 3, '准备上传…');
         const form = new FormData();
         form.append('file', file);
         try {
-          await remUpload(`/api/admin/reminders/rings/${kind}?name=${encodeURIComponent(nameEl.value || file.name)}`, form);
+          const result = await remUploadWithProgress(
+            `/api/admin/reminders/rings/${kind}?name=${encodeURIComponent(nameEl.value || file.name)}`,
+            form,
+            (pct, text) => setProgress(kind, pct, text),
+          );
           const data = await api('/api/admin/reminders');
           state.reminderRings = data.rings || state.reminderRings;
           fileEl.value = ''; nameEl.value = '';
           renderLists();
-          toast('铃声已上传', 'ok');
-        } catch (error) { toast(error.message, 'err'); }
+          setProgress(kind, 100, '上传完成');
+          toast((result && result.msg) || '铃声已上传', 'ok');
+          progressTimers[kind] = setTimeout(() => hideProgress(kind), 900);
+        } catch (error) {
+          hideProgress(kind);
+          toast(error.message, 'err');
+        } finally {
+          uploading.delete(kind);
+          btn.disabled = false;
+          btn.classList.remove('is-busy');
+          btn.textContent = '上传';
+          fileEl.disabled = false;
+          nameEl.disabled = false;
+          root.querySelectorAll(`[data-ring-del="${kind}"]`).forEach((b) => { b.disabled = false; });
+        }
       });
     });
-    root.querySelectorAll('[data-ring-del]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const kind = btn.dataset.ringDel, id = btn.dataset.ringId;
-        try {
-          await api(`/api/admin/reminders/rings/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
-          const data = await api('/api/admin/reminders');
-          state.reminderRings = data.rings || state.reminderRings;
-          renderLists();
-          toast('已删除', 'ok');
-        } catch (error) { toast(error.message, 'err'); }
-      });
+    // 用事件委托：renderLists() 会替换列表节点，直接绑定会让上传后的 × 失效。
+    root.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-ring-del]');
+      if (!btn || btn.disabled) return;
+      const kind = btn.dataset.ringDel, id = btn.dataset.ringId;
+      try {
+        btn.disabled = true;
+        await api(`/api/admin/reminders/rings/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        const data = await api('/api/admin/reminders');
+        state.reminderRings = data.rings || state.reminderRings;
+        renderLists();
+        toast('已删除', 'ok');
+      } catch (error) { toast(error.message, 'err'); }
+      finally { if (btn.isConnected) btn.disabled = false; }
     });
   }
 
