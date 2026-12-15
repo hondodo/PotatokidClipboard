@@ -87,6 +87,7 @@
     test.innerHTML = '<h3>测试台</h3><p class="hint">使用已保存的配置与授权。仅解析不操作设备；真实执行与远程开麦需要确认。</p>';
     root.append(test);
     const remote = $('ai-test-btn').parentElement;
+    const streamDetails = $('ai-ask-input')?.closest('details');
     const testHost = $('ai-test-dev');
     const hostBar = document.createElement('div'); hostBar.className = 'ai-work-toolbar';
     const hostLabel = document.createElement('label'); hostLabel.textContent = '测试主机';
@@ -95,6 +96,7 @@
     const textPanel = document.createElement('section'); textPanel.className = 'ai-test-text';
     [...textDetails.children].forEach((el) => { if (el.tagName !== 'SUMMARY') textPanel.append(el); });
     textDetails.remove(); test.append(textPanel, remote);
+    if (streamDetails) test.append(streamDetails);
     const testHint = textPanel.querySelector('p.hint');
     if (testHint) testHint.textContent = '使用所选测试主机已保存的授权；默认仅解析，不操作设备、不合成语音、不下发 ESP。真实执行需再次确认，测试结果 5 分钟有效且只能执行一次。';
     const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'btn';

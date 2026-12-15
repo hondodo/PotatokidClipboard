@@ -73,5 +73,14 @@ const streamReply = () => ({ sid: 9, seq: 9, sentences: [s('甲'), s('乙'), s('
     assert(/streamMeta\.starts\[i \* STREAM_CHUNK_PAGES \+ k\]/.test(source), 'per-block page timeline write missing');
     assert(source.indexOf("    app.get('/api/device/esp/ai-reply/chunk'") > 0, 'chunk route missing');
 
-    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200');
+    // 5. Regression: streamMeta must be persisted as a NESTED object. replyFor/chunk/background
+    //    merge all read r.streamMeta.*; Object.assign(reply, streamMeta) flattens it away on disk,
+    //    so @stream: was never emitted and chunkReady stayed at 1.
+    assert(/streamMeta \? \{ streamMeta \} : \{\}/.test(source), 'streamMeta must be committed nested, not flattened');
+    const commit = source.slice(source.indexOf('    function commitReply('), source.indexOf('    // 主流程'));
+    assert(!/Object\.assign\(\{[^}]*\}, streamMeta \|\| \{\}\)/.test(commit), 'flattened streamMeta commit regressed');
+    // Regression: injection sid must stay inside uint32 so device toInt/strtoul round-trips.
+    assert(/Date\.now\(\) >>> 0/.test(source), 'text-ask sid must be masked to uint32');
+
+    console.log('PASS chunked stream protocol, page timeline, old-firmware fallback, chunk route 404/202/410/200, nested commit + uint32 sid');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -2889,8 +2889,11 @@ mute_off｜取消静音
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
             const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
             const listenNext = !ended && intent === 'chat' && cmdObj?.listenNext === true;
+            // oled-9.1 分块续播：streamMeta 必须作为嵌套对象落盘。replyFor/chunk/续合三处
+            // 都读 r.streamMeta.*；以前 Object.assign 把字段拍平到顶层，落盘后 streamMeta
+            // 丢失，@stream: 从未真正下发、续合第一轮就 break（chunkReady 恒为 1）。
             commitReply(deviceId, Object.assign({ sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent,
-                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false }, streamMeta || {}));
+                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false }, streamMeta ? { streamMeta } : {}));
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -3339,8 +3342,12 @@ mute_off｜取消静音
         const question = String(req.body?.text || '').trim();
         if (!question || question.length > 500) return jsonFail(res, '请输入 1 至 500 字问题');
         const lang = String(req.body?.lang || '') === 'zh-HK' ? 'zh-HK' : 'zh-CN';
-        // 设备解析要求 seq 单调递增；毫秒时间戳天然大于历史 seq。
-        const sid = Date.now();
+        // 设备端 aiSid/seq 是 uint32，取块请求用 String(aiStreamSid) 回传，服务端逐字符比对。
+        // 13 位毫秒时间戳超出 uint32：解析饱和成 2147483647（既污染设备 aiLastSeq 导致判重，
+        // 又让日志按 sid 筛不到）。取低 32 位并抬到 int32 之上，越过历史上被污染的 seq；
+        // 再以上一条 reply 的 sid 为下限 +1，保证短时间内连续注入也严格递增、不被设备判重。
+        const prevSid = Number(readReplies()[id]?.sid) || 0;
+        const sid = Math.max((Date.now() >>> 0), 2147483648, prevSid + 1);
         // 最小合法 16k/mono WAV（0.02s 静音）供 saveQuestionMedia/trim 路径使用（注入时不做 STT）。
         const silent = Buffer.alloc(44 + 640, 0);
         silent.write('RIFF', 0); silent.writeUInt32LE(silent.length - 8, 4); silent.write('WAVEfmt ', 8);

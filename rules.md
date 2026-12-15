@@ -138,3 +138,88 @@ root.innerHTML = `<div class="overlay">
 - [ ] `v=` 缓存版本已升
 - [ ] `node --check` + 线上 `fetch` 核对版本字符串与实际代码
 - [ ] 纯静态改动可只部署 `build/web/`；服务端契约变了才重启 pm2，固件逻辑变了才编译 OTA（三件事不要混为一谈）
+
+## ESP 固件编译与发布 SOP（2026-12-15 实测跑通，下次直接照抄）
+
+**编译机 ≠ 生产机**：编译机是 `100.83.142.107`（Tailscale 内网名同为 100.83.142.107，Ubuntu，git 仓库 `~/codes/PotatokidClipboard`），生产机是 `ssh aliyun`（8.163.140.176）。编译产物必须再送到 aliyun 发布才会触发 OTA。编译机可免密 `ssh aliyun`、可直连 `http://8.163.140.176:3000`，所以两种场景都不用绕回 Windows 传文件。
+
+**铁律**：源码只能在 Windows 本地改 → `git commit + push` → 编译机 `fetch + reset` 取最新，**绝不在编译机/生产机直接改代码后编译**。真实 `secrets.h` 只在编译机仓库里、不入版本库；`git reset --hard` 不会删它，编译前确认仍在。版本号每次递增（`APP_VER` oled-x.y），build 目录用 `~/build-x.y` 隔离。
+
+### 场景 A：当前在 Windows（Git Bash）
+
+```bash
+# ① 本地改源码 → 提交推送
+cd E:/Code/potatokid_clipboard
+git add <改动文件> && git commit -m "..." && git push origin HEAD
+
+# ② 编译机拉取到最新提交（确认 APP_VER 已递增）
+ssh 100.83.142.107 'cd ~/codes/PotatokidClipboard && git fetch origin && git reset --hard origin/main && git log -1 --oneline && grep -n "APP_VER" esp_devices/firmware/potatokid_esp/potatokid_esp.ino | head -1 && ls esp_devices/firmware/potatokid_esp/secrets.h'
+
+# ③ 编译（只编译，不 --upload；<VER> 换成本次版本号，如 9.1）
+ssh 100.83.142.107 'export PATH="$HOME/.local/bin:$PATH"; cd ~/codes/PotatokidClipboard && arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs" --build-path "$HOME/build-<VER>" esp_devices/firmware/potatokid_esp 2>&1 | tail -35; echo "EXIT=${PIPESTATUS[0]}"'
+
+# ④ 核对 bin 含新版本/新协议字符串 + 记录 sha256
+ssh 100.83.142.107 'grep -a -o "oled-<VER>" ~/build-<VER>/potatokid_esp.ino.bin | head -1; sha256sum ~/build-<VER>/potatokid_esp.ino.bin'
+
+# ⑤ 编译机 → 生产机中转目录（先建目录，否则 scp 报 Failure）
+ssh 100.83.142.107 'mkdir -p /tmp/pk-ota && cp ~/build-<VER>/potatokid_esp.ino.bin /tmp/pk-ota/firmware.bin'
+ssh aliyun 'mkdir -p /tmp/pk-ota'
+scp 100.83.142.107:/tmp/pk-ota/firmware.bin aliyun:/tmp/pk-ota/firmware.bin
+
+# ⑥ 到【发布】一节（在三台任一处执行均可，见下）
+```
+
+### 场景 B：当前已在编译机（Ubuntu / Tailscale 100.83.142.107）
+
+源码仍须先在 Windows 端 commit+push（铁律），本场景只是**编译与发布全程不回 Windows**：
+
+```bash
+# ① 编译机拉最新（同上，无 ssh 前缀）
+cd ~/codes/PotatokidClipboard
+git fetch origin && git reset --hard origin/main && git log -1 --oneline
+grep -n "APP_VER" esp_devices/firmware/potatokid_esp/potatokid_esp.ino | head -1
+ls esp_devices/firmware/potatokid_esp/secrets.h
+
+# ② 编译
+export PATH="$HOME/.local/bin:$PATH"
+arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs" --build-path "$HOME/build-<VER>" esp_devices/firmware/potatokid_esp 2>&1 | tail -35
+
+# ③ 核对 bin
+grep -a -o "oled-<VER>" ~/build-<VER>/potatokid_esp.ino.bin | head -1
+sha256sum ~/build-<VER>/potatokid_esp.ino.bin
+
+# ④ 编译机直接 scp 到生产机（免密已验证，无需回 Windows）
+ssh aliyun 'mkdir -p /tmp/pk-ota'
+scp ~/build-<VER>/potatokid_esp.ino.bin aliyun:/tmp/pk-ota/firmware.bin
+
+# ⑤ 到【发布】一节
+```
+
+### 发布（两场景相同，在 aliyun 上执行）
+
+后台口令 `honghao` / `123456`。接口 `POST /api/admin/firmware` 自动算 size/sha256/uploadedAt 并清旧 OTA 租约；`version` 由请求体传入，**必须与源码 APP_VER 一致**，不要靠从 bin 里读。S3 用 `target=esp32s3`（firmware.bin + meta.json），C6 是另一条轨 `target=esp32c6`（firmware-c6.bin + meta-c6.json），别发错。
+
+```bash
+ssh aliyun 'set -e
+D=/home/honghao/services/tools/datas/firmware
+cp -p "$D/firmware.bin" /tmp/pk-ota/firmware.bin.before   # 备份旧固件
+cp -p "$D/meta.json" /tmp/pk-ota/meta.json.before
+curl -s -c /tmp/pk-cookie.txt -X POST http://127.0.0.1:3000/api/admin/login \
+  -H "Content-Type: application/json" -d "{\"username\":\"honghao\",\"password\":\"123456\"}" >/dev/null
+curl -s -b /tmp/pk-cookie.txt -X POST http://127.0.0.1:3000/api/admin/firmware \
+  -F "target=esp32s3" -F "version=oled-<VER>" -F "notes=<本次改动说明>" \
+  -F "file=@/tmp/pk-ota/firmware.bin"'
+```
+
+### 发布后核对（三者 sha256 必须一致，缺一不可）
+
+```bash
+ssh aliyun 'cat /home/honghao/services/tools/datas/firmware/meta.json; \
+sha256sum /home/honghao/services/tools/datas/firmware/firmware.bin; \
+curl -s http://127.0.0.1:3000/api/device/firmware/download -o /tmp/pk-ota/dl.bin; \
+sha256sum /tmp/pk-ota/dl.bin; \
+grep -a -o "oled-<VER>" /home/honghao/services/tools/datas/firmware/firmware.bin | head -1'
+```
+
+**核对点**：meta.json 的 sha256 = 磁盘 firmware.bin = 设备下载接口返回，三值相同；bin 内能 grep 到 `oled-<VER>` 和本次新增协议字符串。设备下次心跳检测到版本不同会自行下载升级，无需手动推 OTA。真机升级后用后台测试台下发光照 sid 筛 `[stream] chunk-next` / `[play] end` 验证。
+
