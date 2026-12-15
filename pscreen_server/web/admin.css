@@ -1,3 +1,52 @@
+    /* 业务分组导航：角色可见性保留在原 data-tab 按钮上。 */
+    .admin-group-nav { display: flex; flex-wrap: wrap; gap: var(--space-2); border-bottom: 1px solid var(--line); padding: var(--space-3) 0; }
+    .admin-group-nav [hidden], .admin-section-nav [hidden] { display: none !important; }
+    .admin-nav-toolbar { display: flex; gap: var(--space-3); align-items: center; padding: var(--space-3) 0; color: var(--muted); }
+    .admin-nav-layout { display: grid; grid-template-columns: 184px minmax(0, 1fr); gap: var(--space-4); align-items: start; position: relative; }
+    .admin-section-nav { position: sticky; top: var(--space-4); background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-3); }
+    .admin-section-nav h2 { color: var(--muted); font-size: var(--fs-sm); padding: var(--space-2); }
+    .admin-section-nav .tab { display: block; width: 100%; text-align: left; white-space: normal; border: 0; border-radius: 8px; margin: var(--space-1) 0; padding: var(--space-3); }
+    .admin-section-nav .tab.active { background: var(--panel-2); color: var(--accent); }
+    .admin-nav-content { min-width: 0; }
+    .admin-nav-content > [hidden] { display: none !important; }
+    .admin-nav-layout.nav-collapsed { grid-template-columns: minmax(0, 1fr); }
+    .admin-nav-layout.nav-collapsed > .admin-section-nav { display: none; }
+    @media (max-width: 760px) {
+      .admin-group-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .admin-group-nav .btn { min-width: 0; padding: var(--space-2); }
+      .admin-nav-layout { grid-template-columns: minmax(0, 1fr); }
+      .admin-nav-layout > .admin-section-nav { display: none; }
+      .admin-nav-layout.nav-mobile-open > .admin-section-nav { display: block; position: absolute; top: 0; left: 0; width: min(280px, 90%); max-height: 70vh; overflow: auto; z-index: 30; }
+    }
+    /* 智能应答：任务分区与独立内容区 */
+    #tab-ai-reply [hidden] { display: none !important; }
+    .ai-work-nav { display: flex; flex-wrap: wrap; gap: var(--space-2); position: sticky; top: 0; z-index: 10; background: var(--bg); padding: var(--space-3) 0; margin-bottom: var(--space-3); }
+    .ai-work-toolbar, .ai-history-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); margin: var(--space-3) 0; }
+    #tab-ai-reply .ai-work-toolbar select, #ai-history-dev, #ai-cmd-dev { width: min(100%, 320px); }
+    .ai-config-layout { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: var(--space-4); }
+    .ai-config-nav { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); }
+    .ai-config-nav .btn { text-align: left; }
+    .ai-config-nav [aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--panel-2); }
+    .ai-config-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-content: start; }
+    .ai-config-group > h3, .ai-config-group > .hint { grid-column: 1 / -1; }
+    .ai-config-group > label { display: block; min-width: 0; }
+    .ai-config-group input:not([type="checkbox"]), .ai-config-group select, .ai-config-group textarea { width: 100%; }
+    .ai-work-save { position: sticky; bottom: 0; background: var(--bg-2); padding: var(--space-3); display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); }
+    .ai-history-split { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); gap: var(--space-4); }
+    #ai-history-summaries, #ai-history-detail { max-height: 65vh; overflow: auto; min-width: 0; }
+    #ai-history-detail { padding: var(--space-3); background: var(--bg-2); border-radius: var(--radius); overflow-wrap: anywhere; }
+    .ai-history-summary { display: flex; flex-direction: column; align-items: flex-start; width: 100%; text-align: left; white-space: normal; margin-bottom: var(--space-2); padding: var(--space-3); gap: var(--space-2); }
+    .ai-history-summary small { color: inherit; }
+    .ai-history-tools input { flex: 1; min-width: 150px; }
+    .ai-history-tools select { width: auto; }
+    .ai-test-text { margin: var(--space-4) 0; }
+    #ai-followup-panel { max-width: 740px; }
+    @media (max-width: 720px) {
+      .ai-config-layout, .ai-config-group, .ai-history-split { grid-template-columns: minmax(0, 1fr); }
+      .ai-config-nav { flex-direction: row; flex-wrap: wrap; }
+      #ai-history-summaries { max-height: 30vh; }
+      #ai-history-detail { max-height: none; }
+    }
     :root {
       color-scheme: dark;
       --bg: #0b1116;

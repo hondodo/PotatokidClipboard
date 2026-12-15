@@ -26,6 +26,8 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { AsyncLocalStorage } = require('async_hooks');
+const { createTtsScheduler } = require('./tts_scheduler');
 
 // Azure TTS：该 F0+eastasia 资源上 REST POST /cognitiveservices/v1 恒 400（网关拒绝），
 // 但官方 SDK 的 WebSocket 通道可用。因此优先走 SDK，失败再回退 REST（兼容其他区域/资源）。
@@ -1515,35 +1517,65 @@ mute_off｜取消静音
         }
     }
 
-    // 所有设备共享单并发队列，避免一份多页回答同时打满供应商限流。
-    let ttsQueue = Promise.resolve();
+    // Provider budgets are independent; limits cover this service process only.
+    const ttsSchedulers = {
+        bailian: createTtsScheduler({ concurrency: 3, rpm: 180 }),
+        azure: createTtsScheduler({ concurrency: 1, rpm: 20 }),
+    };
+    const questionScope = new AsyncLocalStorage();
+    const activeQuestions = new Map();
     async function ttsPart(text, cfg, voice, lang) {
         const t = String(text || '').trim();
         const d = screenSafe(t);
         const queuedAt = Date.now();
+        const scope = questionScope.getStore();
+        const cancelled = () => !!scope?.cancelled;
+        const engine = cfg.ttsEngine === 'bailian' ? 'bailian' : 'azure';
+        const scheduler = ttsSchedulers[engine];
+        const segment = scope ? ++scope.segment : 0;
+        const metrics = { queueMs: 0, requestMs: 0, downloadMs: 0, retryMs: 0 };
+        const trace = () => log('[ai-tts] device=' + (scope?.deviceId || '-') + ' sid=' + (scope?.sid || 0)
+            + ' segment=' + segment + ' engine=' + engine + ' ' + JSON.stringify(metrics));
         const run = async () => {
             let error = '';
             for (let attempt = 0; attempt < 3; attempt++) {
+                if (cancelled()) throw new Error('TTS_CANCELLED');
                 // 排队与重试共用30秒启动预算；单次网络超时仍由tts实现控制。
                 if (Date.now() - queuedAt >= 30000) { error = '语音合成排队超时'; break; }
                 try {
-                    const mp3 = await tts(t, cfg, voice, lang);
-                    return { t, d, u: saveAudio(mp3), attempts: attempt + 1 };
+                    const waitingAt = Date.now();
+                    const mp3 = await scheduler.submit(async () => {
+                        metrics.queueMs += Date.now() - waitingAt;
+                        if (cancelled()) throw new Error('TTS_CANCELLED');
+                        const startedAt = Date.now();
+                        const beforeRequestMs = metrics.requestMs;
+                        try { return await tts(t, cfg, voice, lang, metrics); }
+                        finally {
+                            if (engine === 'azure') metrics.requestMs = beforeRequestMs + Date.now() - startedAt;
+                        }
+                    }, { cancelled, deadline: queuedAt + 30000 });
+                    if (cancelled()) throw new Error('TTS_CANCELLED');
+                    metrics.totalMs = Date.now() - queuedAt;
+                    trace();
+                    return { t, d, u: saveAudio(mp3), attempts: attempt + 1, ttsTiming: metrics };
                 } catch (e) {
                     error = String(e.message || e);
+                    if (error === 'TTS_CANCELLED' || cancelled()) throw new Error('TTS_CANCELLED');
                     if (!/429|rate.limit|Too Many Requests/i.test(error) || attempt === 2) break;
                     const delayMs = 600 * (attempt + 1);
                     if (Date.now() - queuedAt + delayMs >= 30000) break;
                     log('[ai] TTS限流，退避重试 attempt=' + (attempt + 1));
+                    const retryAt = Date.now();
                     await new Promise(resolve => setTimeout(resolve, delayMs));
+                    metrics.retryMs += Date.now() - retryAt;
                 }
             }
+            metrics.totalMs = Date.now() - queuedAt;
+            trace();
             log('[ai] 分句 TTS 失败: ' + error);
-            return { t, d, u: '', audioError: error.slice(0, 300) };
+            return { t, d, u: '', audioError: error.slice(0, 300), ttsTiming: metrics };
         };
-        const pending = ttsQueue.then(run);
-        ttsQueue = pending.then(() => undefined, () => undefined);
-        return pending;
+        return run();
     }
 
     function publicConfig() {
@@ -1683,6 +1715,33 @@ mute_off｜取消静音
     // 返回 { text, lang, engine, altText?, altLang?, altEngine? }。
     async function stt(wav, cfg) {
         const mode = String(cfg.sttEngine || 'azure');
+        if (mode === 'bailian') {
+            if (!cfg.bailianKey) throw new Error('未配置百炼 API Key');
+            const audio = parsePcm16Wav(wav);
+            if (!audio) throw new Error('百炼 ASR 需要 PCM16 WAV 录音');
+            const url = new URL('/api/v1/services/aigc/multimodal-generation/generation', bailianTtsUrl(cfg)).href;
+            const body = Buffer.from(JSON.stringify({
+                model: 'qwen-audio-3.1-asr-flash',
+                input: { messages: [{ role: 'user', content: [{
+                    type: 'input_audio', input_audio: { data: 'data:audio/wav;base64,' + wav.toString('base64') },
+                }] }] },
+                parameters: { format: 'wav', sample_rate: String(audio.rate), keep_dialect: true },
+            }));
+            const res = await httpsPost(url, {
+                Authorization: 'Bearer ' + cfg.bailianKey,
+                'Content-Type': 'application/json', 'Content-Length': body.length,
+                'X-DashScope-SSE': 'disable',
+            }, body, STT_TIMEOUT_MS);
+            let result;
+            try { result = JSON.parse(res.body.toString('utf8')); }
+            catch (_) { throw new Error('百炼 ASR 返回非 JSON，HTTP ' + res.status); }
+            if (res.status !== 200 || result.code) throw new Error('百炼 ASR HTTP ' + res.status + ' ' + String(result.code || ''));
+            const text = typeof result.output?.text === 'string' ? result.output.text.trim() : '';
+            if (!text) throw new Error('百炼 ASR 未识别到文字');
+            // This API does not document an acoustic language field. Preserve dialect
+            // and let decideLang use its existing text fallback; never invent a locale.
+            return { text, lang: '', engine: 'bailian-asr' };
+        }
         if (mode === 'sensevoice') {
             try {
                 return await sttSenseVoice(wav, cfg);
@@ -1803,15 +1862,18 @@ mute_off｜取消静音
 
     // 百炼 TTS：POST 拿 output.audio.url → GET 下载 mp3。
     // 不做 Azure 回退——引擎切换用于 A/B 对比音色，静默回退会让结果不可信。
-    async function ttsViaBailian(text, cfg, voice, lang) {
+    async function ttsViaBailian(text, cfg, voice, lang, metrics) {
         if (!cfg.bailianKey) throw new Error('未配置百炼 API Key');
         const url = bailianTtsUrl(cfg);
         const body = Buffer.from(JSON.stringify(buildBailianTtsBody(text, cfg, voice, lang)), 'utf8');
+        const requestAt = Date.now();
         const res = await httpsPost(url, {
             'Authorization': 'Bearer ' + cfg.bailianKey,
             'Content-Type': 'application/json',
             'Content-Length': body.length,
-        }, body, TTS_TIMEOUT_MS);
+        }, body, TTS_TIMEOUT_MS).finally(() => {
+            if (metrics) metrics.requestMs += Date.now() - requestAt;
+        });
         if (res.status !== 200) {
             let msg = '';
             try {
@@ -1826,15 +1888,18 @@ mute_off｜取消静音
             audioUrl = j && j.output && j.output.audio && j.output.audio.url;
         } catch (_) {}
         if (!audioUrl) throw new Error('百炼响应缺少音频 URL');
-        const mp3 = await httpsGet(audioUrl, TTS_TIMEOUT_MS, 5);
+        const downloadAt = Date.now();
+        const mp3 = await httpsGet(audioUrl, TTS_TIMEOUT_MS, 5).finally(() => {
+            if (metrics) metrics.downloadMs += Date.now() - downloadAt;
+        });
         if (!mp3 || mp3.length < 100) throw new Error('百炼音频过短');
         return mp3;
     }
 
-    async function tts(text, cfg, voice, lang) {
+    async function tts(text, cfg, voice, lang, metrics) {
         if ((cfg.ttsEngine || 'azure') === 'bailian') {
             // 音色与语种都由主流程按引擎算好后传进来，避免从音色名反推语种。
-            return await ttsViaBailian(text, cfg, voice, lang);
+            return await ttsViaBailian(text, cfg, voice, lang, metrics);
         }
         if (!cfg.azureKey || !cfg.azureRegion) throw new Error('未配置 Azure 密钥/区域');
         const useVoice = voice || cfg.ttsVoice || 'zh-CN-XiaoxiaoNeural';
@@ -2469,6 +2534,19 @@ mute_off｜取消静音
 
     // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。
     async function processQuestion(deviceId, sid, wav) {
+        const previous = activeQuestions.get(deviceId);
+        if (previous) previous.cancelled = true;
+        const scope = { deviceId, sid, segment: 0, cancelled: false };
+        activeQuestions.set(deviceId, scope);
+        Object.values(ttsSchedulers).forEach(scheduler => scheduler.cancelPending());
+        try {
+            return await questionScope.run(scope, () => processQuestionInner(deviceId, sid, wav));
+        } finally {
+            if (activeQuestions.get(deviceId) === scope) activeQuestions.delete(deviceId);
+        }
+    }
+
+    async function processQuestionInner(deviceId, sid, wav) {
         const cfg = readConfig();
         let question = '';
         const begunAt = Date.now();
@@ -2530,6 +2608,7 @@ mute_off｜取消静音
             // 指令模式：system 里追加「当前设备 + 白名单 + JSON 格式」，并要求模型只输出 JSON。
             const ctx = await timed('context', () => buildMessages(deviceId, question, cfg, now, hintLang, cfg.cmdEnabled));
             const raw = await timed('llm', () => llm(ctx.messages, cfg));
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
             // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对。
             const lang = hintLang;
             const voice = (cfg.ttsEngine || 'azure') === 'bailian'
@@ -2708,13 +2787,14 @@ mute_off｜取消静音
                 echo = cfg.cmdEnabled ? commandEcho('chat', answer, null) : '';
             }
 
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
             finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);
             const fw = String(commandMachineOf(deviceId)?.appVersion || '').match(/oled-(\d+)\.(\d+)/);
             const pageLimit = fw && (+fw[1] > 8 || (+fw[1] === 8 && +fw[2] >= 12)) ? cfg.maxPages : Math.min(10, cfg.maxPages);
             if (!sentences) {
                 const texts = splitScreenPages(answer, pageLimit).map(t => t.replace(/\n/g, ''));
                 if (!texts.length) throw new Error('分句为空');
-                // 并行合成：F0 实测 3 句并发 1.1s 完成（串行要 4~5s），明显缩短「思考中」。
+                // Promise.all 保持原文顺序；实际并发与频率由各引擎的调度器控制。
                 sentences = await timed('tts', () => Promise.all(texts.map((t) => ttsPart(t, cfg, voice, lang))));
             }
             if (intent !== 'music') {
@@ -2747,6 +2827,7 @@ mute_off｜取消静音
             log('[ai] ' + deviceId + ' 语种 ' + lang + '（来源 ' + decided.source + '）'
                 + ' 音色 ' + voice + (mark.marked ? ' · 模型标记 ' + mark.lang : ' · 无标记')
                 + ' · 意图 ' + intent + ' · ' + sentences.length + ' 句');
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
             const continuous = intent !== 'music' && sentences.length > 1
                 ? await timed('mergeAudio', () => mergeAnswerAudio(sentences)) : null;
             // Legacy per-segment fallback cannot carry >10 entries; make truncation explicit.
@@ -2754,6 +2835,7 @@ mute_off｜取消静音
                 const notice = '连续语音暂不可用，请继续追问剩余内容。';
                 sentences = sentences.slice(0, 9).concat({ t: notice, d: notice, u: '' });
             }
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
             if (continuous) log('[ai-join] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(continuous));
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
@@ -2787,6 +2869,10 @@ mute_off｜取消静音
             }, qMedia, qTrim));
             log('[ai] ' + deviceId + ' 应答完成 ' + sentences.length + ' 句');
         } catch (e) {
+            if (questionScope.getStore()?.cancelled || e.message === 'TTS_CANCELLED') {
+                log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' cancelled totalMs=' + totalMs());
+                return; // Do not enqueue a fallback for an obsolete question.
+            }
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' failed totalMs=' + timing.total);
             log('[ai] ' + deviceId + ' 编排失败: ' + e.message);

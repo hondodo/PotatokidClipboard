@@ -9,7 +9,7 @@
   // 历史卡片里把引擎内部标识翻成短标签，便于一眼看清双引擎对照
   function engineLabel(e) {
     const map = { sdk: 'Azure SDK', rest: 'Azure REST', sensevoice: 'SenseVoice',
-      'sensevoice-int8': 'SenseVoice' };
+      'sensevoice-int8': 'SenseVoice', 'bailian-asr': '百炼 ASR' };
     const s = String(e || '');
     if (map[s]) return map[s];
     if (s.indexOf('sensevoice') === 0) return 'SenseVoice';
@@ -66,12 +66,158 @@
     return el ? el.value.trim() : '';
   }
 
-  async function loadAiReply() {
+  let aiWorkspaceReady = false, aiWorkspaceTab = 'history', aiOverview = null;
+  let aiConfigLoaded = false, aiConfigDirty = false, aiConfigPending = null;
+  let aiHistoryLoaded = false, aiHistorySeq = 0;
+
+  // 移动原表单节点而非复制，保留字段 ID、监听器与未保存草稿。
+  function initAiWorkspace() {
+    if (aiWorkspaceReady) return;
+    aiWorkspaceReady = true;
+    const root = $('tab-ai-reply');
+    const cards = [...root.children].filter((el) => el.classList.contains('card'));
+    const [config, grants, history, status] = cards;
+    config.id = 'ai-work-config'; grants.id = 'ai-work-host'; history.id = 'ai-work-history';
+    const nav = document.createElement('nav');
+    nav.className = 'ai-work-nav'; nav.setAttribute('aria-label', '智能应答任务');
+    nav.innerHTML = [['history', '应答历史'], ['test', '测试台'], ['host', '主机设置与授权'], ['config', '全局配置']]
+      .map(([id, name]) => `<button type="button" class="btn" data-ai-work="${id}" aria-pressed="false">${name}</button>`).join('');
+    root.querySelector('.panel-head').after(nav);
+    const test = document.createElement('div'); test.id = 'ai-work-test'; test.className = 'card';
+    test.innerHTML = '<h3>测试台</h3><p class="hint">使用已保存的配置与授权。仅解析不操作设备；真实执行与远程开麦需要确认。</p>';
+    root.append(test);
+    const remote = $('ai-test-btn').parentElement;
+    const testHost = $('ai-test-dev');
+    const hostBar = document.createElement('div'); hostBar.className = 'ai-work-toolbar';
+    const hostLabel = document.createElement('label'); hostLabel.textContent = '测试主机';
+    hostLabel.append(testHost); hostBar.append(hostLabel); test.append(hostBar);
+    const textDetails = $('ai-text-test-input').closest('details');
+    const textPanel = document.createElement('section'); textPanel.className = 'ai-test-text';
+    [...textDetails.children].forEach((el) => { if (el.tagName !== 'SUMMARY') textPanel.append(el); });
+    textDetails.remove(); test.append(textPanel, remote);
+    const testHint = textPanel.querySelector('p.hint');
+    if (testHint) testHint.textContent = '使用所选测试主机已保存的授权；默认仅解析，不操作设备、不合成语音、不下发 ESP。真实执行需再次确认，测试结果 5 分钟有效且只能执行一次。';
+    const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'btn';
+    jump.textContent = '查看测试主机历史'; jump.onclick = async () => {
+      await ensureAiOverview(); $('ai-history-dev').value = testHost.value;
+      aiHistoryLoaded = false; switchAiWorkspace('history');
+    }; test.append(jump);
+    const follow = $('ai-followup-panel'); follow.id = 'ai-followup-panel';
+    const followPanel = document.createElement('div'); followPanel.id = 'ai-cmd-panel-followup';
+    followPanel.hidden = true; followPanel.append(follow); grants.append(followPanel);
+    $('ai-cmd-tabs').insertAdjacentHTML('afterbegin', '<button type="button" class="btn small" data-ai-tab="followup" role="tab" aria-selected="false">连续问答</button>');
+    const statusPanel = document.createElement('div'); statusPanel.id = 'ai-cmd-panel-status'; statusPanel.hidden = true;
+    const refreshStatus = document.createElement('button'); refreshStatus.type = 'button'; refreshStatus.className = 'btn';
+    refreshStatus.textContent = '刷新设备应答状态'; refreshStatus.onclick = () => loadAiDeviceStatus(aiOverview);
+    statusPanel.append(refreshStatus, status); grants.append(statusPanel);
+    $('ai-cmd-tabs').insertAdjacentHTML('beforeend', '<button type="button" class="btn small" data-ai-tab="status" role="tab" aria-selected="false">设备应答状态</button>');
+    $('ai-cmd-save').textContent = '保存主机设置与授权（不含音乐）';
+    const sceneTools = document.createElement('div'); sceneTools.className = 'ai-work-toolbar';
+    sceneTools.innerHTML = '<input id="ai-scene-search" aria-label="搜索手动控制" placeholder="搜索手动控制"><button type="button" class="btn" data-scene-select="yes">全选筛选结果</button><button type="button" class="btn" data-scene-select="no">取消筛选结果选择</button>';
+    $('ai-cmd-scenes').before(sceneTools);
+    sceneTools.addEventListener('input', () => {
+      const query = $('ai-scene-search').value.trim().toLowerCase();
+      $('ai-cmd-scenes').querySelectorAll('label').forEach((label) => { label.hidden = !label.textContent.toLowerCase().includes(query); });
+    });
+    sceneTools.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-scene-select]'); if (!button) return;
+      $('ai-cmd-scenes').querySelectorAll('label:not([hidden]) input').forEach((input) => { input.checked = button.dataset.sceneSelect === 'yes'; });
+      aiCmdMarkDirty();
+    });
+    const saveRow = $('ai-save-btn').parentElement; saveRow.className = 'ai-work-save';
+    $('ai-save-btn').textContent = '保存全部全局配置';
+    const configBody = document.createElement('div'); configBody.className = 'ai-config-layout';
+    const configNav = document.createElement('nav'); configNav.className = 'ai-config-nav'; configNav.setAttribute('aria-label', '配置分类');
+    const configContent = document.createElement('div'); configContent.className = 'ai-config-content';
+    configBody.append(configNav, configContent);
+    const groups = [
+      ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout']],
+      ['语音识别', ['ai-stt-engine', 'ai-stt-lang', 'ai-sv-url']],
+      ['语音合成', ['ai-tts-engine', 'ai-tts-voice', 'ai-tts-voice-yue', 'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint']],
+      ['服务连接', ['ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model']],
+      ['联网与提示词', ['ai-web-mode', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache', 'ai-web-rewrite', 'ai-web-url', 'ai-system', 'ai-query-style']],
+      ['失败兜底', ['ai-fallback-text', 'ai-fallback-file']],
+    ];
+    const oldWebBox = $('ai-web-mode').parentElement.parentElement;
+    groups.forEach(([title, ids], index) => {
+      const panel = document.createElement('section'); panel.hidden = index !== 0; panel.className = 'ai-config-group';
+      const heading = document.createElement('h3'); heading.textContent = title; panel.append(heading);
+      ids.forEach((id) => {
+        const field = $(id); let label = field.closest('label');
+        if (!label) { label = document.createElement('label'); label.textContent = '联网资料策略'; label.append(field); }
+        const hint = label.nextElementSibling;
+        panel.append(label);
+        if (hint?.classList.contains('hint') && !hint.querySelector('input,select,textarea')) panel.append(hint);
+      });
+      if (index === 4) { const privacy = oldWebBox.querySelector('p.hint'); if (privacy) panel.append(privacy); }
+      if (index === 5) panel.append($('ai-fallback-name'), $('ai-fallback-upload'));
+      configContent.append(panel);
+      const button = document.createElement('button'); button.type = 'button'; button.className = 'btn';
+      button.textContent = title; button.setAttribute('aria-pressed', String(index === 0));
+      button.onclick = () => {
+        [...configContent.children].forEach((el) => { el.hidden = el !== panel; });
+        [...configNav.children].forEach((el) => el.setAttribute('aria-pressed', String(el === button)));
+      }; configNav.append(button);
+    });
+    config.replaceChildren(configBody, saveRow);
+    config.addEventListener('input', () => { aiConfigDirty = true; $('ai-save-btn').textContent = '保存全部全局配置 · 未保存'; });
+    nav.addEventListener('click', (event) => { const button = event.target.closest('[data-ai-work]'); if (button) switchAiWorkspace(button.dataset.aiWork); });
+    const head = root.querySelector('.panel-head');
+    [...head.querySelectorAll('p:not(#ai-status)')].forEach((el) => { el.hidden = true; });
+    $('ai-reload-btn').textContent = '刷新当前分区';
+    $('ai-history-clear').textContent = '清空全部历史';
+    $('ai-history-dev').addEventListener('change', () => {
+      $('ai-history-clear').textContent = $('ai-history-dev').value ? '清空该主机历史' : '清空全部历史';
+    });
+    for (const id of ['history', 'test', 'host', 'config']) $('ai-work-' + id).hidden = id !== aiWorkspaceTab;
+  }
+
+  let aiOverviewPending = null;
+  async function ensureAiOverview() {
+    if (aiOverview) return aiOverview;
+    if (!aiOverviewPending) aiOverviewPending = api('/api/admin/overview').then((value) => {
+      aiOverview = value;
+      const options = aiEspHosts(value).map((m) => `<option value="${esc(m.id || m.deviceId)}">${esc(m.name || m.id || m.deviceId)}</option>`).join('');
+      $('ai-history-dev').innerHTML = '<option value="">全部 ESP 主机</option>' + options;
+      $('ai-test-dev').innerHTML = '<option value="">选择测试主机</option>' + options;
+      return value;
+    }).finally(() => { aiOverviewPending = null; });
+    return aiOverviewPending;
+  }
+
+  async function switchAiWorkspace(tab, refresh = false) {
+    aiWorkspaceTab = tab;
+    for (const id of ['history', 'test', 'host', 'config']) $('ai-work-' + id).hidden = id !== tab;
+    document.querySelectorAll('[data-ai-work]').forEach((button) => {
+      button.setAttribute('aria-pressed', String(button.dataset.aiWork === tab));
+      button.classList.toggle('primary', button.dataset.aiWork === tab);
+    });
     try {
-      const [cfg, overview] = await Promise.all([
-        api('/api/admin/ai-reply/config'),
-        api('/api/admin/overview').catch(() => null),
-      ]);
+      if (tab === 'config') {
+        if (refresh && aiConfigDirty && !confirm('放弃未保存的全局配置并重新加载？')) return;
+        if (!aiConfigLoaded || refresh) await loadAiConfig();
+      } else {
+        const overview = await ensureAiOverview();
+        if (tab === 'history' && (!aiHistoryLoaded || refresh)) await loadAiHistory(overview);
+        if (tab === 'host' && (!aiCmdLoadedId || refresh)) await loadAiCommandEditor(overview);
+      }
+    } catch (error) { toast('加载失败：' + error.message, 'err'); }
+  }
+
+  async function loadAiReply() {
+    initAiWorkspace();
+    return switchAiWorkspace(aiWorkspaceTab);
+  }
+
+  async function loadAiConfig() {
+    if (aiConfigPending) return aiConfigPending;
+    aiConfigPending = fetchAiConfig().finally(() => { aiConfigPending = null; });
+    return aiConfigPending;
+  }
+  async function fetchAiConfig() {
+    $('ai-work-config').inert = true;
+    try {
+      const cfg = await api('/api/admin/ai-reply/config');
       if (!cfg) return;
       const enabled = $('ai-enabled');
       if (enabled) enabled.checked = !!cfg.enabled;
@@ -101,7 +247,7 @@
       const fbName = $('ai-fallback-name');
       if (fbName) fbName.textContent = cfg.hasFallbackAudio ? '已上传兜底语音' : '未上传兜底语音';
       const status = $('ai-status');
-      const sttEngineLabel = { azure: 'Azure', sensevoice: 'SenseVoice', both: '双引擎对照' }[cfg.sttEngine] || 'Azure';
+      const sttEngineLabel = { azure: 'Azure', sensevoice: 'SenseVoice', both: '双引擎对照', bailian: '百炼 ASR' }[cfg.sttEngine] || 'Azure';
       const ttsEngineLabel = { azure: 'Azure', bailian: '百炼' }[cfg.ttsEngine] || 'Azure';
       const ttsDetail = (cfg.ttsEngine || 'azure') === 'bailian'
         ? ' · 音色 ' + (cfg.bailianVoice || '-') + '/' + (cfg.bailianVoiceYue || '-')
@@ -117,12 +263,14 @@
               + cfg.webSearchCacheMin + ' 分钟）' : '')
           + ' · 模型上限 ' + cfg.llmTimeoutMs + 'ms'
         : '未启用（设备提问会播放兜底语音）';
-      await loadAiDeviceStatus(overview);
-      await loadAiHistory(overview);
-      await loadAiCommandEditor(overview);
+      aiConfigLoaded = true;
+      aiConfigDirty = false;
+      $('ai-save-btn').textContent = '保存全部全局配置';
     } catch (error) {
       const status = $('ai-status');
       if (status) status.textContent = '加载失败：' + error.message;
+    } finally {
+      $('ai-work-config').inert = !aiConfigLoaded;
     }
   }
 
@@ -253,7 +401,7 @@
     }
     const seq = ++aiCmdLoadSeq;
     if ($('ai-cmd-save')) $('ai-cmd-save').disabled = true;
-    for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = true;
+    for (const name of ['scenes', 'wrappers', 'reads', 'followup']) $('ai-cmd-panel-' + name).inert = true;
     if (status) status.textContent = '加载中…';
     try {
       const [allow, sceneData, wrapperData] = await Promise.all([
@@ -275,7 +423,7 @@
       aiWaInitFilters();
       aiWaRender();
       $('ai-cmd-save').disabled = false;
-      for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = false;
+      for (const name of ['scenes', 'wrappers', 'reads', 'followup']) $('ai-cmd-panel-' + name).inert = false;
       if (!aiCmdScenes) aiCmdScenes = (sceneData && sceneData.scenes) || [];
       const manual = aiCmdScenes.filter((s) => s && s.kind === 'manual');
       const allowed = new Set((allow && allow.scenes) || []);
@@ -333,7 +481,7 @@
     }
     const saveButton = $('ai-cmd-save'), hostSelect = $('ai-cmd-dev');
     saveButton.disabled = true; hostSelect.disabled = true;
-    for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = true;
+    for (const name of ['scenes', 'wrappers', 'reads', 'followup']) $('ai-cmd-panel-' + name).inert = true;
     try {
       const saved = await api('/api/admin/ai-reply/commands/' + encodeURIComponent(id), {
         method: 'POST', body: JSON.stringify({ scenes, reads, wrapperActions: [...aiWaGrants.values()],
@@ -353,7 +501,7 @@
       toast('保存失败：' + error.message, 'err');
     } finally {
       saveButton.disabled = false; hostSelect.disabled = false;
-      for (const name of ['scenes', 'wrappers', 'reads']) $('ai-cmd-panel-' + name).inert = false;
+      for (const name of ['scenes', 'wrappers', 'reads', 'followup']) $('ai-cmd-panel-' + name).inert = false;
     }
   }
 
@@ -363,8 +511,12 @@
     const list = aiEspHosts(overview);
     if (!list.length) { tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无 ESP 主机</td></tr>'; return; }
     tbody.innerHTML = '<tr><td colspan="5" class="empty">加载中…</td></tr>';
-    const rows = [];
-    for (const m of list) {
+    const rows = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+      const index = next++;
+      const m = list[index];
       const id = m.id || m.deviceId;
       if (!id) continue;
       let st = null;
@@ -374,14 +526,16 @@
       const desc = reply
         ? (reply.fallback ? '兜底' : reply.count + ' 句') + ' · sid ' + reply.sid
         : '—';
-      rows.push(`<tr>
+      rows[index] = `<tr>
         <td>${esc(m.name || id)}<div class="hint">${esc(id)}</div></td>
         <td>${esc(desc)}</td>
         <td>${st ? esc(st.sessionRounds) : '—'}</td>
         <td>${esc(at)}</td>
         <td><button class="btn small" data-ai-clear="${esc(id)}" type="button">清除</button></td>
-      </tr>`);
-    }
+      </tr>`;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, list.length) }, worker));
     tbody.innerHTML = rows.join('') || '<tr><td colspan="5" class="empty">暂无 ESP 主机</td></tr>';
   }
 
@@ -405,26 +559,18 @@
         }).join('');
       sel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : '';
     }
-    // 远程测试的设备下拉：与历史筛选共用同一批 ESP 主机，默认选中首个。
-    const testSel = $('ai-test-dev');
-    if (testSel) {
-      const cur = testSel.value;
-      testSel.innerHTML = '<option value="">选择要测试的 ESP 主机</option>'
-        + hosts.map((m) => {
-          const id = m.id || m.deviceId;
-          return `<option value="${esc(id)}">${esc(m.name || id)}</option>`;
-        }).join('');
-      testSel.value = hosts.some((m) => String(m.id || m.deviceId) === cur) ? cur : (hosts[0] ? String(hosts[0].id || hosts[0].deviceId) : '');
-    }
+    const seq = ++aiHistorySeq;
     const dev = sel ? sel.value : '';
     const q = dev ? '&deviceId=' + encodeURIComponent(dev) : '';
     let data = null;
     try {
       data = await api('/api/admin/ai-reply/history?limit=50' + q);
     } catch (error) {
-      box.innerHTML = `<p class="hint">加载失败：${esc(error.message)}</p>`;
+      if (seq === aiHistorySeq) box.innerHTML = `<p class="hint">加载失败：${esc(error.message)}</p>`;
       return;
     }
+    if (seq !== aiHistorySeq || sel.value !== dev) return;
+    aiHistoryLoaded = true;
     const items = (data && data.items) || [];
     const cnt = $('ai-history-count');
     if (cnt) cnt.textContent = items.length ? `共 ${data.total} 条，显示 ${items.length} 条` : '暂无记录';
@@ -432,7 +578,26 @@
       box.innerHTML = '<p class="hint">还没有提问记录。先在 ESP 主机上按「提问」说一句。</p>';
       return;
     }
-    box.innerHTML = items.map((h) => {
+    box.innerHTML = '<div class="ai-history-tools"><input id="ai-history-search" aria-label="搜索最近50条历史" placeholder="搜索最近50条提问 / 回答"><select id="ai-history-filter" aria-label="历史结果"><option value="all">全部结果</option><option value="fallback">兜底记录</option><option value="normal">非兜底记录</option></select></div><div class="ai-history-split"><div id="ai-history-summaries"></div><div id="ai-history-detail"><p class="hint">选择记录查看完整详情</p></div></div>';
+    let selected = -1;
+    const renderList = () => {
+      const query = $('ai-history-search').value.trim().toLowerCase();
+      const filter = $('ai-history-filter').value;
+      const visible = items.map((h, index) => ({ h, index })).filter(({ h }) =>
+        (!query || [h.question, h.answer, nameOf(h.deviceId)].join(' ').toLowerCase().includes(query))
+        && (filter === 'all' || (filter === 'fallback' ? h.fallback : !h.fallback)));
+      $('ai-history-summaries').innerHTML = visible.map(({ h, index }) =>
+        `<button type="button" class="btn ai-history-summary ${selected === index ? 'primary' : ''}" data-ai-record="${index}" aria-pressed="${selected === index}"><span>${esc(h.question || '未识别到语音')}</span><small>${esc(nameOf(h.deviceId))} · ${esc(h.ts ? new Date(h.ts).toLocaleString('zh-CN') : '—')} · ${h.fallback ? '兜底' : '非兜底'}</small></button>`).join('') || '<p class="hint">没有匹配记录</p>';
+      if (!visible.some(({ index }) => selected === index)) {
+        selected = visible[0]?.index ?? -1;
+        $('ai-history-detail').innerHTML = selected < 0 ? '<p class="hint">没有匹配记录</p>' : renderDetail(items[selected]);
+      }
+      $('ai-history-summaries').querySelectorAll('[data-ai-record]').forEach((button) => {
+        const active = Number(button.dataset.aiRecord) === selected;
+        button.classList.toggle('primary', active); button.setAttribute('aria-pressed', String(active));
+      });
+    };
+    const renderDetail = (h) => {
       const when = h.ts ? new Date(h.ts).toLocaleString('zh-CN', { hour12: false }) : '—';
       const badge = h.fallback
         ? `<span style="color:#FF7043">兜底${h.error ? ' · ' + esc(h.error) : ''}</span>`
@@ -536,7 +701,7 @@
             ${h.trimAfterMs ? `<span class="hint">${qDur(h.trimAfterMs)}</span>` : ''}
             <span class="hint">· 省 ${qDur(qSaved)}${qPct ? `（${qPct}%）` : ''}</span>
           </div>` : (h.trimBeforeMs ? `<div class="hint" style="margin:0 0 4px">送 STT：未裁剪（没有可裁的静音）</div>` : '')}`;
-      return `<details style="border:1px solid rgba(128,128,128,.28);border-radius:8px;padding:8px 10px;margin-bottom:8px">
+      return `<details open class="ai-history-record">
         <summary style="cursor:pointer;display:flex;gap:10px;flex-wrap:wrap;align-items:baseline">
           <span class="hint">${esc(when)}</span>
           <b>${esc(nameOf(h.deviceId))}</b>
@@ -558,13 +723,22 @@
         ${reqBlock}
         ${rows || '<p class="hint">本次没有分句内容</p>'}
       </details>`;
-    }).join('');
+    };
+    $('ai-history-search').addEventListener('input', renderList);
+    $('ai-history-filter').addEventListener('change', renderList);
+    $('ai-history-summaries').addEventListener('click', (event) => {
+      const button = event.target.closest('[data-ai-record]');
+      if (!button) return;
+      selected = Number(button.dataset.aiRecord);
+      $('ai-history-detail').innerHTML = renderDetail(items[selected]);
+      renderList();
+    });
+    renderList();
   }
 
   async function aiRefreshHistory() {
-    let overview = null;
-    try { overview = await api('/api/admin/overview'); } catch (_) {}
-    await loadAiHistory(overview);
+    try { await loadAiHistory(await ensureAiOverview()); }
+    catch (error) { toast('历史加载失败：' + error.message, 'err'); }
   }
 
   async function saveAiConfig() {
@@ -612,12 +786,16 @@
       webSearchCacheMin: aiNum('ai-web-cache', 10),
       webSearchRewrite: !!($('ai-web-rewrite') && $('ai-web-rewrite').checked),
     };
+    if (!aiConfigLoaded) { toast('配置尚未加载，不能保存', 'err'); return; }
+    $('ai-work-config').inert = true;
     try {
       await api('/api/admin/ai-reply/config', { method: 'POST', body: JSON.stringify(payload) });
       toast('智能应答配置已保存', 'ok');
-      await loadAiReply();
+      await loadAiConfig();
     } catch (error) {
       toast('保存失败：' + error.message, 'err');
+    } finally {
+      $('ai-work-config').inert = false;
     }
   }
 
@@ -635,7 +813,8 @@
         throw new Error((data && data.msg) || '上传失败');
       }
       toast('兜底语音已上传', 'ok');
-      await loadAiReply();
+      $('ai-fallback-name').textContent = '已上传兜底语音';
+      fileEl.value = '';
     } catch (error) {
       toast('上传失败：' + error.message, 'err');
     }
@@ -643,10 +822,11 @@
 
   function bindAiReplyOnce() {
     if (aiReplyBound) return;
+    initAiWorkspace();
     aiReplyBound = true;
-    $('ai-followup-panel')?.addEventListener('input', () => { aiCmdDirty = true; });
+    $('ai-followup-panel')?.addEventListener('input', aiCmdMarkDirty);
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
-    $('ai-reload-btn')?.addEventListener('click', loadAiReply);
+    $('ai-reload-btn')?.addEventListener('click', () => switchAiWorkspace(aiWorkspaceTab, true));
     $('ai-fallback-upload')?.addEventListener('click', uploadAiFallback);
     $('ai-cmd-dev')?.addEventListener('change', () => {
       if ((aiCmdDirty || musicGrantsDirty) && !confirm('当前授权（含音乐授权）尚未保存，确定放弃变更并切换主机？')) {
@@ -658,10 +838,11 @@
       if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
       loadAiDeviceCommands();
     });
-    window.addEventListener('beforeunload', (event) => { if (aiCmdDirty || musicGrantsDirty) { event.preventDefault(); event.returnValue = ''; } });
+    window.addEventListener('beforeunload', (event) => { if (aiConfigDirty || aiCmdDirty || musicGrantsDirty) { event.preventDefault(); event.returnValue = ''; } });
     $('ai-cmd-tabs')?.addEventListener('click', (event) => {
       const tab = event.target.closest('[data-ai-tab]');
       if (!tab) return;
+      if (tab.dataset.aiTab === 'status') loadAiDeviceStatus(aiOverview);
       for (const button of $('ai-cmd-tabs').querySelectorAll('[data-ai-tab]')) {
         const active = button === tab;
         button.classList.toggle('primary', active);
@@ -700,20 +881,24 @@
     $('ai-cmd-save')?.addEventListener('click', saveAiDeviceCommands);
     let textTest = null;
     const invalidateTextTest = () => { textTest = null; $('ai-text-test-execute').disabled = true; };
+    $('ai-work-config').addEventListener('input', invalidateTextTest);
+    $('ai-work-host').addEventListener('input', invalidateTextTest);
     $('ai-text-test-input')?.addEventListener('input', invalidateTextTest);
     $('ai-cmd-dev')?.addEventListener('change', invalidateTextTest);
+    $('ai-test-dev')?.addEventListener('change', () => { invalidateTextTest(); $('ai-text-test-result').textContent = ''; $('ai-text-test-status').textContent = ''; });
     const testSection = (title, value) => `<details open><summary>${esc(title)}</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(typeof value === 'string' ? value : JSON.stringify(value, null, 2))}</pre></details>`;
     $('ai-text-test-parse')?.addEventListener('click', async () => {
       if (aiCmdDirty) { toast('请先保存授权再测试', 'err'); return; }
-      const id = $('ai-cmd-dev').value, text = $('ai-text-test-input').value.trim();
-      if (!id || id !== aiCmdLoadedId || !text) { toast('请选择已加载的主机并输入测试文字', 'err'); return; }
+      const id = $('ai-test-dev').value, text = $('ai-text-test-input').value.trim();
+      if (aiConfigDirty || musicGrantsDirty) { toast('请先保存配置与音乐授权再测试', 'err'); return; }
+      if (!id || !text) { toast('请选择测试主机并输入测试文字', 'err'); return; }
       invalidateTextTest();
       const button = $('ai-text-test-parse'); button.disabled = true;
       $('ai-text-test-status').textContent = '正在调用 DeepSeek，仅解析，不操作设备…';
       $('ai-text-test-result').textContent = '';
       try {
         const result = await api('/api/admin/ai-reply/text-test', { method: 'POST', body: JSON.stringify({ deviceId: id, text }) });
-        if ($('ai-cmd-dev').value !== id || $('ai-text-test-input').value.trim() !== text || aiCmdDirty) throw new Error('输入或授权已变化，请重新测试');
+        if ($('ai-test-dev').value !== id || $('ai-text-test-input').value.trim() !== text || aiCmdDirty || aiConfigDirty || musicGrantsDirty) throw new Error('输入或授权已变化，请重新测试');
         textTest = { ...result, deviceId: id };
         $('ai-text-test-status').textContent = `${result.plan.message} · ${result.lang || 'zh-CN'} · ${result.elapsedMs}ms`;
         $('ai-text-test-result').innerHTML = testSection('当前环境（日期/天气，与真实语音一致）', result.env || null)
@@ -727,7 +912,7 @@
       finally { button.disabled = false; }
     });
     $('ai-text-test-execute')?.addEventListener('click', async () => {
-      if (!textTest || aiCmdDirty || $('ai-cmd-dev').value !== textTest.deviceId) { toast('输入或授权已变化，请保存后重新解析', 'err'); return; }
+      if (!textTest || aiCmdDirty || aiConfigDirty || musicGrantsDirty || $('ai-test-dev').value !== textTest.deviceId) { toast('输入或授权已变化，请保存后重新解析', 'err'); return; }
       const current = textTest;
       if (current.plan.intent === 'music') {
         if (!confirm('将在所选主机真实播放或控制音乐：\n' + JSON.stringify(current.plan.music, null, 2))) return;
@@ -807,6 +992,7 @@
       const device = sel ? sel.value : '';
       const status = $('ai-test-status');
       if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      if (aiConfigDirty || aiCmdDirty || musicGrantsDirty) { toast('请先保存配置与授权再进行远程测试', 'err'); return; }
       if (!confirm('将让所选 ESP 主机开麦录音，检测到说完即自动上传进行识别和智能应答（一直不说话约 8 秒后自动取消）。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
       const btn = $('ai-test-btn');
       if (btn) btn.disabled = true;
@@ -834,7 +1020,7 @@
       try {
         await api('/api/admin/ai-reply/clear/' + encodeURIComponent(id), { method: 'POST' });
         toast('已清除', 'ok');
-        await loadAiReply();
+        await loadAiDeviceStatus(aiOverview);
       } catch (error) {
         toast('清除失败：' + error.message, 'err');
       }

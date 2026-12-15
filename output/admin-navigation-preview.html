@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>薯仔后台 · 分组导航预览</title><link rel="stylesheet" href="../pscreen_server/web/admin.css"><style>.preview-note{padding:12px 16px;border:1px solid var(--line);border-radius:12px;margin-bottom:16px;color:var(--accent)}.preview-block{padding:24px;background:var(--bg-2);border-radius:12px;margin-top:16px}.preview-list{display:grid;grid-template-columns:1fr 1.6fr;gap:16px}.preview-item{padding:16px;border-bottom:1px solid var(--line)}@media(max-width:760px){.preview-list{grid-template-columns:1fr}}</style></head><body><div class="app"><header class="topbar"><div class="brand"><div class="logo">薯</div><h1>薯仔管理页</h1></div><span class="pill">本地交互预览</span></header><p class="preview-note">五个顶部分组均可点击；组内页面可切换；支持收起菜单。此预览不连接服务器，不读取或修改业务数据。</p><main id="dashboard-view"><nav class="tabs" id="preview-tabs"></nav></main></div><script>
+const state={tab:'ai-reply',me:{id:'navigation-preview',role:'preview'}};
+const $=id=>document.getElementById(id);
+const isParentRole=()=>false;
+const names={'machines':'设备状态','traffic':'流量统计','users':'用户与家庭','device-placements':'软硬件设备归属','ha-devices':'HA 设备','ha-entities':'HA 实体库','esp-devices':'ESP 设备分类','device-rules':'设备判定规则','layouts':'首页布局','programs':'节目编辑','music':'我的音乐','parental':'家长控制','smart':'智能','reminders':'提醒与闹钟','ai-reply':'智能应答','kws':'语音训练集','config':'配置'};
+for(const [id,name] of Object.entries(names)){
+ const b=document.createElement('button');b.type='button';b.className='tab';b.dataset.tab=id;b.textContent=name;b.hidden=id==='parental';$('preview-tabs').append(b);b.onclick=()=>activateTab(id);
+ const panel=document.createElement('section');panel.id='tab-'+id;panel.className='panel';panel.hidden=id!==state.tab;
+ const h=document.createElement('h2');h.textContent=name;panel.append(h);
+ if(id==='ai-reply')panel.insertAdjacentHTML('beforeend','<div class="ai-work-nav"><button class="btn primary">应答历史</button><button class="btn">测试台</button><button class="btn">主机设置与授权</button><button class="btn">全局配置</button></div><div class="preview-list"><div class="preview-block"><h3>历史记录列表</h3><div class="preview-item">选中记录摘要</div><div class="preview-item">其他记录摘要</div></div><div class="preview-block"><h3>选中记录详情</h3><p class="hint">这里展示智能应答原有页面内容。全局导航位于外侧，页面内部页签保留。</p></div></div>');
+ else panel.insertAdjacentHTML('beforeend','<div class="preview-block"><h3>页面内容区域</h3><p class="hint">导航位置已切换。正式后台在这里保留原有功能、表单及数据；预览不模拟业务操作。</p></div>');
+ $('dashboard-view').append(panel);
+}
+function activateTab(tab){state.tab=tab;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('active',b.dataset.tab===tab));document.querySelectorAll('.panel').forEach(p=>p.hidden=p.id!=='tab-'+tab);syncAdminNavigation(tab);}
+</script><script src="../pscreen_server/web/admin_js/98-navigation.js"></script><script>initAdminNavigation();activateTab('ai-reply');</script></body></html>

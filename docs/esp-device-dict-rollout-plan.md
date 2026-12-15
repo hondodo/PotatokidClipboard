@@ -58,7 +58,7 @@
   - `ha_catalog.js:54` 的 4 种无参动作扩展为带参服务映射（`climate.set_temperature`、`fan.set_percentage`、`water_heater.set_operation_mode` 等）。
   - 验收：带参 action 能解析到正确 HA service。
 
-- [x] **S7** ｜P1｜`web/admin.html` 新增两个顶层 Tab（对照原型 `docs/esp-device-type-prototype.html`）
+- [x] **S7** ｜P1｜`web/admin.html` 新增两个顶层 Tab（历史原型已移除；当前能力以正式代码和接口为准）
   - 「设备类型字典」：全局规则编辑器，三列（共用语义 / home 消费 / ESP 消费），左侧类型列表带"已用 N 台"。
   - 「ESP 设备分类」：每台设备选类型 + 下拉绑实体 + 按键定义 + 显示命中规则；复用现有 `createEntityPicker`。
   - 两页互跳：设备页「编辑此类型 →」带 deviceType 跳字典页。
@@ -146,4 +146,4 @@
 - **跑马灯**：仅超长触发；各行独立相位与速度；不要全屏高频重绘。
 - **IP**：绝不写死假 IP，取 `WiFi.localIP()`，拿到前留空。
 - **部署**：非交互 ssh 需 `export PATH="$HOME/.npm-global/bin:$PATH"; export PM2_HOME=/home/honghao/.pm2`；`pm2 restart my-server`。
-- **字典字段清单**：原型 `docs/esp-device-type-prototype.html` 的 `DICT_DEFAULTS`/`DICT_DETAIL`（:488–:511）可直接作为 `deviceTypes.js` 的 schema 起点。
+- **字典字段清单**：以 `pscreen_server/server/deviceTypes.js` 的正式实现为准。历史演示原型已移除，不作为当前能力依据。

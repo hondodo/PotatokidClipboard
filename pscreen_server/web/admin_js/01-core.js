@@ -137,6 +137,7 @@
     const roleLabel = isParentRole() ? '家长' : '管理员';
     $('admin-name').innerHTML = `${roleLabel} <strong>${esc(state.me.name)}</strong>`;
     applyRoleLayout();
+    restoreAdminNavigation();
   }
 
   async function tryAutoLogin() {

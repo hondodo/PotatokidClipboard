@@ -3,6 +3,7 @@
   function activateTab(tab) {
     if (!tab) return;
     state.tab = tab;
+    syncAdminNavigation(tab);
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });

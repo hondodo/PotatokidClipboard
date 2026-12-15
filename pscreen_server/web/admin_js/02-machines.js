@@ -6,7 +6,7 @@
       <div class="stat accent"><div class="k">在线设备</div><div class="v">${stats.online || 0}<small>/ ${stats.machines || 0} 台</small></div></div>
       <div class="stat"><div class="k">已注册设备</div><div class="v">${stats.machines || 0}<small>台</small></div></div>
       <div class="stat blue"><div class="k">用户账号</div><div class="v">${stats.users || 0}<small>个</small></div></div>
-      <div class="stat"><div class="k">已知家庭</div><div class="v">${stats.homes || 0}<small>个</small></div></div>
+      <div class="stat"><div class="k">空间数量</div><div class="v">${stats.homes || 0}<small>个</small></div></div>
     `;
   }
 

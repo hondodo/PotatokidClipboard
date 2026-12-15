@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>薯仔管理页</title>
   <link rel="stylesheet" href="shared.css">
-  <link rel="stylesheet" href="admin.css?v=20261215rempreview">
+  <link rel="stylesheet" href="admin.css?v=20261215groupnav">
 </head>
 <body>
 <div class="app">
@@ -18,8 +18,6 @@
     </div>
     <div class="top-actions" id="top-actions" hidden>
       <span class="pill" id="admin-name"></span>
-      <a class="btn" href="/esp-device-type-prototype.html" target="_blank" rel="noopener"
-         style="text-decoration:none" title="ESP 设备分类 / 类型字典的设计原型，含演示数据，仅供对照">设计原型</a>
       <button class="btn" id="refresh-btn" type="button">刷新</button>
       <button class="btn" id="logout-btn" type="button">退出</button>
     </div>
@@ -948,9 +946,10 @@
             <label>语音转文字引擎<select id="ai-stt-engine" style="margin-top:3px">
               <option value="azure">Azure 云识别（默认）</option>
               <option value="sensevoice">SenseVoice 本地（备份机）</option>
+              <option value="bailian">百炼 ASR（Qwen-Audio 3.1 Flash）</option>
               <option value="both">双引擎对照（主 SenseVoice + Azure 对照）</option>
             </select></label>
-            <div class="hint" style="margin:-2px 0 6px">双引擎对照会在历史记录里同时显示两路识别文本，方便实测识别率；SenseVoice 失败时自动回退 Azure</div>
+            <div class="hint" style="margin:-2px 0 6px">双引擎对照显示 SenseVoice 与 Azure 的识别文本；SenseVoice 失败时回退 Azure。百炼 ASR 复用下方百炼 API Key、WorkspaceId 和地域，失败不回退，便于对比速度；保留方言，普通话/粤语由识别文本辅助判断。历史详情 timing.stt 为识别耗时（毫秒）。</div>
             <label>SenseVoice 接口<input id="ai-sv-url" type="text" placeholder="http://100.83.142.107:8765/transcribe" style="margin-top:6px"></label>
             <label>Key（Azure）<input id="ai-azure-key" type="text" placeholder="留空表示不修改" style="margin-top:6px"></label>
             <label>Region<input id="ai-azure-region" type="text" placeholder="如 eastasia" style="margin-top:6px"></label>
@@ -1219,8 +1218,8 @@
 
 <div id="dialog-root"></div>
 
-  <script src="admin_js/01-core.js?v=20261212branchcount"></script>
-  <script src="admin_js/02-machines.js?v=20261212branchcount"></script>
+  <script src="admin_js/01-core.js?v=20261215groupnav"></script>
+  <script src="admin_js/02-machines.js?v=20261215spaces"></script>
   <script src="admin_js/03-dialogs.js?v=20261212branchcount"></script>
   <script src="admin_js/04-ha.js?v=20261212branchcount"></script>
   <script src="admin_js/04b-ha-devices.js?v=20261212branchcount"></script>
@@ -1235,11 +1234,12 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261214pages812"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261215aiworkspace"></script>
   <script src="admin_js/16-music.js?v=20261212branchcount"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261215rempreview"></script>
-  <script src="admin_js/99-boot.js?v=20261215remautorefresh"></script>
+  <script src="admin_js/98-navigation.js?v=20261215groupnav"></script>
+  <script src="admin_js/99-boot.js?v=20261215groupnav"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>
