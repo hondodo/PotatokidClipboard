@@ -51,6 +51,21 @@ function fadePcm(buf, ms = 20) {
 }
 
 /**
+ * 给 PCM 尾部加淡出（ms，默认 25ms），避免在设定时长处硬切产生爆音。
+ * 只处理末尾，不影响开头。
+ */
+function fadeOutPcm(buf, ms = 25) {
+    const n = Math.min(Math.floor(buf.length / BYTES_PER_SAMPLE), Math.round(RATE * ms / 1000));
+    if (n <= 0) return buf;
+    for (let i = 0; i < n; i++) {
+        const off = buf.length - (i + 1) * BYTES_PER_SAMPLE;
+        const g = (n - 1 - i) / n;
+        buf.writeInt16LE(Math.round(buf.readInt16LE(off) * g), off);
+    }
+    return buf;
+}
+
+/**
  * 合成播放序列，返回 { file }（编码器写好的 mp3 落盘路径）或 { error }。
  * @param {object} spec playSpec：{ kind, text, ringId, gapSec, repeat, durationSec }
  * @param {object} dep  { tts, ringResolver, runFfmpeg, outDir, log }
@@ -106,20 +121,26 @@ async function buildSequence(spec, dep) {
 
         let totalPcm;
         if (spec.kind === 'alarm') {
-            // 闹钟：循环 TTS+铃声+停顿，直到累计约 durationSec。
+            // 闹钟：循环 TTS+铃声+停顿，严格截断到 durationSec（不再按整单元向上取整）。
+            // 旧实现 ceil(目标/单元长度) 会多播一整个单元：铃声 174.8s + 文案时
+            // 5 分钟被合成成 354.6s（线上 15:41 的 61a7b4cea41f 实测）。必须按字节
+            // 截到 targetBytes，否则后台设 5 分钟实际会响近 6 分钟。
             // 全程用字节数比较（PCM16 mono：字节 = 采样 × 2），别混用采样数。
             const targetBytes = Math.max(1, Math.min(MAX_TOTAL_SEC, Number(spec.durationSec) || 300))
                 * RATE * BYTES_PER_SAMPLE;
             const unitLen = unit.length + gap.length;
             if (unitLen <= 0) throw new Error('发声单元为空');
-            const times = Math.max(1, Math.ceil(targetBytes / unitLen));
             const parts = [];
             let acc = 0;
-            for (let i = 0; i < times && acc < targetBytes; i++) {
-                parts.push(unit); acc += unit.length;
-                if (acc < targetBytes && gap.length) { parts.push(gap); acc += gap.length; }
+            while (acc < targetBytes) {
+                const u = unit.slice(0, Math.min(unit.length, targetBytes - acc));
+                parts.push(u); acc += u.length;
+                if (acc < targetBytes && gap.length) {
+                    const g = gap.slice(0, Math.min(gap.length, targetBytes - acc));
+                    parts.push(g); acc += g.length;
+                }
             }
-            totalPcm = Buffer.concat(parts);
+            totalPcm = fadeOutPcm(Buffer.concat(parts), 25);
         } else {
             // 提醒：(TTS+铃声 → 停顿) × repeat
             const times = Math.max(1, Math.min(20, Number(spec.repeat) || 3));

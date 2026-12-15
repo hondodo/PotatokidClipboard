@@ -75,3 +75,33 @@ test('TTS 与铃声都不可用时返回错误', async () => {
     const r = await buildSequence({ kind: 'reminder', text: 'x', gapSec: 1, repeat: 2 }, dep);
     assert.ok(r.error);
 });
+
+test('闹钟：长单元（铃声174.8s+文案）必须严格截到 durationSec，不再多播整单元', async () => {
+    const dir = tmpDir();
+    const ringFile = path.join(dir, 'ring_long.mp3');
+    fs.writeFileSync(ringFile, Buffer.alloc(64, 1));
+    const run = async (args) => {
+        const out = String(args[args.length - 1]);
+        if (out.endsWith('.pcm')) {
+            const src = args.join(' ');
+            // 文案解码 5 秒，铃声解码 175 秒（复现线上 174.8s 铃声场景）
+            const sec = src.includes('tts_') ? 5 : 175;
+            fs.writeFileSync(out, Buffer.alloc(RATE * 2 * sec));
+        } else {
+            fs.writeFileSync(out, Buffer.alloc(4096, 7));
+        }
+    };
+    const dep = {
+        outDir: dir,
+        tts: async () => Buffer.alloc(2048, 3),
+        ringResolver: () => ({ file: ringFile }),
+        runFfmpeg: run,
+        log: () => {},
+    };
+    const r = await buildSequence({ kind: 'alarm', text: '闹钟响啦', gapSec: 1, durationSec: 300, ringId: 'r1' }, dep);
+    assert.ok(r.file, 'alarm sequence should build');
+    assert.equal(r.durationMs, 300000, `must cut exactly at 300s, got ${r.durationMs}ms`);
+    // 旧实现 ceil(300/181)=2 → 361s；上方断言直接拦截。
+    const r30 = await buildSequence({ kind: 'alarm', text: '闹钟响啦', gapSec: 1, durationSec: 30, ringId: 'r1' }, dep);
+    assert.equal(r30.durationMs, 30000, `must cut exactly at 30s, got ${r30.durationMs}ms`);
+});
