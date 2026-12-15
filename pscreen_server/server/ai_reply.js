@@ -2862,6 +2862,46 @@ mute_off｜取消静音
     const textTests = new Map();
     const textTestBusy = new Set();
     async function textTestPlan(obj, id, cfg) {
+        if (obj.intent === 'reminder') {
+            // 提醒/闹钟增删改查：不经过 wrapper 授权，但按提问设备做归属校验。
+            // 与主执行分支 2561 行保持同一口径，确保「测试通过=真实能执行」。
+            if (!reminderApply) return { intent: 'reminder', valid: false, targets: [], reads: [], message: '提醒功能不可用' };
+            const rm = obj.reminder && typeof obj.reminder === 'object' ? obj.reminder : {};
+            const op = String(rm.op || '').trim();
+            const allowedOps = ['list', 'create', 'update', 'delete', 'enable', 'disable', 'skip'];
+            if (!allowedOps.includes(op)) {
+                return { intent: 'reminder', valid: false, targets: [], reads: [], message: '不认识的提醒操作，禁止执行' };
+            }
+            // 归属校验：非 list/create 的操作必须指向本设备的提醒；create 强制绑定本设备。
+            const needId = ['update', 'delete', 'enable', 'disable', 'skip'].includes(op);
+            const rid = String(rm.id || '').trim();
+            if (needId && !rid) {
+                return { intent: 'reminder', valid: false, targets: [], reads: [], message: '缺少提醒 id，禁止执行' };
+            }
+            let owned = true;
+            if (needId) {
+                try {
+                    const items = reminderList(id) || [];
+                    owned = items.some((r) => r.id === rid);
+                } catch (_) { owned = false; }
+                if (!owned) {
+                    return { intent: 'reminder', valid: false, targets: [], reads: [], message: '目标提醒不存在或不属于该主机，禁止执行' };
+                }
+            }
+            // create 必须有文案或铃声，否则合成必然失败（与 reminders_audio 的兜底一致）。
+            if (op === 'create' && !String(rm.text || '').trim() && !String(rm.ringId || '').trim()) {
+                return { intent: 'reminder', valid: false, targets: [], reads: [], message: '提醒需提供文案或铃声，禁止执行' };
+            }
+            const target = { op, kind: rm.kind === 'alarm' ? 'alarm' : 'reminder' };
+            if (rid) target.id = rid;
+            if (rm.name) target.name = String(rm.name).slice(0, 40);
+            if (rm.at) target.at = String(rm.at).slice(0, 5);
+            if (rm.text) target.text = String(rm.text).slice(0, 60);
+            return {
+                intent: 'reminder', valid: true, targets: [target], reads: [],
+                message: '提醒操作校验通过；尚未执行，真实执行会改动该主机的提醒配置',
+            };
+        }
         if (obj.intent === 'music') {
             try {
                 if (!music) throw new Error('音乐功能不可用');
@@ -2955,6 +2995,26 @@ mute_off｜取消静音
                     source: '后台文字测试', intent: 'device', results: [],
                     answer: selfActionText(fresh.selfActions[0], 'zh-CN'),
                     verification: '本机音量动作只在真实提问时随应答下发，由设备自行执行；后台测试不会远程改音量。',
+                });
+            }
+            if (fresh.intent === 'reminder') {
+                const rm = test.parsed.reminder && typeof test.parsed.reminder === 'object' ? test.parsed.reminder : {};
+                const op = String(rm.op || '').trim();
+                const outcome = reminderApply(op, test.id, rm);
+                if (!outcome || outcome.ok === false) {
+                    return jsonFail(res, '提醒操作未成功：' + String(outcome && outcome.reason || '未知原因'));
+                }
+                let answer = String(test.parsed.say || outcome.message || '已处理');
+                if (op === 'list') {
+                    const items = outcome.items || [];
+                    answer += '。' + (items.length
+                        ? items.map((r) => `${r.name}${r.at}`).join('、')
+                        : '目前没有提醒或闹钟');
+                }
+                return jsonOk(res, {
+                    source: '后台文字测试', intent: 'reminder',
+                    results: [{ id: op, ok: true, item: outcome.item || null }], answer,
+                    verification: '已真实改动该主机的提醒配置；可在「提醒与闹钟」页核对，后台测试不合成语音、不下发 ESP。',
                 });
             }
             const results = fresh.intent === 'action' ? await executeSceneCalls(fresh.targets.map((t) => ({ id: t.id, value: t.value })), test.id)

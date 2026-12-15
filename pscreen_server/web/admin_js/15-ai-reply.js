@@ -732,10 +732,17 @@
       if (current.plan.intent === 'music') {
         if (!confirm('将在所选主机真实播放或控制音乐：\n' + JSON.stringify(current.plan.music, null, 2))) return;
       }
-      const description = current.plan.intent === 'action' ? JSON.stringify(current.plan.targets, null, 2) : JSON.stringify(current.plan.reads, null, 2);
-      if (current.plan.intent !== 'music' && !confirm((current.plan.intent === 'action' ? '即将真实控制设备，请核对目标与参数：\n' : '即将读取真实状态或属性：\n') + description)) return;
+      const it = current.plan.intent;
+      const description = it === 'action' || it === 'reminder'
+        ? JSON.stringify(current.plan.targets, null, 2) : JSON.stringify(current.plan.reads, null, 2);
+      const confirmTitle = it === 'action' ? '即将真实控制设备，请核对目标与参数：\n'
+        : it === 'reminder' ? '即将真实改动该主机的提醒/闹钟配置，请核对：\n'
+        : '即将读取真实状态或属性：\n';
+      if (it !== 'music' && !confirm(confirmTitle + description)) return;
       invalidateTextTest(); $('ai-text-test-parse').disabled = true;
-      $('ai-text-test-status').textContent = '正在执行本次已确认结果；查询完成后将由 DeepSeek 整理回答，不会重新决定操作…';
+      $('ai-text-test-status').textContent = it === 'reminder'
+        ? '正在执行提醒/闹钟操作；将真实改动该主机的提醒配置…'
+        : '正在执行本次已确认结果；查询完成后将由 DeepSeek 整理回答，不会重新决定操作…';
       try {
         const result = await api('/api/admin/ai-reply/text-test/execute', { method: 'POST', body: JSON.stringify({ token: current.token, confirmed: true }) });
         $('ai-text-test-result').insertAdjacentHTML('beforeend', testSection('真实执行 / 读取结果', result));
