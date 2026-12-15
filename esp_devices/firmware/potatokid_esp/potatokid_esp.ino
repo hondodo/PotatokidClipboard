@@ -339,7 +339,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           71570=块0+1累计），而字幕时间轴 starts 已按全篇排好、starts[10]=71570，
 //           固件校验 at>=aiDurationMs 把从第10页起的时间戳整批丢弃。分块模式(aiChunkTotal>0)
 //           下不再用 duration 卡时间戳上限（服务端另发上界，双保险）；非分块模式保留原校验。
-static const char *APP_VER             = "oled-9.6";
+// oled-9.7：@stream: duration 上限从 180000 放宽到 900000。9.6 服务端把 duration 改成
+//           「最长块时长×总块数」上界（实测 30 句 6 块 = 51608×6 = 309648ms），旧固件
+//           旧阈值 180000ms 直接 return 丢弃整条应答 → 设备 poll hit=1 却一直「等待」。
+//           同步把 @page/@cont 的 duration 上限也放宽，长回答（>3 分钟）不再被拒收。
+static const char *APP_VER             = "oled-9.7";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5234,7 +5238,9 @@ void aiParseReply(const String &raw) {
     chunkReady = raw.substring(f2 + 1, f3).toInt();
     totalPages = raw.substring(f3 + 1, f4).toInt();
     firstChunkUrl = raw.substring(f4 + 1, f5);
-    if (!duration || duration > 180000 || chunkTotal < 1 || chunkTotal > 30
+    // oled-9.7：duration 是服务端上界（最长块×块数），可达数十万毫秒；旧上限 180000
+    // 会整条丢弃应答（设备 poll hit=1 但静默不开播）。上限放到 900000 仍防异常值。
+    if (!duration || duration > 900000 || chunkTotal < 1 || chunkTotal > 30
         || chunkReady < 1 || chunkReady > chunkTotal || totalPages < 1 || totalPages > 30
         || !firstChunkUrl.length() || firstChunkUrl.length() > 200) return;
     audioStart = f4; audioEnd = f5; pageStart = f5 + 1;
@@ -5243,7 +5249,7 @@ void aiParseReply(const String &raw) {
     audioEnd = raw.indexOf('^', audioStart + 1);
     if (audioStart < 0 || audioEnd < 0 || audioEnd - audioStart > 180) return;
     duration = raw.substring(p2 + 7, audioStart).toInt();
-    if (!duration || duration > 180000) return;
+    if (!duration || duration > 900000) return;
     pageStart = audioEnd + 1;
     if (paged) {
       int end = raw.indexOf('^', pageStart); if (end < 0) return;
