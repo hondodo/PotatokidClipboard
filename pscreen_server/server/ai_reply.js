@@ -2908,7 +2908,8 @@ mute_off｜取消静音
                 }
             }
 
-            if (!sentences) {
+            if (!sentences && !answer) {
+                // 仅尚无执行结果时走聊天兜底；留言等结果尚未分页/合成不代表没有回答。
                 // 普通聊天：优先用 JSON 里的 say；解析失败才回退到纯文本清洗。
                 const rawClean = cleanAnswer(raw, cfg.maxChars + 12);
                 mark = parseLangMark(rawClean);

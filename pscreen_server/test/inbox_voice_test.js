@@ -2,6 +2,35 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createInboxVoice } = require('../server/inbox_voice');
+// Execute the actual voice reply fallback, not the separate text-test endpoint.
+function finalizeVoiceAnswer(answer, raw, cmdObj) {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const source = fs.readFileSync(require.resolve('../server/ai_reply'), 'utf8');
+    const end = source.indexOf('            finishSession(deviceId, answer, ctx, ctx.sessions, lang, echo);');
+    const start = source.lastIndexOf('            if (!sentences', end);
+    assert.ok(start >= 0 && end > start);
+    const state = { answer, raw, cmdObj, sentences: null, cfg: { cmdEnabled: true, maxChars: 500 },
+        mark: {}, echo: 'execution-result', lang: 'zh-HK', questionScope: { getStore: () => null },
+        cleanAnswer: s => s, parseLangMark: s => ({ text: s }), speak: s => s || '',
+        commandEcho: (intent, text) => JSON.stringify({ intent, say: text }) };
+    vm.runInNewContext(source.slice(start, end), state);
+    return state;
+}
+test('voice fallback preserves real inbox result instead of speaking raw JSON', () => {
+    const { service } = setup();
+    for (const id of ['a', 'b']) {
+        const result = service.execute(id, { op: 'status' });
+        const cmd = { intent: 'inbox', inbox: { op: 'status' } };
+        const state = finalizeVoiceAnswer(result.message, JSON.stringify(cmd), cmd);
+        assert.equal(state.answer, result.message);
+        assert.equal(state.echo, 'execution-result');
+        assert.equal(state.sentences, null); // Normal pagination/TTS still follows.
+    }
+    const cmd = { intent: 'chat', say: '你好' };
+    assert.equal(finalizeVoiceAnswer('', JSON.stringify(cmd), cmd).answer, '你好');
+    assert.equal(finalizeVoiceAnswer('动作未授权，我没有执行', '{}', {}).answer, '动作未授权，我没有执行');
+});
 function setup() {
     let time = 1000, seq = 0;
     const data = { a: [{ id: '1', createdAt: 1, read: false }, { id: '2', createdAt: 2, read: false }], b: [] };
