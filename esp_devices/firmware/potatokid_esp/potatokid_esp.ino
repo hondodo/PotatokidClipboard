@@ -350,7 +350,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.18";
+static const char *APP_VER             = "oled-9.19";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4301,7 +4301,7 @@ void kwsSelectWord(int delta) {
 }
 
 // ================= 常驻语音识别（Edge Impulse 离线模型） =================
-// 训练侧：16kHz、1 秒窗、MFCC 13×50，标签 c1/c2/noise/unknown/wake。
+// 训练侧：16kHz、1 秒窗、MFCC 13×50，三分类标签 noise/unknown/wake（oled-9.19）。
 // 这里复用 INMP441 采集链路：环形缓冲保留最近 1 秒，每 500ms 推理一次。
 // 结果只做屏幕提示 + 日志上报，不触发任何设备动作（后续再扩动作映射）。
 static const uint32_t KWS_INFER_SAMPLES = 16000;      // 1 秒窗，与训练一致
@@ -4319,7 +4319,6 @@ static bool     kwsInMicOpen = false;
 static bool     kwsInWarned = false;
 static char     kwsCandLab[8] = { 0 };  // 软阈值候选标签
 static uint32_t kwsCandAt = 0;
-static uint32_t kwsCmdUntil = 0;        // 唤醒词命中后的命令窗口截止时刻
 // 40Hz 高通（与训练前处理一致），状态跨块连续。
 static float    kwsInHpY = 0.0f;
 static int32_t  kwsInHpX = 0;
@@ -4604,15 +4603,19 @@ static void kwsInRun() {
                   (unsigned)result.timing.dsp, (unsigned)result.timing.classification,
                   (unsigned)ESP.getFreeHeap());
   }
-  bool isCmd = strcmp(lab, "c1") == 0 || strcmp(lab, "c2") == 0
-            || strcmp(lab, "wake") == 0;
+  // oled-9.19：三分类模型只有 wake 是触发词；noise/unknown 为非触发类别。
+  // 后台词表为准：已同步有效词表时，词表里没有的标签一律不触发（如已删除的 c1/c2）。
+  bool isCmd = strcmp(lab, "wake") == 0;
+  if (isCmd && kwsWordCount > 0) {
+    bool inWords = false;
+    for (uint8_t i = 0; i < kwsWordCount && i < KWS_WORD_MAX; i++) {
+      if (strcmp(kwsWords[i], lab) == 0) { inWords = true; break; }
+    }
+    if (!inWords) isCmd = false;
+  }
   if (!isCmd) { kwsCandLab[0] = 0; return; }
-  // 唤醒后 4 秒是命令窗口：c1/c2 的模型置信度偏低（实测 0.6~0.66），
-  // 窗口内放宽到 0.45，窗口外维持严格阈值，避免安静时误触发。
-  bool inCmdWindow = kwsCmdUntil != 0
-                  && (int32_t)(millis() - kwsCmdUntil) < 0
-                  && strcmp(lab, "wake") != 0;
-  float needConf = inCmdWindow ? 0.45f : KWS_INFER_MIN_CONF;
+  // 三分类模型下 wake 置信度高，统一走严格阈值，不再有命令窗口放宽。
+  float needConf = KWS_INFER_MIN_CONF;
   // 单窗高置信直接命中；软区间内的模糊结果需要连续两窗同标签确认。
   bool hit = bestV >= needConf;
   if (!hit && bestV >= KWS_INFER_SOFT_CONF) {
@@ -4631,7 +4634,6 @@ static void kwsInRun() {
   kwsInLastHit = millis();
   kwsDiagCapture(lab, bestV, peak, diagnosticGain);
   lastActivityAt = millis();   // 有语音交互就重置休眠计时
-  if (strcmp(lab, "wake") == 0) kwsCmdUntil = millis() + 4000;
 
   // 词表里配置的中文名（服务端下发），没有就显示 id。
   const char *shown = lab;
@@ -4656,6 +4658,7 @@ static void kwsInRun() {
   wakeScreen();
   oledToast("语音识别", String(shown), String(conf), 2500);
 
+  // oled-9.19：三分类模型去掉了命令窗口，wake 命中不再开启 4 秒命令窗口。
   // oled-7.84：按后台配置执行「词 → 动作」。
   // 系统/录音类动作在本地执行（不联网）；HA/手动控制/遥控回服务端执行并留痕。
   if (hitIdx >= 0 && kwsActs && kwsActs[hitIdx][0]) {
