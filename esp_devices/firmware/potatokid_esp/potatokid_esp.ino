@@ -347,7 +347,8 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           录音、闹钟结束后自动从断点续播；显式停止/新点播/切歌不恢复；音乐播放中来新留言
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
-static const char *APP_VER             = "oled-9.12";
+#include "http_audio_body.h"
+static const char *APP_VER             = "oled-9.13";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -6644,6 +6645,8 @@ void ampStreamTask(void *) {
         break;
       }
       http.setTimeout(15000);
+      const char* transferKeys[] = {"Transfer-Encoding"};
+      http.collectHeaders(transferKeys, 1);
       int code = http.GET();
       if (code != 200 && code != 206) {   // 206=Range 续传（sendFile 支持）
         espEvent("[stream] HTTP %d id=%s", code, streamId);
@@ -6653,7 +6656,17 @@ void ampStreamTask(void *) {
       }
       espEvent("[stream] GET %d len=%d id=%s", code, (int)http.getSize(), streamId);   // oled-7.80 诊断
 
-      WiFiClient *net = http.getStreamPtr();
+      String transferEncoding = http.header("Transfer-Encoding");
+      transferEncoding.trim(); transferEncoding.toLowerCase();
+      if (transferEncoding.length() && transferEncoding != "chunked" && transferEncoding != "identity") {
+        espEvent("[stream] unsupported transfer id=%s", streamId);
+        http.end();
+        if (myEpoch == streamEpoch) streamFail = true;
+        break;
+      }
+      HttpAudioBody<WiFiClient> body(http.getStreamPtr(), transferEncoding == "chunked");
+      HttpAudioBody<WiFiClient>* net = &body;
+      espEvent("[stream] body chunked=%u ep=%u id=%s", transferEncoding == "chunked", (unsigned)myEpoch, streamId);
       // 嗅探前 4 字节：RIFF=WAV；ID3 或 MPEG 同步字(0xFF + 0xE0 掩码)=MP3。
       uint8_t head[4];
       size_t hlen = 0;
@@ -6759,8 +6772,8 @@ void ampStreamTask(void *) {
         uint32_t lastData = millis();
         uint32_t lastDiag = lastData;
         gotHeader = (rate != 0);
-        // oled-7.48：用 Content-Length 判断下载完成，不再依赖 net->connected()。
-        contentLen = http.getSize();
+        // Chunked completion is signalled by the body adapter, not socket closure.
+        contentLen = transferEncoding == "chunked" ? -1 : http.getSize();
         downloaded = (uint32_t)hlen;   // MP3嗅探4字节；WAV包含完整已消费文件头
         diagDownloadBytes = downloaded;
         while (!streamAbort && streamActive && myEpoch == streamEpoch) {
@@ -6812,6 +6825,13 @@ void ampStreamTask(void *) {
               }
             }
           } else {
+            if (body.failed() || body.ended()) {
+              espEvent("[stream] body end bad=%u dl=%u ep=%u id=%s", body.failed(), (unsigned)downloaded, (unsigned)myEpoch, streamId);
+              if (radioLive) retryWanted = true;
+              else if (body.failed()) streamFail = true;
+              else diagEofReason = 3;
+              break;
+            }
             // 没有可读字节：优先用内容长度判断完成（最可靠）。
             if (contentLen > 0 && (int64_t)downloaded >= contentLen) { diagEofReason = 3; break; }
             if (millis() - lastData > STALL_MS) {
