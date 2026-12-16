@@ -3,6 +3,30 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createMusicService, normalizeMusicCommand, identifyMusic } = require('../server/music');
 
+test('广播定时误嵌套模型信封必须拒绝且保留非法字段，不得变成立即播放', () => {
+    const command = { op: 'play', source: 'radio', id: '645133115762414a11beafda' };
+    assert.equal(normalizeMusicCommand(command).source, 'radio');
+    assert.throws(() => normalizeMusicCommand({ intent: 'music', say: '播放', music: command }), e => {
+        assert.deepEqual(e.invalidFields, ['$.intent', '$.say', '$.music']);
+        return true;
+    });
+    assert.throws(() => normalizeMusicCommand({ ...command, afterMin: 5 }));
+    assert.throws(() => normalizeMusicCommand({ ...command, schedule: { mode: 'new' } }));
+});
+
+test('模型诊断脱敏并保留嵌套结构与非法字段', () => {
+    const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/ai_reply.js'), 'utf8');
+    const diagnosticCode = source.slice(source.indexOf('    function commandDiagnostic('), source.indexOf('    async function resolveFollowup('));
+    const sandbox = {}; require('node:vm').createContext(sandbox);
+    require('node:vm').runInContext(diagnosticCode, sandbox);
+    const diagnostic = sandbox.commandDiagnostic(JSON.stringify({ intent: 'playback_schedule', token: 'SECRET', say: 'SECRET', playbackSchedule: { task: { command: { music: { op: 'play', source: 'radio' }, apiKey: 'SECRET' } } } }), 'textTestPlan', { invalidFields: ['$.music'] });
+    assert.ok(!JSON.stringify(diagnostic).includes('SECRET'));
+    assert.equal(diagnostic.modelJson.playbackSchedule.task.command.music.source, 'radio');
+    assert.equal(diagnostic.invalidFields[0], '$.music');
+    assert.ok(source.includes('afterMin必须在task层，不能放在schedule内'));
+    assert.ok(!source.includes('"command":完整music播放指令'));
+});
+
 test('ID3v2 UTF16中文标题歌手专辑优先于文件名', async () => {
     const frame = (id, text) => {
         const body = Buffer.concat([Buffer.from([1, 255, 254]), Buffer.from(text, 'utf16le')]);
