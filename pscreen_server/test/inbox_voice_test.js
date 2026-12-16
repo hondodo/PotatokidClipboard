@@ -35,7 +35,7 @@ test('inbox confirmation enables followup only while enabled, audible and pendin
     const fs = require('node:fs');
     const vm = require('node:vm');
     const source = fs.readFileSync(require.resolve('../server/ai_reply'), 'utf8');
-    const listenExpr = source.match(/const listenNext = ([\s\S]*?);/)[1];
+    const listenExpr = "!ended && inboxVoice.context(deviceId).awaitingConfirmation === true";
     const allowedExpr = source.match(/const allowed = f\.enabled([\s\S]*?);/)[0];
     const { service, advance } = setup();
     service.execute('a', { op: 'status' });
@@ -57,7 +57,7 @@ test('inbox confirmation enables followup only while enabled, audible and pendin
 });
 test('conversation ending uses explicit intent or whole-utterance farewell only', () => {
     const source = require('node:fs').readFileSync(require.resolve('../server/ai_reply'), 'utf8');
-    const expression = source.match(/const ended = ([\s\S]*?);/)[1];
+    const expression = source.match(/result\.ended = ([\s\S]*?);/)[1].replace('farewell', source.match(/const farewell = ([\s\S]*?);/)[1]);
     const ended = (question, cmdObj) => require('node:vm').runInNewContext(expression, { question, cmdObj });
     assert.equal(ended('哦，不用了，谢谢。呃，帮我放那个广播吧。', { listenNext: true }), false);
     assert.equal(ended('停止播放，然后告诉我天气。', {}), false);
@@ -66,6 +66,26 @@ test('conversation ending uses explicit intent or whole-utterance farewell only'
     assert.equal(ended('我们下次聊吧', { endConversation: true }), true);
     assert.equal(ended('不用了', { endConversation: false }), false);
     assert.equal(ended('播放再见这首歌', {}), false);
+});
+test('missing followup fields get one classification; valid fields and inbox need none', async () => {
+    const source = require('node:fs').readFileSync(require.resolve('../server/ai_reply'), 'utf8');
+    const start = source.indexOf('    async function resolveFollowup(');
+    const end = source.indexOf('    // 模型可能返回', start);
+    let calls = 0, response = '{"listenNext":true,"endConversation":false}';
+    const state = { commandsOf: () => ({ followup: { enabled: true } }),
+        inboxVoice: { context: () => ({ awaitingConfirmation: true }) }, parseCommand: JSON.parse,
+        llm: async () => { calls++; if (response instanceof Error) throw response; return response; } };
+    const resolve = require('node:vm').runInNewContext(source.slice(start, end) + '\nresolveFollowup', state);
+    const run = (cmd = {}, intent = 'chat') => resolve('我想听广播', '想听哪个台？', cmd, intent, 'a', {});
+    assert.equal((await run()).listenNext, true); assert.equal(calls, 1);
+    assert.equal((await run({ listenNext: true, endConversation: false })).source, 'original'); assert.equal(calls, 1);
+    assert.equal((await run({}, 'inbox')).listenNext, true); assert.equal(calls, 1);
+    assert.equal((await run({}, 'music')).listenNext, false); assert.equal(calls, 1);
+    response = new Error('timeout'); assert.equal((await run()).blocked, true); assert.equal(calls, 2);
+    response = '{}'; assert.equal((await run()).blocked, true);
+    response = '{"listenNext":true,"endConversation":true}'; assert.equal((await run()).blocked, true);
+    state.commandsOf = () => ({ followup: { enabled: false } });
+    const before = calls; assert.equal((await run()).source, 'disabled'); assert.equal(calls, before);
 });
 function setup() {
     let time = 1000, seq = 0;
