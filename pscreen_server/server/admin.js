@@ -2310,12 +2310,40 @@ function attachAdmin(app, options = {}) {
             if (item && item.read !== true) { item.read = true; writeInbox(map); notifyInboxChanged(id); }
         },
     });
+    let playbackScheduler;
     const music = require('./music').attachMusic(app, {
+        scheduleRun: (id, runId) => playbackScheduler?.history(id).find(r => r.id === runId),
+        scheduleAck: (id, runId) => playbackScheduler?.history(id).some(r => r.id === runId && r.status === 'applied') || playbackScheduler?.acknowledge(runId, id, true),
         inboxVoice,
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
     });
+    const scheduleFile = path.join(adminDir, 'playback-schedule.json');
+    const scheduleModule = require('./playback_schedule');
+    playbackScheduler = scheduleModule.createPlaybackScheduler({
+        read: () => fs.existsSync(scheduleFile) ? JSON.parse(fs.readFileSync(scheduleFile, 'utf8')) : null,
+        write: value => { fs.writeFileSync(scheduleFile + '.tmp', JSON.stringify(value)); fs.renameSync(scheduleFile + '.tmp', scheduleFile); },
+        validateTarget: (id, command, origin) => {
+            music.catalog(id);
+            if (!command) return null;
+            const plan = music.plan(id, command, origin);
+            if (plan.cmd.op !== 'play') throw new Error('定时播放必须使用播放动作');
+            return plan.cmd;
+        },
+        dispatch: run => {
+            const active = music.current(run.deviceId);
+            if (run.action === 'play' && active && !active.stopped && !music.scheduleState(run.deviceId)) {
+                return { retry: true, reason: '等待现有音乐会话结束' };
+            }
+            const result = music.scheduleExecute(run.deviceId, run.action === 'play' ? run.command : { op: 'stop' }, run.origin, run.id, run.parentRunId);
+            if (result.skipped) playbackScheduler.acknowledge(run.id, run.deviceId, false, result.reason);
+            return result;
+        },
+    });
+    scheduleModule.attachPlaybackSchedule(app, { scheduler: playbackScheduler, requireAdmin, jsonOk, jsonFail, machineOf: id => readMachines()[id] });
+    const playbackTimer = setInterval(() => playbackScheduler.tick().catch(error => console.error('[playback-schedule]', error.message)), 1000);
+    playbackTimer.unref();
     require('./radio').attachRadio(app, {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail, screenDir: radioScreenDir,
         hostsOf: () => Object.entries(readMachines()).map(([id, m]) => ({ id, ...m })),
@@ -2330,6 +2358,7 @@ function attachAdmin(app, options = {}) {
     });
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
+        playbackScheduler,
         music,
         inboxVoice,
         radioStations: deviceId => radioCatalog.read().stations

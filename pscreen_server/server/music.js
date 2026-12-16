@@ -258,6 +258,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
                 }
             }
         }
+        delete s.schedulePending;
         const message = s.stopped
             ? (p.cmd.op === 'stop' ? '音乐已停止' : p.cmd.op === 'play' ? '排除后没有可播放的歌曲' : p.cmd.op === 'previous' ? '没有上一首可播放的歌曲' : '没有其他可播放的歌曲')
             : p.cmd.op === 'pause' ? '音乐已暂停'
@@ -337,9 +338,19 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         execute(deviceId, cmd, origin);
         const session = sessions.get(deviceId);
         session.scheduleRunId = runId;
+        session.schedulePending = true;
         return remember({ job: session.job });
     }
-    return { catalog, normalize, plan, preview, execute: durable(execute), current: durable(current),
+    function scheduleState(deviceId) {
+        const s = sessions.get(deviceId);
+        return s?.schedulePending ? { runId: s.scheduleRunId, job: s.job } : null;
+    }
+    function scheduleConfirm(deviceId, job) {
+        const s = sessions.get(deviceId);
+        if (!s || s.job !== job) return false;
+        s.schedulePending = false; return true;
+    }
+    return { catalog, normalize, plan, preview, scheduleState, scheduleConfirm: durable(scheduleConfirm), execute: durable(execute), current: durable(current),
         done: durable(done), paused: durable(paused), resumed: durable(resumed),
         scheduleExecute: durable(scheduleExecute), saveGrants };
 }
@@ -452,7 +463,22 @@ function attachMusic(app, opts) {
                 body = s.job + '|play|' + fileUrl + '|' + clean(s.name);
             }
         }
+        const scheduled = service.scheduleState(id);
+        if (scheduled) {
+            const run = opts.scheduleRun && opts.scheduleRun(id, scheduled.runId);
+            if (req.query.schedule !== '1' || !run || !['dispatching', 'sent'].includes(run.status) || Date.now() > run.expiresAt) body = '';
+            else body = body.replace('|play|', '|schedule_play|').replace('|stop', '|schedule_stop');
+        }
         res.type('text/plain').send(body);
+    }));
+    app.post('/api/device/esp/music/schedule-ack', wrap((req, res) => {
+        const id = String(req.body.deviceId || ''), job = String(req.body.job || '');
+        service.current(id);
+        const state = service.scheduleState(id);
+        if (!state || state.job !== job) return jsonOk(res, { accepted: false });
+        const accepted = opts.scheduleAck && opts.scheduleAck(id, state.runId);
+        if (accepted) service.scheduleConfirm(id, job);
+        jsonOk(res, { accepted: !!accepted });
     }));
     app.get('/api/device/esp/music/file', wrap((req, res) => {
         const s = service.current(String(req.query.deviceId || ''));

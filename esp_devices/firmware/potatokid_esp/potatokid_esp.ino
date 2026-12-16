@@ -350,7 +350,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.15";
+static const char *APP_VER             = "oled-9.16";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -715,7 +715,7 @@ static volatile uint32_t diagEndUnderrun = 0;
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
 // 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
 enum AmpKind : uint8_t { AMP_NONE = 0, AMP_LIST = 1, AMP_SPEECH = 2, AMP_BEEP = 3 };
-enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2, AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4, AMPREQ_INBOX_INTERRUPT = 5 };
+enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2, AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4, AMPREQ_INBOX_INTERRUPT = 5, AMPREQ_SCHEDULE_ACK = 6 };
 struct AmpJob {
   uint8_t  kind = AMP_NONE;        // AmpKind：下载后的播放类型
   uint8_t  type = AMPREQ_NONE;     // AmpReqType：请求类型
@@ -7239,10 +7239,10 @@ static void serviceAmpRequests() {
       continue;
     }
     // oled-9.10：音乐断点上报 / 续播确认（独立于播放完成回报；失败重试一次）
-    if (req.type == AMPREQ_MUSIC_PAUSED || req.type == AMPREQ_MUSIC_RESUMED) {
+    if (req.type == AMPREQ_MUSIC_PAUSED || req.type == AMPREQ_MUSIC_RESUMED || req.type == AMPREQ_SCHEDULE_ACK) {
       String jobId = String(req.id);
       if (jobId.startsWith("mu")) jobId = jobId.substring(2);
-      String path = req.type == AMPREQ_MUSIC_PAUSED ? "/api/device/esp/music/paused" : "/api/device/esp/music/resumed";
+      String path = req.type == AMPREQ_SCHEDULE_ACK ? "/api/device/esp/music/schedule-ack" : req.type == AMPREQ_MUSIC_PAUSED ? "/api/device/esp/music/paused" : "/api/device/esp/music/resumed";
       String body = "{\"deviceId\":\"" + deviceId + "\",\"job\":\"" + jobId + "\"";
       if (req.type == AMPREQ_MUSIC_PAUSED) body += ",\"posMs\":" + String((unsigned long)req.len);
       body += "}";
@@ -8739,7 +8739,7 @@ void netTask(void *) {
         && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
       lastMusicPoll = millis();
       String musicBody;
-      if (getText("/api/device/esp/music/pending?inbox=1&deviceId=" + deviceId, musicBody)) {
+      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&deviceId=" + deviceId, musicBody)) {
         portENTER_CRITICAL(&musicMailboxMux);
         if (musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
           musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
@@ -9962,6 +9962,18 @@ void loop() {
       int q = raw.indexOf('|', p + 1);
       String cmd = (q > p) ? raw.substring(p + 1, q) : raw.substring(p + 1);
       bool musicBusyNow = musicOwnsAmp;
+      const bool scheduledCmd = cmd == "schedule_play" || cmd == "schedule_stop";
+      if (scheduledCmd) {
+        if (job == musicSeenJob) {
+          AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK;
+          strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1);
+          ampReqPush(ack);
+          cmd = ""; // Retry acknowledgement, never repeat an applied command.
+        } else if (speechJobQueued || alarmRinging || voiceListMode ||
+            ((ampBusy() || streamActive) && (cmd == "schedule_play" || !musicBusyNow))) {
+          cmd = ""; // Busy: do not preempt speech, alarms or recording. Poll retries later.
+        } else cmd = cmd == "schedule_play" ? "play" : "stop";
+      }
       if (cmd == "inbox_play" || cmd == "inbox_stop") {
         if (job != musicSeenJob && voiceListMode != 3) {
           int r = q > p ? raw.indexOf('|', q + 1) : -1;
@@ -9998,6 +10010,7 @@ void loop() {
           musicSeenJob = job;
           musicFlags &= (uint8_t)~MF_PAUSED_UI;
           musicBaseMs = 0;
+          if (scheduledCmd) { AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK; strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1); ampReqPush(ack); }
           espEvent("[music] stop job=%s", job.c_str());
         }
       } else if (cmd == "pause") {
@@ -10070,6 +10083,7 @@ void loop() {
                 musicSeenJob = job;
                 musicFlags &= (uint8_t)~MF_PAUSE_DONE;
                 musicFlags |= MF_OWNS;
+                if (scheduledCmd) { AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK; strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1); ampReqPush(ack); }
                 if (resumeCmd) {
                   AmpJob rr;
                   rr.type = AMPREQ_MUSIC_RESUMED;
