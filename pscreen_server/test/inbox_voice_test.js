@@ -59,6 +59,25 @@ test('missing data fails rather than reporting an empty inbox', () => {
     const { service } = setup();
     assert.throws(() => service.execute('missing', { op: 'status' }), /读不到/);
 });
+test('interruption preserves unread and cursor; stop acknowledgement releases pending', () => {
+    const { service, marks } = setup();
+    const first = service.execute('a', { op: 'play' });
+    assert.equal(service.pending('a').job, first.job);
+    assert.equal(service.interrupt('a', first.job), true);
+    assert.equal(service.pending('a'), null);
+    assert.equal(service.done('a', first.job, true).accepted, false);
+    assert.equal(service.execute('a', { op: 'next' }).id, '2');
+    const stop = service.execute('a', { op: 'stop' });
+    assert.equal(service.pending('a').stopped, true);
+    assert.equal(service.interrupt('a', stop.job), true);
+    assert.equal(service.pending('a'), null);
+    assert.deepEqual(marks, []);
+});
+test('history starts at latest and keeps previous items accessible', () => {
+    const { service, data } = setup(); data.a.forEach(r => { r.read = true; });
+    assert.equal(service.execute('a', { op: 'play' }).id, '2');
+    assert.equal(service.execute('a', { op: 'previous' }).id, '1');
+});
 test('deleted next item stops batch without marking it read', () => {
     const { service, data, marks } = setup();
     const first = service.execute('a', { op: 'play' }); data.a.pop();
