@@ -1,0 +1,67 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { createInboxVoice } = require('../server/inbox_voice');
+function setup() {
+    let time = 1000, seq = 0;
+    const data = { a: [{ id: '1', createdAt: 1, read: false }, { id: '2', createdAt: 2, read: false }], b: [] };
+    const marks = [];
+    const service = createInboxVoice({ list: id => data[id], now: () => time, token: () => String(++seq),
+        markRead: (id, msg) => { marks.push([id, msg]); data[id].find(r => r.id === msg).read = true; } });
+    return { service, data, marks, advance: ms => { time += ms; } };
+}
+test('status uses device data without marking read', () => {
+    const { service, marks } = setup();
+    assert.equal(service.execute('a', { op: 'status' }).unread, 2);
+    assert.equal(service.execute('b', { op: 'status' }).total, 0);
+    assert.deepEqual(marks, []);
+    assert.equal(service.context('a').awaitingConfirmation, true);
+    assert.equal(service.context('b').awaitingConfirmation, false);
+});
+test('confirmation expires and cancel clears it', () => {
+    const { service, advance } = setup();
+    service.execute('a', { op: 'status' }); advance(60001);
+    assert.throws(() => service.execute('a', { op: 'confirm' }), /过期/);
+    service.execute('a', { op: 'status' }); service.execute('a', { op: 'cancel' });
+    assert.throws(() => service.execute('a', { op: 'confirm' }));
+});
+test('unread snapshot excludes arrivals; successful completion alone marks read', () => {
+    const { service, data, marks } = setup();
+    service.execute('a', { op: 'status' });
+    const first = service.execute('a', { op: 'confirm' });
+    data.a.push({ id: '3', createdAt: 3, read: false });
+    assert.equal(first.id, '1'); assert.deepEqual(marks, []);
+    const result = service.done('a', first.job, true);
+    assert.equal(result.next.id, '2'); assert.equal(result.next.count, 2);
+    assert.equal(service.done('a', first.job, true).accepted, false);
+    assert.equal(service.done('a', result.next.job, true).complete, true);
+    assert.equal(data.a[2].read, false);
+    assert.equal(service.execute('a', { op: 'previous' }).id, '1');
+});
+test('skip, stop, failure and stale completion never mark read', () => {
+    const { service, marks } = setup();
+    const first = service.execute('a', { op: 'play' });
+    const second = service.execute('a', { op: 'next' });
+    assert.equal(service.done('a', first.job, true).accepted, false);
+    service.execute('a', { op: 'stop' });
+    assert.equal(service.done('a', second.job, true).accepted, false);
+    const replay = service.execute('a', { op: 'replay' });
+    service.done('a', replay.job, false);
+    assert.deepEqual(marks, []);
+});
+test('empty unread does not play historical messages; generic play uses latest', () => {
+    const { service, data } = setup(); data.a.forEach(r => { r.read = true; });
+    assert.equal(service.execute('a', { op: 'play', scope: 'unread' }).action, undefined);
+    assert.equal(service.execute('a', { op: 'play' }).id, '2');
+    assert.match(service.execute('a', { op: 'status' }).message, /2 条记录/);
+});
+test('missing data fails rather than reporting an empty inbox', () => {
+    const { service } = setup();
+    assert.throws(() => service.execute('missing', { op: 'status' }), /读不到/);
+});
+test('deleted next item stops batch without marking it read', () => {
+    const { service, data, marks } = setup();
+    const first = service.execute('a', { op: 'play' }); data.a.pop();
+    assert.match(service.done('a', first.job, true).error, /不存在/);
+    assert.deepEqual(marks, [['a', '1']]);
+});
