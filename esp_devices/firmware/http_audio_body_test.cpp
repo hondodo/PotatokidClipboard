@@ -9,7 +9,7 @@ struct Input {
  size_t readBytes(uint8_t* out,size_t n){ if(n>available())n=available(); memcpy(out,bytes.data()+pos,n);pos+=n;return n; }
 };
 std::string decode(std::string s,bool chunked,bool bad=false){
- Input in{s}; HttpAudioBody<Input> body(&in,chunked); std::string out;
+ Input in; in.bytes=s; HttpAudioBody<Input> body(&in,chunked); std::string out;
  for(size_t tick=0;tick<s.size()+30;tick++){
   if(in.released<s.size())in.released++;
   for(int i=0;i<4;i++){ uint8_t b[3];size_t n=body.readBytes(b,3);out.append((char*)b,n); }
