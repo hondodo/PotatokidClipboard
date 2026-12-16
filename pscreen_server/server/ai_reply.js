@@ -2533,7 +2533,7 @@ mute_off｜取消静音
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
             + langRule + formatRule + webBlock
             + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
-                ? '\n连续问答：在JSON增加布尔字段listenNext。仅在打招呼、明确追问或需要用户澄清时为true；完整答复、执行完控制、播放音乐、告别或用户要求结束时为false。禁止仅为续聊而添加无意义追问。缺省false。'
+                ? '\n连续问答：在JSON增加布尔字段listenNext和endConversation，缺省均为false。根据整句话的最终意图判断，不得仅凭“不用了”“谢谢”“停止”等词结束对话。拒绝上一项建议后又提出新需求，属于继续对话，例如“不用了，谢谢，帮我放广播吧”：若需选台，用chat简短追问，listenNext=true、endConversation=false。仅打招呼、明确追问或需要澄清时listenNext=true；完整答复、执行完控制、已确定目标开始播放时为false。只有明确结束整个对话且没有后续新需求时endConversation=true，同时listenNext=false；停止播放或取消某项操作不等于结束对话。两个字段不得同时为true。禁止为了续聊添加无意义追问。'
                 : '');
         // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
         // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
@@ -3035,7 +3035,9 @@ mute_off｜取消静音
             if (continuous) log('[ai-join] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(continuous));
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
-            const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
+            // 只对整句明确告别兜底，不能把“拒绝上一项 + 新请求”误判成结束。
+            const ended = cmdObj?.endConversation === true || (typeof cmdObj?.endConversation !== 'boolean'
+                && /^(?:(?:好|好的|嗯)[，,\s]*)?(?:再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话)(?:[，,\s]*(?:谢谢|谢谢你))?[。.!！?？\s]*$/.test(question.trim()));
             const listenNext = !ended && ((intent === 'chat' && cmdObj?.listenNext === true)
                 || (intent === 'inbox' && inboxVoice?.context(deviceId).awaitingConfirmation === true));
             // oled-9.1 分块续播：streamMeta 必须作为嵌套对象落盘。replyFor/chunk/续合三处

@@ -55,6 +55,18 @@ test('inbox confirmation enables followup only while enabled, audible and pendin
     state.r.intent = 'music'; state.f.strategy = 'always'; assert.equal(allowed(), false);
     state.r.intent = 'chat'; state.r.listenNext = false; assert.equal(allowed(), true);
 });
+test('conversation ending uses explicit intent or whole-utterance farewell only', () => {
+    const source = require('node:fs').readFileSync(require.resolve('../server/ai_reply'), 'utf8');
+    const expression = source.match(/const ended = ([\s\S]*?);/)[1];
+    const ended = (question, cmdObj) => require('node:vm').runInNewContext(expression, { question, cmdObj });
+    assert.equal(ended('哦，不用了，谢谢。呃，帮我放那个广播吧。', { listenNext: true }), false);
+    assert.equal(ended('停止播放，然后告诉我天气。', {}), false);
+    assert.equal(ended('不用了，谢谢。', {}), true);
+    assert.equal(ended('再见！', null), true);
+    assert.equal(ended('我们下次聊吧', { endConversation: true }), true);
+    assert.equal(ended('不用了', { endConversation: false }), false);
+    assert.equal(ended('播放再见这首歌', {}), false);
+});
 function setup() {
     let time = 1000, seq = 0;
     const data = { a: [{ id: '1', createdAt: 1, read: false }, { id: '2', createdAt: 2, read: false }], b: [] };
