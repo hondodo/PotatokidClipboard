@@ -2296,7 +2296,21 @@ function attachAdmin(app, options = {}) {
     // 电台目录 → music（复用播放状态机）→ radio 流端点（job 校验引用 music）。顺序不可调换。
     const radioScreenDir = options.screenDatasDir ? path.resolve(options.screenDatasDir) : path.join(datasDir, 'screen', 'datas');
     const radioCatalog = require('./radio').createRadioCatalog({ adminDir, readJson, writeJson, screenDir: radioScreenDir });
+    const inboxVoice = require('./inbox_voice').createInboxVoice({
+        list: id => {
+            // Missing/corrupt storage is not an empty mailbox.
+            const map = JSON.parse(fs.readFileSync(espInboxIndexFile, 'utf8'));
+            if (!map || typeof map !== 'object' || Array.isArray(map)) throw new Error('暂时读不到留言箱');
+            return map[id] || [];
+        },
+        markRead: (id, msgId) => {
+            const map = JSON.parse(fs.readFileSync(espInboxIndexFile, 'utf8'));
+            const item = (map[id] || []).find(it => it.id === msgId);
+            if (item && item.read !== true) { item.read = true; writeInbox(map); notifyInboxChanged(id); }
+        },
+    });
     const music = require('./music').attachMusic(app, {
+        inboxVoice,
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
@@ -2316,6 +2330,7 @@ function attachAdmin(app, options = {}) {
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
         music,
+        inboxVoice,
         radioStations: deviceId => radioCatalog.read().stations
             .filter(s => s.enabled !== false && (!Array.isArray(s.grants) || !s.grants.length || s.grants.includes(deviceId)))
             .map(s => ({ id: s.id, name: s.name, aliases: s.aliases || '' })),

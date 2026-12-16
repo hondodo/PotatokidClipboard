@@ -51,9 +51,9 @@ function createInboxVoice({ list, markRead, now = Date.now, token = () => crypto
         if (cmd.op === 'play') {
             const items = rows(deviceId);
             const unread = items.filter(r => r.read !== true);
-            const selected = cmd.scope === 'all' ? items : unread.length ? unread : cmd.scope === 'unread' ? [] : items.slice(-1);
+            const selected = cmd.scope === 'all' ? items : unread.length ? unread : cmd.scope === 'unread' ? [] : items;
             if (!selected.length) return { ok: true, message: cmd.scope === 'unread' ? '暂时没有新留言。' : '留言箱还是空的。' };
-            return dispatch(deviceId, { ids: selected.map(r => r.id), index: 0, auto: selected === unread });
+            return dispatch(deviceId, { ids: selected.map(r => r.id), index: !cmd.scope && !unread.length ? selected.length - 1 : 0, auto: selected === unread });
         }
         const old = sessions.get(deviceId);
         if (cmd.op === 'stop') {
@@ -80,6 +80,17 @@ function createInboxVoice({ list, markRead, now = Date.now, token = () => crypto
         s.stopped = true;
         return { accepted: true, complete: true };
     }
-    return { execute, done, context, clearConfirmation, validate };
+    function pending(deviceId) {
+        const s = sessions.get(deviceId);
+        if (!s || s.finished) return null;
+        return { job: s.job, stopped: s.stopped, id: s.ids[s.index], index: s.index, count: s.ids.length };
+    }
+    function interrupt(deviceId, job) {
+        const s = sessions.get(deviceId);
+        if (!s || s.job !== job || s.finished) return false;
+        s.stopped = true; s.finished = true;
+        return true;
+    }
+    return { execute, done, pending, interrupt, context, clearConfirmation, validate };
 }
 module.exports = { createInboxVoice };

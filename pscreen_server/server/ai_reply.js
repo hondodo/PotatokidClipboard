@@ -967,6 +967,7 @@ function attachAiReply(app, opts) {
         getStates,
         machineOf,
         music,
+        inboxVoice,
         radioStations = null,   // (deviceId) => 本机可用的电台目录 [{id,name,aliases}]；来自后台电台目录
         // 当前环境注入（日期/农历/天气），由 admin.js 注入 espSys 能力；缺省时静默降级。
         weather: weatherProvider = null,
@@ -2494,7 +2495,7 @@ mute_off｜取消静音
             if (!cmdMode) langRule += '并在回答第一个词输出 zh-CN，紧跟一个空格再写正文。';
         }
         const formatRule = cmdMode
-            ? await buildCommandPrompt(deviceId, cfg)
+            ? (await buildCommandPrompt(deviceId, cfg)) + (inboxVoice ? '\n【本机留言】查询留言/未读数量用 {"intent":"inbox","inbox":{"op":"status"}}。播放新留言用op=play,scope=unread；播放留言用op=play不指定scope；历史留言用scope=all。上一条/下一条/重播/停止留言分别previous/next/replay/stop。不支持删除。不编造数量，由系统实时查询。只有本轮等待确认为true时，用户的好/播放吧才用confirm，不用用cancel。没有明确留言上下文时不要把音乐操作识别成留言。当前留言状态：' + JSON.stringify(inboxVoice.context(deviceId)) : '')
             : '\n\n【格式要求，必须遵守】每次回答的第一个词只能是 zh-CN 或 zh-HK'
                 + '（zh-CN=用普通话回答，zh-HK=用粤语回答），紧跟一个空格再写正文。'
                 + '任何情况下都不能省略这个标记，标记之后不要再加冒号、括号或解释。';
@@ -2733,8 +2734,9 @@ mute_off｜取消静音
             let intent = 'chat';
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
-                if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device' || wanted === 'reminder') intent = wanted;
+                if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device' || wanted === 'reminder' || wanted === 'inbox') intent = wanted;
             }
+            if (intent !== 'inbox' && inboxVoice) inboxVoice.clearConfirmation(deviceId);
             let mark = { lang: '', text: '', marked: false };
             let answer = '';
             let sentences = null;
@@ -2807,6 +2809,19 @@ mute_off｜取消静音
                             echo = JSON.stringify({ intent: 'reminder', say, reminder: { op } }).slice(0, 300);
                         }
                     }
+                }
+            } else if (cmdObj && intent === 'inbox') {
+                if (!inboxVoice) throw new Error('留言功能不可用');
+                const fw = String(commandMachineOf(deviceId)?.appVersion || '').match(/oled-(\d+)\.(\d+)/);
+                if (cmdObj.inbox?.op !== 'status' && cmdObj.inbox?.op !== 'cancel'
+                    && !(fw && (+fw[1] > 9 || (+fw[1] === 9 && +fw[2] >= 14)))) throw new Error('请先升级主机固件到 oled-9.14 再使用语音播放留言');
+                const result = inboxVoice.execute(deviceId, cmdObj.inbox);
+                answer = result.message; cmdStatus = answer; cmdResults = [result];
+                echo = JSON.stringify({ intent: 'inbox', say: answer, inbox: cmdObj.inbox });
+                if (result.action) {
+                    // The dedicated inbox command owns audio; a silent marker only dismisses the AI UI.
+                    intent = 'music';
+                    sentences = [{ t: answer, d: answer, u: '' }];
                 }
             } else if (cmdObj && intent === 'music') {
                 if (!music) throw new Error('音乐功能不可用');
@@ -3025,7 +3040,7 @@ mute_off｜取消静音
             // 都读 r.streamMeta.*；以前 Object.assign 把字段拍平到顶层，落盘后 streamMeta
             // 丢失，@stream: 从未真正下发、续合第一轮就 break（chunkReady 恒为 1）。
             commitReply(deviceId, Object.assign({ sid, sentences, continuous, listenNext, ended, fallback: false, ts: now, sys: selfActions, intent,
-                musicPlaying: intent === 'music' && cmdResults[0]?.stopped === false }, streamMeta ? { streamMeta } : {}));
+                musicPlaying: intent === 'music' && (cmdResults[0]?.stopped === false || !!cmdResults[0]?.action) }, streamMeta ? { streamMeta } : {}));
             pruneAudio();
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -3210,6 +3225,11 @@ mute_off｜取消静音
                 message: '提醒操作校验通过；尚未执行，真实执行会改动该主机的提醒配置',
             };
         }
+        if (obj.intent === 'inbox') {
+            if (!inboxVoice) throw new Error('留言功能不可用');
+            inboxVoice.validate(obj.inbox);
+            return { intent: 'inbox', valid: true, targets: [], reads: [], message: '留言操作已解析，尚未执行' };
+        }
         if (obj.intent === 'music') {
             try {
                 if (!music) throw new Error('音乐功能不可用');
@@ -3288,6 +3308,13 @@ mute_off｜取消静音
             textTests.delete(token); // 一次性消费，失败或超时也不自动重试。
             const cfg = readConfig();
             if (!cfg.cmdEnabled || !test.plan.valid) throw new Error('当前不允许执行该测试');
+            if (test.plan.intent === 'inbox') {
+                const fw = String(commandMachineOf(test.id)?.appVersion || '').match(/oled-(\d+)\.(\d+)/);
+                if (!['status', 'cancel'].includes(test.parsed.inbox.op)
+                    && !(fw && (+fw[1] > 9 || (+fw[1] === 9 && +fw[2] >= 14)))) throw new Error('请先升级主机固件到 oled-9.14');
+                const result = inboxVoice.execute(test.id, test.parsed.inbox);
+                return jsonOk(res, { intent: 'inbox', results: [result], answer: result.message });
+            }
             if (test.plan.intent === 'music') {
                 const result = music.execute(test.id, test.parsed.music, 'voice', test.plan.music);
                 return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: result.message, verification: '使用预览中的同一队列；执行前已重新校验授权与候选歌曲。' });

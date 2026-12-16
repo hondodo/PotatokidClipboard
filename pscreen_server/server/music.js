@@ -362,6 +362,13 @@ function attachMusic(app, opts) {
     app.get('/api/device/esp/music/pending', wrap((req, res) => {
         const id = String(req.query.deviceId || ''), s = service.current(id);
         res.setHeader('Cache-Control', 'no-store');
+        const inbox = opts.inboxVoice && req.query.inbox === '1' ? opts.inboxVoice.pending(id) : null;
+        if (inbox) {
+            const body = inbox.stopped ? inbox.job + '|inbox_stop' : inbox.job + '|inbox_play|'
+                + '/api/device/esp/inbox/file?deviceId=' + encodeURIComponent(id) + '&id=' + encodeURIComponent(inbox.id)
+                + '|留言 ' + (inbox.index + 1) + '/' + inbox.count;
+            return res.type('text/plain').send(body);
+        }
         const clean = v => String(v).replace(/[|\r\n]/g, ' ');
         const isRadio = !!(s && s.source === 'radio');
         // 电台：URL 指向本机电台代理流（相对路径，固件自动拼 serverBase）；音乐：曲库文件断点流。
@@ -415,6 +422,18 @@ function attachMusic(app, opts) {
         stream.on('error', () => res.destroy());
         res.on('close', () => stream.destroy());
         stream.pipe(res);
+    }));
+    app.post('/api/device/esp/inbox/voice-done', wrap((req, res) => {
+        const id = String(req.body.deviceId || '');
+        if (!machineOf(id) || !opts.inboxVoice) throw new Error('主机或留言功能不可用');
+        const job = String(req.body.id || '').replace(/^iv/, '');
+        const result = opts.inboxVoice.done(id, job, req.body.ok === true);
+        jsonOk(res, result);
+    }));
+    app.post('/api/device/esp/inbox/voice-interrupt', wrap((req, res) => {
+        const id = String(req.body.deviceId || '');
+        if (!machineOf(id) || !opts.inboxVoice) throw new Error('主机或留言功能不可用');
+        jsonOk(res, { accepted: opts.inboxVoice.interrupt(id, String(req.body.id || '').replace(/^iv/, '')) });
     }));
     app.post('/api/device/esp/music/done', wrap((req, res) => {
         service.current(String(req.body.deviceId || ''));
