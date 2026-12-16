@@ -14,6 +14,25 @@ function setup() {
         setTime: v => { time = v; }, setHandler: h => { handler = h; } };
 }
 const task = (extra = {}) => ({ deviceId: 'host', action: 'play', command: { op: 'play', source: 'radio', id: 'radio' }, schedule: once, ...extra });
+test('relative time, voice updates and ambiguous names remain device scoped', () => {
+    const { service } = setup();
+    const first = service.create(task({ name: '晨间', afterMin: 60 }));
+    assert.equal(first.nextAt, at('2026-12-17T07:59:00'));
+    assert.equal(service.voice('host', { op: 'update', name: '晨间', patch: { afterMin: 30 } }).nextAt, at('2026-12-17T07:29:00'));
+    service.create(task({ name: '晨间' }));
+    assert.throws(() => service.voice('host', { op: 'cancel', name: '晨间' }), /多个/);
+    assert.equal(service.voice('host', { op: 'cancel', id: first.id }).enabled, false);
+    assert.throws(() => service.voice('other', { op: 'remove', id: first.id }), /未找到/);
+});
+test('manual stop clears duration countdown without removing recurring task', async () => {
+    const { service, setTime } = setup();
+    service.create(task({ durationMin: 10 }));
+    setTime(at('2026-12-17T07:00:00')); await service.tick();
+    const run = service.history()[0]; service.acknowledge(run.id, 'host', true);
+    service.cancelCountdown('host');
+    assert.equal(service.history().find(r => r.parentRunId).status, 'cancelled');
+    assert.equal(service.list().length, 1);
+});
 test('weekly schedule computes actual next occurrence and interval weeks in Beijing time', () => {
     const s = normalizeSchedule({ mode: 'weekly', days: [1, 3, 5], at: '07:00', intervalWeeks: 2, anchorDate: '2026-12-14' });
     assert.equal(nextOccurrence(s, at('2026-12-16T08:00:00')), at('2026-12-18T07:00:00'));
