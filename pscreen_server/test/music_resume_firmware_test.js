@@ -11,7 +11,7 @@ has(/AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4/, 'music paused/resumed r
 has(/\/api\/device\/esp\/music\/paused/, 'music paused report route missing');
 has(/\/api\/device\/esp\/music\/resumed/, 'music resumed report route missing');
 // 打断时先在 ampStopPlay 里捕获断点，且回报必须在 ampReqClear 之后入队
-has(/if \(musicCurId\[0\] && !musicSilentStop\)[\s\S]{0,200}pausedMusicPos = musicPosMs\(\)/, 'ampStopPlay does not capture music position');
+has(/if \(musicOwnsAmp && !\(musicFlags & MF_SILENT\)\)[\s\S]{0,200}pausedMusicPos = musicPosMs\(\)/, 'ampStopPlay does not capture music position');
 const clearAt = fw.indexOf('ampReqClear();', fw.indexOf('static void ampStopPlay()'));
 const reportAt = fw.indexOf('musicQueuePausedReport(pausedMusicId, pausedMusicPos);');
 assert(clearAt > 0 && reportAt > clearAt, 'music paused report must be queued after ampReqClear');
@@ -25,19 +25,21 @@ has(/posMs = \(uint32_t\)strtoul\(raw\.substring\(s2 \+ 1\)\.c_str\(\), nullptr,
 has(/musicBaseMs = resumeCmd \? posMs : 0;/, 'resume base position not applied');
 has(/rr\.type = AMPREQ_MUSIC_RESUMED;/, 'resume confirmation report not sent');
 // 显式 stop/新点播/切歌不恢复（silent）
-has(/musicSilentStop = true;[\s\S]{0,120}ampStopPlay\(\);[\s\S]{0,120}musicSilentStop = prevSilent;/, 'silent stop around server stop/replace missing');
+has(/musicFlags \|= MF_SILENT;[\s\S]{0,120}ampStopPlay\(\);[\s\S]{0,120}musicFlags &= \(uint8_t\)~MF_SILENT;/, 'silent stop around server stop/replace missing');
 // 续播必须等播放通道空闲，且不能被待播语音抢占
 has(/canStart = !ampBusy\(\) && !streamActive && !speechJobQueued && !alarmRinging/, 'resume gating missing speech/alarm/busy guard');
 // 留言/闹钟/提醒在音乐播放中也轮询，并交给主循环先暂停音乐
-has(/const bool musicActive = musicCurId\[0\] != 0;/, 'pollSpeechPlayback does not detect active music');
+has(/const bool musicActive = musicOwnsAmp;/, 'pollSpeechPlayback does not detect active music');
 has(/speechPreemptHit = true;/, 'music speech preemption mailbox missing');
 has(/if \(speechPreemptHit && !recBusy/, 'main loop speech preemption handler missing');
 // 音乐屏：默认短暂提示 + 后台常驻开关
-has(/musicPausedUi \? "已暂停"/, 'paused screen text missing');
-has(/const bool musicKeepNow = musicKeepScreen && musicCurId\[0\] && !musicPausedUi;/, 'musicKeepScreen logic missing');
+has(/\(musicFlags & MF_PAUSED_UI\) \? "已暂停"/, 'paused screen text missing');
+has(/const bool musicKeepNow = musicKeepScreen && musicOwnsAmp && !\(musicFlags & MF_PAUSED_UI\);/, 'musicKeepScreen logic missing');
 has(/k == "musickeep"/, 'config musickeep parser missing');
 has(/prefs\.putBool\("musickeep", keepMusicScreen\)/, 'musickeep not persisted');
 has(/"musickeep":",|\\"musickeep\\":/, 'cfgNow musickeep report missing');
 // 防止回归：换曲/新点播前的静默停播不能被记成“打断暂停”
-has(/if \(job != musicPauseSeenJob\)/, 'pause command dedupe missing');
+has(/if \(!\(musicFlags & MF_PAUSE_DONE\)\)/, 'pause command dedupe missing');
+// RAM 零增长：不得再引入静态 job 缓冲
+assert(!/char musicCurId\[/.test(fw) && !/char musicPauseSeenJob\[/.test(fw), 'static music job buffers must stay removed');
 console.log('music_resume_firmware_test: all assertions passed');

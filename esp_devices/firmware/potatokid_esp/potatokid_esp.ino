@@ -554,14 +554,13 @@ bool aiUploading = false;
 int aiShownPage = -1;
 uint16_t aiMicLevel = 0;
 char musicScreenName[128] = {0};
-bool musicOwnsAmp = false;
-uint32_t musicOwnEpoch = 0;
-// oled-9.10：音乐断点续播/打断恢复状态（仅主循环读写，netTask 只经 ampReq 队列通信）
-char musicCurId[40] = {0};            // 当前音乐任务 id（"mu"+job）；非空=音乐占用/待播
-uint32_t musicBaseMs = 0;             // 续播起点（resume 指令带的 posMs，或暂停时记录的断点）
-bool musicPausedUi = false;           // 屏幕提示用：音乐处于暂停态
-bool musicSilentStop = false;         // true=服务端 stop/新点播/切歌 触发的停播，不上报 paused
-char musicPauseSeenJob[32] = {0};     // 已执行过的 pause 指令 job（避免每轮重复）
+uint32_t musicBaseMs = 0;             // oled-9.10：续播起点（resume 的 posMs 或暂停断点；复用原 musicOwnEpoch）
+// oled-9.10：音乐断点续播/抢占状态（主循环读写；netTask 只读 musicOwnsAmp 与下方 volatile 标志）。
+// RAM 零增长：去掉 musicCurId/musicPauseSeenJob 两个静态缓冲，job 复用 musicSeenJob，
+// 主循环内部状态压进 musicFlags 位域（原 musicOwnsAmp 单独 bool 也并进来）。
+enum : uint8_t { MF_OWNS = 1, MF_PAUSED_UI = 2, MF_SILENT = 4, MF_PAUSE_DONE = 8 };
+volatile uint8_t musicFlags = 0;
+#define musicOwnsAmp ((musicFlags & MF_OWNS) != 0)
 volatile bool speechPreemptHit = false; // netTask → 主循环：音乐播放中来语音/闹钟/留言，请先暂停音乐再播
 volatile bool speechPollNow = false;     // 主循环暂停音乐后请 netTask 立刻重取 /speech 投递
 volatile bool speechJobQueued = false; // 已投递 AMP_SPEECH（含排队/下载/播放），期间不允许音乐自动续播抢占
@@ -905,7 +904,6 @@ bool curHasImage = false;               // 当前页是否下发图片点阵
 uint8_t curImageBits[1024];             // 当前页 128×64 1-bit 点阵
 bool curImageInvert = false;
 String barTime = "";                    // 状态栏时间（服务端 TIME 行下发 HH:MM，设备本地走秒）
-uint32_t lastMarquee = 0;               // 跑马灯相位推进节拍（~10fps）
 // 相位用 float：整数相位在低速档会被「每帧不足 1px」截断成 0（0.45 档 × 1.5px
 // = 0.675 → 0），标题行实际上根本不滚。改成浮点累加，慢速行也能真的动。
 float phaseTitle = 0, phaseMain = 0, phaseSub = 0, phaseKeys = 0;  // 各行独立相位
@@ -5786,7 +5784,7 @@ void serviceRecSession() {
 
 // oled-9.10：音乐断点续播辅助。位置 = 续播起点 musicBaseMs + 本次已写入 I2S 的帧数换算毫秒。
 static uint32_t musicPosMs() {
-  if (!musicCurId[0]) return musicBaseMs;
+  if (!musicOwnsAmp) return musicBaseMs;
   uint32_t rate = streamRate ? streamRate : 44100;
   return musicBaseMs + (uint32_t)((uint64_t)diagPlayFrames * 1000ULL / rate);
 }
@@ -6034,10 +6032,9 @@ static void ampFinishPlay(bool ok) {
     espEvent("[alarm] ring off (finished)");
   }
   if (String(j.id).startsWith("mu")) {
-    musicOwnsAmp = false;
-    musicCurId[0] = 0;
+    musicFlags &= (uint8_t)~MF_OWNS;
     musicBaseMs = 0;
-    musicPausedUi = false;
+    musicFlags &= (uint8_t)~MF_PAUSED_UI;
   }
   if (j.kind == AMP_SPEECH) speechJobQueued = false;
   // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
@@ -6150,17 +6147,17 @@ static void ampStopPlay() {
   espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
            ampBusy() ? 1 : 0);
   // oled-9.10：音乐被打断/被暂停：先记下 job 与断点位置，清完队列后再上报服务端。
-  // musicSilentStop=true 表示服务端 stop/新点播/切歌触发的停播，不是打断，不上报 paused。
+  // MF_SILENT=1 表示服务端 stop/新点播/切歌触发的停播，不是打断，不上报 paused。
   char pausedMusicId[40] = {0};
   uint32_t pausedMusicPos = 0;
   bool musicPausedReport = false;
-  if (musicCurId[0] && !musicSilentStop) {
-    strncpy(pausedMusicId, musicCurId, sizeof(pausedMusicId) - 1);
+  if (musicOwnsAmp && !(musicFlags & MF_SILENT)) {
+    String pausedId = String("mu") + musicSeenJob;
+    strncpy(pausedMusicId, pausedId.c_str(), sizeof(pausedMusicId) - 1);
     pausedMusicPos = musicPosMs();
     musicPausedReport = true;
   }
-  musicOwnsAmp = false;
-  musicCurId[0] = 0;
+  musicFlags &= (uint8_t)~MF_OWNS;
   musicBaseMs = musicPausedReport ? pausedMusicPos : 0;   // 记住断点，供再次暂停上报
   speechJobQueued = false;
   char stoppedAlarmId[sizeof(alarmJobId)] = {0};
@@ -6212,7 +6209,7 @@ static void ampStopPlay() {
     musicQueuePausedReport(pausedMusicId, pausedMusicPos);
     diagPlayFrames = 0;
     diagPlayStartMs = 0;
-    musicPausedUi = true;
+    musicFlags |= MF_PAUSED_UI;
     musicScreenUntil = millis() + 5000;
   }
   ampSetUi(0);
@@ -7186,7 +7183,7 @@ static void pollSpeechPlayback() {
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   // oled-9.10：音乐播放中也要轮询新留言/闹钟/提醒——取到后请主循环先暂停音乐（记断点），
   // 播完该条语音后服务端会下发 resume 自动续播。其它播放占用仍等下一轮。
-  const bool musicActive = musicCurId[0] != 0;
+  const bool musicActive = musicOwnsAmp;
   if (ampBusy() && !musicActive) return;              // 试听/列表/后台播放中，等下一轮
   if (speechJobQueued || speechPreemptHit) return;    // 已有待播语音（含抢占请求），不重复投递
   // oled-7.79【长语音永不起播修复】：流式下载攒够 STREAM_PREFILL(64KB) 之前，
@@ -7812,10 +7809,10 @@ void drawMain() {
   }
   // oled-9.10：音乐屏默认只在状态变化时短暂提示（musicScreenUntil），不长期占屏；
   // 后台开启 musicKeepScreen 后，播放期间常驻（暂停/未播放时仍只短暂提示）。
-  const bool musicKeepNow = musicKeepScreen && musicCurId[0] && !musicPausedUi;
+  const bool musicKeepNow = musicKeepScreen && musicOwnsAmp && !(musicFlags & MF_PAUSED_UI);
   if (musicKeepNow || (musicScreenUntil && (int32_t)(musicScreenUntil - millis()) > 0)) {
     oledShow("我的音乐", musicScreenName,
-             musicPausedUi ? "已暂停" : (ampUiState == 2 ? "正在播放" : "正在准备…"));
+             (musicFlags & MF_PAUSED_UI) ? "已暂停" : (ampUiState == 2 ? "正在播放" : "正在准备…"));
     return;
   }
   if (fwAvailable) {
@@ -9733,7 +9730,7 @@ void loop() {
   // 立刻重新取 /speech 正常投递；语音播完后服务端的 pending 会下发 resume 自动续播音乐。
   if (speechPreemptHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
     speechPreemptHit = false;
-    if (musicCurId[0]) {
+    if (musicOwnsAmp) {
       ampStopPlay();       // 打断音乐：上报 paused(posMs)，稍后自动续播
       speechPollNow = true;
     } else if (ampBusy() || streamActive || voiceListMode || alarmRinging) {
@@ -9754,23 +9751,24 @@ void loop() {
     if (job.length()) {
       int q = raw.indexOf('|', p + 1);
       String cmd = (q > p) ? raw.substring(p + 1, q) : raw.substring(p + 1);
-      bool musicBusyNow = musicCurId[0] != 0;
+      bool musicBusyNow = musicOwnsAmp;
       if (cmd == "stop") {
         if (job != musicSeenJob) {
           if (musicBusyNow || alarmRinging) {
             // oled-9.9：响铃时收到停止指令也按「停钟并报 done」处理；音乐是显式停止，不上报 paused。
-            bool prevSilent = musicSilentStop; musicSilentStop = true;
+            bool prevSilent = (musicFlags & MF_SILENT) != 0;
+            if (!prevSilent) musicFlags |= MF_SILENT;
             ampStopPlay();
-            musicSilentStop = prevSilent;
+            if (!prevSilent) musicFlags &= (uint8_t)~MF_SILENT;
           }
           musicSeenJob = job;
-          musicPausedUi = false;
+          musicFlags &= (uint8_t)~MF_PAUSED_UI;
           musicBaseMs = 0;
           espEvent("[music] stop job=%s", job.c_str());
         }
       } else if (cmd == "pause") {
-        if (job != musicPauseSeenJob) {
-          strncpy(musicPauseSeenJob, job.c_str(), sizeof(musicPauseSeenJob) - 1);
+        if (!(musicFlags & MF_PAUSE_DONE)) {
+          musicFlags |= MF_PAUSE_DONE;
           musicSeenJob = job;
           int r = raw.indexOf('|', q + 1);
           if (r > q) raw.substring(r + 1).toCharArray(musicScreenName, sizeof(musicScreenName));
@@ -9781,7 +9779,7 @@ void loop() {
             String mid = "mu" + job;
             musicQueuePausedReport(mid.c_str(), musicBaseMs);
           }
-          musicPausedUi = true;
+          musicFlags |= MF_PAUSED_UI;
           musicScreenUntil = millis() + 5000;
           espEvent("[music] pause cmd job=%s", job.c_str());
         }
@@ -9814,9 +9812,10 @@ void loop() {
             if (canStart) {
               if (musicBusyNow) {
                 // 换曲/新点播：静默停旧曲（不上报 paused），旧 job 的断点直接丢弃
-                bool prevSilent = musicSilentStop; musicSilentStop = true;
+                bool prevSilent = (musicFlags & MF_SILENT) != 0;
+                if (!prevSilent) musicFlags |= MF_SILENT;
                 ampStopPlay();
-                musicSilentStop = prevSilent;
+                if (!prevSilent) musicFlags &= (uint8_t)~MF_SILENT;
               } else if (stoppedAlarmForMusic) {
                 espEvent("[music] preempt alarm for job=%s", job.c_str());
                 ampStopPlay();
@@ -9829,16 +9828,14 @@ void loop() {
               strncpy(request.url, url.c_str(), sizeof(request.url) - 1);
               if (ampReqPush(request)) {
                 name.toCharArray(musicScreenName, sizeof(musicScreenName));
-                strncpy(musicCurId, fullId.c_str(), sizeof(musicCurId) - 1);
                 musicBaseMs = resumeCmd ? posMs : 0;
                 diagPlayFrames = 0;           // 本次播放位置从 0 起算（续播基数为 musicBaseMs）
                 diagPlayStartMs = 0;
-                musicPausedUi = false;
+                musicFlags &= (uint8_t)~MF_PAUSED_UI;
                 musicScreenUntil = millis() + 5000;   // 状态变化短暂提示，不长期占屏
                 musicSeenJob = job;
-                musicPauseSeenJob[0] = 0;
-                musicOwnsAmp = true;
-                musicOwnEpoch = ampEpoch;
+                musicFlags &= (uint8_t)~MF_PAUSE_DONE;
+                musicFlags |= MF_OWNS;
                 if (resumeCmd) {
                   AmpJob rr;
                   rr.type = AMPREQ_MUSIC_RESUMED;
@@ -9959,7 +9956,7 @@ void loop() {
       if (st == 2) aiShownPage = voiceListSel;
       if (st != 0) showVoiceList();
     }
-    else if (musicOwnsAmp || musicCurId[0] || String(ampCur.id).startsWith("mu")) {
+    else if (musicOwnsAmp || String(ampCur.id).startsWith("mu")) {
       toastUntil = 0;
       if (st == 2) musicScreenUntil = millis() + 5000;
       drawMain();
