@@ -638,6 +638,111 @@ function attachKwsDataset(app, opts) {
         } catch (error) { return jsonFail(res, `分析命中日志失败：${error.message}`); }
     });
 
+    // 命中诊断与训练样本隔离：默认关闭、最多 1000 条/设备、全局 5000 条、保留七天。
+    const diagDir = path.join(adminDir, 'kws_diagnostics');
+    const diagIndex = path.join(diagDir, 'index.json');
+    const diagNameRe = /^[a-f0-9]{32}\.wav$/;
+    function readDiagnostics() {
+        const rows = readJson(diagIndex, []);
+        return Array.isArray(rows) ? rows : [];
+    }
+    function pruneDiagnostics(rows) {
+        const cutoff = Date.now() - 7 * 86400000;
+        const kept = [];
+        const counts = new Map();
+        for (const row of rows.slice().sort((a, b) => b.ts - a.ts)) {
+            if (!diagNameRe.test(row.name || '')) continue;
+            const count = counts.get(row.deviceId) || 0;
+            if (row.ts < cutoff || kept.length >= 5000 || count >= 1000) {
+                try { fs.unlinkSync(path.join(diagDir, row.name)); }
+                catch (error) { if (error.code !== 'ENOENT') throw error; }
+            } else {
+                kept.push(row);
+                counts.set(row.deviceId, count + 1);
+            }
+        }
+        return kept;
+    }
+    function cleanDiagnostics() {
+        if (!fs.existsSync(diagDir)) return [];
+        const rows = pruneDiagnostics(readDiagnostics());
+        writeJson(diagIndex, rows);
+        return rows;
+    }
+    const diagCleanup = setInterval(() => {
+        try { cleanDiagnostics(); } catch (error) { log(`KWS diagnostic cleanup: ${error.message}`); }
+    }, 3600000);
+    diagCleanup.unref();
+    app.get('/api/admin/kws/diagnostics', requireAdmin, (req, res) => {
+        try {
+            const id = String(req.query.deviceId || '');
+            const rows = cleanDiagnostics().filter((r) => !id || r.deviceId === id);
+            return jsonOk(res, { total: rows.length, items: rows.slice(0, 200) });
+        } catch (error) { return jsonFail(res, `读取诊断失败：${error.message}`); }
+    });
+    app.get('/api/admin/kws/diagnostics/:name', requireAdmin, (req, res) => {
+        const name = String(req.params.name || '');
+        const row = readDiagnostics().find((r) => r.name === name);
+        if (!diagNameRe.test(name) || !row || row.ts < Date.now() - 7 * 86400000) {
+            return jsonFail(res, '诊断音频不存在或已过期', definds.code.FAILED, 404);
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        return res.type('audio/wav').sendFile(path.join(diagDir, name));
+    });
+    if (typeof safeDeviceId === 'function' && typeof espMachineOrFail === 'function') {
+        app.post('/api/device/kws/diagnostic',
+            (req, res, next) => {
+                const id = safeDeviceId(req.query.deviceId);
+                const machine = espMachineOrFail(req, res, id);
+                if (!machine) return;
+                if (!machine.espCfg || machine.espCfg.kwsDiagnostic !== true) {
+                    return jsonFail(res, '此设备未开启命中录音诊断', definds.code.FAILED, 403);
+                }
+                req.kwsDiagDevice = id;
+                next();
+            },
+            express.raw({ type: 'audio/wav', limit: 32044 }),
+            (req, res) => {
+                try {
+                    const buf = req.body;
+                    if (!isPcm16k16bitMono(wavInfo(buf)) || buf.length !== 32044
+                        || buf.toString('ascii', 12, 16) !== 'fmt ' || buf.readUInt32LE(16) !== 16
+                        || buf.readUInt16LE(20) !== 1 || buf.readUInt32LE(4) !== 32036
+                        || buf.toString('ascii', 36, 40) !== 'data' || buf.readUInt32LE(40) !== 32000) {
+                        return jsonFail(res, '必须为一秒 16kHz/16bit/单声道 PCM WAV', definds.code.FAILED, 400);
+                    }
+                    const label = String(req.query.label || '');
+                    const eventId = String(req.query.eventId || '');
+                    const conf = Number(req.query.conf);
+                    const peak = Number(req.query.peak);
+                    const gain = Number(req.query.gain);
+                    if (!KWS_WORD_ID_RE.test(label) || !/^[a-f0-9]{8}-\d{1,10}$/.test(eventId)
+                        || !Number.isFinite(conf) || conf < 0 || conf > 1
+                        || !Number.isFinite(peak) || peak < 0 || peak > 32768
+                        || !Number.isFinite(gain) || gain < 1 || gain > 64) {
+                        return jsonFail(res, '诊断元数据无效', definds.code.FAILED, 400);
+                    }
+                    const deviceId = req.kwsDiagDevice;
+                    const rows = readDiagnostics();
+                    if (rows.some((r) => r.deviceId === deviceId && r.eventId === eventId)) return jsonOk(res, { duplicate: true });
+                    const now = Date.now();
+                    const recent = rows.filter((r) => r.deviceId === deviceId && r.ts > now - 86400000);
+                    if (recent.length >= 1000 || recent.some((r) => r.ts > now - 10000)) {
+                        return jsonFail(res, '诊断采样已限流', definds.code.FAILED, 429);
+                    }
+                    fs.mkdirSync(diagDir, { recursive: true });
+                    const name = require('crypto').randomBytes(16).toString('hex') + '.wav';
+                    fs.writeFileSync(path.join(diagDir, name), buf);
+                    const row = { name, deviceId, eventId, label, conf, peak, gain,
+                        playing: req.query.playing === '1', ts: now,
+                        firmware: String(req.query.firmware || '').slice(0, 32) };
+                    try { writeJson(diagIndex, pruneDiagnostics([row, ...rows])); }
+                    catch (error) { fs.unlinkSync(path.join(diagDir, name)); throw error; }
+                    return jsonOk(res, row);
+                } catch (error) { return jsonFail(res, `保存诊断失败：${error.message}`); }
+            });
+    }
+
     // ---------------- 设备侧采集上传（免 admin 登录，deviceId 校验） ----------------
     // 固件走这条：POST /api/device/kws/sample?deviceId=xx&label=c1&ms=1000
     // body = 裸 WAV（44 字节头 + PCM）。与留言通道 esp/audio 完全隔离。

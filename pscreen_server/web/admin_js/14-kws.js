@@ -412,6 +412,16 @@
     }
   }
 
+  async function loadKwsDiagnostics() {
+    const box = $('kws-diag-result');
+    if (!box) return;
+    box.textContent = '正在读取诊断音频…';
+    try {
+      const result = await api('/api/admin/kws/diagnostics');
+      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
+    } catch (error) { box.textContent = `读取诊断失败：${error.message}`; }
+  }
+
   function bindKwsOnce() {
     if (kwsBound) return;
     kwsBound = true;
@@ -486,6 +496,7 @@
       } catch (error) { toast(error.message, 'error'); }
     });
     $('kws-hit-analyze')?.addEventListener('click', runKwsHitAnalyze);
+    $('kws-diag-refresh')?.addEventListener('click', loadKwsDiagnostics);
 
     // 事件委托：改标签 / 删除
     $('kws-table-wrap')?.addEventListener('change', async (event) => {

@@ -3266,6 +3266,8 @@
         <select data-field="otaCheckSec">${intervalOptions}</select></div>
       <label class="inline-check"><input data-field="autoUpdate" type="checkbox" ${cfg.autoUpdate !== false ? 'checked' : ''}> 自动更新</label>
       <label class="inline-check" title="播报/等待应答/试听期间关闭麦克风识别，避免喇叭回声被当成唤醒词而打断播放"><input data-field="kwsQuietOnPlay" type="checkbox" ${cfg.kwsQuietOnPlay !== false ? 'checked' : ''}> 播报时暂停语音识别</label>
+      <label class="inline-check"><input data-field="kwsDiagnostic" type="checkbox" ${cfg.kwsDiagnostic === true ? 'checked' : ''}> 命中录音诊断（默认关闭）</label>
+      <p class="hint">开启后保存命中的一秒模型输入，可能含家庭对话；仅管理员可试听，保留7天，每设备每日最多1000条，至少间隔10秒。音频任务优先，样本可能跳过；不改变播报识别设置，不自动加入训练集。在「关键词训练」命中分析区查看。</p>
       <label class="inline-check" title="开启后音乐播放期间一直显示音乐屏；关闭（默认）只在开始/暂停/继续/切歌时短暂提示后返回主屏"><input data-field="musicKeepScreen" type="checkbox" ${cfg.musicKeepScreen === true ? 'checked' : ''}> 音乐播放时保持音乐屏常驻</label>
       <div class="esp-field-row"><label>人体感应引脚</label>
         <input data-field="pirPin" type="number" min="-1" max="48" value="${Number(cfg.pirPin)}" placeholder="-1=未接${now ? `（实际 ${Number(now.pir)}）` : ''}"></div>
@@ -3288,6 +3290,7 @@
           idleSleep: Number(field('idleSleep').value) || 0,
           autoUpdate: field('autoUpdate').checked,
           kwsQuietOnPlay: field('kwsQuietOnPlay').checked,
+          kwsDiagnostic: field('kwsDiagnostic').checked,
           musicKeepScreen: field('musicKeepScreen').checked,
           otaCheckSec: Number(field('otaCheckSec').value) || 21600,
           pirPin: Number(field('pirPin').value),

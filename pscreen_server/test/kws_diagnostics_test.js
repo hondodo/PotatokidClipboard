@@ -1,0 +1,74 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const express = require('../server/node_modules/express');
+const { attachKwsDataset } = require('../server/kws_dataset');
+
+test('diagnostic opt-in, validation, idempotency, rate limit and admin audio access', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-test-'));
+  const app = express();
+  let enabled = false;
+  attachKwsDataset(app, {
+    adminDir: dir,
+    requireAdmin: (req, res, next) => req.headers['x-test-admin'] === 'yes' ? next() : res.sendStatus(401),
+    readJson: (file, fallback) => { try { return JSON.parse(fs.readFileSync(file)); } catch { return fallback; } },
+    writeJson: (file, value) => fs.writeFileSync(file, JSON.stringify(value)),
+    jsonOk: (res, data) => res.json(data),
+    jsonFail: (res, message, code, status = 400) => res.status(status).json({ message }),
+    safeDeviceId: (id) => id === 'test-device' ? id : '',
+    espMachineOrFail: (req, res, id) => {
+      if (!id) { res.sendStatus(404); return null; }
+      return { espCfg: { kwsDiagnostic: enabled } };
+    },
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const wav = Buffer.alloc(32044);
+  wav.write('RIFF'); wav.writeUInt32LE(32036, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(32000, 40);
+  const query = '/api/device/kws/diagnostic?deviceId=test-device&label=wake&conf=0.8&peak=500&gain=60&eventId=1234abcd-100&playing=1&firmware=oled-9.15';
+  const post = (url = query, body = wav) => fetch(base + url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body });
+  try {
+    assert.equal((await post()).status, 403);
+    enabled = true;
+    assert.equal((await post(query, Buffer.alloc(44))).status, 400);
+    assert.equal((await post(query.replace('conf=0.8', 'conf=NaN'))).status, 400);
+    const response = await post(); assert.equal(response.status, 200);
+    const row = await response.json(); assert.equal(row.playing, true);
+    assert.equal((await (await post()).json()).duplicate, true);
+    assert.equal((await post(query.replace('abcd-100', 'abcd-101'))).status, 429);
+    assert.equal((await fetch(base + '/api/admin/kws/diagnostics')).status, 401);
+    const admin = { headers: { 'x-test-admin': 'yes' } };
+    const list = await (await fetch(base + '/api/admin/kws/diagnostics', admin)).json();
+    assert.equal(list.total, 1); assert.equal(list.items[0].eventId, '1234abcd-100');
+    const audioPath = '/api/admin/kws/diagnostics/' + row.name;
+    assert.equal((await fetch(base + audioPath)).status, 401);
+    assert.deepEqual(Buffer.from(await (await fetch(base + audioPath, admin)).arrayBuffer()), wav);
+    enabled = false; assert.equal((await post()).status, 403);
+    const index = path.join(dir, 'kws_diagnostics', 'index.json');
+    row.ts = Date.now() - 8 * 86400000; fs.writeFileSync(index, JSON.stringify([row]));
+    assert.equal((await fetch(base + audioPath, admin)).status, 404);
+    assert.equal((await (await fetch(base + '/api/admin/kws/diagnostics', admin)).json()).total, 0);
+    assert.equal(fs.existsSync(path.join(dir, 'kws_diagnostics', row.name)), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    // Only remove explicitly known files created by this test.
+    for (const sub of ['kws_diagnostics', 'kws_dataset/wav', 'kws_dataset']) {
+      const folder = path.join(dir, sub);
+      if (!fs.existsSync(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        const file = path.join(folder, name);
+        if (fs.statSync(file).isFile()) fs.unlinkSync(file);
+      }
+      fs.rmdirSync(folder);
+    }
+    for (const name of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, name));
+    fs.rmdirSync(dir);
+  }
+});

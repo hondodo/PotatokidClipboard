@@ -826,6 +826,10 @@
           <button class="btn small" id="kws-hit-clear" type="button">清空打点</button>
         </div>
         <div id="kws-hit-result"></div>
+        <h3>命中录音诊断</h3>
+        <p class="hint">在硬件设备的配置中按设备开启。这里展示最近200条；时间为收到音频的时间，事件ID对应设备命中日志。旧日志无法恢复声音。</p>
+        <button class="btn small" id="kws-diag-refresh" type="button">刷新诊断音频</button>
+        <div id="kws-diag-result"></div>
       </div>
 
       <div class="card" style="margin-bottom:12px">
@@ -1257,11 +1261,11 @@
   <script src="admin_js/08-traffic.js?v=20261212branchcount"></script>
   <script src="admin_js/09-programs.js?v=20261212branchcount"></script>
   <script src="admin_js/10-device-types.js?v=20261212branchcount"></script>
-  <script src="admin_js/11-esp.js?v=20261216musickeep"></script>
+  <script src="admin_js/11-esp.js?v=20261216kwsdiag"></script>
   <script src="admin_js/12-smart.js?v=20261212branchcount"></script>
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
-  <script src="admin_js/14-kws.js?v=20261214kwhithittest"></script>
+  <script src="admin_js/14-kws.js?v=20261216kwsdiag"></script>
   <script src="admin_js/15-ai-reply.js?v=20261215chunkmove"></script>
   <script src="admin_js/16-music.js?v=20261216musicpause"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
