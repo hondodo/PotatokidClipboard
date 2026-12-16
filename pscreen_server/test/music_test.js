@@ -364,6 +364,16 @@ test('电台源：plan/授权/eligible 校验', () => {
     stations[st].enabled = false;   // 停用后台正在播的电台 → current() 的 eligible 判失效
     assert.equal(s.current('esp1').stopped, true);
     assert.throws(() => s.plan('esp1', cmd), /停用/);
+    stations[st].enabled = true;
+    stations[st].grants = [];
+    assert.equal(s.plan('esp2', cmd, 'voice').name, '珠江新闻', '空授权与界面约定一致：所有主机');
+    stations[st].sourceType = 'linked';
+    stations[st].linkState = { status: 'ok', message: '关联正常' };
+    s.execute('esp1', cmd, 'voice');
+    stations[st].linkState = { status: 'excluded', message: '源已被排除' };
+    assert.throws(() => s.plan('esp1', cmd, 'voice'), /排除/);
+    assert.throws(() => s.plan('esp2', cmd, 'button'), /排除/);
+    assert.equal(s.current('esp1').stopped, true);
 });
 
 test('电台 pending：URL 指向 radio/stream，resume 恒 posMs=0（直播边缘）', () => {

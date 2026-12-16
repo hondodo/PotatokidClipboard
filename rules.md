@@ -113,7 +113,9 @@ root.innerHTML = `<div class="overlay">
 
 ### 5. 新增顶级页面（tab）
 
-`admin.html` 里同时加 `data-tab="xxx"` 按钮和 `<section id="tab-xxx" class="panel" hidden>`；`web/admin_js/99-boot.js` 的 tab 列表和首次进入加载分支也要加，否则 JS 不加载。范例：独立「我的音乐」页。
+`admin.html` 里同时加 `data-tab="xxx"` 按钮和 `<section id="tab-xxx" class="panel" hidden>`；`web/admin_js/99-boot.js` 的 tab 列表和首次进入加载分支也要加，否则 JS 不加载。
+
+**还必须登记导航分组（血泪坑，2026-12-16 广播电台踩过）**：`98-navigation.js` 的 `adminNavGroups` 会在运行时 `oldNav.replaceWith(...)` 把 `admin.html` 里那一排平铺 tab **整个替换掉**，只渲染登记进某分组 `tabs:[]` 的入口。**新增 tab 若漏登记 → HTML 里有按钮有 section 也永远显示不出来**，用户会以为"整个功能没部署"。所以每加一个顶级 tab，必须在 `98-navigation.js` 的某个分组 `tabs` 数组里加上它（内容/播放类归 `content`，如 music/radio；设备类归 devices；智能语音类归 intelligence），并升 `98-navigation.js?v=` 版本。新增电台页时就因为漏这一步，后端全通但后台点不出来。范例：独立「我的音乐」页。
 
 ### 6. 静态资源缓存版本
 
@@ -135,7 +137,8 @@ root.innerHTML = `<div class="overlay">
 - [ ] 浮层挂 body + fixed，z-index 高于 overlay
 - [ ] 引用令牌，没有新写的魔法数字
 - [ ] 新 tab 已在 `99-boot.js` 注册
-- [ ] `v=` 缓存版本已升
+- [ ] 新 tab 已登记进 `98-navigation.js` 的 `adminNavGroups` 某分组（否则五分组导航里看不见）
+- [ ] `v=` 缓存版本已升（含 `98-navigation.js?v=`）
 - [ ] `node --check` + 线上 `fetch` 核对版本字符串与实际代码
 - [ ] 纯静态改动可只部署 `build/web/`；服务端契约变了才重启 pm2，固件逻辑变了才编译 OTA（三件事不要混为一谈）
 
@@ -143,7 +146,7 @@ root.innerHTML = `<div class="overlay">
 
 **编译机 ≠ 生产机**：编译机是 `100.83.142.107`（Tailscale 内网名同为 100.83.142.107，Ubuntu，git 仓库 `~/codes/PotatokidClipboard`），生产机是 `ssh aliyun`（8.163.140.176）。编译产物必须再送到 aliyun 发布才会触发 OTA。编译机可免密 `ssh aliyun`、可直连 `http://8.163.140.176:3000`，所以两种场景都不用绕回 Windows 传文件。
 
-**铁律**：源码只能在 Windows 本地改 → `git commit + push` → 编译机 `fetch + reset` 取最新，**绝不在编译机/生产机直接改代码后编译**。真实 `secrets.h` 只在编译机仓库里、不入版本库；`git reset --hard` 不会删它，编译前确认仍在。版本号每次递增（`APP_VER` oled-x.y），build 目录用 `~/build-x.y` 隔离。
+**铁律**：源码只能在 Windows 本地改 → `git commit + push` → 编译机 `fetch + reset` 取最新，**绝不在编译机/生产机直接改代码后编译**。真实 `secrets.h` 只在编译机仓库里、不入版本库；`git reset --hard` 不会删它，编译前确认仍在。版本号每次递增（`APP_VER` oled-x.y）。同一 FQBN/core/库版本复用构建目录，不再每版新建缓存：当前 S3 复用 `~/build-9.11`（名称仅历史缓存名，不代表产物版本），版本产物用 `--output-dir ~/firmware-artifacts/oled-<版本>` 分开。2026-12-16 oled-9.12 增量编译实测56.95秒。芯片/编译选项变化用独立缓存；必要时才 --clean。下方旧示例的 build-<VER> 应替换成对应固定缓存目录，核验/发布用 output-dir 的版本产物，禁止以缓存目录名判断版本。
 
 ### 场景 A：当前在 Windows（Git Bash）
 

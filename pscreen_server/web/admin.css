@@ -47,6 +47,21 @@
       #ai-history-summaries { max-height: 30vh; }
       #ai-history-detail { max-height: none; }
     }
+    .radio-invalid td:first-child, .radio-invalid .radio-link-state { color: var(--danger); }
+    .radio-unknown .radio-link-state { color: var(--warn); }
+    .radio-invalid { background: rgba(248, 113, 113, .08); }
+    .radio-picker-tools { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+    .radio-picker-tools input { flex: 1; min-width: 180px; }
+    .radio-picker-dialog { height: 88vh; }
+    .radio-picker-dialog .dialog-body { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+    .radio-picker-dialog .dialog-body > * { flex-shrink: 0; }
+    .radio-picker-dialog .radio-source-list { flex: 1; min-height: 0; overflow-y: auto; align-content: start; }
+    .radio-preview-panel { padding: var(--space-2); border: 1px solid var(--line); border-radius: 8px; }
+    .radio-preview-panel audio { width: 100%; height: 34px; margin-top: var(--space-2); }
+    .radio-source-current { outline: 2px solid var(--warn); outline-offset: -2px; }
+    .radio-source-list { display: grid; gap: var(--space-3); }
+    .radio-source-row { padding: var(--space-3); border: 1px solid var(--line); border-radius: 8px; display: grid; gap: var(--space-2); overflow-wrap: anywhere; }
+    .radio-source-row button { justify-self: start; }
     :root {
       color-scheme: dark;
       --bg: #0b1116;

@@ -65,12 +65,18 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         const s = stationOf(String(id));
         if (!s || !s.url) throw new Error('电台不存在');
         if (s.enabled === false) throw new Error('电台已停用');
+        if (s.sourceType === 'linked' && (!s.linkState || s.linkState.status !== 'ok')) throw new Error(s.linkState?.message || '电台关联无法确认');
         return { ...s, url: validateSource(s.url) };
     }
     // 一路 ffmpeg → 多个 HTTP response。stdout data 扇出，背压超限的慢客户端直接结束（直播流允许落后客户端掉线重连）。
     function makeSession(key, sourceUrl) {
         const subscribers = new Set();
         let child = null, recycle = null, ended = false, stderrTail = '';
+        const sessionId = crypto.randomBytes(6).toString('hex');
+        const born = performance.now();
+        let firstOutputMs = null;
+        const diagnostics = new Set();
+        const report = (event, fields = {}) => { for (const fn of diagnostics) fn(event, { sessionId, sessionMs: Math.round(performance.now() - born), ...fields }); };
         const args = ['-nostdin', '-loglevel', 'error', '-i', sourceUrl,
             '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '1', '-f', 'mp3', 'pipe:1'];
         function clearRecycle() { if (recycle) { clearTimeout(recycle); recycle = null; } }
@@ -95,6 +101,8 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         catch (e) { throw new Error('电台转码进程启动失败'); }
         child.on('error', () => { for (const res of subscribers) { try { res.end(); } catch (_) {} } subscribers.clear(); sessions.delete(key); ended = true; });
         child.stderr.on('data', d => { stderrTail = (stderrTail + d.toString()).slice(-2000); });
+        child.on('error', e => report('spawn_error', { code: e.code || 'unknown' }));
+        child.on('close', (code, signal) => report('process_exit', { code, signal, stderr: stderrTail.replace(/https?:\/\/\S+/g, '[url]').slice(-800) }));
         child.on('close', () => {
             ended = true; clearRecycle();
             if (stderrTail) log('[radio] ffmpeg exit ' + key.slice(0, 60) + ' :: ' + stderrTail.split('\n').pop());
@@ -103,6 +111,7 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
             sessions.delete(key);
         });
         child.stdout.on('data', buf => {
+            if (firstOutputMs === null) { firstOutputMs = Math.round(performance.now() - born); report('transcode_first_output', { bytes: buf.length }); }
             for (const res of Array.from(subscribers)) {
                 if (res.destroyed || res.writableEnded) { subscribers.delete(res); continue; }
                 if (!res.write(buf)) {
@@ -113,7 +122,12 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
             }
         });
         return {
-            subscribe(res) {
+            subscribe(res, diagnostic) {
+                if (diagnostic) {
+                    diagnostics.add(diagnostic);
+                    diagnostic('subscribe', { sessionId, sessionAgeMs: Math.round(performance.now() - born), firstOutputMs });
+                    res.on('close', () => diagnostics.delete(diagnostic));
+                }
                 if (ended) throw new Error('电台转码已退出，请重试');
                 clearRecycle(); subscribers.add(res);
                 res._radioBackpressure = 0;
@@ -130,8 +144,9 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         if (!ID.test(String(job || ''))) throw new Error('播放任务编号无效');
         const st = station(stationId);
         let session = sessions.get(st.url);
+        const reused = !!(session && !session.ended);
         if (!session || session.ended) { session = makeSession(st.url, st.url); sessions.set(st.url, session); }
-        return { station: st, subscribe: session.subscribe.bind(session) };
+        return { station: st, reused, subscribe: session.subscribe.bind(session) };
     }
     function stats() {
         return Array.from(sessions.entries()).map(([url, s]) => ({ source: url.slice(0, 120), subscribers: s.size }));
@@ -140,30 +155,128 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
     return { open, station, validateSource, safeRedirect, stats, closeAll };
 }
 
-// 电台目录持久化：datas/admin/radio/stations.json。URL 只来自这里（管理员填写），语音只传电台名/别名。
-function createRadioCatalog({ adminDir, readJson, writeJson }) {
+// 按原始地址精确关联，不以频道名、顺序或 URL 归一化结果猜测替代源。
+function radioSourceSnapshot(screenDir) {
+    try {
+        const { composeFromDir } = require('./programs');
+        if (!screenDir) throw new Error('未配置节目目录');
+        const required = ['collect.m3u', 'audio.m3u', 'result.m3u', 'source.txt',
+            'tv_name_hide.txt', 'tv_name_order.txt', 'remove_source.txt', 'remove_source_contains.txt'];
+        for (const name of required) fs.readFileSync(path.join(screenDir, name), 'utf8');
+        const { inputs, result } = composeFromDir(screenDir);
+        fs.readFileSync(path.join(screenDir, inputs.remoteFile), 'utf8');
+        const effective = new Set(result.finalChannels.flatMap(c => c.sources));
+        const byUrl = new Map();
+        for (const [file, channels] of [['collect.m3u', inputs.collect], [inputs.remoteFile, inputs.remote], ['audio.m3u', inputs.audio]]) {
+            for (const c of channels) for (const url of c.sources) {
+                if (!byUrl.has(url)) byUrl.set(url, { url, origins: [], active: effective.has(url) });
+                const row = byUrl.get(url);
+                if (!row.origins.some(o => o.file === file && o.name === c.name)) row.origins.push({ file, name: c.name, group: c.group || '' });
+            }
+        }
+        const sources = [...byUrl.values()].map(row => {
+            let reason = '';
+            if (inputs.removed.has(row.url)) reason = '源已被排除：remove_source.txt';
+            const pattern = [...inputs.removedContains].find(p => row.url.includes(p));
+            if (pattern) reason = '源已被排除：remove_source_contains.txt → ' + pattern;
+            if (!row.active && !reason) reason = '所属频道已被隐藏';
+            let selectable = row.active;
+            try { validateSource(row.url); } catch (e) { selectable = false; reason = e.message; }
+            return { ...row, id: crypto.createHash('sha256').update(row.url).digest('hex').slice(0, 24), selectable, reason };
+        });
+        return { sources, error: '' };
+    } catch (_) {
+        return { sources: [], error: '暂时无法检查：节目文件缺失或读取失败' };
+    }
+}
+
+function radioLinkState(station, snapshot) {
+    if (station.sourceType !== 'linked') return { status: 'manual', message: '手动填写', origins: [] };
+    if (snapshot.error) return { status: 'unknown', message: snapshot.error, origins: [] };
+    const row = snapshot.sources.find(s => s.url === station.url);
+    if (!row) return { status: 'missing', message: '源已从有效节目列表移除，请重新选择', origins: [] };
+    return { status: row.selectable ? 'ok' : 'excluded', message: row.selectable ? '关联正常' : row.reason, origins: row.origins };
+}
+
+function createRadioCatalog({ adminDir, readJson, writeJson, screenDir }) {
     const path = require('path');
     const file = path.join(adminDir, 'radio', 'stations.json');
     const read = () => readJson(file, { stations: [] });
     const write = d => writeJson(file, d);
-    function stationOf(id) { return read().stations.find(s => s.id === String(id)) || null; }
+    const snapshot = () => radioSourceSnapshot(screenDir);
+    function describe(s, snap) { return { ...s, sourceType: s.sourceType || 'manual', linkState: radioLinkState(s, snap) }; }
+    function list() { const snap = snapshot(); return read().stations.map(s => describe(s, snap)); }
+    function stationOf(id) {
+        const s = read().stations.find(s => s.id === String(id));
+        return s ? describe(s, s.sourceType === 'linked' ? snapshot() : {}) : null;
+    }
     function normalizeStation(raw, prev) {
         const b = raw || {};
         const name = String(b.name || '').trim().slice(0, 80);
         if (!name) throw new Error('电台名称不能为空');
-        const url = validateSource(b.url);   // 公网 http/https + 禁内网/凭据
+        const sourceType = b.sourceType || (prev && prev.sourceType) || 'manual';
+        if (!['manual', 'linked'].includes(sourceType)) throw new Error('添加方式无效');
+        const checkedUrl = validateSource(b.url);
+        const url = sourceType === 'linked' ? String(b.url).trim() : checkedUrl;
+        if (sourceType === 'linked' && !(prev && prev.sourceType === 'linked' && prev.url === url)) {
+            const state = radioLinkState({ sourceType, url }, snapshot());
+            if (state.status !== 'ok') throw new Error(state.message);
+        }
         const id = prev ? prev.id : crypto.randomBytes(12).toString('hex');
         const grants = Array.isArray(b.grants) ? [...new Set(b.grants.map(v => String(v)).filter(Boolean))] : [];
-        return { id, name, url, aliases: String(b.aliases || '').trim().slice(0, 200),
+        return { id, name, url, sourceType, aliases: String(b.aliases || '').trim().slice(0, 200),
             enabled: b.enabled !== false, grants };
     }
-    return { file, read, write, stationOf, normalizeStation };
+    return { file, read, write, list, snapshot, stationOf, normalizeStation };
 }
 
 function attachRadio(app, opts) {
     const { requireAdmin, readJson, writeJson, jsonOk, jsonFail, log = () => {} } = opts;
-    const catalog = createRadioCatalog({ adminDir: opts.adminDir, readJson, writeJson });
+    const catalog = createRadioCatalog({ adminDir: opts.adminDir, readJson, writeJson, screenDir: opts.screenDir });
     const service = createRadioStreamService({ log, stationOf: id => (opts.stationOf || catalog.stationOf)(id) });
+    const traces = new Map();
+    const traceFile = path.join(opts.adminDir, 'radio', 'preview-diagnostics.jsonl');
+    function recordTrace(id, side, event, fields = {}) {
+        const trace = traces.get(id);
+        if (!trace || trace.events.length >= 240) return;
+        const row = { traceId: id, at: new Date().toISOString(), side, event, ...fields };
+        trace.events.push(row);
+        try {
+            fs.mkdirSync(path.dirname(traceFile), { recursive: true });
+            if (fs.existsSync(traceFile) && fs.statSync(traceFile).size > 2 * 1024 * 1024) {
+                const backup = traceFile + '.1';
+                if (fs.existsSync(backup)) fs.unlinkSync(backup);
+                fs.renameSync(traceFile, backup);
+            }
+            fs.appendFileSync(traceFile, JSON.stringify(row) + '\n', { mode: 0o600 });
+        } catch (e) { log('[radio-diag] write failed ' + e.code); }
+    }
+    function previewStream(req, res, streamService, sourceId) {
+        const traceId = String(req.query.trace || '');
+        const start = performance.now();
+        const requestId = crypto.randomBytes(6).toString('hex');
+        const requestKind = req.query.probe === 'clip' ? 'finite_clip' : req.query.probe === '1' ? 'receive_probe' : 'player';
+        const note = (event, fields = {}) => recordTrace(traceId, 'server', event, { requestId, requestKind, elapsedMs: Math.round(performance.now() - start), ...fields });
+        note('request_received', { sourceId });
+        let bytes = 0, backpressure = 0, first = true, last = 0;
+        const write = res.write;
+        res.write = function (chunk, ...args) {
+            const ok = write.call(this, chunk, ...args);
+            bytes += Buffer.byteLength(chunk); if (!ok) backpressure++;
+            const elapsed = performance.now() - start;
+            if (first || elapsed - last >= 5000) { note(first ? 'first_write' : 'send_progress', { bytes, backpressure }); first = false; last = elapsed; }
+            return ok;
+        };
+        res.on('close', () => note('response_closed', { bytes, backpressure }));
+        try {
+            const stream = streamService.open('admin-preview', 'f'.repeat(24), sourceId);
+            note('source_resolved', { reused: stream.reused });
+            res.setHeader('Content-Type', 'audio/mpeg');
+            res.setHeader('Cache-Control', 'no-store, no-transform');
+            res.setHeader('X-Accel-Buffering', 'no');
+            stream.subscribe(res, note);
+        } catch (e) { note('request_failed', { message: String(e.message).slice(0, 200) }); if (!res.headersSent) res.status(400).end(); else res.end(); }
+    }
     // 设备取流：校验 job 与 music 会话当前下发的电台任务一致（由调用方注入 jobAuth），
     // 防止旧 job 或他人拿到流。响应为 chunked MP3，无 Content-Length。
     app.get('/api/device/esp/radio/stream', (req, res) => {
@@ -183,7 +296,44 @@ function attachRadio(app, opts) {
     // 后台电台目录 CRUD。试听走 /api/device/esp/radio/stream 需 job，管理员试听另给预览端点。
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
     if (requireAdmin) {
-        app.get('/api/admin/radio/stations', requireAdmin, (req, res) => jsonOk(res, { stations: catalog.read().stations }));
+        app.get('/api/admin/radio/stations', requireAdmin, (req, res) => jsonOk(res, { stations: catalog.list() }));
+        const candidateService = createRadioStreamService({ log, stationOf: id => {
+            const row = catalog.snapshot().sources.find(s => s.selectable && crypto.createHash('sha256').update(s.url).digest('hex').slice(0, 24) === id);
+            return row ? { url: row.url } : null;
+        } });
+        app.post('/api/admin/radio/diagnostics', requireAdmin, wrap((req, res) => {
+            const id = crypto.randomBytes(12).toString('hex');
+            while (traces.size >= 100) traces.delete(traces.keys().next().value);
+            traces.set(id, { events: [] });
+            recordTrace(id, 'server', 'trace_created');
+            jsonOk(res, { traceId: id });
+        }));
+        app.post('/api/admin/radio/diagnostics/:id', requireAdmin, wrap((req, res) => {
+            const id = String(req.params.id);
+            if (!traces.has(id)) throw new Error('试听编号已过期');
+            for (const item of (Array.isArray(req.body?.events) ? req.body.events : []).slice(0, 20)) {
+                const fields = {};
+                for (const key of ['elapsedMs', 'currentTime', 'readyState', 'networkState', 'paused', 'muted', 'volume', 'buffered', 'message']) {
+                    if (['number', 'boolean'].includes(typeof item[key])) fields[key] = item[key];
+                    else if (typeof item[key] === 'string') fields[key] = item[key].slice(0, 500);
+                }
+                recordTrace(id, 'client', String(item.event || '').slice(0, 50), fields);
+            }
+            jsonOk(res, null);
+        }));
+        app.get('/api/admin/radio/diagnostics/:id', requireAdmin, wrap((req, res) => {
+            const trace = traces.get(String(req.params.id));
+            if (!trace) throw new Error('试听编号已过期，持久日志仍保留');
+            jsonOk(res, trace);
+        }));
+        app.get('/api/admin/radio/source-preview', requireAdmin, (req, res) => {
+            previewStream(req, res, candidateService, String(req.query.id || ''));
+        });
+        app.get('/api/admin/radio/sources', requireAdmin, wrap((req, res) => {
+            const snap = catalog.snapshot();
+            if (snap.error) throw new Error(snap.error);
+            jsonOk(res, snap);
+        }));
         // 可授权主机清单：仅 ESP 主机（从机不播放）。由调用方注入，避免依赖全局 state。
         app.get('/api/admin/radio/hosts', requireAdmin, (req, res) => {
             const all = opts.hostsOf ? opts.hostsOf() : [];
@@ -198,6 +348,7 @@ function attachRadio(app, opts) {
             const prev = b.id ? d.stations.find(s => s.id === b.id) : null;
             if (b.id && !prev) throw new Error('电台不存在');
             const st = catalog.normalizeStation(b, prev);
+            if (st.sourceType === 'linked' && d.stations.some(s => s.id !== st.id && s.sourceType === 'linked' && s.url === st.url)) throw new Error('这条源已关联，请编辑已有电台');
             if (prev) d.stations[d.stations.indexOf(prev)] = st; else d.stations.push(st);
             catalog.write(d); jsonOk(res, st);
         }));

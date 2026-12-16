@@ -127,6 +127,71 @@ test('引用计数回收：最后一个订阅者离开后延迟回收，期间�
     svc.closeAll();
 });
 
+test('关联源：精确地址、删除、排除、隐藏、重新关联与读取失败', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radio-linked-'));
+    const put = (name, value) => fs.writeFileSync(path.join(dir, name), value);
+    const m3u = (name, url) => `#EXTM3U\n#EXTINF:-1,${name}\n${url}\n`;
+    const url = 'https://example.com/live?a=1';
+    for (const name of ['collect.m3u', 'audio.m3u', 'result.m3u', 'source.txt', 'tv_name_hide.txt', 'tv_name_order.txt', 'remove_source.txt', 'remove_source_contains.txt']) put(name, '');
+    put('audio.m3u', m3u('电台甲', url));
+    let db = { stations: [] };
+    const catalog = radio.createRadioCatalog({ adminDir: dir, screenDir: dir, readJson: () => db, writeJson: (_, d) => { db = d; } });
+    const s = catalog.normalizeStation({ name: '我的电台', url, sourceType: 'linked' });
+    db.stations.push(s);
+    const svc = radio.createRadioStreamService({ stationOf: catalog.stationOf });
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'ok');
+    assert.equal(svc.station(s.id).url, url);
+    put('audio.m3u', m3u('改名电台', url));
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'ok');
+    put('collect.m3u', m3u('其他频道', url));
+    put('audio.m3u', '');
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'ok', '其他列表仍有同地址则有效');
+    put('remove_source.txt', url);
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'excluded');
+    assert.throws(() => svc.station(s.id), /排除/);
+    assert.equal(catalog.normalizeStation({ ...s, enabled: false }, s).enabled, false, '失效仍可禁用');
+    put('remove_source.txt', '');
+    put('remove_source_contains.txt', 'live?a');
+    assert.match(catalog.stationOf(s.id).linkState.message, /remove_source_contains/);
+    put('remove_source_contains.txt', '');
+    put('tv_name_hide.txt', '其他频道');
+    assert.match(catalog.stationOf(s.id).linkState.message, /隐藏/);
+    put('tv_name_hide.txt', '');
+    put('collect.m3u', m3u('其他频道', 'https://example.com/new'));
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'missing');
+    assert.throws(() => svc.station(s.id), /移除/);
+    assert.throws(() => catalog.normalizeStation({ name: '坏关联', url, sourceType: 'linked' }), /移除/);
+    const next = catalog.normalizeStation({ ...s, url: 'https://example.com/new' }, s);
+    assert.equal(next.id, s.id);
+    assert.equal(next.name, s.name);
+    assert.equal(catalog.normalizeStation({ name: '手动', url }).sourceType, 'manual');
+    fs.unlinkSync(path.join(dir, 'audio.m3u'));
+    assert.equal(catalog.stationOf(s.id).linkState.status, 'unknown');
+    assert.throws(() => svc.station(s.id), /无法检查/);
+    fs.rmSync(dir, { recursive: true });
+});
+
+test('后台列表渲染：来源标签、红色异常、未知状态、禁用试听和重新选源', () => {
+    const vm = require('node:vm');
+    const nodes = { 'radio-list': {}, 'radio-count': {}, 'radio-filter': { value: '' } };
+    const ctx = vm.createContext({ window: {}, document: { getElementById: id => nodes[id] }, esc: v => String(v).replaceAll('<', '&lt;') });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../web/admin_js/19-radio.js'), 'utf8'), ctx);
+    vm.runInContext(`radioStations = [
+        { id: '1', name: '关联异常', url: 'https://example.com/a', sourceType: 'linked', linkState: { status: 'missing', message: '源已移除' } },
+        { id: '2', name: '手填电台', url: 'https://example.com/b' },
+        { id: '3', name: '读取失败', url: 'https://example.com/c', sourceType: 'linked', linkState: { status: 'unknown', message: '暂时无法检查' } }
+    ]; renderRadioList();`, ctx);
+    assert.match(nodes['radio-list'].innerHTML, /radio-invalid/);
+    assert.match(nodes['radio-list'].innerHTML, /radio-unknown/);
+    assert.match(nodes['radio-list'].innerHTML, /手动填写/);
+    assert.match(nodes['radio-list'].innerHTML, /重新选源/);
+    assert.match(nodes['radio-list'].innerHTML, /data-radio-preview="1" type="button" disabled/);
+    nodes['radio-filter'].value = 'manual';
+    vm.runInContext('renderRadioList()', ctx);
+    assert.doesNotMatch(nodes['radio-list'].innerHTML, /关联异常/);
+    assert.match(nodes['radio-list'].innerHTML, /手填电台/);
+});
+
 test('job 必须 24 位 hex（固件 p==24，禁用 13 位时间戳）', () => {
     const cats = { [ID]: { url: 'http://example.com/live.mp3', enabled: true } };
     const svc = radio.createRadioStreamService({ stationOf: id => cats[id] || null });

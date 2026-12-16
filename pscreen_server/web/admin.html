@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>薯仔管理页</title>
   <link rel="stylesheet" href="shared.css">
-  <link rel="stylesheet" href="admin.css?v=20261215groupnav">
+  <link rel="stylesheet" href="admin.css?v=20261216radio-list6">
 </head>
 <body>
 <div class="app">
@@ -921,11 +921,12 @@
         <div><h2>广播电台</h2>
         <p>统一管理可供 ESP 主机语音点播的电台源站。源站地址只在这里维护，服务端转成设备可播格式并做安全校验。</p>
         <p class="hint">语音说「播放电台X／听XX广播」按名称或别名匹配；按主机授权只限制语音点播，后台按键绑定不受限。听到声音即表示源站可用。</p></div>
-        <div class="panel-actions"><button class="btn primary" id="radio-add" type="button">新增电台</button><button class="btn" id="radio-refresh" type="button">刷新</button></div>
+        <div class="panel-actions"><button class="btn primary" id="radio-add" type="button">从已有列表添加</button><button class="btn" id="radio-manual" type="button">手动添加</button><button class="btn" id="radio-refresh" type="button">刷新</button></div>
       </div>
       <div class="card">
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
           <input type="search" id="radio-search" placeholder="搜索电台名称 / 别名 / 源站 / 授权主机" style="flex:1;min-width:240px">
+          <select id="radio-filter"><option value="">全部来源</option><option value="linked">关联源</option><option value="manual">手动填写</option><option value="abnormal">关联异常</option></select>
           <span class="hint" id="radio-count"></span>
         </div>
         <div id="radio-list"></div>
@@ -1265,8 +1266,8 @@
   <script src="admin_js/16-music.js?v=20261216musicpause"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261215ringdefault"></script>
-  <script src="admin_js/19-radio.js?v=20261216radio1"></script>
-  <script src="admin_js/98-navigation.js?v=20261215groupnav"></script>
+  <script src="admin_js/19-radio.js?v=20261216radio-list6"></script>
+  <script src="admin_js/98-navigation.js?v=20261216radionav"></script>
   <script src="admin_js/99-boot.js?v=20261216radio1"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>

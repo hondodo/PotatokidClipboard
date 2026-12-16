@@ -2294,14 +2294,15 @@ function attachAdmin(app, options = {}) {
     // AI 智能应答：ESP 上传提问音频 → Azure STT → DeepSeek → Azure TTS 分句 → 心跳下发。
     // 密钥/参数全局一份，落 datas/admin/ai_reply/；上传音频路由在 esp/audio 里按 purpose=ai 分流。
     // 电台目录 → music（复用播放状态机）→ radio 流端点（job 校验引用 music）。顺序不可调换。
-    const radioCatalog = require('./radio').createRadioCatalog({ adminDir, readJson, writeJson });
+    const radioScreenDir = options.screenDatasDir ? path.resolve(options.screenDatasDir) : path.join(datasDir, 'screen', 'datas');
+    const radioCatalog = require('./radio').createRadioCatalog({ adminDir, readJson, writeJson, screenDir: radioScreenDir });
     const music = require('./music').attachMusic(app, {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
     });
     require('./radio').attachRadio(app, {
-        adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
+        adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail, screenDir: radioScreenDir,
         hostsOf: () => Object.entries(readMachines()).map(([id, m]) => ({ id, ...m })),
         stationOf: id => radioCatalog.stationOf(id),
         jobAuth: (deviceId, job, stationId) => {

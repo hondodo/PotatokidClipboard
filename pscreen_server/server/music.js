@@ -108,8 +108,9 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
             if (!stationOf) throw new Error('电台功能未启用');
             const st = stationOf(cmd.id);
             if (!st || st.enabled === false) throw new Error('电台不存在或已停用');
+            if (st.sourceType === 'linked' && st.linkState?.status !== 'ok') throw new Error(st.linkState?.message || '电台关联无法确认');
             // 语音必须命中电台的主机授权；后台/按键绑定（非 voice）不受限。
-            if (origin === 'voice' && Array.isArray(st.grants) && !st.grants.includes(deviceId)) throw new Error('本机未授权该电台');
+            if (origin === 'voice' && Array.isArray(st.grants) && st.grants.length > 0 && !st.grants.includes(deviceId)) throw new Error('本机未授权该电台');
             tracks = [cmd.id]; name = st.name;   // 电台按单曲队列走，复用全部暂停/恢复/打断状态机
         } else if (cmd.source === 'track') {
             const track = allowed.tracks.find(t => t.id === cmd.id);
@@ -140,7 +141,8 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
             if (!stationOf) return false;
             const st = stationOf(id);
             if (!st || st.enabled === false || !st.url) return false;
-            if (s.origin === 'voice' && Array.isArray(st.grants) && !st.grants.includes(deviceId)) return false;
+            if (st.sourceType === 'linked' && st.linkState?.status !== 'ok') return false;
+            if (s.origin === 'voice' && Array.isArray(st.grants) && st.grants.length > 0 && !st.grants.includes(deviceId)) return false;
             return true;
         }
         const d = db();
