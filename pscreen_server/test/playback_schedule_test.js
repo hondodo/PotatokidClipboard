@@ -1,0 +1,49 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { normalizeSchedule, nextOccurrence, createPlaybackScheduler } = require('../server/playback_schedule');
+const at = s => Date.parse(s + '+08:00');
+const once = { mode: 'once', date: '2026-12-17', at: '07:00' };
+function setup() {
+    let time = at('2026-12-17T06:59:00'), stored = null, seq = 0, calls = [];
+    let handler = async r => { calls.push(r); return { job: 'job1' }; };
+    const options = { read: () => stored, write: d => { stored = JSON.parse(JSON.stringify(d)); }, now: () => time,
+        token: () => 'task' + ++seq, validateTarget: (id, c) => { if (id !== 'host') throw Error('host'); return c; },
+        dispatch: r => handler(r) };
+    return { service: createPlaybackScheduler(options), restart: () => createPlaybackScheduler(options), calls,
+        setTime: v => { time = v; }, setHandler: h => { handler = h; } };
+}
+const task = (extra = {}) => ({ deviceId: 'host', action: 'play', command: { op: 'play', source: 'radio', id: 'radio' }, schedule: once, ...extra });
+test('weekly schedule computes actual next occurrence and interval weeks in Beijing time', () => {
+    const s = normalizeSchedule({ mode: 'weekly', days: [1, 3, 5], at: '07:00', intervalWeeks: 2, anchorDate: '2026-12-14' });
+    assert.equal(nextOccurrence(s, at('2026-12-16T08:00:00')), at('2026-12-18T07:00:00'));
+    assert.equal(nextOccurrence(s, at('2026-12-18T07:00:00')), at('2026-12-28T07:00:00'));
+    assert.throws(() => normalizeSchedule({ ...once, date: '2026-02-30' }));
+});
+test('persists occurrence before dispatch and does not duplicate after restart', async () => {
+    const f = setup(); f.service.create(task()); f.setTime(at('2026-12-17T07:00:00'));
+    await f.service.tick(); await f.restart().tick();
+    assert.equal(f.calls.length, 1); assert.equal(f.service.history()[0].status, 'sent');
+});
+test('expired playback is missed, offline retry is bounded', async () => {
+    const f = setup(); f.service.create(task()); f.setTime(at('2026-12-17T07:03:00')); await f.service.tick();
+    assert.equal(f.calls.length, 0); assert.equal(f.service.history()[0].status, 'missed');
+    const g = setup(); g.service.create(task()); g.setHandler(async () => ({ retry: true, reason: 'offline' }));
+    g.setTime(at('2026-12-17T07:00:00')); await g.service.tick(); assert.equal(g.service.history()[0].status, 'retry');
+    g.setTime(at('2026-12-17T07:03:00')); await g.service.tick(); assert.equal(g.service.history()[0].status, 'missed');
+});
+test('duration stop begins after device acknowledgement and never fires early', async () => {
+    const f = setup(); f.service.create(task({ durationMin: 30 })); f.setTime(at('2026-12-17T07:00:00')); await f.service.tick();
+    const run = f.service.history()[0]; assert.equal(f.service.acknowledge(run.id, 'other', true), false);
+    assert.equal(f.service.acknowledge(run.id, 'host', true), true);
+    assert.equal(f.service.acknowledge(run.id, 'host', true), false);
+    await f.service.tick(); assert.equal(f.calls.length, 1);
+    f.setTime(at('2026-12-17T07:30:00')); await f.service.tick(); assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].parentJob, 'job1');
+});
+test('ownership, disabled tasks and corrupted storage fail closed', async () => {
+    const f = setup(); const t = f.service.create(task({ enabled: false }));
+    assert.throws(() => f.service.update(t.id, {}, 'other'));
+    f.setTime(at('2026-12-17T07:00:00')); await f.service.tick(); assert.equal(f.calls.length, 0);
+    assert.throws(() => createPlaybackScheduler({ read: () => ({}), write() {} }));
+});

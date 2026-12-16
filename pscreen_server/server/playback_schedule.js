@@ -1,0 +1,168 @@
+'use strict';
+
+// Scheduling is server-owned. Dispatch is an injected, idempotent operation keyed by run.id.
+// Firmware acknowledgement, rather than HTTP delivery, confirms that the command was applied.
+const crypto = require('node:crypto');
+const DAY = 86400000;
+const OFFSET = 8 * 3600000;
+const isoDate = ms => new Date(ms + OFFSET).toISOString().slice(0, 10);
+const uid = () => crypto.randomBytes(12).toString('hex');
+function integer(value, min, max, label) {
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error(label + '无效');
+    return value;
+}
+function dateValue(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('日期无效');
+    const ms = Date.parse(value + 'T00:00:00+08:00');
+    if (!Number.isFinite(ms) || isoDate(ms) !== value) throw new Error('日期无效');
+    return ms;
+}
+function normalizeSchedule(input) {
+    if (!input || !['once', 'weekly'].includes(input.mode)) throw new Error('请选择一次或按星期重复');
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.at || '')) throw new Error('时间必须为HH:MM');
+    if (input.mode === 'once') { dateValue(input.date); return { mode: 'once', date: input.date, at: input.at }; }
+    if (!Array.isArray(input.days) || !input.days.length) throw new Error('请选择星期');
+    const days = [...new Set(input.days.map(d => integer(d, 0, 6, '星期')))].sort();
+    const intervalWeeks = integer(input.intervalWeeks ?? 1, 1, 52, '周间隔');
+    dateValue(input.anchorDate);
+    return { mode: 'weekly', at: input.at, days, intervalWeeks, anchorDate: input.anchorDate };
+}
+function monday(ms) {
+    const weekday = new Date(ms + OFFSET).getUTCDay();
+    return ms - ((weekday + 6) % 7) * DAY;
+}
+function nextOccurrence(schedule, after) {
+    const [h, m] = schedule.at.split(':').map(Number);
+    const clock = (h * 60 + m) * 60000;
+    if (schedule.mode === 'once') {
+        const candidate = dateValue(schedule.date) + clock;
+        return candidate > after ? candidate : null;
+    }
+    const start = dateValue(isoDate(after));
+    const anchor = monday(dateValue(schedule.anchorDate));
+    for (let n = 0; n <= 370; n++) {
+        const day = start + n * DAY;
+        const week = Math.round((monday(day) - anchor) / (7 * DAY));
+        const candidate = day + clock;
+        if (candidate > after && week >= 0 && week % schedule.intervalWeeks === 0
+            && schedule.days.includes(new Date(day + OFFSET).getUTCDay())) return candidate;
+    }
+    return null;
+}
+
+function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = Date.now, token = uid }) {
+    const loaded = read();
+    if (loaded !== null && loaded !== undefined && (!loaded || loaded.version !== 1 || !Array.isArray(loaded.tasks) || !Array.isArray(loaded.runs))) {
+        throw new Error('播放定时任务存储损坏，已停止调度');
+    }
+    let data = loaded || { version: 1, tasks: [], runs: [] };
+    let ticking = false;
+    const clone = value => JSON.parse(JSON.stringify(value));
+    function save(next) { write(next); data = next; }
+    function find(id, deviceId) {
+        const task = data.tasks.find(t => t.id === id && (!deviceId || t.deviceId === deviceId));
+        if (!task) throw new Error('任务不存在或不属于本设备');
+        return task;
+    }
+    function list(deviceId) { return clone(data.tasks.filter(t => !deviceId || t.deviceId === deviceId)); }
+    function history(deviceId) { return clone(data.runs.filter(r => !deviceId || r.deviceId === deviceId)); }
+    function normalize(src, existing, origin) {
+        if (!src || !['play', 'stop'].includes(src.action)) throw new Error('播放任务动作无效');
+        if (typeof src.deviceId !== 'string' || !src.deviceId) throw new Error('请选择设备');
+        if (existing && src.deviceId !== existing.deviceId) throw new Error('任务不能更换目标设备，请新建');
+        const schedule = normalizeSchedule(src.schedule);
+        const durationMin = src.durationMin == null ? 0 : integer(src.durationMin, 0, 1440, '播放时长');
+        if (src.action === 'stop' && durationMin) throw new Error('停止任务不能设置播放时长');
+        const command = src.action === 'play' ? validateTarget(src.deviceId, src.command, origin) : null;
+        // validateTarget also validates host identity for stop-only tasks.
+        if (src.action === 'stop') validateTarget(src.deviceId, null, origin);
+        const nextAt = nextOccurrence(schedule, now() - 1);
+        if (src.enabled !== false && nextAt === null) throw new Error('执行时间已过');
+        return { id: existing?.id || token(), deviceId: src.deviceId,
+            name: String(src.name || (src.action === 'play' ? '定时播放' : '定时停止')).trim().slice(0, 80),
+            action: src.action, command, durationMin, schedule,
+            enabled: src.enabled !== false, origin, createdAt: existing?.createdAt || now(),
+            updatedAt: now(), nextAt: src.enabled === false ? null : nextAt };
+    }
+    function create(src, origin = 'admin') {
+        if (!['admin', 'voice'].includes(origin)) throw new Error('来源无效');
+        if (data.tasks.length >= 300) throw new Error('定时任务数量已达上限');
+        const item = normalize(src, null, origin);
+        if (data.tasks.some(t => t.id === item.id)) throw new Error('任务ID冲突');
+        const next = clone(data); next.tasks.push(item); save(next); return clone(item);
+    }
+    function cancelUnsent(next, id) {
+        for (const run of next.runs) if (run.taskId === id && ['queued', 'retry'].includes(run.status)) {
+            run.status = 'cancelled'; run.updatedAt = now();
+        }
+    }
+    function update(id, patch, deviceId) {
+        const old = find(id, deviceId);
+        const item = normalize({ ...old, ...patch }, old, old.origin);
+        const next = clone(data); next.tasks[next.tasks.findIndex(t => t.id === id)] = item;
+        cancelUnsent(next, id); save(next); return clone(item);
+    }
+    function remove(id, deviceId) {
+        find(id, deviceId); const next = clone(data);
+        next.tasks = next.tasks.filter(t => t.id !== id); cancelUnsent(next, id); save(next);
+    }
+    async function tick() {
+        if (ticking) return;
+        ticking = true;
+        try {
+            const time = now(), next = clone(data);
+            let changed = false;
+            for (const task of next.tasks) {
+                if (!task.enabled || task.nextAt === null || task.nextAt > time) continue;
+                const dueAt = task.nextAt;
+                const id = task.id + ':' + dueAt;
+                if (!next.runs.some(r => r.id === id)) {
+                    next.runs.push({ id, taskId: task.id, deviceId: task.deviceId, action: task.action,
+                        command: task.command, origin: task.origin, durationMin: task.durationMin,
+                        dueAt, expiresAt: dueAt + (task.action === 'play' ? 120000 : 86400000),
+                        status: time > dueAt + (task.action === 'play' ? 120000 : 86400000) ? 'missed' : 'queued', updatedAt: time });
+                }
+                task.nextAt = nextOccurrence(task.schedule, time);
+                if (task.schedule.mode === 'once') task.enabled = false;
+                changed = true;
+            }
+            if (changed) save(next); // Persist occurrence before attempting delivery.
+            for (const original of data.runs.filter(r => r.dueAt <= now() && ['queued', 'retry', 'dispatching'].includes(r.status))) {
+                const run = clone(original);
+                if (now() > run.expiresAt) { setRun(run.id, { status: 'missed', reason: '超过执行宽限时间' }); continue; }
+                setRun(run.id, { status: 'dispatching' });
+                try {
+                    if (run.action === 'play') validateTarget(run.deviceId, run.command, run.origin);
+                    const result = await dispatch(run);
+                    setRun(run.id, result?.retry ? { status: 'retry', reason: result.reason || '等待设备就绪' }
+                        : { status: 'sent', job: result?.job || '', reason: '指令已下发，等待设备确认' });
+                } catch (e) { setRun(run.id, { status: 'failed', reason: String(e.message).slice(0, 200) }); }
+            }
+        } finally { ticking = false; }
+    }
+    function setRun(id, patch) {
+        const next = clone(data), run = next.runs.find(r => r.id === id);
+        if (!run) throw new Error('执行记录不存在');
+        Object.assign(run, patch, { updatedAt: now() });
+        // Bound completed history, never discard an outstanding command.
+        const active = new Set(['queued', 'retry', 'dispatching', 'sent']);
+        const finished = next.runs.filter(r => !active.has(r.status)).slice(-500);
+        next.runs = [...next.runs.filter(r => active.has(r.status)), ...finished];
+        save(next);
+    }
+    function acknowledge(id, deviceId, ok, reason = '') {
+        const run = data.runs.find(r => r.id === id && r.deviceId === deviceId);
+        if (!run || run.status !== 'sent') return false;
+        const next = clone(data), target = next.runs.find(r => r.id === id);
+        Object.assign(target, { status: ok === true ? 'applied' : 'failed', reason, updatedAt: now() });
+        if (ok === true && run.action === 'play' && run.durationMin) {
+            const dueAt = now() + run.durationMin * 60000;
+            next.runs.push({ id: run.id + ':stop', taskId: run.taskId, deviceId, action: 'stop',
+                origin: run.origin, dueAt, expiresAt: dueAt + DAY, status: 'queued',
+                parentRunId: run.id, parentJob: run.job, updatedAt: now() });
+        }
+        save(next); return true;
+    }
+    return { list, history, create, update, remove, tick, acknowledge };
+}
+module.exports = { normalizeSchedule, nextOccurrence, createPlaybackScheduler };
