@@ -1303,6 +1303,23 @@ mute_off｜取消静音
         return scene ? String(scene.name || sceneId) : (wrapperNames.get(sceneId) || sceneId);
     }
 
+    // Diagnostics never persist arbitrary model strings or credentials.
+    function commandDiagnostic(raw, stage, error) {
+        const obj = parseCommand(raw);
+        const safe = (v, key = '', depth = 0) => {
+            if (/key|token|secret|password|authorization|cookie|url/i.test(key)) return '[redacted]';
+            if (depth > 10) return '[truncated]';
+            if (Array.isArray(v)) return v.slice(0, 50).map(x => safe(x, key, depth + 1));
+            if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).slice(0, 80).map(([k, x]) => [k, safe(x, k, depth + 1)]));
+            if (typeof v !== 'string') return v;
+            if (/^(intent|op|source|order|repeat|action|mode)$/.test(key) && /^[a-z_]{1,32}$/.test(v)) return v;
+            if (/^(id|date|at|anchorDate)$/.test(key) && /^[a-f0-9:\-]{1,40}$/i.test(v)) return v;
+            return '[redacted string]';
+        };
+        return { stage, source: 'ai_reply', modelJson: obj ? safe(obj) : '[unparseable]',
+            invalidFields: error?.invalidFields || [] };
+    }
+
     // 解析模型返回：容忍 ```json 围栏、前后多余文字；失败返回 null 走普通文本兜底。
     function parseCommand(raw) {
         const s = String(raw || '').replace(/```json/gi, '```').replace(/```/g, '').trim();
@@ -2699,7 +2716,9 @@ mute_off｜取消静音
         const qid = begunAt.toString(36) + '-' + (Number(sid) || 0);
         const traceStart = process.hrtime.bigint();
         const timing = {};
+        let diagnosticRaw = '', diagnosticStage = 'start';
         const timed = async (stage, fn) => {
+            diagnosticStage = stage;
             const start = process.hrtime.bigint();
             try { return await fn(); }
             finally {
@@ -2757,6 +2776,8 @@ mute_off｜取消静音
             // 指令模式：system 里追加「当前设备 + 白名单 + JSON 格式」，并要求模型只输出 JSON。
             const ctx = await timed('context', () => buildMessages(deviceId, question, cfg, now, hintLang, cfg.cmdEnabled));
             const raw = await timed('llm', () => llm(ctx.messages, cfg));
+            diagnosticRaw = raw;
+            diagnosticStage = 'command.dispatch';
             if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
             // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对。
             const lang = hintLang;
@@ -3131,6 +3152,7 @@ mute_off｜取消静音
                 id: qid, ts: begunAt,
                 deviceId, sid, question, answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: e.message, timing,
+                diagnostic: commandDiagnostic(diagnosticRaw, diagnosticStage, e),
             }, qMedia, qTrim));
         }
     }
@@ -3347,7 +3369,11 @@ mute_off｜取消静音
             const ctx = await buildMessages(id, question, cfg, now, hintLang, cfg.cmdEnabled, { dryRun: true });
             const raw = await llm(ctx.messages, cfg);
             const parsed = parseCommand(raw);
-            const plan = parsed ? await textTestPlan(parsed, id, cfg) : { valid: false, message: '模型返回无法解析为 JSON' };
+            let plan;
+            try { plan = parsed ? await textTestPlan(parsed, id, cfg) : { valid: false, message: '模型返回无法解析为 JSON' }; }
+            catch (e) {
+                plan = { valid: false, message: e.message, diagnostic: commandDiagnostic(raw, 'textTestPlan', e) };
+            }
             const token = crypto.randomBytes(24).toString('hex');
             if (textTests.size >= 100) textTests.delete(textTests.keys().next().value);
             textTests.set(token, { id, question, parsed, plan, expires: Date.now() + 5 * 60 * 1000, owner: JSON.stringify(req.adminUser) });

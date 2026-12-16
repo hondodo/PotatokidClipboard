@@ -84,7 +84,12 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
     function normalize(input) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
         const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
-        if (Object.keys(input).some(k => !keys.includes(k))) throw new Error('音乐指令不允许目标设备或额外参数');
+        const invalidFields = Object.keys(input).filter(k => !keys.includes(k));
+        if (invalidFields.length) {
+            const error = new Error('音乐指令不允许目标设备或额外参数');
+            error.invalidFields = invalidFields.map(k => '$.' + k);
+            throw error;
+        }
         const op = input.op;
         if (!['play', 'next', 'previous', 'stop', 'pause', 'resume'].includes(op)) throw new Error('不支持的音乐操作');
         if (op !== 'play') {
