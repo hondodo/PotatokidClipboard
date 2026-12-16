@@ -350,7 +350,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.17";
+static const char *APP_VER             = "oled-9.18";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4373,7 +4373,8 @@ static void kwsDiagCapture(const char *lab, float conf, int32_t peak, float gain
   espEvent("[kws-diag] captured event=%s label=%s conf=%.2f", eventId, lab, conf);
 }
 
-// 每轮只发最多 1024 字节；活动音频到来立即丢弃正在上传的诊断连接。
+// oled-9.18: 每轮最多4个1KB非阻塞分片/2ms，不改变netTask的200ms节拍。
+// 先尝试进展再判空闲超时，避免同任务其他HTTP占时被误判；总时长仍有30s硬上限。
 static void kwsDiagNetService() {
   static WiFiClient client;
   static int slot = -1;
@@ -4382,15 +4383,20 @@ static void kwsDiagNetService() {
   static String header;
   static size_t headerSent = 0;
   static String statusLine;
+  static uint32_t lastProgress = 0;
+  auto finish = [&](const char *reason, int code = 0) {
+    espEvent("[kws-diag] %s stage=%s bytes=%u/32044 hdr=%u ms=%u code=%d",
+        reason, headerSent < header.length() ? "header" : sent < 32044 ? "body" : "response",
+        (unsigned)sent, (unsigned)headerSent, (unsigned)(millis() - started), code);
+    client.stop();
+    portENTER_CRITICAL(&kwsDiagMux); kwsDiagStates[slot] = 0; portEXIT_CRITICAL(&kwsDiagMux);
+    slot = -1;
+    header = ""; statusLine = "";
+  };
   const uint32_t now = millis();
   if (!kwsDiagnostic || kwsDiagAudioBusy() || !netEnabled || WiFi.status() != WL_CONNECTED) {
     if (slot >= 0) {
-      client.stop();
-      portENTER_CRITICAL(&kwsDiagMux);
-      kwsDiagStates[slot] = 0;
-      portEXIT_CRITICAL(&kwsDiagMux);
-      slot = -1;
-      espEvent("[kws-diag] skipped active upload: audio/offline/disabled");
+      finish("cancel audio/offline/disabled");
     }
     // 关闭开关清空待发；音频忙时保留最多60秒，之后丢弃。
     portENTER_CRITICAL(&kwsDiagMux);
@@ -4435,37 +4441,44 @@ static void kwsDiagNetService() {
     header = "POST " + prefix + "/api/device/kws/diagnostic?deviceId=" + deviceId
         + String(kwsDiagQueries[slot]) + " HTTP/1.1\r\nHost: " + host
         + "\r\nContent-Type: audio/wav\r\nContent-Length: 32044\r\nConnection: close\r\n\r\n";
-    sent = 0; headerSent = 0; statusLine = ""; started = now;
+    sent = 0; headerSent = 0; statusLine = ""; started = lastProgress = millis();
     return;
   }
-  bool done = now - started > 5000 || (!client.connected() && !client.available());
-  if (!done && (headerSent < header.length() || sent < 32044)) {
+  if (now - started >= 30000) { finish("total timeout"); return; }
+  const uint32_t sliceStart = micros();
+  for (int chunk = 0; chunk < 4 && micros() - sliceStart < 2000
+       && (headerSent < header.length() || sent < 32044); chunk++) {
+    if (kwsDiagAudioBusy() || !kwsDiagnostic) { finish("cancel audio/disabled"); return; }
     const uint8_t *data = headerSent < header.length() ? (const uint8_t *)header.c_str() + headerSent : kwsDiagBuffers[slot] + sent;
     size_t left = headerSent < header.length() ? header.length() - headerSent : 32044 - sent;
     size_t amount = left < 1024 ? left : 1024;
-    // Print::availableForWrite 默认返回0；NetworkClient::write 会重试阻塞。
-    // 直接非阻塞 socket send，缓冲满则等下一轮，不争抢音频任务。
     int written = lwip_send(client.fd(), data, amount, MSG_DONTWAIT);
     if (written > 0) {
       if (headerSent < header.length()) headerSent += written; else sent += written;
-    } else if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-      done = true;
+      lastProgress = millis();
+    } else {
+      if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        finish("send error", errno); return;
+      }
+      break; // 不在缓冲满时自旋，也不阻塞心跳/播放请求
     }
   }
-  for (int n = 0; !done && n < 128 && client.available(); n++) {
+  for (int n = 0; n < 128 && client.available(); n++) {
     char c = (char)client.read();
+    lastProgress = millis();
     if (c == '\n') {
-      espEvent("[kws-diag] upload %s", statusLine.c_str());
-      done = true;
+      int code = 0;
+      if (sscanf(statusLine.c_str(), "HTTP/1.%*d %d", &code) != 1) {
+        finish("invalid response"); return;
+      }
+      finish(code >= 200 && code < 300 && sent == 32044 ? "upload ok" : "http error", code);
+      return;
     } else if (statusLine.length() < 100) statusLine += c;
-    else done = true;
+    else { finish("response too long"); return; }
   }
-  if (done) {
-    if (statusLine.isEmpty()) espEvent("[kws-diag] upload incomplete/timeout");
-    client.stop();
-    portENTER_CRITICAL(&kwsDiagMux); kwsDiagStates[slot] = 0; portEXIT_CRITICAL(&kwsDiagMux);
-    slot = -1;
-  }
+  if (!client.connected() && !client.available()) { finish("peer closed"); return; }
+  // 在恢复调度时先给发送/读取一次机会；真正没有进展才按空闲截止释放槽位。
+  if (millis() - lastProgress >= 5000) finish("idle timeout");
 }
 
 // 录音/试听/配网/OTA 期间必须让出麦克风。

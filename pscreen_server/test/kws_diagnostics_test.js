@@ -30,6 +30,49 @@ test('firmware diagnostics keep bounded snapshots and honor playback configurati
   assert.match(source, /kwsDiagnostic = prefs.getBool\("kwsdiag", false\)/);
 });
 
+test('upload budget at 200ms cadence, progress-first deadlines and error paths', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
+  const service = source.slice(source.indexOf('static void kwsDiagNetService()'), source.indexOf('// 录音/试听/配网/OTA 期间'));
+  // Extract actual firmware limits so the former 1KB/5s total policy fails this regression.
+  const chunks = Number(service.match(/chunk < (\d+)/)[1]);
+  const chunkBytes = Number(service.match(/size_t amount = left < (\d+)/)[1]);
+  const totalMs = Number(service.match(/now - started >= (\d+)/)[1]);
+  const idleMs = Number(service.match(/millis\(\) - lastProgress >= (\d+)/)[1]);
+  assert.match(service, /micros\(\) - sliceStart < 2000/);
+  assert.ok(service.indexOf('lastProgress = millis();') < service.indexOf('millis() - lastProgress >='));
+  assert.match(service, /finish\("send error", errno\)/);
+  assert.match(service, /finish\("peer closed"\)/);
+  assert.match(service, /finish\("invalid response"\)/);
+  assert.match(service, /code >= 200 && code < 300 && sent == 32044/);
+  assert.match(service, /kwsDiagStates\[slot\] = 0/);
+  assert.match(service, /slot = -1;/);
+  // Deterministic transport policy model; no simulated samples go to production.
+  function run({ gap = 200, stall = false, code = 200, tiny = false } = {}) {
+    let now = 0, progress = 0, bytes = 0, header = 400;
+    for (;;) {
+      now += gap;
+      if (now >= totalMs) return { reason: 'total', bytes, now };
+      if (!stall) {
+        for (let i = 0; i < chunks && (header || bytes < 32044); i++) {
+          const n = Math.min(tiny ? 1 : chunkBytes, header || 32044 - bytes);
+          if (header) header -= n; else bytes += n;
+          progress = now;
+        }
+      }
+      if (bytes === 32044) return { reason: code >= 200 && code < 300 ? 'ok' : 'http', bytes, now };
+      if (now - progress >= idleMs) return { reason: 'idle', bytes, now };
+    }
+  }
+  assert.equal(run().reason, 'ok');
+  assert.equal(run().bytes, 32044);
+  assert.ok(run().now <= 2000);
+  assert.equal(run({ gap: 700 }).reason, 'ok'); // shared-task HTTP latency
+  assert.equal(run({ stall: true }).reason, 'idle');
+  assert.equal(run({ tiny: true }).reason, 'total');
+  assert.equal(run({ code: 403 }).reason, 'http');
+  assert.equal(run({ code: 500 }).reason, 'http');
+});
+
 test('diagnostic opt-in, validation, idempotency, rate limit and admin audio access', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-test-'));
   const app = express();
