@@ -183,4 +183,32 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
     }
     return { list, history, create, update, remove, tick, acknowledge };
 }
-module.exports = { normalizeSchedule, nextOccurrence, createPlaybackScheduler };
+// HTTP wiring is deliberately independent of music delivery. The caller must supply
+// a capability-gated dispatch implementation before starting the timer.
+function attachPlaybackSchedule(app, { scheduler, requireAdmin, jsonOk, jsonFail, machineOf }) {
+    const wrap = fn => (req, res) => {
+        try { fn(req, res); } catch (error) { jsonFail(res, error.message); }
+    };
+    app.get('/api/admin/playback-schedule', requireAdmin, wrap((req, res) => {
+        const deviceId = String(req.query.deviceId || '');
+        jsonOk(res, { tasks: scheduler.list(deviceId), runs: scheduler.history(deviceId) });
+    }));
+    app.post('/api/admin/playback-schedule', requireAdmin, wrap((req, res) => {
+        jsonOk(res, scheduler.create(req.body || {}, 'admin'));
+    }));
+    app.put('/api/admin/playback-schedule/:id', requireAdmin, wrap((req, res) => {
+        jsonOk(res, scheduler.update(req.params.id, req.body || {}));
+    }));
+    app.delete('/api/admin/playback-schedule/:id', requireAdmin, wrap((req, res) => {
+        scheduler.remove(req.params.id); jsonOk(res, { removed: true });
+    }));
+    app.post('/api/device/esp/playback-schedule/ack', wrap((req, res) => {
+        const body = req.body || {}, deviceId = String(body.deviceId || '');
+        if (!machineOf(deviceId)) throw new Error('未知设备');
+        if (typeof body.ok !== 'boolean') throw new Error('执行结果无效');
+        jsonOk(res, { accepted: scheduler.acknowledge(String(body.runId || ''), deviceId,
+            body.ok, String(body.reason || '').slice(0, 200)) });
+    }));
+    return scheduler;
+}
+module.exports = { normalizeSchedule, nextOccurrence, createPlaybackScheduler, attachPlaybackSchedule };

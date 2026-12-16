@@ -57,6 +57,36 @@ function setup() {
     const s = createMusicService({ read: () => d, write: () => {}, machineOf: id => ['esp1', 'esp2'].includes(id) ? { role: 'master' } : null });
     return { s, d, cmd: { op: 'play', source: 'playlist', id: p, repeat: 'none' } };
 }
+test('scheduled sessions persist, retry idempotently and fence duration stops after replacement', () => {
+    const { d, cmd } = setup();
+    let stored = null, broken = false;
+    const build = () => createMusicService({ read: () => d, write: () => {}, machineOf: () => ({ role: 'master' }),
+        readSessions: () => stored && JSON.parse(JSON.stringify(stored)),
+        writeSessions: value => { if (broken) throw new Error('disk full'); stored = value; } });
+    let s = build();
+    const first = s.scheduleExecute('esp1', cmd, 'admin', 'run1');
+    s = build();
+    assert.equal(s.scheduleExecute('esp1', cmd, 'admin', 'run1').job, first.job);
+    s.paused('esp1', first.job, 1234);
+    s = build();
+    assert.equal(s.current('esp1').posMs, 1234);
+    assert.equal(s.scheduleExecute('esp1', { op: 'stop' }, 'admin', 'stop1', 'run1').skipped, undefined);
+    assert.equal(s.current('esp1').stopped, true);
+    s.scheduleExecute('esp1', cmd, 'admin', 'run2');
+    s.execute('esp1', cmd, 'admin');
+    const manual = s.current('esp1').job;
+    s = build();
+    assert.equal(s.scheduleExecute('esp1', cmd, 'admin', 'run1').job, first.job);
+    assert.equal(s.current('esp1').job, manual);
+    assert.equal(s.scheduleExecute('esp1', { op: 'stop' }, 'admin', 'stop2', 'run2').skipped, true);
+    assert.equal(s.current('esp1').job, manual);
+    broken = true;
+    assert.throws(() => s.execute('esp1', cmd, 'admin'), /disk full/);
+    assert.equal(s.current('esp1').job, manual);
+});
+test('corrupted persisted music sessions fail closed', () => {
+    assert.throws(() => createMusicService({ readSessions: () => ({ version: 1, sessions: [['esp1', {}]] }) }), /存储损坏/);
+});
 test('音乐按钮服务端归一及前端手势保存保留完整参数', () => {
     const server = fs.readFileSync(path.join(__dirname, '../server/admin.js'), 'utf8');
     const start = server.indexOf('function normalizeEspActionPart(');

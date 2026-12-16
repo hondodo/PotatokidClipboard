@@ -36,8 +36,38 @@ async function identifyMusic(buffer, filename) {
 
 // Independent of transport: all playback targets are supplied by the trusted caller,
 // never by the model or an action's payload. Grants apply to live playlist membership.
-function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null }) {
-    const sessions = new Map();
+function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null, readSessions = () => null, writeSessions = () => {} }) {
+    const stored = readSessions();
+    if (stored != null && (stored.version !== 1 || !Array.isArray(stored.sessions) || stored.sessions.some(row =>
+        !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !row[1] ||
+        !Array.isArray(row[1].queue) || !row[1].cmd || typeof row[1].job !== 'string') ||
+        (stored.scheduleReceipts !== undefined && (!Array.isArray(stored.scheduleReceipts) ||
+            stored.scheduleReceipts.some(row => !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !row[1]))))) {
+        throw new Error('音乐会话存储损坏');
+    }
+    const sessions = new Map(stored ? stored.sessions : []);
+    const scheduleReceipts = new Map(stored?.scheduleReceipts || []);
+    // Persist before returning a command to a poller; roll back memory on storage failure.
+    function durable(fn) {
+        return (...args) => {
+            const before = JSON.stringify([...sessions]);
+            const beforeReceipts = JSON.stringify([...scheduleReceipts]);
+            try {
+                const result = fn(...args);
+                const after = JSON.stringify([...sessions]);
+                if (after !== before || beforeReceipts !== JSON.stringify([...scheduleReceipts])) {
+                    writeSessions({ version: 1, sessions: JSON.parse(after), scheduleReceipts: [...scheduleReceipts] });
+                }
+                return result;
+            } catch (error) {
+                sessions.clear();
+                for (const [id, session] of JSON.parse(before)) sessions.set(id, session);
+                scheduleReceipts.clear();
+                for (const [id, receipt] of JSON.parse(beforeReceipts)) scheduleReceipts.set(id, receipt);
+                throw error;
+            }
+        };
+    }
     const db = () => read() || { tracks: [], playlists: [], grants: {} };
     function host(id) {
         const m = machineOf(id);
@@ -287,7 +317,31 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         }
         d.grants[deviceId] = value; write(d); return value;
     }
-    return { catalog, normalize, plan, preview, execute, current, done, paused, resumed, saveGrants };
+    function scheduleExecute(deviceId, input, origin, runId, parentRunId = null) {
+        host(deviceId);
+        if (typeof runId !== 'string' || !runId || runId.length > 160) throw new Error('调度执行ID无效');
+        const receiptKey = deviceId + ':' + runId;
+        if (scheduleReceipts.has(receiptKey)) return { ...scheduleReceipts.get(receiptKey), duplicate: true };
+        const previous = sessions.get(deviceId);
+        if (previous?.scheduleRunId === runId) return { job: previous.job, duplicate: true };
+        const remember = result => {
+            scheduleReceipts.set(receiptKey, result);
+            return result;
+        };
+        const cmd = normalize(input);
+        if (!['play', 'stop'].includes(cmd.op)) throw new Error('调度只支持播放或停止');
+        // Duration stops follow a session, not its rotating per-track job.
+        if (cmd.op === 'stop' && (!previous || previous.stopped || (parentRunId && previous.scheduleRunId !== parentRunId))) {
+            return remember({ skipped: true, reason: '原播放会话已结束或被替换' });
+        }
+        execute(deviceId, cmd, origin);
+        const session = sessions.get(deviceId);
+        session.scheduleRunId = runId;
+        return remember({ job: session.job });
+    }
+    return { catalog, normalize, plan, preview, execute: durable(execute), current: durable(current),
+        done: durable(done), paused: durable(paused), resumed: durable(resumed),
+        scheduleExecute: durable(scheduleExecute), saveGrants };
 }
 
 function attachMusic(app, opts) {
@@ -296,7 +350,15 @@ function attachMusic(app, opts) {
     const file = path.join(root, 'library.json');
     const read = () => readJson(file, { tracks: [], playlists: [], grants: {} });
     const write = d => writeJson(file, d);
-    const service = createMusicService({ read, write, machineOf, stationOf, fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
+    const sessionsFile = path.join(root, 'sessions.json');
+    const service = createMusicService({ read, write, machineOf, stationOf,
+        readSessions: () => fs.existsSync(sessionsFile) ? JSON.parse(fs.readFileSync(sessionsFile, 'utf8')) : null,
+        writeSessions: value => {
+            const temporary = sessionsFile + '.tmp';
+            fs.writeFileSync(temporary, JSON.stringify(value));
+            fs.renameSync(temporary, sessionsFile);
+        },
+        fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
     const upload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 1 } }).single('file');
     let uploading = false;
