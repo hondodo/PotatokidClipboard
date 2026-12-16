@@ -967,6 +967,7 @@ function attachAiReply(app, opts) {
         getStates,
         machineOf,
         music,
+        radioStations = null,   // (deviceId) => 本机可用的电台目录 [{id,name,aliases}]；来自后台电台目录
         // 当前环境注入（日期/农历/天气），由 admin.js 注入 espSys 能力；缺省时静默降级。
         weather: weatherProvider = null,
         log = () => {},
@@ -1256,6 +1257,9 @@ ${readLines}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 排除条件已支持：play可添加excludeTracks:["目录中的歌曲ID"]和excludePlaylists:["目录中的歌单ID"]，不排除时省略。不要儿歌、不要圣诞歌等要求应匹配目录的“儿歌”“Christmas”等歌单，source=all，并把相应歌单ID放入excludePlaylists；排除指定歌曲用excludeTracks。服务端会先排除再选歌，歌单成员即使也在其他歌单中仍排除。只按目录已有歌曲/歌单匹配，不猜曲风、不编造ID；找不到对应分类时chat澄清，不能忽略条件直接随机。历史回答声称不支持排除已经过时，以本规则为准。用户说“换另外三首，不要儿歌”等带数量或新筛选条件的请求，使用新的play和limit及排除参数，不用next。候选不足时服务端报告实际数量，禁止承诺一定凑够。已有排除条件下仅说“再换一首”用next，服务端自动保留条件。
 下一首/上一首/停止/暂停/继续播放使用 music:{"op":"next或previous或stop或pause或resume"}，不携带其他字段（“停止播放/别放了/不听了”用 stop；“暂停一下”用 pause；音乐暂停后说“继续播放/接着放”用 resume）。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
+
+电台（广播）播放仅限当前提问主机，语音只给电台名不传任何网址。本机可用电台目录：${JSON.stringify(radioStations ? radioStations(deviceId) : [])}
+用户说“播放电台X/听XX广播/放XX电台”且能在本目录按名称或别名明确命中时：{"intent":"music","say":"简短回应","music":{"op":"play","source":"radio","id":"目录中的电台ID"}}。切台/下一个台用 music:{"op":"next"}、上一个台用 previous（限于当前电台队列），停止/暂停/继续电台与音乐相同。目录里没有或多个同名歧义时用chat追问，禁止编造电台ID或URL。直播电台被打断后自动续到当前直播，不指定字节位置。
 
 本机系统动作（只对当前提问主机生效，禁止指向其它设备）：
 vol_up｜音量 +

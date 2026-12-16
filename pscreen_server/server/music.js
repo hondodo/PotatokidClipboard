@@ -36,7 +36,7 @@ async function identifyMusic(buffer, filename) {
 
 // Independent of transport: all playback targets are supplied by the trusted caller,
 // never by the model or an action's payload. Grants apply to live playlist membership.
-function createMusicService({ read, write, machineOf, fileExists = () => true }) {
+function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null }) {
     const sessions = new Map();
     const db = () => read() || { tracks: [], playlists: [], grants: {} };
     function host(id) {
@@ -62,10 +62,13 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
             return { op };
         }
         const { source, id = '', order = 'sequential', repeat = 'none' } = input;
-        if (!['track', 'playlist', 'all'].includes(source) || (source !== 'all' && !ID.test(id))) throw new Error('请选择歌曲或列表');
+        // radio=电台：id 是电台 ID（同样 24hex），URL 由服务端电台目录提供，不接受设备/模型传入 URL。
+        if (!['track', 'playlist', 'all', 'radio'].includes(source) || (source !== 'all' && !ID.test(id))) throw new Error('请选择歌曲、列表或电台');
         if (!['sequential', 'shuffle'].includes(order) || !['none', 'one', 'all'].includes(repeat)) throw new Error('播放模式无效');
         if (source === 'track' && (order !== 'sequential' || repeat === 'all')) throw new Error('单曲不支持列表模式');
         if (source === 'all' && id) throw new Error('全部授权歌曲不能指定其他目标');
+        if (source === 'radio' && (order !== 'sequential' || repeat !== 'none' || input.limit !== undefined ||
+            (input.excludeTracks || []).length || (input.excludePlaylists || []).length)) throw new Error('电台播放不支持列表模式或排除条件');
         if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 1000)) throw new Error('播放数量必须是1至1000的整数');
         if (source === 'track' && input.limit !== undefined && input.limit !== 1) throw new Error('指定单曲只能播放一首');
         if (input.limit !== undefined && repeat !== 'none') throw new Error('限定首数时不能同时循环播放');
@@ -101,7 +104,14 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         if ((cmd.excludeTracks || []).some(id => !allowed.tracks.some(t => t.id === id)) ||
             (cmd.excludePlaylists || []).some(id => !allowed.playlists.some(p => p.id === id))) throw new Error('排除目标不存在或未授权');
         let tracks, name;
-        if (cmd.source === 'track') {
+        if (cmd.source === 'radio') {
+            if (!stationOf) throw new Error('电台功能未启用');
+            const st = stationOf(cmd.id);
+            if (!st || st.enabled === false) throw new Error('电台不存在或已停用');
+            // 语音必须命中电台的主机授权；后台/按键绑定（非 voice）不受限。
+            if (origin === 'voice' && Array.isArray(st.grants) && !st.grants.includes(deviceId)) throw new Error('本机未授权该电台');
+            tracks = [cmd.id]; name = st.name;   // 电台按单曲队列走，复用全部暂停/恢复/打断状态机
+        } else if (cmd.source === 'track') {
             const track = allowed.tracks.find(t => t.id === cmd.id);
             if (!track) throw new Error('歌曲不存在或未授权');
             tracks = [track.id]; name = track.name;
@@ -113,13 +123,26 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
             if (origin !== 'voice') throw new Error('按钮必须明确绑定歌曲或列表');
             tracks = allowed.tracks.map(t => t.id); name = '已授权音乐';
         }
-        tracks = tracks.filter(id => d.tracks.some(t => t.id === id) && fileExists(id));
+        if (cmd.source === 'radio') {
+            // 电台曲目不在曲库、无本地文件，跳过曲库/文件校验；授权在 stationOf 层按设备判定。
+            tracks = [...new Set(tracks)];
+        } else {
+            tracks = tracks.filter(id => d.tracks.some(t => t.id === id) && fileExists(id));
+        }
         if (!tracks.length) throw new Error('没有可播放的歌曲');
         const excluded = excludedTracks(cmd, d);
         tracks = [...new Set(tracks)].filter(id => !excluded.has(id));
         return { cmd, tracks, name };
     }
     function eligible(deviceId, s, id) {
+        if (s.cmd.source === 'radio') {
+            // 电台：目录仍在且启用（且 voice 来源仍授权）才继续；视频频道/删除的台会自然停。
+            if (!stationOf) return false;
+            const st = stationOf(id);
+            if (!st || st.enabled === false || !st.url) return false;
+            if (s.origin === 'voice' && Array.isArray(st.grants) && !st.grants.includes(deviceId)) return false;
+            return true;
+        }
         const d = db();
         if (!d.tracks.some(t => t.id === id) || !fileExists(id) || excludedTracks(s.cmd, d).has(id)) return false;
         // If an excluded playlist disappears, fail closed rather than forget its membership.
@@ -152,7 +175,10 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         const selected = queue.slice(0, p.cmd.limit ?? queue.length);
         const d = db();
         return { ...p, tracks: selected, candidateTracks: p.tracks, candidateCount: p.tracks.length, playCount: selected.length,
-            songs: selected.map(id => { const t = d.tracks.find(t => t.id === id); return { id, name: t.name, artist: t.artist || '' }; }) };
+            songs: selected.map(id => {
+                if (p.cmd.source === 'radio') { const st = stationOf && stationOf(id); return { id, name: st ? st.name : '', artist: '' }; }
+                const t = d.tracks.find(t => t.id === id); return { id, name: t.name, artist: t.artist || '' };
+            }) };
     }
     function execute(deviceId, input, origin = 'voice', prepared = null) {
         const p = plan(deviceId, input, origin);
@@ -216,7 +242,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
             s.paused = false; s.pausedBy = ''; s.pausePending = false; s.posMs = 0;
             select(deviceId, s, 1);
         }
-        return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name,
+        return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name, source: s.cmd.source,
             paused: !!s.paused, pausedBy: s.pausedBy || '', pausePending: !!s.pausePending, resumePending: !!s.resumePending, posMs: s.posMs || 0 };
     }
     function done(deviceId, job, ok) {
@@ -263,12 +289,12 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
 }
 
 function attachMusic(app, opts) {
-    const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail } = opts;
+    const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail, stationOf = null } = opts;
     const root = path.join(adminDir, 'music'); fs.mkdirSync(root, { recursive: true });
     const file = path.join(root, 'library.json');
     const read = () => readJson(file, { tracks: [], playlists: [], grants: {} });
     const write = d => writeJson(file, d);
-    const service = createMusicService({ read, write, machineOf, fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
+    const service = createMusicService({ read, write, machineOf, stationOf, fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
     const upload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 1 } }).single('file');
     let uploading = false;
@@ -335,7 +361,11 @@ function attachMusic(app, opts) {
         const id = String(req.query.deviceId || ''), s = service.current(id);
         res.setHeader('Cache-Control', 'no-store');
         const clean = v => String(v).replace(/[|\r\n]/g, ' ');
-        const fileUrl = s ? '/api/device/esp/music/file?deviceId=' + encodeURIComponent(id) + '&job=' + s.job : '';
+        const isRadio = !!(s && s.source === 'radio');
+        // 电台：URL 指向本机电台代理流（相对路径，固件自动拼 serverBase）；音乐：曲库文件断点流。
+        const fileUrl = s ? (isRadio
+            ? '/api/device/esp/radio/stream?station=' + encodeURIComponent(s.trackId) + '&deviceId=' + encodeURIComponent(id) + '&job=' + s.job
+            : '/api/device/esp/music/file?deviceId=' + encodeURIComponent(id) + '&job=' + s.job) : '';
         let body = '';
         if (s) {
             if (s.stopped) body = s.job + '|stop';
@@ -344,7 +374,8 @@ function attachMusic(app, opts) {
                 if (s.pausePending) body = s.job + '|pause|' + clean(s.name);
             } else if ((s.paused && s.pausedBy === 'interrupt') || s.resumePending) {
                 // 被打断暂停（自动续播）或用户“继续播放”：设备忙时忽略、空闲后从断点续播（第 5 段是 posMs）
-                const pos = Math.max(0, Math.round(s.posMs || 0));
+                // 电台 resume 恒用 posMs=0——直播没有"回看字节偏移"语义，续播=此刻直播边缘。
+                const pos = isRadio ? 0 : Math.max(0, Math.round(s.posMs || 0));
                 body = s.job + '|resume|' + fileUrl + (pos > 0 ? '&posMs=' + pos : '') + '|' + clean(s.name) + '|' + pos;
             } else {
                 body = s.job + '|play|' + fileUrl + '|' + clean(s.name);

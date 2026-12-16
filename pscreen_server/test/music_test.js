@@ -345,3 +345,58 @@ test('pending 下发：play / pause / 打断后 resume 带 posMs，用户暂停�
         fs.rmSync(dir, { recursive: true, force: true });
     })();
 });
+
+// ===== 电台（radio）作为 music 源：复用状态机 + pending 通道 =====
+test('电台源：plan/授权/eligible 校验', () => {
+    const st = 'f'.repeat(24);
+    const stations = { [st]: { id: st, name: '珠江新闻', url: 'http://example.com/live.mp3', enabled: true, grants: ['esp1'] } };
+    const d = { tracks: [], playlists: [], grants: {} };
+    const s = require('../server/music').createMusicService({ read: () => d, write: () => {},
+        machineOf: id => ['esp1', 'esp2'].includes(id) ? { role: 'master' } : null, stationOf: id => stations[id] || null });
+    const cmd = { op: 'play', source: 'radio', id: st };
+    assert.equal(s.plan('esp1', cmd, 'voice').name, '珠江新闻');
+    assert.throws(() => s.plan('esp2', cmd, 'voice'), /未授权/);   // esp2 未授权
+    assert.equal(s.plan('esp2', cmd, 'button').name, '珠江新闻');  // 按键绑定不受语音授权限制
+    s.execute('esp1', cmd, 'voice');
+    assert.equal(s.current('esp1').trackId, st);
+    assert.equal(s.current('esp1').source, 'radio');
+    assert.throws(() => s.execute('esp1', { op: 'play', source: 'radio', id: '1'.repeat(24) }), /不存在/);
+    stations[st].enabled = false;   // 停用后台正在播的电台 → current() 的 eligible 判失效
+    assert.equal(s.current('esp1').stopped, true);
+    assert.throws(() => s.plan('esp1', cmd), /停用/);
+});
+
+test('电台 pending：URL 指向 radio/stream，resume 恒 posMs=0（直播边缘）', () => {
+    const fs = require('node:fs'), os = require('node:os');
+    const { attachMusic } = require('../server/music');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radio-pending-'));
+    const routes = {};
+    const app = { get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; }, delete: (p, h) => { routes[p] = h; } };
+    const readJson = (f, fb) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch (_) { return fb; } };
+    const writeJson = (f, d) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(d)); };
+    fs.mkdirSync(path.join(dir, 'music'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'music', 'library.json'), JSON.stringify({ tracks: [], playlists: [], grants: {} }));
+    const st = 'f'.repeat(24);
+    const stations = { [st]: { id: st, name: '珠江新闻', url: 'http://example.com/live.mp3', enabled: true, grants: ['esp1'] } };
+    const service = attachMusic(app, { adminDir: dir, requireAdmin: (q, r, n) => n(), readJson, writeJson,
+        machineOf: id => id === 'esp1' ? { role: 'master' } : null, stationOf: id => stations[id] || null,
+        jsonOk: (res, data) => res.json(data), jsonFail: (res, msg) => res.json({ msg }) });
+    const pending = async () => {
+        let out = '';
+        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1' } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
+        return out;
+    };
+    return (async () => {
+        service.execute('esp1', { op: 'play', source: 'radio', id: st }, 'voice');
+        const play = (await pending()).split('|');
+        assert.equal(play[1], 'play');
+        assert.match(play[2], new RegExp('^/api/device/esp/radio/stream\\?station=' + st + '&deviceId=esp1&job='));
+        assert.equal(play[3], '珠江新闻');
+        service.paused('esp1', play[0], 12345);   // 设备上报了断点，但电台应忽略
+        const resume = (await pending()).split('|');
+        assert.equal(resume[1], 'resume');
+        assert.doesNotMatch(resume[2], /posMs=/);  // 无 posMs 偏移
+        assert.equal(resume[4], '0');              // 第 5 段 posMs 恒 0
+        fs.rmSync(dir, { recursive: true, force: true });
+    })();
+});
