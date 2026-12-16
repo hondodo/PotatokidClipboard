@@ -1259,7 +1259,7 @@ ${readLines}
 下一首/上一首/停止/暂停/继续播放使用 music:{"op":"next或previous或stop或pause或resume"}，不携带其他字段（“停止播放/别放了/不听了”用 stop；“暂停一下”用 pause；音乐暂停后说“继续播放/接着放”用 resume）。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
 
 电台（广播）播放仅限当前提问主机，语音只给电台名不传任何网址。本机可用电台目录：${JSON.stringify(radioStations ? radioStations(deviceId) : [])}
-用户说“播放电台X/听XX广播/放XX电台”且能在本目录按名称或别名明确命中时：{"intent":"music","say":"简短回应","music":{"op":"play","source":"radio","id":"目录中的电台ID"}}。切台/下一个台用 music:{"op":"next"}、上一个台用 previous（限于当前电台队列），停止/暂停/继续电台与音乐相同。目录里没有或多个同名歧义时用chat追问，禁止编造电台ID或URL。直播电台被打断后自动续到当前直播，不指定字节位置。
+用户说“播放电台X/听XX广播/放XX电台”且能在本目录按名称或别名明确命中时：{"intent":"music","say":"简短回应","music":{"op":"play","source":"radio","id":"目录中的电台ID"}}。换到另一个台请重新说台名发起一次 play（不要编造 ID）；停止/暂停/继续电台与音乐相同。目录里没有或多个同名歧义时用chat追问，禁止编造电台ID或URL。直播电台被打断后自动续到当前直播，不指定字节位置。
 
 本机系统动作（只对当前提问主机生效，禁止指向其它设备）：
 vol_up｜音量 +

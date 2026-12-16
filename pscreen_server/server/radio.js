@@ -174,6 +174,15 @@ function attachRadio(app, opts) {
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
     if (requireAdmin) {
         app.get('/api/admin/radio/stations', requireAdmin, (req, res) => jsonOk(res, { stations: catalog.read().stations }));
+        // 可授权主机清单：仅 ESP 主机（从机不播放）。由调用方注入，避免依赖全局 state。
+        app.get('/api/admin/radio/hosts', requireAdmin, (req, res) => {
+            const all = opts.hostsOf ? opts.hostsOf() : [];
+            const hosts = all.filter(h => {
+                const role = (h && (h.role || (h.espCfg || {}).role)) || '';
+                return /^esp/i.test(String((h && h.id) || '')) && role !== 'slave';
+            }).map(h => ({ id: h.id, displayName: h.displayName || '', note: h.note || '', name: h.name || '' }));
+            jsonOk(res, { hosts });
+        });
         app.post('/api/admin/radio/station', requireAdmin, wrap((req, res) => {
             const d = catalog.read(), b = req.body || {};
             const prev = b.id ? d.stations.find(s => s.id === b.id) : null;

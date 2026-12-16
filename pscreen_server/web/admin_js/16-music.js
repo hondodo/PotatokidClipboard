@@ -1,18 +1,28 @@
 'use strict';
 let musicLibrary = { tracks: [], playlists: [] };
+let musicRadioStations = [];
 let musicGrantsDirty = false;
 let musicGrantsLoadSeq = 0;
 function musicActionSummary(raw) {
   try {
     const c = JSON.parse(raw || '{}');
     const label = { next: '下一首', previous: '上一首', stop: '停止播放', pause: '暂停播放', resume: '继续播放' }[c.op];
-    if (label) return '音乐 · ' + label;
+    if (label) return c.source === 'radio' ? '电台 · ' + label : '音乐 · ' + label;
+    if (c.source === 'radio') {
+      const st = musicRadioStations.find(s => s.id === c.id);
+      return '电台 · ' + (st ? st.name : '选择电台');
+    }
     const item = (c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).find(t => t.id === c.id);
     return '音乐 · ' + (item ? item.name : '选择歌曲/列表') + ' · ' + (c.order === 'shuffle' ? '随机' : '顺序') + ' · ' + ({ none: '不循环', one: '单曲循环', all: '列表循环' }[c.repeat] || '不循环');
   } catch (_) { return '配置音乐播放'; }
 }
 async function editMusicAction(spec, changed) {
-  try { musicLibrary = await api('/api/admin/music'); } catch (e) { toast(e.message, 'err'); return; }
+  try {
+    [musicLibrary, musicRadioStations] = await Promise.all([
+      api('/api/admin/music'),
+      api('/api/admin/radio/stations').then(d => (d && d.stations) || []).catch(() => []),
+    ]);
+  } catch (e) { toast(e.message, 'err'); return; }
   let c; try { c = JSON.parse(spec.param || '{}'); } catch (_) { c = {}; }
   c = Object.assign({ op: 'play', source: 'playlist', id: '', order: 'sequential', repeat: 'none' }, c);
   const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.style.zIndex = '10050'; document.body.appendChild(overlay);
@@ -22,10 +32,10 @@ async function editMusicAction(spec, changed) {
       <div class="dialog-head"><h3 id="music-action-title">本机音乐播放</h3><button class="icon-btn" type="button" data-cancel aria-label="关闭">×</button></div>
       <div class="dialog-body">
         <label>操作<select data-m="op">${options([['play','开始播放'],['pause','暂停播放'],['resume','继续播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
-        ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表']],c.source)}</select></label>
-        <label>歌曲或列表<select data-m="id"><option value="">请选择</option>${options((c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
+        ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表'],...(musicRadioStations.length ? [['radio','广播电台']] : [])],c.source)}</select></label>
+        <label>${c.source === 'radio' ? '电台' : '歌曲或列表'}<select data-m="id"><option value="">请选择</option>${options((c.source === 'radio' ? musicRadioStations : c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
         ${c.source === 'playlist' ? `<label>顺序<select data-m="order">${options([['sequential','顺序'],['shuffle','随机']],c.order)}</select></label>` : ''}
-        <label>循环<select data-m="repeat">${options(c.source === 'track' ? [['none','不循环'],['one','单曲循环']] : [['none','不循环'],['one','单曲循环'],['all','列表循环']],c.repeat)}</select></label>` : ''}
+        ${c.source !== 'radio' ? `<label>循环<select data-m="repeat">${options(c.source === 'track' ? [['none','不循环'],['one','单曲循环']] : [['none','不循环'],['one','单曲循环'],['all','列表循环']],c.repeat)}</select></label>` : ''}` : ''}
         <p class="hint">仅在按下此按钮的主机播放；按钮绑定不自动授予语音权限。保存后还需保存设备页面配置。</p>
       </div>
       <div class="dialog-foot"><button class="btn" data-cancel>取消</button><button class="btn primary" data-save>确定</button></div>

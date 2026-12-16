@@ -2302,6 +2302,7 @@ function attachAdmin(app, options = {}) {
     });
     require('./radio').attachRadio(app, {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
+        hostsOf: () => Object.entries(readMachines()).map(([id, m]) => ({ id, ...m })),
         stationOf: id => radioCatalog.stationOf(id),
         jobAuth: (deviceId, job, stationId) => {
             try {
