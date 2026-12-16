@@ -562,11 +562,8 @@ uint32_t musicBaseMs = 0;             // 续播起点（resume 指令带的 posM
 bool musicPausedUi = false;           // 屏幕提示用：音乐处于暂停态
 bool musicSilentStop = false;         // true=服务端 stop/新点播/切歌 触发的停播，不上报 paused
 char musicPauseSeenJob[32] = {0};     // 已执行过的 pause 指令 job（避免每轮重复）
-char speechPreemptId[40] = {0};       // netTask → 主循环：音乐播放中来语音/闹钟/留言，请先暂停音乐再播
-char speechPreemptUrl[384] = {0};
-uint8_t speechPreemptRem = 0, speechPreemptStop = 0;
-volatile bool speechPreemptHit = false;
-portMUX_TYPE speechPreemptMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool speechPreemptHit = false; // netTask → 主循环：音乐播放中来语音/闹钟/留言，请先暂停音乐再播
+volatile bool speechPollNow = false;     // 主循环暂停音乐后请 netTask 立刻重取 /speech 投递
 volatile bool speechJobQueued = false; // 已投递 AMP_SPEECH（含排队/下载/播放），期间不允许音乐自动续播抢占
 // oled-9.10：后台可配「音乐播放时保持音乐屏常驻」（默认关：状态变化短暂提示后回主屏）
 bool musicKeepScreen = false;
@@ -7227,16 +7224,10 @@ static void pollSpeechPlayback() {
   else if (strcmp(vSm, "assigned_key") == 0) req.remStop = 2;
   else if (strcmp(vSm, "auto") == 0) req.remStop = 3;
   if (musicActive) {
-    // 音乐播放中：不能在本任务里动 I2S，交给主循环先 ampStopPlay（上报断点）再投递本条
-    taskENTER_CRITICAL(&speechPreemptMux);
-    strncpy(speechPreemptId, req.id, sizeof(speechPreemptId) - 1);
-    speechPreemptId[sizeof(speechPreemptId) - 1] = 0;
-    strncpy(speechPreemptUrl, req.url, sizeof(speechPreemptUrl) - 1);
-    speechPreemptUrl[sizeof(speechPreemptUrl) - 1] = 0;
-    speechPreemptRem = req.remKind;
-    speechPreemptStop = req.remStop;
+    // 音乐播放中：不能在本任务里动 I2S，交给主循环先 ampStopPlay（上报断点），
+    // 主循环停好音乐后置 speechPollNow，本任务立刻重新 GET /speech 并正常投递
+    // （不另存 URL 缓冲，省 400+ 字节 RAM；服务端在 done 前会一直返回同一条）。
     speechPreemptHit = true;
-    taskEXIT_CRITICAL(&speechPreemptMux);
     espEvent("[speech] preempt music id=%s", req.id);
     return;
   }
@@ -8510,6 +8501,11 @@ void netTask(void *) {
       lastSpeechPoll = millis();
       if (netEnabled) pollSpeechPlayback();
     }
+    if (speechPollNow) {
+      // oled-9.10：主循环已暂停音乐/腾出通道，立刻重取语音任务，不用等 8s 轮询
+      speechPollNow = false;
+      if (netEnabled) pollSpeechPlayback();
+    }
     // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 1.2s 问一次，
     // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
     if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
@@ -9733,28 +9729,17 @@ void loop() {
   }
   // oled-9.10：音乐播放中来新留言/闹钟/提醒 → 先暂停音乐（上报断点），再播这条语音；
   // 语音播完后服务端的 pending 会下发 resume，自动从断点续播音乐。
+  // oled-9.10：音乐播放中来新留言/闹钟/提醒 → 先暂停音乐（上报断点），再由 netTask
+  // 立刻重新取 /speech 正常投递；语音播完后服务端的 pending 会下发 resume 自动续播音乐。
   if (speechPreemptHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
-    char sid[40], surl[384];
-    uint8_t srem, sstop;
-    taskENTER_CRITICAL(&speechPreemptMux);
-    memcpy(sid, speechPreemptId, sizeof(sid));
-    memcpy(surl, speechPreemptUrl, sizeof(surl));
-    srem = speechPreemptRem; sstop = speechPreemptStop;
     speechPreemptHit = false;
-    taskEXIT_CRITICAL(&speechPreemptMux);
     if (musicCurId[0]) {
       ampStopPlay();       // 打断音乐：上报 paused(posMs)，稍后自动续播
+      speechPollNow = true;
     } else if (ampBusy() || streamActive || voiceListMode || alarmRinging) {
-      sid[0] = 0;          // 通道被别的占用：放弃本次抢占，netTask 下一轮 poll 会再取到同一条
-    }
-    if (sid[0]) {
-      AmpJob request;
-      request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
-      strncpy(request.id, sid, sizeof(request.id) - 1);
-      strncpy(request.url, surl, sizeof(request.url) - 1);
-      request.remKind = srem; request.remStop = sstop;
-      if (ampReqPush(request)) speechJobQueued = true;
-      espEvent("[speech] start id=%s rem=%u", sid, (unsigned)srem);
+      // 通道被别的占用：放弃本次抢占，8s 后下一轮 poll 会再取到同一条
+    } else {
+      speechPollNow = true;
     }
   }
   if (musicPendingHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
