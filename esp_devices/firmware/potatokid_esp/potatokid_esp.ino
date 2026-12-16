@@ -16,6 +16,8 @@
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <WiFi.h>
+#include <lwip/sockets.h>
+#include <errno.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -4438,14 +4440,16 @@ static void kwsDiagNetService() {
   }
   bool done = now - started > 5000 || (!client.connected() && !client.available());
   if (!done && (headerSent < header.length() || sent < 32044)) {
-    int available = client.availableForWrite();
-    if (available > 0) {
-      const uint8_t *data = headerSent < header.length() ? (const uint8_t *)header.c_str() + headerSent : kwsDiagBuffers[slot] + sent;
-      size_t left = headerSent < header.length() ? header.length() - headerSent : 32044 - sent;
-      size_t amount = left < 1024 ? left : 1024;
-      if (amount > (size_t)available) amount = available;
-      size_t written = client.write(data, amount);
+    const uint8_t *data = headerSent < header.length() ? (const uint8_t *)header.c_str() + headerSent : kwsDiagBuffers[slot] + sent;
+    size_t left = headerSent < header.length() ? header.length() - headerSent : 32044 - sent;
+    size_t amount = left < 1024 ? left : 1024;
+    // Print::availableForWrite 默认返回0；NetworkClient::write 会重试阻塞。
+    // 直接非阻塞 socket send，缓冲满则等下一轮，不争抢音频任务。
+    int written = lwip_send(client.fd(), data, amount, MSG_DONTWAIT);
+    if (written > 0) {
       if (headerSent < header.length()) headerSent += written; else sent += written;
+    } else if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      done = true;
     }
   }
   for (int n = 0; !done && n < 128 && client.available(); n++) {
