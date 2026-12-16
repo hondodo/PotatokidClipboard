@@ -3275,6 +3275,17 @@ mute_off｜取消静音
                 message: '提醒操作校验通过；尚未执行，真实执行会改动该主机的提醒配置',
             };
         }
+        if (obj.intent === 'playback_schedule') {
+            const c = obj.playbackSchedule || {};
+            if (!playbackScheduler || !['create', 'list', 'remove'].includes(c.op)) throw new Error('定时任务参数无效');
+            if (c.op === 'create') {
+                if (c.task?.deviceId) throw new Error('定时播放只能控制本机');
+                require('./playback_schedule').normalizeSchedule(c.task?.schedule);
+                if (c.task?.action === 'play') music.plan(id, c.task.command, 'voice');
+                else if (c.task?.action !== 'stop') throw new Error('任务动作无效');
+            }
+            return { intent: 'playback_schedule', valid: true, targets: [], reads: [], message: '定时任务已解析，尚未执行' };
+        }
         if (obj.intent === 'inbox') {
             if (!inboxVoice) throw new Error('留言功能不可用');
             inboxVoice.validate(obj.inbox);
@@ -3374,6 +3385,14 @@ mute_off｜取消静音
             if (fresh.intent === 'music') {
                 const result = music.execute(test.id, test.parsed.music, 'voice');
                 return jsonOk(res, { source: '后台文字测试', intent: 'music', results: [result], answer: result.message, verification: '会在所选主机真实播放；请查看设备播放日志。' });
+            }
+            if (fresh.intent === 'playback_schedule') {
+                const c = test.parsed.playbackSchedule;
+                let result;
+                if (c.op === 'create') result = playbackScheduler.create({ ...c.task, deviceId: test.id }, 'voice');
+                else if (c.op === 'list') result = playbackScheduler.list(test.id);
+                else { playbackScheduler.remove(String(c.id || ''), test.id); result = { removed: true }; }
+                return jsonOk(res, { intent: 'playback_schedule', results: [result], answer: c.op === 'create' ? '定时任务已创建' : c.op === 'remove' ? '定时任务已删除' : '已查询本机任务' });
             }
             if (fresh.intent === 'device') {
                 return jsonOk(res, {

@@ -343,9 +343,9 @@ test('pending 下发：play / pause / 打断后 resume 带 posMs，用户暂停�
     for (const id of [a, b]) fs.writeFileSync(path.join(dir, 'music', id + '.mp3'), Buffer.alloc(64));
     const service = attachMusic(app, { adminDir: dir, requireAdmin: (req, res, next) => next(), readJson, writeJson,
         machineOf: id => id === 'esp1' ? { role: 'master' } : null, jsonOk: (res, data) => res.json(data), jsonFail: (res, msg) => res.json({ msg }) });
-    const pending = async () => {
+    const pending = async (schedule) => {
         let out = '';
-        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1' } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
+        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1', schedule } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
         return out;
     };
     return (async () => {
@@ -372,6 +372,13 @@ test('pending 下发：play / pause / 打断后 resume 带 posMs，用户暂停�
         assert.equal(resumed[1], 'resume'); assert.match(resumed[2], /&posMs=8000$/); assert.equal(resumed[4], '8000');
         service.execute('esp1', { op: 'stop' });
         assert.match(await pending(), /\|stop$/);
+        const scheduled = service.scheduleExecute('esp1', { op: 'play', source: 'playlist', id: p }, 'admin', 'run-gated');
+        assert.equal(await pending(), '', 'legacy firmware must not receive scheduled playback');
+        assert.equal(await pending('1'), '', 'cancelled or missing run must not be delivered');
+        assert.equal(service.scheduleState('esp1').job, scheduled.job);
+        assert.equal(service.scheduleConfirm('esp1', 'wrong'), false);
+        assert.equal(service.scheduleConfirm('esp1', scheduled.job), true);
+        assert.match(await pending('1'), /\|play\|/);
         fs.rmSync(dir, { recursive: true, force: true });
     })();
 });
@@ -421,9 +428,9 @@ test('电台 pending：URL 指向 radio/stream，resume 恒 posMs=0（直播边�
     const service = attachMusic(app, { adminDir: dir, requireAdmin: (q, r, n) => n(), readJson, writeJson,
         machineOf: id => id === 'esp1' ? { role: 'master' } : null, stationOf: id => stations[id] || null,
         jsonOk: (res, data) => res.json(data), jsonFail: (res, msg) => res.json({ msg }) });
-    const pending = async () => {
+    const pending = async (schedule) => {
         let out = '';
-        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1' } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
+        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1', schedule } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
         return out;
     };
     return (async () => {
