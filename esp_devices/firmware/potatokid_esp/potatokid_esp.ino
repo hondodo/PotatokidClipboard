@@ -348,7 +348,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.13";
+static const char *APP_VER             = "oled-9.14";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -712,7 +712,7 @@ static volatile uint32_t diagEndUnderrun = 0;
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
 // 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
 enum AmpKind : uint8_t { AMP_NONE = 0, AMP_LIST = 1, AMP_SPEECH = 2, AMP_BEEP = 3 };
-enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2, AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4 };
+enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2, AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4, AMPREQ_INBOX_INTERRUPT = 5 };
 struct AmpJob {
   uint8_t  kind = AMP_NONE;        // AmpKind：下载后的播放类型
   uint8_t  type = AMPREQ_NONE;     // AmpReqType：请求类型
@@ -5323,7 +5323,7 @@ void aiParseReply(const String &raw) {
     ampStopPlay();
     cancelInboxBatch();
   }
-  if (hadSpeech && !alarmReportedByStop) {
+  if (hadSpeech && !alarmReportedByStop && !String(preemptedSpeech).startsWith("iv")) {
     AmpJob r;
     r.type = AMPREQ_REPORT;
     r.jobOk = true;               // 视为已处理，让服务端删除 job、停止重发
@@ -6149,6 +6149,9 @@ static void ampStopPlay() {
            ampBusy() ? 1 : 0);
   // oled-9.10：音乐被打断/被暂停：先记下 job 与断点位置，清完队列后再上报服务端。
   // MF_SILENT=1 表示服务端 stop/新点播/切歌触发的停播，不是打断，不上报 paused。
+  char interruptedInbox[40] = {0};
+  if (String(ampCur.id).startsWith("iv")) strncpy(interruptedInbox, ampCur.id, sizeof(interruptedInbox) - 1);
+  else if (streamActive && String(streamId).startsWith("iv")) strncpy(interruptedInbox, streamId, sizeof(interruptedInbox) - 1);
   char pausedMusicId[40] = {0};
   uint32_t pausedMusicPos = 0;
   bool musicPausedReport = false;
@@ -6204,6 +6207,12 @@ static void ampStopPlay() {
     strncpy(r.id, stoppedAlarmId, sizeof(r.id) - 1);
     ampReqPush(r);
     espEvent("[alarm] report done id=%s", stoppedAlarmId);
+  }
+  if (interruptedInbox[0]) {
+    AmpJob r; r.type = AMPREQ_INBOX_INTERRUPT;
+    strncpy(r.id, interruptedInbox, sizeof(r.id) - 1);
+    ampReqPush(r);
+    espEvent("[inbox] interrupted id=%s", interruptedInbox);
   }
   // oled-9.10：音乐断点上报同样必须在 ampReqClear 之后入队
   if (musicPausedReport) {
@@ -7060,13 +7069,13 @@ static void postSpeechState(const String &jobId, const char *state) {
 static void serviceAmpRequests() {
   AmpJob req;
   while (ampReqPop(&req)) {
-    if (req.type == AMPREQ_REPORT) {
+    if (req.type == AMPREQ_REPORT || req.type == AMPREQ_INBOX_INTERRUPT) {
       // 播放结束回报：失败任务若不回报，服务端会每 5 秒重播一次。
       String body = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + String(req.id)
           + "\",\"ok\":" + (req.jobOk ? "true" : "false") + "}";
       WiFiClient client;
       HTTPClient http;
-      if (http.begin(client, serverBase + (String(req.id).startsWith("mu") ? "/api/device/esp/music/done" : "/api/device/esp/speech/done"))) {
+      if (http.begin(client, serverBase + (String(req.id).startsWith("iv") ? (req.type == AMPREQ_INBOX_INTERRUPT ? "/api/device/esp/inbox/voice-interrupt" : "/api/device/esp/inbox/voice-done") : String(req.id).startsWith("mu") ? "/api/device/esp/music/done" : "/api/device/esp/speech/done"))) {
         http.setTimeout(6000);
         http.addHeader("Content-Type", "application/json");
         http.POST((uint8_t *)body.c_str(), body.length());
@@ -8574,7 +8583,7 @@ void netTask(void *) {
         && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
       lastMusicPoll = millis();
       String musicBody;
-      if (getText("/api/device/esp/music/pending?deviceId=" + deviceId, musicBody)) {
+      if (getText("/api/device/esp/music/pending?inbox=1&deviceId=" + deviceId, musicBody)) {
         portENTER_CRITICAL(&musicMailboxMux);
         if (musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
           musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
@@ -9797,7 +9806,31 @@ void loop() {
       int q = raw.indexOf('|', p + 1);
       String cmd = (q > p) ? raw.substring(p + 1, q) : raw.substring(p + 1);
       bool musicBusyNow = musicOwnsAmp;
-      if (cmd == "stop") {
+      if (cmd == "inbox_play" || cmd == "inbox_stop") {
+        if (job != musicSeenJob && voiceListMode != 3) {
+          int r = q > p ? raw.indexOf('|', q + 1) : -1;
+          if (cmd == "inbox_stop" || r > q) {
+            ampStopPlay(); cancelInboxBatch();
+            voiceListMode = 0; aiBatchCount = 0; aiLastCount = 0;
+            musicSeenJob = job;
+            AmpJob request;
+            String fullId = "iv" + job;
+            strncpy(request.id, fullId.c_str(), sizeof(request.id) - 1);
+            if (cmd == "inbox_stop") {
+              request.type = AMPREQ_INBOX_INTERRUPT;
+              ampReqPush(request);
+              oledToast("留言", "已停止播放", "");
+            } else {
+              request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
+              String url = raw.substring(q + 1, r);
+              strncpy(request.url, url.c_str(), sizeof(request.url) - 1);
+              if (!ampReqPush(request)) musicSeenJob = "";
+              oledShow("留言", raw.substring(r + 1), "正在准备…");
+            }
+            espEvent("[inbox] %s job=%s", cmd.c_str(), job.c_str());
+          }
+        }
+      } else if (cmd == "stop") {
         if (job != musicSeenJob) {
           if (musicBusyNow || alarmRinging) {
             // oled-9.9：响铃时收到停止指令也按「停钟并报 done」处理；音乐是显式停止，不上报 paused。
