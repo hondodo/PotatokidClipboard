@@ -3134,6 +3134,20 @@ function attachAdmin(app, options = {}) {
     // ------------------------------------------------------------ 智能 Tab 接口
 
     /**
+     * 人体感应历史：近 N 天每天「有人」次数（PIR 无人→有人跳变算一次），按设备分组。
+     * 数据来自 presence-YYYY-MM-DD.jsonl（8.15 起开始记录，之前的补不回来）。
+     */
+    app.get('/api/admin/esp/presence/history', requireParentOperator, (req, res) => {
+        try {
+            const days = Math.max(1, Math.min(PRESENCE_LOG_KEEP_DAYS, Math.round(Number(req.query.days) || 7)));
+            return jsonOk(res, readPresenceHistory(days));
+        } catch (error) {
+            console.error('[admin] 读取感应历史失败:', error);
+            return jsonFail(res, error.message);
+        }
+    });
+
+    /**
      * 场景列表：一次拉全量（量级小），前端切 Tab 时调一次就够。
      * 顺带回感应实体与全局设置，省掉两次请求。
      */
@@ -4675,6 +4689,13 @@ function attachAdmin(app, options = {}) {
         saveMachines(machines);
         // 感应跳变 → 自动化联动（读的是刚落盘的状态，保证引擎算 occupied 用的是新值）。
         if (pirJump !== null) {
+            // 先落盘事件历史（后台「每日有人次数」图表的数据源）：之前只存最后状态，
+            // 次数无从统计，这里按天 append，一行一次跳变。
+            try {
+                appendPresenceEvent(id, pirJump, now);
+            } catch (error) {
+                console.error('[presence] 事件落盘失败:', error.message);
+            }
             try {
                 sceneEngine.onPresence({ deviceId: id, present: pirJump });
             } catch (error) {
@@ -6612,6 +6633,88 @@ function attachAdmin(app, options = {}) {
                 }
             }
         } catch (_) { /* 忽略清理失败 */ }
+    }
+
+    // 人体感应事件历史：每次「有人/无人」跳变追加一行到 presence-YYYY-MM-DD.jsonl。
+    // 心跳里只有当前电平，服务端原本只留最后一次进入/离开时间，次数无从统计。
+    // 按本地日期分文件（用户在后台看的是本地「今天」），保留 60 天。
+    const presenceLogDir = path.join(datasDir, 'esp_log');
+    const PRESENCE_LOG_KEEP_DAYS = 60;
+    let presenceLogDay = '';
+
+    function presenceDayKey(ms) {
+        const d = new Date(ms);
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    }
+
+    function presenceLogFile(day) {
+        return path.join(presenceLogDir, `presence-${day}.jsonl`);
+    }
+
+    function appendPresenceEvent(deviceId, present, at) {
+        const day = presenceDayKey(at);
+        try {
+            fs.mkdirSync(presenceLogDir, { recursive: true });
+            fs.appendFileSync(presenceLogFile(day),
+                `${JSON.stringify({ at, deviceId, present: present ? 1 : 0 })}\n`);
+        } catch (err) {
+            console.warn('[presence] 写入失败', err && err.message);
+            return;
+        }
+        // 换天时清一次过期文件（每次跳变几十字节，60 天量很小）。
+        if (day !== presenceLogDay) {
+            presenceLogDay = day;
+            try {
+                const cutoff = Date.now() - PRESENCE_LOG_KEEP_DAYS * 86400000;
+                for (const f of fs.readdirSync(presenceLogDir)) {
+                    const m = /^presence-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(f);
+                    if (m && Date.parse(m[1] + 'T00:00:00+08:00') < cutoff) {
+                        fs.rmSync(path.join(presenceLogDir, f), { force: true });
+                    }
+                }
+            } catch (_) { /* 忽略清理失败 */ }
+        }
+    }
+
+    /** 近 N 天每天的「有人」次数（present=1 的跳变），按设备分组。 */
+    function readPresenceHistory(days) {
+        const now = Date.now();
+        const keys = [];
+        for (let i = days - 1; i >= 0; i -= 1) keys.push(presenceDayKey(now - i * 86400000));
+        const index = new Map(keys.map((key, i) => [key, i]));
+        const machineTable = readMachines();
+        const devices = new Map();
+        for (const key of keys) {
+            let text = '';
+            try { text = fs.readFileSync(presenceLogFile(key), 'utf8'); } catch (_) { continue; }
+            for (const line of text.split('\n')) {
+                if (!line) continue;
+                let ev;
+                try { ev = JSON.parse(line); } catch (_) { continue; }
+                if (!ev || !ev.deviceId || Number(ev.present) !== 1) continue;
+                const slot = index.get(presenceDayKey(Number(ev.at) || 0));
+                if (slot === undefined) continue;
+                let item = devices.get(ev.deviceId);
+                if (!item) {
+                    const machine = machineTable[ev.deviceId];
+                    item = {
+                        deviceId: ev.deviceId,
+                        name: (machine && machine.name) || ev.deviceId,
+                        enters: keys.map(() => 0),
+                        total: 0,
+                    };
+                    devices.set(ev.deviceId, item);
+                }
+                item.enters[slot] += 1;
+                item.total += 1;
+            }
+        }
+        return {
+            days: keys,
+            devices: [...devices.values()]
+                .map((item) => ({ ...item, today: item.enters[item.enters.length - 1] || 0 }))
+                .sort((a, b) => b.total - a.total),
+        };
     }
 
     // 设备：上报事件日志（无需登录，与其他 /api/device/esp/* 一致，靠 deviceId 白名单）

@@ -356,24 +356,83 @@
 
   // ------------------------------------------------------------ 人体感应实体
 
-  function openPresencePanel() {
+  /**
+   * 每日「有人」次数柱状图（仿语音训练页的每日趋势）：多设备同一天并排画柱，
+   * 悬浮 title 看每台的具体数字。数据来自 presence-YYYY-MM-DD.jsonl。
+   */
+  function presenceDailySvg(history) {
+    const days = history.days || [];
+    const devices = history.devices || [];
+    const colors = ['#2dd4bf', '#60a5fa', '#f59e0b'];
+    const w = 640; const h = 200; const padL = 46; const padB = 40; const padT = 14; const padR = 12;
+    const plotW = w - padL - padR; const plotH = h - padT - padB;
+    const totals = days.map((_, i) => devices.reduce((sum, d) => sum + (d.enters[i] || 0), 0));
+    const max = Math.max(1, ...totals);
+    const n = Math.max(1, days.length);
+    const slot = plotW / n;
+    const cols = Math.max(1, devices.length);
+    const bw = Math.max(3, Math.min(16, (slot - 8) / cols - 2));
+    const groupW = cols * (bw + 2) - 2;
+    const yOf = (v) => padT + plotH - (v / max) * plotH;
+    let s = `<svg viewBox="0 0 ${w} ${h}" width="100%" style="max-width:${w}px;display:block" role="img" aria-label="每日有人次数">`;
+    for (let i = 0; i <= 4; i += 1) {
+      const v = Math.round(max * i / 4); const y = yOf(v);
+      s += `<line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="var(--line)" stroke-width="1"/>`;
+      s += `<text x="${padL - 6}" y="${y + 3}" text-anchor="end" font-size="11" fill="var(--muted)">${v}</text>`;
+    }
+    days.forEach((day, i) => {
+      const cx = padL + slot * i + slot / 2;
+      const x0 = cx - groupW / 2;
+      devices.forEach((d, k) => {
+        const v = d.enters[i] || 0;
+        if (!v) return;
+        const y = yOf(v);
+        s += `<rect x="${x0 + k * (bw + 2)}" y="${y}" width="${bw}" height="${padT + plotH - y}" fill="${colors[k % colors.length]}" opacity="0.9"><title>${day} ${esc(d.name)} ${v} 次</title></rect>`;
+      });
+      s += `<text x="${cx}" y="${h - padB + 14}" text-anchor="middle" font-size="9" fill="var(--muted)">${day.slice(5)}</text>`;
+      if (totals[i] > 0) {
+        s += `<text x="${cx}" y="${yOf(totals[i]) - 4}" text-anchor="middle" font-size="10" fill="var(--text)">${totals[i]}</text>`;
+      }
+    });
+    s += `<text x="${padL}" y="${h - 4}" font-size="11" fill="var(--muted)">日期 · 每根柱=当天「有人」次数（多设备并排）· 纵轴=次数</text>`;
+    s += '</svg>';
+    const legend = devices.map((d, k) => `<span style="display:inline-flex;align-items:center;gap:4px;margin-right:12px;font-size:12px"><i style="width:10px;height:10px;background:${colors[k % colors.length]};display:inline-block;border-radius:2px"></i>${esc(d.name)}</span>`).join('');
+    return `${legend ? `<div style="margin:0 0 4px">${legend}</div>` : ''}${s}`;
+  }
+
+  async function openPresencePanel() {
     const entities = state.smartPresence || [];
     const windowSec = (state.sceneSettings && state.sceneSettings.occupiedWindowSec) || 90;
     const haPollSec = (state.sceneSettings && state.sceneSettings.haPollSec) || 15;
+    // 近 7 天有人次数：接口失败（服务端还没更新）时只显示状态卡片，不影响原有功能。
+    let history = null;
+    try { history = await api('/api/admin/esp/presence/history?days=7'); } catch (_) { history = null; }
+    const historyById = new Map(((history && history.devices) || []).map((item) => [item.deviceId, item]));
+    const chartCard = history
+      ? `<div class="card" style="margin:0 0 12px">
+          <h4 style="margin:0 0 6px">每日有人次数（近 ${history.days.length} 天）</h4>
+          ${presenceDailySvg(history)}
+          <p class="smart-note">口径：PIR 每次「无人 → 有人」算 1 次。从 oled-8.15 开始记录，更早的日期补不回来。</p>
+        </div>`
+      : '';
     const box = document.createElement('div');
     box.className = 'smart-presence';
     if (!entities.length) {
-      box.innerHTML = '<div class="empty">还没有小屏上报过人体感应。设备需要接 PIR 并在本机设置页配好 GPIO。</div>';
+      box.innerHTML = `${chartCard}<div class="empty">还没有小屏上报过人体感应。设备需要接 PIR 并在本机设置页配好 GPIO。</div>`;
     } else {
       box.innerHTML = `
+        ${chartCard}
         <p class="smart-note">这是服务里的<strong>虚拟实体</strong>（<code>presence.&lt;设备ID&gt;</code>），不是 HA 里的 binary_sensor。
         <code>presence</code> 是传感器当前电平，人坐着不动约 2 秒就会变无人；<code>occupied</code> 是「最近 ${windowSec} 秒内出现过有人」的去抖值，
         判断「人还在不在」用它。</p>
-        ${entities.map((entity) => `<div class="smart-presence-card">
+        ${entities.map((entity) => {
+          const stat = historyById.get(entity.deviceId);
+          return `<div class="smart-presence-card">
           <div class="smart-presence-head">
             <strong>${esc(entity.name)}</strong>
             <code>${esc(entity.entityId)}</code>
           </div>
+          ${stat ? `<div class="smart-presence-times"><span>今日有人 <b>${stat.today}</b> 次</span><span>近 ${history.days.length} 天 ${stat.total} 次</span></div>` : ''}
           <div class="smart-presence-states">
             <div class="smart-state${entity.presence === 'present' ? ' on' : ''}">
               <span>presence</span><b>${esc(entity.presenceText)}</b>
@@ -390,7 +449,8 @@
             <span>离开 ${smartClock(entity.lastLeaveAt)}</span>
             <span>空闲 ${entity.idleSec == null ? '—' : `${entity.idleSec} 秒`}</span>
           </div>
-        </div>`).join('')}
+        </div>`;
+        }).join('')}
         <label class="smart-field smart-presence-window">
           <span>判空闲窗口（秒）</span>
           <input type="number" id="smart-presence-window" min="10" max="3600" value="${windowSec}">
