@@ -38,8 +38,8 @@ function nextOccurrence(schedule, after) {
         const candidate = dateValue(schedule.date) + clock;
         return candidate > after ? candidate : null;
     }
-    const start = dateValue(isoDate(after));
     const anchor = monday(dateValue(schedule.anchorDate));
+    const start = Math.max(dateValue(isoDate(after)), anchor);
     for (let n = 0; n <= 370; n++) {
         const day = start + n * DAY;
         const week = Math.round((monday(day) - anchor) / (7 * DAY));
@@ -92,7 +92,7 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         const next = clone(data); next.tasks.push(item); save(next); return clone(item);
     }
     function cancelUnsent(next, id) {
-        for (const run of next.runs) if (run.taskId === id && ['queued', 'retry'].includes(run.status)) {
+        for (const run of next.runs) if (run.taskId === id && ['queued', 'retry', 'dispatching', 'sent'].includes(run.status)) {
             run.status = 'cancelled'; run.updatedAt = now();
         }
     }
@@ -127,16 +127,34 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
                 changed = true;
             }
             if (changed) save(next); // Persist occurrence before attempting delivery.
-            for (const original of data.runs.filter(r => r.dueAt <= now() && ['queued', 'retry', 'dispatching'].includes(r.status))) {
-                const run = clone(original);
+            for (const original of data.runs.filter(r => r.dueAt <= now() && ['queued', 'retry', 'dispatching', 'sent'].includes(r.status))) {
+                // A previous asynchronous dispatch can allow removal/update of another run.
+                const current = data.runs.find(r => r.id === original.id);
+                if (!current || !['queued', 'retry', 'dispatching', 'sent'].includes(current.status)) continue;
+                const run = clone(current);
                 if (now() > run.expiresAt) { setRun(run.id, { status: 'missed', reason: '超过执行宽限时间' }); continue; }
+                if (run.status === 'sent') continue;
                 setRun(run.id, { status: 'dispatching' });
                 try {
-                    if (run.action === 'play') validateTarget(run.deviceId, run.command, run.origin);
+                    validateTarget(run.deviceId, run.action === 'play' ? run.command : null, run.origin);
                     const result = await dispatch(run);
-                    setRun(run.id, result?.retry ? { status: 'retry', reason: result.reason || '等待设备就绪' }
-                        : { status: 'sent', job: result?.job || '', reason: '指令已下发，等待设备确认' });
-                } catch (e) { setRun(run.id, { status: 'failed', reason: String(e.message).slice(0, 200) }); }
+                    const latest = data.runs.find(r => r.id === run.id);
+                    // ACK and cancellation are authoritative; never overwrite them after await.
+                    if (latest?.status === 'applied' && result?.job) {
+                        const next = clone(data);
+                        next.runs.find(r => r.id === run.id).job = result.job;
+                        const child = next.runs.find(r => r.parentRunId === run.id);
+                        if (child) child.parentJob = result.job;
+                        save(next);
+                    } else if (latest?.status === 'dispatching') {
+                        setRun(run.id, result?.retry ? { status: 'retry', reason: result.reason || '等待设备就绪' }
+                            : { status: 'sent', job: result?.job || run.id, reason: '指令已下发，等待设备确认' });
+                    }
+                } catch (e) {
+                    if (data.runs.find(r => r.id === run.id)?.status === 'dispatching') {
+                        setRun(run.id, { status: 'failed', reason: String(e.message).slice(0, 200) });
+                    }
+                }
             }
         } finally { ticking = false; }
     }
@@ -152,14 +170,14 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
     }
     function acknowledge(id, deviceId, ok, reason = '') {
         const run = data.runs.find(r => r.id === id && r.deviceId === deviceId);
-        if (!run || run.status !== 'sent') return false;
+        if (!run || !['dispatching', 'sent'].includes(run.status) || now() > run.expiresAt) return false;
         const next = clone(data), target = next.runs.find(r => r.id === id);
         Object.assign(target, { status: ok === true ? 'applied' : 'failed', reason, updatedAt: now() });
         if (ok === true && run.action === 'play' && run.durationMin) {
             const dueAt = now() + run.durationMin * 60000;
             next.runs.push({ id: run.id + ':stop', taskId: run.taskId, deviceId, action: 'stop',
                 origin: run.origin, dueAt, expiresAt: dueAt + DAY, status: 'queued',
-                parentRunId: run.id, parentJob: run.job, updatedAt: now() });
+                parentRunId: run.id, parentJob: run.job || run.id, updatedAt: now() });
         }
         save(next); return true;
     }

@@ -41,6 +41,41 @@ test('duration stop begins after device acknowledgement and never fires early', 
     f.setTime(at('2026-12-17T07:30:00')); await f.service.tick(); assert.equal(f.calls.length, 2);
     assert.equal(f.calls[1].parentJob, 'job1');
 });
+test('sent commands expire and reject late acknowledgements after restart', async () => {
+    const f = setup(); f.service.create(task()); f.setTime(at('2026-12-17T07:00:00'));
+    await f.service.tick(); const id = f.service.history()[0].id;
+    f.setTime(at('2026-12-17T07:03:00')); const restarted = f.restart();
+    assert.equal(restarted.acknowledge(id, 'host', true), false);
+    await restarted.tick(); assert.equal(restarted.history()[0].status, 'missed');
+    assert.equal(f.calls.length, 1);
+});
+test('synchronous ACK during dispatch is retained with duration job fencing', async () => {
+    const f = setup(); f.service.create(task({ durationMin: 10 }));
+    f.setHandler(async run => {
+        assert.equal(f.service.acknowledge(run.id, 'host', true), true);
+        return { job: 'actual-job' };
+    });
+    f.setTime(at('2026-12-17T07:00:00')); await f.service.tick();
+    const rows = f.service.history();
+    assert.equal(rows.find(r => r.action === 'play').status, 'applied');
+    assert.equal(rows.find(r => r.action === 'stop').parentJob, 'actual-job');
+});
+test('removal during asynchronous dispatch cannot resurrect a cancelled command', async () => {
+    const f = setup(); const t = f.service.create(task());
+    f.setHandler(async () => { f.service.remove(t.id, 'host'); return { job: 'old-job' }; });
+    f.setTime(at('2026-12-17T07:00:00')); await f.service.tick();
+    assert.equal(f.service.history()[0].status, 'cancelled');
+    assert.equal(f.service.acknowledge(f.service.history()[0].id, 'host', true), false);
+});
+test('cancelled sibling is not dispatched from stale tick snapshot', async () => {
+    const f = setup(); f.service.create(task()); const sibling = f.service.create(task()); let count = 0;
+    f.setHandler(async () => { count++; f.service.remove(sibling.id, 'host'); return { job: 'one' }; });
+    f.setTime(at('2026-12-17T07:00:00')); await f.service.tick(); assert.equal(count, 1);
+});
+test('future weekly anchor remains schedulable beyond one year', () => {
+    const schedule = normalizeSchedule({ mode: 'weekly', days: [1], at: '07:00', intervalWeeks: 52, anchorDate: '2030-12-16' });
+    assert.equal(nextOccurrence(schedule, at('2026-12-16T08:00:00')), at('2030-12-16T07:00:00'));
+});
 test('ownership, disabled tasks and corrupted storage fail closed', async () => {
     const f = setup(); const t = f.service.create(task({ enabled: false }));
     assert.throws(() => f.service.update(t.id, {}, 'other'));
