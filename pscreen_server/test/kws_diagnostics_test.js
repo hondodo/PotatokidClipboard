@@ -7,6 +7,16 @@ const path = require('node:path');
 const express = require('../server/node_modules/express');
 const { attachKwsDataset } = require('../server/kws_dataset');
 
+test('firmware diagnostics keep bounded snapshots and honor playback configuration', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
+  assert.match(source, /kwsDiagBuffers\[2\]/);
+  assert.match(source, /if \(kwsQuietOnPlay && ampBusy\(\)\) return;/);
+  assert.match(source, /lwip_send\(client.fd\(\), data, amount, MSG_DONTWAIT\)/);
+  assert.match(source, /now - kwsDiagCapturedAt\[i\] > 60000/);
+  assert.match(source, /kwsDiagCapture\(lab, bestV, peak, diagnosticGain\)/);
+  assert.match(source, /kwsDiagnostic = prefs.getBool\("kwsdiag", false\)/);
+});
+
 test('diagnostic opt-in, validation, idempotency, rate limit and admin audio access', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-test-'));
   const app = express();
