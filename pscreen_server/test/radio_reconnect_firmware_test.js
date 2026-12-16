@@ -1,0 +1,55 @@
+'use strict';
+// 静态守卫：oled-9.11 电台断流重连的正确性（硬停 / RAM 零增长 / 时间戳坑）。
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
+const has = (re, msg) => assert(re.test(fw), msg);
+
+test('版本号为 oled-9.11（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.11"/, 'APP_VER 必须是 oled-9.11');
+    assert(!/APP_VER\s*=\s*"oled-9\.10"/.test(fw), '不得残留 9.10');
+});
+
+test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {
+    has(/const bool radioLive = String\(url\)\.indexOf\("\/radio\/stream"\) >= 0/, '用 /radio/stream 识别电台');
+    // 历史坑：13位毫秒时间戳被 toInt/strtoul 解析溢出。重连路径不得引入任何新的数字时间戳解析。
+    const reconnectRegion = fw.slice(fw.indexOf('const bool radioLive'), fw.indexOf('const bool radioLive') + 2600);
+    assert(!/Date\.now|toInt\(\)|strtoul|strtoull/.test(reconnectRegion), '电台重连区不得解析数值时间戳');
+});
+
+test('stall 分支：电台重连带代次/abort 双校验，保证 stop 硬停', () => {
+    has(/if \(radioLive && myEpoch == streamEpoch && !streamAbort\)[\s\S]{0,220}retryWanted = true/,
+        '电台 stall 重连必须校验 myEpoch==streamEpoch && !streamAbort');
+    has(/while \(attempt <= STREAM_MAX_RETRY\)[\s\S]{0,120}myEpoch != streamEpoch \|\| !streamActive \|\| streamAbort/,
+        'attempt 循环顶部仍有代次门控');
+});
+
+test('重连不清空 ring：已缓冲音频继续播，只清 MP3 暂存残帧', () => {
+    // radio 分支内不得出现 streamTail=streamHead（那是普通音乐从头重试才做的）。
+    const radioRetry = fw.slice(fw.indexOf('if (radioLive) {', fw.indexOf('if (retryWanted)')), fw.indexOf('} else {', fw.indexOf('if (radioLive) {', fw.indexOf('if (retryWanted)'))));
+    assert(radioRetry.length > 0, '存在电台重连分支');
+    assert(!/streamTail\s*=\s*streamHead/.test(radioRetry), '电台重连不得丢弃 ring 已缓冲音频');
+    has(/mp3InLen = 0/, '电台重连需清 MP3 暂存残帧');
+    has(/\[radio\] reconnect/, '电台重连需有诊断日志');
+});
+
+test('电台重连不消耗重试预算（attempt 不递增），带 1s 退避', () => {
+    const radioRetry = fw.slice(fw.indexOf('if (radioLive) {', fw.indexOf('if (retryWanted)')), fw.indexOf('} else {', fw.indexOf('if (radioLive) {', fw.indexOf('if (retryWanted)'))));
+    assert(!/attempt\+\+/.test(radioRetry), '电台重连分支不得 attempt++');
+    has(/vTaskDelay\(pdMS_TO_TICKS\(1000\)\)/, '电台重连带 1s 退避');
+});
+
+test('普通音乐重连逻辑原样保留（回归）', () => {
+    // 非电台分支仍丢弃 ring 残缺数据、attempt++、250ms 退避。
+    has(/if \(streamRing\) streamTail = streamHead;/, '普通音乐重试仍丢弃残缺数据');
+    has(/vTaskDelay\(pdMS_TO_TICKS\(250\)\)/, '普通音乐重试保留 250ms 退避');
+    has(/attempt\+\+;\s*\/\/ while 循环/, '普通音乐仍 attempt++');
+});
+
+test('RAM 零增长：未新增全局缓冲/Task', () => {
+    // radioLive 是局部 const bool（栈），不新增静态全局；消息只用已有 espEvent。
+    const addedGlobals = (fw.match(/static (char|uint8_t|uint32_t|bool) .*radio/gi) || []);
+    assert.equal(addedGlobals.length, 0, '不得新增电台相关静态全局（RAM 零增长）');
+});

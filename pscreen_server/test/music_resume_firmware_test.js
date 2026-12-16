@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const fw = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-has(/APP_VER\s*=\s*"oled-9\.10"/, 'firmware version must be oled-9.10');
+has(/APP_VER\s*=\s*"oled-9\.(?:1\d|[1-9])"/, 'firmware version must be oled-9.10 or newer (9.11 电台重连保留音乐续播能力)');
 has(/AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4/, 'music paused/resumed report types missing');
 has(/\/api\/device\/esp\/music\/paused/, 'music paused report route missing');
 has(/\/api\/device\/esp\/music\/resumed/, 'music resumed report route missing');

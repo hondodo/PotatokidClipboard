@@ -347,7 +347,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           录音、闹钟结束后自动从断点续播；显式停止/新点播/切歌不恢复；音乐播放中来新留言
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
-static const char *APP_VER             = "oled-9.10";
+static const char *APP_VER             = "oled-9.11";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -6614,6 +6614,11 @@ void ampStreamTask(void *) {
     url[sizeof(streamUrlSnap) - 1] = 0;
     String full = (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0)
         ? String(url) : serverBase + String(url);
+    // oled-9.11 电台直播流：URL 含 /radio/stream 即电台。断流后回到直播边缘无限重连，
+    // 且不清空 ring（已缓冲音频继续播）；普通音乐/应答保持"起播后不重下"策略不变。
+    // 只用 String::indexOf（String 已在链），不引入新 libc 函数；不解析任何服务端时间戳，
+    // 避免历史踩过的 13位毫秒→32位 toInt/strtoul 溢出坑。
+    const bool radioLive = String(url).indexOf("/radio/stream") >= 0;
 
     // oled-7.61 断流自动重试：整个下载流程最多跑 STREAM_MAX_RETRY+1 遍。
     // oled-9.1：分块续播时，每块各自享有 STREAM_MAX_RETRY+1 遍重试（attempt 在续块时归零）。
@@ -6806,7 +6811,11 @@ void ampStreamTask(void *) {
             if (millis() - lastData > STALL_MS) {
               // 一旦识别出音频格式，主循环可能随时起播；禁止重新GET从头追加。
               // 用本次局部rate而非跨任务ampUiState，避免起播竞态导致偷偷重播。
-              if (attempt < STREAM_MAX_RETRY && rate == 0) {
+              if (radioLive && myEpoch == streamEpoch && !streamAbort) {
+                // oled-9.11 电台断流：直播无限流，回到直播边缘重连。代次/abort 已在 while 条件
+                // 与本分支双重校验——stop 会自增 streamEpoch+置 streamAbort，这里立刻不再重连。
+                retryWanted = true;
+              } else if (attempt < STREAM_MAX_RETRY && rate == 0) {
                 retryWanted = true;              // 仅尚未产生可播放音频时允许从头重试
               } else {
                 // oled-7.62：重试耗尽必须显式置失败标志。否则 ampI2sTask 因
@@ -6839,14 +6848,24 @@ void ampStreamTask(void *) {
       }
 
       if (retryWanted) {
-        if (streamRing) streamTail = streamHead;   // 丢弃本次写进 ring 的残缺数据
-        mp3InLen = 0;
-        diagEofReason = 0;
-        espEvent("[stream] retry %u/%u id=%s dl=%u", (unsigned)(attempt + 1),
-                 (unsigned)(STREAM_MAX_RETRY + 1), streamId, downloaded);
-        vTaskDelay(pdMS_TO_TICKS(250));
-        attempt++;                  // while 循环：手动递增，等价于原 for 的 attempt++
-        continue;                   // 下一次 attempt：重新 GET 同一 URL
+        if (radioLive) {
+          // 电台重连：保留 ring 里已缓冲的音频继续播，只丢弃暂存里断口处的残帧。
+          // attempt 不递增（直播无限流，无限重连）；间隔稍长避免源站持续失败时忙循环。
+          mp3InLen = 0;
+          diagEofReason = 0;
+          espEvent("[radio] reconnect id=%s dl=%u ep=%u", streamId, downloaded, (unsigned)myEpoch);
+          vTaskDelay(pdMS_TO_TICKS(1000));
+          // attempt 保持不动 → while(attempt <= STREAM_MAX_RETRY) 继续；顶部重新校验代次。
+        } else {
+          if (streamRing) streamTail = streamHead;   // 丢弃本次写进 ring 的残缺数据
+          mp3InLen = 0;
+          diagEofReason = 0;
+          espEvent("[stream] retry %u/%u id=%s dl=%u", (unsigned)(attempt + 1),
+                   (unsigned)(STREAM_MAX_RETRY + 1), streamId, downloaded);
+          vTaskDelay(pdMS_TO_TICKS(250));
+          attempt++;                // while 循环：手动递增，等价于原 for 的 attempt++
+        }
+        continue;                   // 下一次 attempt：重新 GET 同一 URL（电台=直播边缘）
       }
 
       if (isMp3) {
