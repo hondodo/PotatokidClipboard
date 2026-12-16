@@ -1316,18 +1316,20 @@ mute_off｜取消静音
             if (/^(id|date|at|anchorDate)$/.test(key) && /^[a-f0-9:\-]{1,40}$/i.test(v)) return v;
             return '[redacted string]';
         };
+        const text = String(raw || '');
+        // For malformed/multiple JSON, preserve punctuation only, never raw secrets.
+        const invalidShape = text.slice(0, 12000).replace(/"(?:\\.|[^"\\])*"/g, '"[redacted]"').replace(/[^{}\[\],:"\s]/g, 'x');
         return { stage, source: 'ai_reply', modelJson: obj ? safe(obj) : '[unparseable]',
-            invalidFields: error?.invalidFields || [] };
+            rawLength: text.length, rawSha256: crypto.createHash('sha256').update(text).digest('hex'),
+            ...(obj ? {} : { invalidShape }), invalidFields: error?.invalidFields || [] };
     }
 
-    // 解析模型返回：容忍 ```json 围栏、前后多余文字；失败返回 null 走普通文本兜底。
+    // Accept exactly one JSON object (optionally one whole-response fence).
+    // Never select a command from a transcript, multiple objects or an array.
     function parseCommand(raw) {
-        const s = String(raw || '').replace(/```json/gi, '```').replace(/```/g, '').trim();
-        const start = s.indexOf('{');
-        const end = s.lastIndexOf('}');
-        if (start < 0 || end <= start) return null;
+        const s = String(raw || '').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
         try {
-            const obj = JSON.parse(s.slice(start, end + 1));
+            const obj = JSON.parse(s);
             if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
             return obj;
         } catch (e) { return null; }
@@ -2582,7 +2584,7 @@ mute_off｜取消静音
         const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
             + langRule + formatRule + webBlock
             + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
-                ? '\n连续问答：JSON必须同时包含布尔字段listenNext和endConversation，不得省略，不得用字符串代替布尔值。根据整句话的最终意图判断，不得仅凭“不用了”“谢谢”“停止”等词结束对话。拒绝上一项建议后又提出新需求，属于继续对话，例如“不用了，谢谢，帮我放广播吧”：若需选台，用chat简短追问，listenNext=true、endConversation=false。仅打招呼、明确追问或需要澄清时listenNext=true；完整答复、执行完控制、已确定目标开始播放时为false。只有明确结束整个对话且没有后续新需求时endConversation=true，同时listenNext=false；停止播放或取消某项操作不等于结束对话。两个字段不得同时为true。禁止为了续聊添加无意义追问。'
+                ? '\n连续问答：仅在同一个最终JSON对象的顶层补齐listenNext和endConversation，前文简写示例也遵循此要求。禁止先输出示例再输出补全版，禁止输出user/assistant角色标签或模拟下一轮。JSON必须同时包含布尔字段listenNext和endConversation，不得省略，不得用字符串代替布尔值。根据整句话的最终意图判断，不得仅凭“不用了”“谢谢”“停止”等词结束对话。拒绝上一项建议后又提出新需求，属于继续对话，例如“不用了，谢谢，帮我放广播吧”：若需选台，用chat简短追问，listenNext=true、endConversation=false。仅打招呼、明确追问或需要澄清时listenNext=true；完整答复、执行完控制、已确定目标开始播放时为false。只有明确结束整个对话且没有后续新需求时endConversation=true，同时listenNext=false；停止播放或取消某项操作不等于结束对话。两个字段不得同时为true。禁止为了续聊添加无意义追问。'
                 : '');
         // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
         // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
@@ -2784,6 +2786,12 @@ mute_off｜取消静音
             const voice = (cfg.ttsEngine || 'azure') === 'bailian'
                 ? bailianVoiceFor(lang, cfg) : voiceFor(lang, cfg);
             const cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
+            if (cfg.cmdEnabled && !cmdObj) {
+                diagnosticStage = 'command.parse';
+                const error = new Error('模型返回不是唯一有效的指令JSON');
+                error.code = 'INVALID_COMMAND_JSON';
+                throw error;
+            }
             let intent = 'chat';
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
@@ -3149,7 +3157,10 @@ mute_off｜取消静音
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' failed totalMs=' + timing.total);
             log('[ai] ' + deviceId + ' 编排失败: ' + e.message);
             log('[ai-diagnostic] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(commandDiagnostic(diagnosticRaw, diagnosticStage, e)));
-            const fb = fallbackReply(cfg);
+            const commandRejected = ['command.parse', 'command.dispatch', 'music.execute', 'playbackScheduler.voice'].includes(diagnosticStage);
+            const fb = commandRejected
+                ? { sentences: [{ t: '指令格式或参数校验失败，未完成本次操作。请重新说明播放内容和定时时间。', u: '' }] }
+                : fallbackReply(cfg);
             commitReply(deviceId, Object.assign({ sid }, fb));
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
@@ -3321,7 +3332,8 @@ mute_off｜取消静音
                 if (!music) throw new Error('音乐功能不可用');
                 const plan = music.preview(id, obj.music, 'voice');
                 return { intent: 'music', valid: true, targets: [], reads: [], music: plan, message: '本机音乐授权校验通过；尚未播放' };
-            } catch (e) { return { intent: 'music', valid: false, targets: [], reads: [], message: e.message }; }
+            } catch (e) { return { intent: 'music', valid: false, targets: [], reads: [], message: e.message,
+                diagnostic: commandDiagnostic(JSON.stringify(obj), 'music.preview', e) }; }
         }
         if (obj.intent === 'device') {
             const acts = pickSelfActions(obj);
@@ -3376,6 +3388,10 @@ mute_off｜取消静音
             try { plan = parsed ? await textTestPlan(parsed, id, cfg) : { valid: false, message: '模型返回无法解析为 JSON' }; }
             catch (e) {
                 plan = { valid: false, message: e.message, diagnostic: commandDiagnostic(raw, 'textTestPlan', e) };
+            }
+            if (!plan.valid) {
+                plan.diagnostic = plan.diagnostic || commandDiagnostic(raw, 'textTestPlan');
+                log('[ai-diagnostic] source=text-test device=' + id + ' ' + JSON.stringify(plan.diagnostic));
             }
             const token = crypto.randomBytes(24).toString('hex');
             if (textTests.size >= 100) textTests.delete(textTests.keys().next().value);

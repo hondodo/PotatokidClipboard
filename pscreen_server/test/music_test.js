@@ -17,7 +17,7 @@ test('广播定时误嵌套模型信封必须拒绝且保留非法字段，不�
 test('模型诊断脱敏并保留嵌套结构与非法字段', () => {
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/ai_reply.js'), 'utf8');
     const diagnosticCode = source.slice(source.indexOf('    function commandDiagnostic('), source.indexOf('    async function resolveFollowup('));
-    const sandbox = {}; require('node:vm').createContext(sandbox);
+    const sandbox = { crypto: require('node:crypto') }; require('node:vm').createContext(sandbox);
     require('node:vm').runInContext(diagnosticCode, sandbox);
     const diagnostic = sandbox.commandDiagnostic(JSON.stringify({ intent: 'playback_schedule', token: 'SECRET', say: 'SECRET', playbackSchedule: { task: { command: { music: { op: 'play', source: 'radio' }, apiKey: 'SECRET' } } } }), 'textTestPlan', { invalidFields: ['$.music'] });
     assert.ok(!JSON.stringify(diagnostic).includes('SECRET'));
@@ -25,6 +25,19 @@ test('模型诊断脱敏并保留嵌套结构与非法字段', () => {
     assert.equal(diagnostic.invalidFields[0], '$.music');
     assert.ok(source.includes('afterMin必须在task层，不能放在schedule内'));
     assert.ok(!source.includes('"command":完整music播放指令'));
+    const actualFailure = '{"intent":"chat","say":"珠江经济台已经在放了，还有别的要帮忙吗？"}\n\nuser{"intent":"chat","say":"珠江经济台已经在放了，还有别的要帮忙吗？","listenNext":false,"endConversation":false}';
+    assert.equal(sandbox.parseCommand(actualFailure), null);
+    for (const raw of ['{"intent":"music"}{"intent":"playback_schedule"}', '[{"intent":"music"}]', 'user{"intent":"music"}', '{"intent":"music"} tail', '{"say":"SECRET']) {
+        assert.equal(sandbox.parseCommand(raw), null);
+        const failed = sandbox.commandDiagnostic(raw, 'command.parse');
+        assert.equal(failed.modelJson, '[unparseable]');
+        assert.ok(!JSON.stringify(failed).includes('SECRET'));
+        assert.equal(failed.rawSha256.length, 64);
+    }
+    assert.equal(sandbox.parseCommand('```json\n{"intent":"chat","say":"brace } and {"}\n```').intent, 'chat');
+    assert.ok(source.indexOf("throw error;", source.indexOf("if (cfg.cmdEnabled && !cmdObj)")) < source.indexOf("music.execute(deviceId, cmdObj.music"));
+    assert.ok(source.includes('未完成本次操作'));
+    assert.ok(source.includes('禁止先输出示例再输出补全版'));
 });
 
 test('ID3v2 UTF16中文标题歌手专辑优先于文件名', async () => {
