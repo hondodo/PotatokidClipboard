@@ -31,6 +31,30 @@ test('voice fallback preserves real inbox result instead of speaking raw JSON', 
     assert.equal(finalizeVoiceAnswer('', JSON.stringify(cmd), cmd).answer, '你好');
     assert.equal(finalizeVoiceAnswer('动作未授权，我没有执行', '{}', {}).answer, '动作未授权，我没有执行');
 });
+test('inbox confirmation enables followup only while enabled, audible and pending', () => {
+    const fs = require('node:fs');
+    const vm = require('node:vm');
+    const source = fs.readFileSync(require.resolve('../server/ai_reply'), 'utf8');
+    const listenExpr = source.match(/const listenNext = ([\s\S]*?);/)[1];
+    const allowedExpr = source.match(/const allowed = f\.enabled([\s\S]*?);/)[0];
+    const { service, advance } = setup();
+    service.execute('a', { op: 'status' });
+    const state = { ended: false, intent: 'inbox', cmdObj: {}, inboxVoice: service, deviceId: 'a', id: 'a',
+        f: { enabled: true, strategy: 'model' }, allAudio: true,
+        r: { intent: 'inbox', listenNext: true, ended: false, fallback: false } };
+    const listen = () => vm.runInNewContext(listenExpr, state);
+    const allowed = () => vm.runInNewContext('(() => { ' + allowedExpr + '\nreturn allowed; })()', state);
+    assert.equal(listen(), true); assert.equal(allowed(), true);
+    state.f.enabled = false; assert.equal(allowed(), false); state.f.enabled = true;
+    state.allAudio = false; assert.equal(allowed(), false); state.allAudio = true;
+    state.r.fallback = true; assert.equal(allowed(), false); state.r.fallback = false;
+    state.r.ended = true; assert.equal(allowed(), false); state.r.ended = false;
+    advance(60001); assert.equal(listen(), false); assert.equal(allowed(), false);
+    service.execute('a', { op: 'status' }); service.execute('a', { op: 'cancel' });
+    assert.equal(listen(), false); assert.equal(allowed(), false);
+    state.r.intent = 'music'; state.f.strategy = 'always'; assert.equal(allowed(), false);
+    state.r.intent = 'chat'; state.r.listenNext = false; assert.equal(allowed(), true);
+});
 function setup() {
     let time = 1000, seq = 0;
     const data = { a: [{ id: '1', createdAt: 1, read: false }, { id: '2', createdAt: 2, read: false }], b: [] };

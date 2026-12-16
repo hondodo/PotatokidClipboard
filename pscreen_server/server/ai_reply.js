@@ -3036,7 +3036,8 @@ mute_off｜取消静音
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' serverTotalMs=' + timing.total);
             const ended = /再见|不用了|不需要了|结束对话|停止对话|别听了|退出对话/.test(question);
-            const listenNext = !ended && intent === 'chat' && cmdObj?.listenNext === true;
+            const listenNext = !ended && ((intent === 'chat' && cmdObj?.listenNext === true)
+                || (intent === 'inbox' && inboxVoice?.context(deviceId).awaitingConfirmation === true));
             // oled-9.1 分块续播：streamMeta 必须作为嵌套对象落盘。replyFor/chunk/续合三处
             // 都读 r.streamMeta.*；以前 Object.assign 把字段拍平到顶层，落盘后 streamMeta
             // 丢失，@stream: 从未真正下发、续合第一轮就 break（chunkReady 恒为 1）。
@@ -3499,8 +3500,10 @@ mute_off｜取消静音
             // 分块续播应答在首块提交时后续页尚未合成（u 为空，后台逐块补齐）；
             // followup 在应答刚到时就取，不能按「每句都已有 u」判定，否则长回答永远禁跟问。
             const allAudio = r.streamMeta?.streaming ? r.sentences?.length > 0 : r.sentences?.every(s => !!s.u);
-            const allowed = f.enabled && !r.fallback && !r.ended && r.intent === 'chat'
-                && allAudio && (f.strategy === 'always' || r.listenNext === true);
+            const allowed = f.enabled && !r.fallback && !r.ended && allAudio
+                && ((r.intent === 'chat' && (f.strategy === 'always' || r.listenNext === true))
+                    || (r.intent === 'inbox' && r.listenNext === true
+                        && inboxVoice?.context(id).awaitingConfirmation === true));
             actions.push('followup:' + (allowed ? f.maxTurns : 0) + ':' + f.delayMs);
         }
         return res.end(actions.join(','));
