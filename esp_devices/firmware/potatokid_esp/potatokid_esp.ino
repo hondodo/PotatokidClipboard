@@ -343,7 +343,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           「最长块时长×总块数」上界（实测 30 句 6 块 = 51608×6 = 309648ms），旧固件
 //           旧阈值 180000ms 直接 return 丢弃整条应答 → 设备 poll hit=1 却一直「等待」。
 //           同步把 @page/@cont 的 duration 上限也放宽，长回答（>3 分钟）不再被拒收。
-static const char *APP_VER             = "oled-9.9";
+// oled-9.10：音乐断点续播——播放中/被打断时上报断点 posMs，服务端保留会话；应答、留言、
+//           录音、闹钟结束后自动从断点续播；显式停止/新点播/切歌不恢复；音乐播放中来新留言
+//           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
+//           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
+static const char *APP_VER             = "oled-9.10";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -552,6 +556,20 @@ uint16_t aiMicLevel = 0;
 char musicScreenName[128] = {0};
 bool musicOwnsAmp = false;
 uint32_t musicOwnEpoch = 0;
+// oled-9.10：音乐断点续播/打断恢复状态（仅主循环读写，netTask 只经 ampReq 队列通信）
+char musicCurId[40] = {0};            // 当前音乐任务 id（"mu"+job）；非空=音乐占用/待播
+uint32_t musicBaseMs = 0;             // 续播起点（resume 指令带的 posMs，或暂停时记录的断点）
+bool musicPausedUi = false;           // 屏幕提示用：音乐处于暂停态
+bool musicSilentStop = false;         // true=服务端 stop/新点播/切歌 触发的停播，不上报 paused
+char musicPauseSeenJob[32] = {0};     // 已执行过的 pause 指令 job（避免每轮重复）
+char speechPreemptId[40] = {0};       // netTask → 主循环：音乐播放中来语音/闹钟/留言，请先暂停音乐再播
+char speechPreemptUrl[384] = {0};
+uint8_t speechPreemptRem = 0, speechPreemptStop = 0;
+volatile bool speechPreemptHit = false;
+portMUX_TYPE speechPreemptMux = portMUX_INITIALIZER_UNLOCKED;
+volatile bool speechJobQueued = false; // 已投递 AMP_SPEECH（含排队/下载/播放），期间不允许音乐自动续播抢占
+// oled-9.10：后台可配「音乐播放时保持音乐屏常驻」（默认关：状态变化短暂提示后回主屏）
+bool musicKeepScreen = false;
 volatile bool musicPendingHit = false;
 portMUX_TYPE musicMailboxMux = portMUX_INITIALIZER_UNLOCKED;
 char musicMailbox[512] = {0};
@@ -697,7 +715,7 @@ static volatile uint32_t diagEndUnderrun = 0;
 // 所有出声（列表 / 后台语音 / 提示音）走同一状态机，避免两个任务抢同一路 I2S。
 // 录音试听仍由 serviceRecSession 分块写，但用 ampBusy() 与这里互斥。
 enum AmpKind : uint8_t { AMP_NONE = 0, AMP_LIST = 1, AMP_SPEECH = 2, AMP_BEEP = 3 };
-enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2 };
+enum AmpReqType : uint8_t { AMPREQ_NONE = 0, AMPREQ_DOWNLOAD = 1, AMPREQ_REPORT = 2, AMPREQ_MUSIC_PAUSED = 3, AMPREQ_MUSIC_RESUMED = 4 };
 struct AmpJob {
   uint8_t  kind = AMP_NONE;        // AmpKind：下载后的播放类型
   uint8_t  type = AMPREQ_NONE;     // AmpReqType：请求类型
@@ -1842,6 +1860,8 @@ void loadCreds() {
   autoUpdate = prefs.getBool("auto", true);
   // oled-7.87：播放/思考期间暂停唤醒识别（默认开，后台可关）。
   kwsQuietOnPlay = prefs.getBool("kwsquiet", true);
+  // oled-9.10：音乐播放时是否常驻音乐屏（默认关：仅状态变化短暂提示）。
+  musicKeepScreen = prefs.getBool("musickeep", false);
   deviceRole = prefs.getString("role", "master");
   if (deviceRole != "slave") deviceRole = "master";
   masterMac = prefs.getString("master", "");
@@ -2410,6 +2430,7 @@ void reportToServer(bool isRegister) {
   body += ",\"sleep\":" + String(sleepSeconds);
   body += ",\"otachk\":" + String(otaCheckSec);
   body += ",\"recsec\":" + String(recMaxSec);
+  body += ",\"musickeep\":" + String(musicKeepScreen ? 1 : 0);
   body += ",\"pir\":" + String(pirPin);
   body += ",\"net\":" + String(netSlot);
   body += ",\"batpin\":" + String(batPin);
@@ -3228,6 +3249,7 @@ bool applyDeviceConfig(const String &text) {
   String role = deviceRole, master = masterMac;
   bool autoUpd = autoUpdate;
   bool quietPlay = kwsQuietOnPlay;   // oled-7.87：播放期间暂停唤醒（后台可关）
+  bool keepMusicScreen = musicKeepScreen;   // oled-9.10：音乐播放时是否常驻音乐屏
   int sleepS = sleepSeconds, pir = pirPin, net = netSlot, batp = batPin, batd = batDiv;
   int recs = recMaxSec;
   int count = btnCount;
@@ -3262,6 +3284,9 @@ bool applyDeviceConfig(const String &text) {
     } else if (k == "kwsquiet") {
       // oled-7.87：播放/思考期间是否暂停唤醒识别（默认开）。
       quietPlay = (v != "0");
+    } else if (k == "musickeep") {
+      // oled-9.10：音乐播放时是否常驻音乐屏（默认关）。
+      keepMusicScreen = (v == "1");
     } else if (k == "sleep") {
       sleepS = v.toInt();
     } else if (k == "otachk") {
@@ -3348,6 +3373,8 @@ bool applyDeviceConfig(const String &text) {
   prefs.putBool("auto", autoUpd);
   prefs.putBool("kwsquiet", quietPlay);
   kwsQuietOnPlay = quietPlay;
+  prefs.putBool("musickeep", keepMusicScreen);
+  musicKeepScreen = keepMusicScreen;
   prefs.putInt("sleep", sleepS);
   prefs.putInt("pir", pir);
   prefs.putInt("netslot", net);
@@ -5367,7 +5394,7 @@ void aiParseReply(const String &raw) {
   if (voiceList[0].name.startsWith("@music:")) {
     voiceList[0].name.substring(7).toCharArray(musicScreenName, sizeof(musicScreenName));
     voiceListMode = 0; voiceListCount = 0; aiBatchCount = 0; aiLastCount = 0;
-    musicScreenUntil = millis() + 15000;
+    musicScreenUntil = millis() + 5000;   // oled-9.10：状态提示短暂显示，不长期占屏
     toastUntil = 0;
     oledShow("我的音乐", musicScreenName, "正在准备…");
     return;
@@ -5760,6 +5787,22 @@ void serviceRecSession() {
 // 取到任务后下载到 PSRAM，用第二路 I2S（17/18/47）推给 MAX98357。
 // MAX98357 没有音量脚，音量在这里按 ampVolume 做软件衰减。
 
+// oled-9.10：音乐断点续播辅助。位置 = 续播起点 musicBaseMs + 本次已写入 I2S 的帧数换算毫秒。
+static uint32_t musicPosMs() {
+  if (!musicCurId[0]) return musicBaseMs;
+  uint32_t rate = streamRate ? streamRate : 44100;
+  return musicBaseMs + (uint32_t)((uint64_t)diagPlayFrames * 1000ULL / rate);
+}
+static void musicQueuePausedReport(const char *idWithMu, uint32_t posMs) {
+  if (!idWithMu || !idWithMu[0]) return;
+  AmpJob r;
+  r.type = AMPREQ_MUSIC_PAUSED;
+  r.len = posMs;
+  strncpy(r.id, idWithMu, sizeof(r.id) - 1);
+  ampReqPush(r);
+  espEvent("[music] paused report id=%s pos=%ums", idWithMu, (unsigned)posMs);
+}
+
 static void ampSetUi(uint8_t state) {
   ampUiState = state;
   ampUiSeq++;
@@ -5993,7 +6036,13 @@ static void ampFinishPlay(bool ok) {
     alarmJobId[0] = 0;
     espEvent("[alarm] ring off (finished)");
   }
-  if (String(j.id).startsWith("mu")) musicOwnsAmp = false;
+  if (String(j.id).startsWith("mu")) {
+    musicOwnsAmp = false;
+    musicCurId[0] = 0;
+    musicBaseMs = 0;
+    musicPausedUi = false;
+  }
+  if (j.kind == AMP_SPEECH) speechJobQueued = false;
   // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
   // 避免它永远卡在 pending（后续 releasePrefetchIfReady 不会再被调用）。
   if (ampPrefPendingOn) {
@@ -6103,7 +6152,20 @@ static void ampFinishPlay(bool ok) {
 static void ampStopPlay() {
   espEvent("[i2s] ampStopPlay needEnd=%d busy=%d", ampI2sNeedEnd ? 1 : 0,
            ampBusy() ? 1 : 0);
+  // oled-9.10：音乐被打断/被暂停：先记下 job 与断点位置，清完队列后再上报服务端。
+  // musicSilentStop=true 表示服务端 stop/新点播/切歌触发的停播，不是打断，不上报 paused。
+  char pausedMusicId[40] = {0};
+  uint32_t pausedMusicPos = 0;
+  bool musicPausedReport = false;
+  if (musicCurId[0] && !musicSilentStop) {
+    strncpy(pausedMusicId, musicCurId, sizeof(pausedMusicId) - 1);
+    pausedMusicPos = musicPosMs();
+    musicPausedReport = true;
+  }
   musicOwnsAmp = false;
+  musicCurId[0] = 0;
+  musicBaseMs = musicPausedReport ? pausedMusicPos : 0;   // 记住断点，供再次暂停上报
+  speechJobQueued = false;
   char stoppedAlarmId[sizeof(alarmJobId)] = {0};
   // oled-9.9：无论哪种停止模式（any_key/assigned_key/auto）或哪种打断入口
   // （录音/提问/重播/留言/音乐/新回答抢占/远程），只要打断正在响的闹钟，
@@ -6147,6 +6209,14 @@ static void ampStopPlay() {
     strncpy(r.id, stoppedAlarmId, sizeof(r.id) - 1);
     ampReqPush(r);
     espEvent("[alarm] report done id=%s", stoppedAlarmId);
+  }
+  // oled-9.10：音乐断点上报同样必须在 ampReqClear 之后入队
+  if (musicPausedReport) {
+    musicQueuePausedReport(pausedMusicId, pausedMusicPos);
+    diagPlayFrames = 0;
+    diagPlayStartMs = 0;
+    musicPausedUi = true;
+    musicScreenUntil = millis() + 5000;
   }
   ampSetUi(0);
 }
@@ -6965,12 +7035,40 @@ static void serviceAmpRequests() {
       }
       continue;
     }
+    // oled-9.10：音乐断点上报 / 续播确认（独立于播放完成回报；失败重试一次）
+    if (req.type == AMPREQ_MUSIC_PAUSED || req.type == AMPREQ_MUSIC_RESUMED) {
+      String jobId = String(req.id);
+      if (jobId.startsWith("mu")) jobId = jobId.substring(2);
+      String path = req.type == AMPREQ_MUSIC_PAUSED ? "/api/device/esp/music/paused" : "/api/device/esp/music/resumed";
+      String body = "{\"deviceId\":\"" + deviceId + "\",\"job\":\"" + jobId + "\"";
+      if (req.type == AMPREQ_MUSIC_PAUSED) body += ",\"posMs\":" + String((unsigned long)req.len);
+      body += "}";
+      for (uint8_t attempt = 0; attempt < 2; attempt++) {
+        if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) break;
+        WiFiClient client;
+        HTTPClient http;
+        int code = -1;
+        if (http.begin(client, serverBase + path)) {
+          http.setTimeout(5000);
+          http.addHeader("Content-Type", "application/json");
+          code = http.POST((uint8_t *)body.c_str(), body.length());
+          http.end();
+        }
+        if (code == 200) break;
+        vTaskDelay(pdMS_TO_TICKS(200));
+      }
+      continue;
+    }
     if (req.type != AMPREQ_DOWNLOAD || !req.url[0]) continue;
     // 录音/切条已经打断过播放：这条旧请求作废，不要再出声。
-    if (req.epoch != ampEpoch) continue;
+    if (req.epoch != ampEpoch) {
+      if (req.kind == AMP_SPEECH) speechJobQueued = false;
+      continue;
+    }
     if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) {
       // 网络断了：回报失败，别让队列卡住。
       if (req.kind == AMP_SPEECH) {
+        speechJobQueued = false;
         AmpJob r;
         r.type = AMPREQ_REPORT;
         r.jobOk = false;
@@ -7026,7 +7124,7 @@ static void serviceAmpRequests() {
     espEvent("[amp] whole id=%s ring=%d", req.id, streamRing ? 1 : 0);   // oled-7.80 诊断
     uint8_t *wav = ampDownload(String(req.url), &len);
     // 下载途中被录音打断：结果直接丢弃，否则录完试听时又会冒出旧留言。
-    if (wav && req.epoch != ampEpoch) { free(wav); ampSetUi(0); continue; }
+    if (wav && req.epoch != ampEpoch) { free(wav); if (req.kind == AMP_SPEECH) speechJobQueued = false; ampSetUi(0); continue; }
     if (wav) {
       req.wav = wav;
       req.len = (uint32_t)len;
@@ -7040,6 +7138,7 @@ static void serviceAmpRequests() {
         ampDonePush(req);                             // 主循环取走并启动播放
       }
     } else if (req.kind == AMP_SPEECH) {
+      speechJobQueued = false;
       AmpJob r;
       r.type = AMPREQ_REPORT;
       r.jobOk = false;
@@ -7088,14 +7187,18 @@ static void pollSpeechPlayback() {
   // 是崩溃高发区）。用户按「新留言 / 语音列表」手动播放不受影响。
   if (runMode != MODE_NORMAL) return;
   if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
-  if (ampBusy()) return;                              // 试听/列表/后台播放中，等下一轮
+  // oled-9.10：音乐播放中也要轮询新留言/闹钟/提醒——取到后请主循环先暂停音乐（记断点），
+  // 播完该条语音后服务端会下发 resume 自动续播。其它播放占用仍等下一轮。
+  const bool musicActive = musicCurId[0] != 0;
+  if (ampBusy() && !musicActive) return;              // 试听/列表/后台播放中，等下一轮
+  if (speechJobQueued || speechPreemptHit) return;    // 已有待播语音（含抢占请求），不重复投递
   // oled-7.79【长语音永不起播修复】：流式下载攒够 STREAM_PREFILL(64KB) 之前，
   // ampCur.kind 还是 AMP_NONE，ampBusy() 拦不住 → 每轮轮询都重新投递 → 投递方
   // streamEpoch++ → 在途 streamTask 检测到代次变化静默退出 → 新连接从头再下。
   // 只要首块数据在轮询间隔内到不了 64KB（≈13KB/s）就永远攒不满，实测 298s 语音
   // 每 6.14s 重下一次、70+ 次都不断（服务端 morgan 只有请求行、无完成行）。
   // 现在：有在途流且 45s 内收到过字节 → 不重复投递；真僵死才允许重来。
-  if (streamActive && (millis() - streamProgressAt) < STREAM_STALE_MS) return;
+  if (!musicActive && streamActive && (millis() - streamProgressAt) < STREAM_STALE_MS) return;
   // oled-7.80 诊断：7.79 的门闸在实机没拦住（服务端每 8.9s 一次重下），
   // 先把三个判据打出来，看是 streamActive 假、progressAt 过期，还是根本没走流式。
   espEvent("[poll] go act=%d prog=%u ring=%d", (int)streamActive,
@@ -7123,7 +7226,22 @@ static void pollSpeechPlayback() {
   if (strcmp(vSm, "any_key") == 0) req.remStop = 1;
   else if (strcmp(vSm, "assigned_key") == 0) req.remStop = 2;
   else if (strcmp(vSm, "auto") == 0) req.remStop = 3;
-  ampReqPush(req);
+  if (musicActive) {
+    // 音乐播放中：不能在本任务里动 I2S，交给主循环先 ampStopPlay（上报断点）再投递本条
+    taskENTER_CRITICAL(&speechPreemptMux);
+    strncpy(speechPreemptId, req.id, sizeof(speechPreemptId) - 1);
+    speechPreemptId[sizeof(speechPreemptId) - 1] = 0;
+    strncpy(speechPreemptUrl, req.url, sizeof(speechPreemptUrl) - 1);
+    speechPreemptUrl[sizeof(speechPreemptUrl) - 1] = 0;
+    speechPreemptRem = req.remKind;
+    speechPreemptStop = req.remStop;
+    speechPreemptHit = true;
+    taskEXIT_CRITICAL(&speechPreemptMux);
+    espEvent("[speech] preempt music id=%s", req.id);
+    return;
+  }
+  // 投递成功才置 speechJobQueued（队列满时下一轮 poll 还会取到同一条）
+  if (ampReqPush(req)) speechJobQueued = true;
 }
 
 // 短提示音：新留言与列表到边界时用，不打断正在播放/试听的音频。
@@ -7701,8 +7819,12 @@ void drawMain() {
     drawThinking();
     return;
   }
-  if (musicScreenUntil && (int32_t)(musicScreenUntil - millis()) > 0) {
-    oledShow("我的音乐", musicScreenName, ampUiState == 2 ? "正在播放" : "正在准备…");
+  // oled-9.10：音乐屏默认只在状态变化时短暂提示（musicScreenUntil），不长期占屏；
+  // 后台开启 musicKeepScreen 后，播放期间常驻（暂停/未播放时仍只短暂提示）。
+  const bool musicKeepNow = musicKeepScreen && musicCurId[0] && !musicPausedUi;
+  if (musicKeepNow || (musicScreenUntil && (int32_t)(musicScreenUntil - millis()) > 0)) {
+    oledShow("我的音乐", musicScreenName,
+             musicPausedUi ? "已暂停" : (ampUiState == 2 ? "正在播放" : "正在准备…"));
     return;
   }
   if (fwAvailable) {
@@ -8414,11 +8536,17 @@ void netTask(void *) {
         && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
       lastMusicPoll = millis();
       String musicBody;
-      if (getText("/api/device/esp/music/pending?deviceId=" + deviceId, musicBody)
-          && musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
+      if (getText("/api/device/esp/music/pending?deviceId=" + deviceId, musicBody)) {
         portENTER_CRITICAL(&musicMailboxMux);
-        musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
-        musicPendingHit = true;
+        if (musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
+          musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
+          musicPendingHit = true;
+        } else {
+          // oled-9.10：服务端返回空（如用户暂停停稳后）必须清掉旧邮箱，
+          // 否则主循环可能拿上一条 resume 旧指令重复执行。
+          musicMailbox[0] = 0;
+          musicPendingHit = false;
+        }
         portEXIT_CRITICAL(&musicMailboxMux);
       }
     }
@@ -9603,6 +9731,32 @@ void loop() {
     aiPollRaw = "";
     if (raw.length()) aiParseReply(raw);
   }
+  // oled-9.10：音乐播放中来新留言/闹钟/提醒 → 先暂停音乐（上报断点），再播这条语音；
+  // 语音播完后服务端的 pending 会下发 resume，自动从断点续播音乐。
+  if (speechPreemptHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
+    char sid[40], surl[384];
+    uint8_t srem, sstop;
+    taskENTER_CRITICAL(&speechPreemptMux);
+    memcpy(sid, speechPreemptId, sizeof(sid));
+    memcpy(surl, speechPreemptUrl, sizeof(surl));
+    srem = speechPreemptRem; sstop = speechPreemptStop;
+    speechPreemptHit = false;
+    taskEXIT_CRITICAL(&speechPreemptMux);
+    if (musicCurId[0]) {
+      ampStopPlay();       // 打断音乐：上报 paused(posMs)，稍后自动续播
+    } else if (ampBusy() || streamActive || voiceListMode || alarmRinging) {
+      sid[0] = 0;          // 通道被别的占用：放弃本次抢占，netTask 下一轮 poll 会再取到同一条
+    }
+    if (sid[0]) {
+      AmpJob request;
+      request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
+      strncpy(request.id, sid, sizeof(request.id) - 1);
+      strncpy(request.url, surl, sizeof(request.url) - 1);
+      request.remKind = srem; request.remStop = sstop;
+      if (ampReqPush(request)) speechJobQueued = true;
+      espEvent("[speech] start id=%s rem=%u", sid, (unsigned)srem);
+    }
+  }
   if (musicPendingHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
     char musicRaw[512];
     portENTER_CRITICAL(&musicMailboxMux);
@@ -9612,38 +9766,104 @@ void loop() {
     String raw(musicRaw);
     int p = raw.indexOf('|');
     String job = p == 24 ? raw.substring(0, p) : String();
-    if (job.length() && job != musicSeenJob) {
-      bool ownMusic = (musicOwnsAmp && musicOwnEpoch == ampEpoch)
-          || String(ampCur.id).startsWith("mu");
-      bool stop = raw.substring(p + 1) == "stop";
-      if (stop) {
-        // oled-9.9：响铃时收到音乐停止指令也按「停钟并报 done」处理。
-        if (ownMusic || alarmRinging) ampStopPlay();
-        musicSeenJob = job;
-      } else {
-        // oled-9.9：响铃时点播音乐 = 先停闹钟并报 done（ampStopPlay 统一补报），再放音乐。
-        const bool stoppedAlarmForMusic = alarmRinging;
-        if (stoppedAlarmForMusic) {
-          espEvent("[music] preempt alarm for job=%s", job.c_str());
-          ampStopPlay();
-        }
-        if ((!ampBusy() && !streamActive && !voiceListMode) || ownMusic || stoppedAlarmForMusic) {
-        int q = raw.indexOf('|', p + 1), r = q >= 0 ? raw.indexOf('|', q + 1) : -1;
-        if (q > p && r > q && raw.substring(p + 1, q) == "play") {
-          if (ownMusic) ampStopPlay();
-          AmpJob request;
-          request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
-          strncpy(request.id, ("mu" + job).c_str(), sizeof(request.id) - 1);
-          strncpy(request.url, raw.substring(q + 1, r).c_str(), sizeof(request.url) - 1);
-          if (ampReqPush(request)) {
-            raw.substring(r + 1).toCharArray(musicScreenName, sizeof(musicScreenName));
-            musicScreenUntil = millis() + 15000;
-            musicSeenJob = job;
-            musicOwnsAmp = true;
-            musicOwnEpoch = ampEpoch;
-            espEvent("[music] start job=%s", job.c_str());
+    if (job.length()) {
+      int q = raw.indexOf('|', p + 1);
+      String cmd = (q > p) ? raw.substring(p + 1, q) : raw.substring(p + 1);
+      bool musicBusyNow = musicCurId[0] != 0;
+      if (cmd == "stop") {
+        if (job != musicSeenJob) {
+          if (musicBusyNow || alarmRinging) {
+            // oled-9.9：响铃时收到停止指令也按「停钟并报 done」处理；音乐是显式停止，不上报 paused。
+            bool prevSilent = musicSilentStop; musicSilentStop = true;
+            ampStopPlay();
+            musicSilentStop = prevSilent;
           }
+          musicSeenJob = job;
+          musicPausedUi = false;
+          musicBaseMs = 0;
+          espEvent("[music] stop job=%s", job.c_str());
         }
+      } else if (cmd == "pause") {
+        if (job != musicPauseSeenJob) {
+          strncpy(musicPauseSeenJob, job.c_str(), sizeof(musicPauseSeenJob) - 1);
+          musicSeenJob = job;
+          int r = raw.indexOf('|', q + 1);
+          if (r > q) raw.substring(r + 1).toCharArray(musicScreenName, sizeof(musicScreenName));
+          if (musicBusyNow) {
+            ampStopPlay();   // 内部上报 paused(posMs)
+          } else {
+            // 音乐已处于暂停/未播：按当前断点补报，结束服务端的 pausePending
+            String mid = "mu" + job;
+            musicQueuePausedReport(mid.c_str(), musicBaseMs);
+          }
+          musicPausedUi = true;
+          musicScreenUntil = millis() + 5000;
+          espEvent("[music] pause cmd job=%s", job.c_str());
+        }
+      } else if (cmd == "play" || cmd == "resume") {
+        const bool resumeCmd = (cmd == "resume");
+        if (job != musicSeenJob && q > p) {
+          int r = raw.indexOf('|', q + 1);
+          if (r > q) {
+            String url = raw.substring(q + 1, r);
+            String name;
+            uint32_t posMs = 0;
+            if (resumeCmd) {
+              int s2 = raw.indexOf('|', r + 1);
+              if (s2 > r) {
+                name = raw.substring(r + 1, s2);
+                posMs = (uint32_t)strtoul(raw.substring(s2 + 1).c_str(), nullptr, 10);
+              } else name = raw.substring(r + 1);
+            } else name = raw.substring(r + 1);
+            // oled-9.9：响铃时新点播音乐 = 先停闹钟并报 done 再放音乐；自动续播不抢闹钟。
+            const bool stoppedAlarmForMusic = alarmRinging && !resumeCmd;
+            bool canStart;
+            if (resumeCmd) {
+              // 续播：必须播放通道空闲，且不处于应答/列表；留言批量播完后的空闲列表可退出后续播。
+              // speechJobQueued 拦住“刚暂停音乐、语音还排在队列里”的窗口，避免音乐抢先恢复。
+              canStart = !ampBusy() && !streamActive && !speechJobQueued && !alarmRinging
+                  && (voiceListMode == 0 || voiceListMode == 2);
+            } else {
+              canStart = !speechJobQueued && ((!ampBusy() && !streamActive && !voiceListMode) || musicBusyNow || stoppedAlarmForMusic);
+            }
+            if (canStart) {
+              if (musicBusyNow) {
+                // 换曲/新点播：静默停旧曲（不上报 paused），旧 job 的断点直接丢弃
+                bool prevSilent = musicSilentStop; musicSilentStop = true;
+                ampStopPlay();
+                musicSilentStop = prevSilent;
+              } else if (stoppedAlarmForMusic) {
+                espEvent("[music] preempt alarm for job=%s", job.c_str());
+                ampStopPlay();
+              }
+              if (voiceListMode == 2) { voiceListMode = 0; toastUntil = 0; }
+              AmpJob request;
+              request.type = AMPREQ_DOWNLOAD; request.kind = AMP_SPEECH; request.epoch = ampEpoch;
+              String fullId = "mu" + job;
+              strncpy(request.id, fullId.c_str(), sizeof(request.id) - 1);
+              strncpy(request.url, url.c_str(), sizeof(request.url) - 1);
+              if (ampReqPush(request)) {
+                name.toCharArray(musicScreenName, sizeof(musicScreenName));
+                strncpy(musicCurId, fullId.c_str(), sizeof(musicCurId) - 1);
+                musicBaseMs = resumeCmd ? posMs : 0;
+                diagPlayFrames = 0;           // 本次播放位置从 0 起算（续播基数为 musicBaseMs）
+                diagPlayStartMs = 0;
+                musicPausedUi = false;
+                musicScreenUntil = millis() + 5000;   // 状态变化短暂提示，不长期占屏
+                musicSeenJob = job;
+                musicPauseSeenJob[0] = 0;
+                musicOwnsAmp = true;
+                musicOwnEpoch = ampEpoch;
+                if (resumeCmd) {
+                  AmpJob rr;
+                  rr.type = AMPREQ_MUSIC_RESUMED;
+                  strncpy(rr.id, fullId.c_str(), sizeof(rr.id) - 1);
+                  ampReqPush(rr);             // 让服务端退出“被打断暂停”状态
+                }
+                espEvent("[music] %s job=%s pos=%ums", resumeCmd ? "resume" : "play", job.c_str(), (unsigned)musicBaseMs);
+              }
+            }
+          }
         }
       }
     }
@@ -9754,9 +9974,9 @@ void loop() {
       if (st == 2) aiShownPage = voiceListSel;
       if (st != 0) showVoiceList();
     }
-    else if (musicOwnsAmp || String(ampCur.id).startsWith("mu")) {
+    else if (musicOwnsAmp || musicCurId[0] || String(ampCur.id).startsWith("mu")) {
       toastUntil = 0;
-      if (st == 2) musicScreenUntil = millis() + 3000;
+      if (st == 2) musicScreenUntil = millis() + 5000;
       drawMain();
     }
     else if (st == 1) oledToast("语音", "下载中…", "", 60000);

@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const ID = /^[a-f0-9]{24}$/;
 const uid = () => crypto.randomBytes(12).toString('hex');
+// 与 esp_audio_transcode.js 的 OUTPUT_BITRATE='96k' 对应：96kbps = 12000 字节/秒 = 12 字节/毫秒
+const MP3_BYTES_PER_MS = 12;
 
 async function identifyMusic(buffer, filename) {
     const warnings = [];
@@ -54,7 +56,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
         if (Object.keys(input).some(k => !keys.includes(k))) throw new Error('音乐指令不允许目标设备或额外参数');
         const op = input.op;
-        if (!['play', 'next', 'previous', 'stop'].includes(op)) throw new Error('不支持的音乐操作');
+        if (!['play', 'next', 'previous', 'stop', 'pause', 'resume'].includes(op)) throw new Error('不支持的音乐操作');
         if (op !== 'play') {
             if (Object.keys(input).some(k => k !== 'op')) throw new Error('控制指令只允许 op 字段');
             return { op };
@@ -156,17 +158,34 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         const p = plan(deviceId, input, origin);
         if (prepared && (JSON.stringify(prepared.cmd) !== JSON.stringify(p.cmd) || JSON.stringify(prepared.candidateTracks) !== JSON.stringify(p.tracks))) throw new Error('授权或候选歌曲已变化，请重新解析');
         let s = sessions.get(deviceId);
+        let resumedFromPause = false;
         if (p.cmd.op === 'play') {
             const selected = prepared || preview(deviceId, input, origin);
             const queue = selected.tracks.slice();
             if (new Set(queue).size !== queue.length || queue.some(id => !p.tracks.includes(id)) || queue.length !== Math.min(p.cmd.limit ?? p.tracks.length, p.tracks.length)) throw new Error('预览队列无效，请重新解析');
-            s = { cmd: p.cmd, queue, origin, index: 0, job: uid(), stopped: false, name: p.name };
+            s = { cmd: p.cmd, queue, origin, index: 0, job: uid(), stopped: false, name: p.name, paused: false, pausedBy: '', posMs: 0, pausePending: false, resumePending: false };
             sessions.set(deviceId, s); select(deviceId, s, 0);
-        } else if (p.cmd.op === 'stop') { s.stopped = true; s.job = uid(); }
-        else {
+        } else if (p.cmd.op === 'stop') {
+            s.stopped = true; s.paused = false; s.pausedBy = ''; s.pausePending = false; s.resumePending = false; s.posMs = 0; s.job = uid();
+        } else if (p.cmd.op === 'pause') {
+            // 暂停：保留队列与当前曲目。设备可能正在播（需要它上报断点位置），也可能已被打断暂停
+            //（此时设备可能已自动续播，仍需下发 pause 让它停下并回报断点）；已停稳的重复暂停幂等。
+            if (s.paused && s.pausedBy === 'user' && !s.pausePending) { /* 已停稳，幂等 */ }
+            else { s.paused = true; s.pausedBy = 'user'; s.pausePending = true; }
+        } else if (p.cmd.op === 'resume') {
+            if (s.paused) {
+                const stillPlaying = s.pausePending;   // 设备尚未真正停下：从当前曲开头重播
+                s.paused = false; s.pausedBy = ''; s.pausePending = false;
+                if (stillPlaying) s.posMs = 0;
+                s.resumePending = true;
+                s.job = uid();
+                resumedFromPause = true;
+            }
+        } else {
             const previousTrack = s.queue[s.index];
             // Voice control must keep enforcing live grants, even for a button-created queue.
             if (origin === 'voice') s.origin = 'voice';
+            s.paused = false; s.pausedBy = ''; s.pausePending = false; s.resumePending = false; s.posMs = 0;
             select(deviceId, s, p.cmd.op === 'next' ? 1 : -1);
             // Explicit next is not natural completion: at the end, choose a different
             // song from the original live source. Never expand natural playback limits.
@@ -183,6 +202,8 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         }
         const message = s.stopped
             ? (p.cmd.op === 'stop' ? '音乐已停止' : p.cmd.op === 'play' ? '排除后没有可播放的歌曲' : p.cmd.op === 'previous' ? '没有上一首可播放的歌曲' : '没有其他可播放的歌曲')
+            : p.cmd.op === 'pause' ? '音乐已暂停'
+            : p.cmd.op === 'resume' ? (resumedFromPause ? '继续播放：' + s.name : '音乐正在播放')
             : p.cmd.op === 'play' ? (p.cmd.limit && s.queue.length < p.cmd.limit ? '符合条件的歌曲只有' + s.queue.length + '首，已提交播放' : '已提交播放：' + s.name) : '正在切换歌曲';
         return { ok: true, name: s.name, op: p.cmd.op, count: s.queue.length, stopped: s.stopped, message,
             excludeTracks: s.cmd.excludeTracks || [], excludePlaylists: s.cmd.excludePlaylists || [] };
@@ -191,15 +212,42 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         host(deviceId);
         const s = sessions.get(deviceId);
         if (!s) return null;
-        if (!s.stopped && !eligible(deviceId, s, s.queue[s.index])) select(deviceId, s, 1);
-        return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name };
+        if (!s.stopped && !eligible(deviceId, s, s.queue[s.index])) {
+            s.paused = false; s.pausedBy = ''; s.pausePending = false; s.posMs = 0;
+            select(deviceId, s, 1);
+        }
+        return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name,
+            paused: !!s.paused, pausedBy: s.pausedBy || '', pausePending: !!s.pausePending, resumePending: !!s.resumePending, posMs: s.posMs || 0 };
     }
     function done(deviceId, job, ok) {
         const s = sessions.get(deviceId);
         if (!s || s.job !== job || s.stopped) return false;
         // Playback failures stop the queue: never create an endless retry loop.
-        if (!ok) { s.stopped = true; s.job = uid(); return true; }
+        if (!ok) { s.stopped = true; s.paused = false; s.pausedBy = ''; s.pausePending = false; s.resumePending = false; s.posMs = 0; s.job = uid(); return true; }
+        s.paused = false; s.pausedBy = ''; s.pausePending = false; s.resumePending = false; s.posMs = 0;
         select(deviceId, s, s.cmd.repeat === 'one' ? 0 : 1); return true;
+    }
+    // 设备上报：音乐被打断/被暂停时停下的位置（毫秒）。轮换 job 让下一次 pending 能以新指令下发 resume/pause。
+    function paused(deviceId, job, posMs) {
+        const s = sessions.get(deviceId);
+        if (!s || s.stopped || s.job !== job) return false;
+        const pos = Math.max(0, Math.round(Number(posMs) || 0));
+        if (s.paused && s.pausedBy === 'user') {
+            // 用户显式暂停：设备已停下，记录断点，等待“继续播放”
+            if (!s.pausePending) return false;
+            s.pausePending = false; s.resumePending = false; s.posMs = pos; s.job = uid();
+        } else {
+            // 被打断：保留自动续播；pending 会以新 job 下发 resume + posMs
+            s.paused = true; s.pausedBy = 'interrupt'; s.pausePending = false; s.resumePending = false; s.posMs = pos; s.job = uid();
+        }
+        return true;
+    }
+    // 设备上报：已按 resume 指令开始续播（服务端据此退出 pausedBy=interrupt 状态）
+    function resumed(deviceId, job) {
+        const s = sessions.get(deviceId);
+        if (!s || s.stopped || s.job !== job) return false;
+        s.paused = false; s.pausedBy = ''; s.pausePending = false; s.resumePending = false; s.posMs = 0;
+        return true;
     }
     function saveGrants(deviceId, input) {
         host(deviceId);
@@ -211,7 +259,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true })
         }
         d.grants[deviceId] = value; write(d); return value;
     }
-    return { catalog, normalize, plan, preview, execute, current, done, saveGrants };
+    return { catalog, normalize, plan, preview, execute, current, done, paused, resumed, saveGrants };
 }
 
 function attachMusic(app, opts) {
@@ -287,17 +335,65 @@ function attachMusic(app, opts) {
         const id = String(req.query.deviceId || ''), s = service.current(id);
         res.setHeader('Cache-Control', 'no-store');
         const clean = v => String(v).replace(/[|\r\n]/g, ' ');
-        res.type('text/plain').send(!s ? '' : s.stopped ? s.job + '|stop' : s.job + '|play|'
-            + '/api/device/esp/music/file?deviceId=' + encodeURIComponent(id) + '&job=' + s.job + '|' + clean(s.name));
+        const fileUrl = s ? '/api/device/esp/music/file?deviceId=' + encodeURIComponent(id) + '&job=' + s.job : '';
+        let body = '';
+        if (s) {
+            if (s.stopped) body = s.job + '|stop';
+            else if (s.paused && s.pausedBy === 'user') {
+                // 用户暂停：待设备停下并上报断点（job|pause）；停稳后不再下发，等“继续播放”
+                if (s.pausePending) body = s.job + '|pause|' + clean(s.name);
+            } else if ((s.paused && s.pausedBy === 'interrupt') || s.resumePending) {
+                // 被打断暂停（自动续播）或用户“继续播放”：设备忙时忽略、空闲后从断点续播（第 5 段是 posMs）
+                const pos = Math.max(0, Math.round(s.posMs || 0));
+                body = s.job + '|resume|' + fileUrl + (pos > 0 ? '&posMs=' + pos : '') + '|' + clean(s.name) + '|' + pos;
+            } else {
+                body = s.job + '|play|' + fileUrl + '|' + clean(s.name);
+            }
+        }
+        res.type('text/plain').send(body);
     }));
     app.get('/api/device/esp/music/file', wrap((req, res) => {
         const s = service.current(String(req.query.deviceId || ''));
         if (!s || s.stopped || s.job !== req.query.job) return res.status(404).end();
-        res.setHeader('Cache-Control', 'no-store'); res.sendFile(path.join(root, s.trackId + '.mp3'));
+        const filePath = path.join(root, s.trackId + '.mp3');
+        const posMs = Number(req.query.posMs) || 0;
+        res.setHeader('Cache-Control', 'no-store');
+        if (!(posMs > 0)) return res.sendFile(filePath);
+        // 曲库统一转码为 96kbps CBR 单声道（esp_audio_transcode OUTPUT_BITRATE='96k'）：
+        // 字节位置 ≈ 12 字节/毫秒，再向后对齐到最近的 MP3 帧同步字。
+        const size = fs.statSync(filePath).size;
+        let start = Math.min(size, Math.floor(posMs * MP3_BYTES_PER_MS));
+        if (start > 0 && start < size) {
+            const fd = fs.openSync(filePath, 'r');
+            try {
+                const probe = Buffer.alloc(4096);
+                const n = fs.readSync(fd, probe, 0, probe.length, start);
+                for (let i = 0; i + 1 < n; i++) {
+                    if (probe[i] === 0xFF && (probe[i + 1] & 0xE0) === 0xE0) { start += i; break; }
+                }
+            } finally { fs.closeSync(fd); }
+        }
+        if (start >= size) return res.status(404).end();
+        res.status(206);
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Content-Length', String(size - start));
+        res.setHeader('Accept-Ranges', 'bytes');
+        const stream = fs.createReadStream(filePath, { start });
+        stream.on('error', () => res.destroy());
+        res.on('close', () => stream.destroy());
+        stream.pipe(res);
     }));
     app.post('/api/device/esp/music/done', wrap((req, res) => {
         service.current(String(req.body.deviceId || ''));
         jsonOk(res, { accepted: service.done(req.body.deviceId, String(req.body.job || req.body.id || '').replace(/^mu/, ''), req.body.ok === true) });
+    }));
+    // 设备被打断/被暂停时上报停下的位置（posMs），用于之后从断点续播
+    app.post('/api/device/esp/music/paused', wrap((req, res) => {
+        jsonOk(res, { accepted: service.paused(String(req.body.deviceId || ''), String(req.body.job || req.body.id || '').replace(/^mu/, ''), req.body.posMs) });
+    }));
+    // 设备已按 resume 指令开始续播，清掉“被打断暂停”状态
+    app.post('/api/device/esp/music/resumed', wrap((req, res) => {
+        jsonOk(res, { accepted: service.resumed(String(req.body.deviceId || ''), String(req.body.job || req.body.id || '').replace(/^mu/, '')) });
     }));
     return service;
 }

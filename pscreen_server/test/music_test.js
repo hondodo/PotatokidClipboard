@@ -238,3 +238,110 @@ test('单曲循环、列表循环与上一首下一首', () => {
     s.execute('esp1', { ...cmd, repeat: 'one' });
     s.done('esp1', s.current('esp1').job, true); assert.equal(s.current('esp1').trackId, a);
 });
+
+test('音乐暂停保留队列与曲目，设备上报断点后不自动续播，继续播放轮换任务并保留断点', () => {
+    const { s, cmd } = setup();
+    s.execute('esp1', { ...cmd, repeat: 'all' });
+    const playing = s.current('esp1');
+    const paused = s.execute('esp1', { op: 'pause' });
+    assert.equal(paused.message, '音乐已暂停');
+    assert.equal(s.current('esp1').paused, true);
+    assert.equal(s.current('esp1').pausedBy, 'user');
+    assert.equal(s.current('esp1').pausePending, true);
+    assert.equal(s.current('esp1').job, playing.job);          // 待设备停下上报，先不动 job
+    assert.equal(s.paused('esp1', playing.job, 43210), true);
+    const stopped = s.current('esp1');
+    assert.equal(stopped.paused, true); assert.equal(stopped.pausePending, false);
+    assert.equal(stopped.posMs, 43210); assert.notEqual(stopped.job, playing.job);
+    assert.equal(stopped.trackId, playing.trackId);
+    assert.equal(s.execute('esp1', { op: 'pause' }).message, '音乐已暂停'); // 重复暂停幂等
+    const resumed = s.execute('esp1', { op: 'resume' });
+    assert.match(resumed.message, /^继续播放：/);
+    const now = s.current('esp1');
+    assert.equal(now.paused, false); assert.equal(now.posMs, 43210);
+    assert.notEqual(now.job, stopped.job); assert.equal(now.trackId, playing.trackId);
+    assert.equal(s.resumed('esp1', now.job), true);
+    assert.equal(s.current('esp1').posMs, 0);
+    assert.equal(s.current('esp1').paused, false);
+});
+
+test('音乐被打断暂停后自动续播标记为 interrupt，设备忙时任务保持、不推进队列', () => {
+    const { s, cmd } = setup();
+    s.execute('esp1', { ...cmd, repeat: 'all' });
+    const playing = s.current('esp1');
+    assert.equal(s.paused('esp1', playing.job, 12345), true);
+    const now = s.current('esp1');
+    assert.equal(now.paused, true); assert.equal(now.pausedBy, 'interrupt');
+    assert.equal(now.posMs, 12345); assert.notEqual(now.job, playing.job);
+    assert.equal(now.trackId, playing.trackId);               // 没有推进到下一首
+    assert.equal(s.done('esp1', playing.job, true), false);   // 旧 job 的完成回执无效
+    assert.equal(s.current('esp1').posMs, 12345);             // 多次查询不会丢断点
+    assert.equal(s.resumed('esp1', now.job), true);
+    assert.equal(s.current('esp1').paused, false);
+    assert.equal(s.current('esp1').trackId, playing.trackId);
+    assert.equal(s.execute('esp1', { op: 'stop' }).message, '音乐已停止');
+    assert.equal(s.current('esp1').stopped, true);
+    assert.throws(() => s.execute('esp1', { op: 'next' }), /没有音乐队列/); // 停止后不能再切歌
+});
+
+test('被打断暂停后说停止/切歌不恢复，旧上报被忽略', () => {
+    const { s, d, cmd } = setup(); d.playlists[0].tracks.push(b);
+    s.execute('esp1', { ...cmd, repeat: 'all' });
+    const job = s.current('esp1').job;
+    s.paused('esp1', job, 999);
+    assert.equal(s.paused('esp1', job, 1), false);            // 旧 job 重复上报被拒
+    assert.equal(s.execute('esp1', { op: 'next' }).stopped, false);
+    const next = s.current('esp1');
+    assert.equal(next.paused, false); assert.equal(next.posMs, 0);
+    assert.equal(next.trackId, b);
+    s.paused('esp1', next.job, 555);
+    assert.equal(s.execute('esp1', { op: 'stop' }).stopped, true);
+    assert.equal(s.current('esp1').paused, false);
+});
+
+test('pending 下发：play / pause / 打断后 resume 带 posMs，用户暂停停稳后为空', () => {
+    const fs = require('node:fs'), os = require('node:os');
+    const { attachMusic } = require('../server/music');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'music-test-'));
+    const routes = {};
+    const app = { get: (p, h) => { routes[p] = h; }, post: (p, h) => { routes[p] = h; }, delete: (p, h) => { routes[p] = h; } };
+    const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { return fallback; } };
+    const writeJson = (file, data) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(data)); };
+    const library = { tracks: [{ id: a, name: 'A' }, { id: b, name: 'B' }], playlists: [{ id: p, name: 'List', tracks: [a, b] }], grants: { esp1: { tracks: [], playlists: [p] } } };
+    fs.mkdirSync(path.join(dir, 'music'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'music', 'library.json'), JSON.stringify(library));
+    for (const id of [a, b]) fs.writeFileSync(path.join(dir, 'music', id + '.mp3'), Buffer.alloc(64));
+    const service = attachMusic(app, { adminDir: dir, requireAdmin: (req, res, next) => next(), readJson, writeJson,
+        machineOf: id => id === 'esp1' ? { role: 'master' } : null, jsonOk: (res, data) => res.json(data), jsonFail: (res, msg) => res.json({ msg }) });
+    const pending = async () => {
+        let out = '';
+        await routes['/api/device/esp/music/pending']({ query: { deviceId: 'esp1' } }, { setHeader() {}, type() { return this; }, send(v) { out = v; } });
+        return out;
+    };
+    return (async () => {
+        assert.equal(await pending(), '');
+        service.execute('esp1', { op: 'play', source: 'playlist', id: p, repeat: 'all' });
+        const playText = await pending();
+        const parts = playText.split('|');
+        assert.equal(parts[1], 'play'); assert.match(parts[2], /^\/api\/device\/esp\/music\/file\?deviceId=esp1&job=/); assert.equal(parts[3], 'List');
+        const job = parts[0];
+        service.paused('esp1', job, 5000);
+        const resumeText = await pending();
+        const r = resumeText.split('|');
+        assert.equal(r[1], 'resume'); assert.match(r[2], /&posMs=5000$/); assert.equal(r[3], 'List'); assert.equal(r[4], '5000');
+        service.resumed('esp1', r[0]);
+        assert.equal((await pending()).split('|')[1], 'play');
+        const now = service.current('esp1');
+        service.execute('esp1', { op: 'pause' });
+        const pauseText = await pending();
+        assert.equal(pauseText, now.job + '|pause|List');
+        service.paused('esp1', now.job, 8000);
+        assert.equal(await pending(), '');
+        service.execute('esp1', { op: 'resume' });
+        const resumed = (await pending()).split('|');
+        assert.equal(resumed[1], 'resume'); assert.match(resumed[2], /&posMs=8000$/); assert.equal(resumed[4], '8000');
+        service.execute('esp1', { op: 'stop' });
+        assert.match(await pending(), /\|stop$/);
+        fs.rmSync(dir, { recursive: true, force: true });
+    })();
+});

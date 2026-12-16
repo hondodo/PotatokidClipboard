@@ -5,7 +5,7 @@ let musicGrantsLoadSeq = 0;
 function musicActionSummary(raw) {
   try {
     const c = JSON.parse(raw || '{}');
-    const label = { next: '下一首', previous: '上一首', stop: '停止播放' }[c.op];
+    const label = { next: '下一首', previous: '上一首', stop: '停止播放', pause: '暂停播放', resume: '继续播放' }[c.op];
     if (label) return '音乐 · ' + label;
     const item = (c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).find(t => t.id === c.id);
     return '音乐 · ' + (item ? item.name : '选择歌曲/列表') + ' · ' + (c.order === 'shuffle' ? '随机' : '顺序') + ' · ' + ({ none: '不循环', one: '单曲循环', all: '列表循环' }[c.repeat] || '不循环');
@@ -21,7 +21,7 @@ async function editMusicAction(spec, changed) {
     overlay.innerHTML = `<div class="card dialog" role="dialog" aria-modal="true" aria-labelledby="music-action-title">
       <div class="dialog-head"><h3 id="music-action-title">本机音乐播放</h3><button class="icon-btn" type="button" data-cancel aria-label="关闭">×</button></div>
       <div class="dialog-body">
-        <label>操作<select data-m="op">${options([['play','开始播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
+        <label>操作<select data-m="op">${options([['play','开始播放'],['pause','暂停播放'],['resume','继续播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
         ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表']],c.source)}</select></label>
         <label>歌曲或列表<select data-m="id"><option value="">请选择</option>${options((c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
         ${c.source === 'playlist' ? `<label>顺序<select data-m="order">${options([['sequential','顺序'],['shuffle','随机']],c.order)}</select></label>` : ''}
