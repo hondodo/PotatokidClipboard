@@ -348,7 +348,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.14";
+static const char *APP_VER             = "oled-9.15";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -577,6 +577,7 @@ uint32_t aiTextHoldUntil = 0; // 纯文字句停留截止（无 URL 时按字数
 // oled-7.87：播放/等待应答期间暂停常驻语音识别（后台可关）。
 // 唤醒词模型会把喇叭自己的声音当成命中，触发词表动作 → 打断播放/跳回主界面。
 bool     kwsQuietOnPlay = true;
+volatile bool kwsDiagnostic = false;
 // ---- 重启现场快照（跨重启保留，定位「播放中突然重启」）----
 // RTC_NOINIT 掉电即丢，软件/看门狗复位都保留；magic 用来识别"这份快照是否有效"。
 #define RT_DIAG_MAGIC 0x544B4431u    // 'TKD1'
@@ -1856,6 +1857,7 @@ void loadCreds() {
   autoUpdate = prefs.getBool("auto", true);
   // oled-7.87：播放/思考期间暂停唤醒识别（默认开，后台可关）。
   kwsQuietOnPlay = prefs.getBool("kwsquiet", true);
+  kwsDiagnostic = prefs.getBool("kwsdiag", false);
   // oled-9.10：音乐播放时是否常驻音乐屏（默认关：仅状态变化短暂提示）。
   musicKeepScreen = prefs.getBool("musickeep", false);
   deviceRole = prefs.getString("role", "master");
@@ -3245,6 +3247,7 @@ bool applyDeviceConfig(const String &text) {
   String role = deviceRole, master = masterMac;
   bool autoUpd = autoUpdate;
   bool quietPlay = kwsQuietOnPlay;   // oled-7.87：播放期间暂停唤醒（后台可关）
+  bool diagnostic = kwsDiagnostic;
   bool keepMusicScreen = musicKeepScreen;   // oled-9.10：音乐播放时是否常驻音乐屏
   int sleepS = sleepSeconds, pir = pirPin, net = netSlot, batp = batPin, batd = batDiv;
   int recs = recMaxSec;
@@ -3277,6 +3280,8 @@ bool applyDeviceConfig(const String &text) {
       master.toUpperCase();
     } else if (k == "auto") {
       autoUpd = (v == "1");
+    } else if (k == "kwsdiag") {
+      diagnostic = (v == "1");
     } else if (k == "kwsquiet") {
       // oled-7.87：播放/思考期间是否暂停唤醒识别（默认开）。
       quietPlay = (v != "0");
@@ -3369,6 +3374,8 @@ bool applyDeviceConfig(const String &text) {
   prefs.putBool("auto", autoUpd);
   prefs.putBool("kwsquiet", quietPlay);
   kwsQuietOnPlay = quietPlay;
+  prefs.putBool("kwsdiag", diagnostic);
+  kwsDiagnostic = diagnostic;
   prefs.putBool("musickeep", keepMusicScreen);
   musicKeepScreen = keepMusicScreen;
   prefs.putInt("sleep", sleepS);
@@ -4316,6 +4323,147 @@ static float    kwsInHpY = 0.0f;
 static int32_t  kwsInHpX = 0;
 static bool     kwsInHpInit = false;
 
+// 诊断快照双槽：主循环只复制，netTask 分块发送；不占录音缓冲、不新增任务栈。
+static uint8_t *kwsDiagBuffers[2] = { nullptr, nullptr };
+static uint8_t kwsDiagStates[2] = { 0, 0 }; // 0 empty, 1 copying, 2 ready, 3 sending
+static char kwsDiagQueries[2][256];
+static uint32_t kwsDiagCapturedAt[2] = { 0, 0 };
+static portMUX_TYPE kwsDiagMux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t kwsDiagLastCapture = 0;
+static bool kwsDiagAllocated = false;
+
+static bool kwsDiagAudioBusy() {
+  return ampBusy() || streamActive || recCapMicOpen || recAmpOpen || aiPendingUntil
+      || otaInProgress || portal || peekMode;
+}
+
+static void kwsDiagCapture(const char *lab, float conf, int32_t peak, float gain) {
+  if (!kwsDiagnostic) return;
+  const uint32_t now = millis();
+  if (kwsDiagLastCapture && now - kwsDiagLastCapture < 10000) {
+    espEvent("[kws-diag] skip interval");
+    return;
+  }
+  kwsDiagLastCapture = now;
+  if (!kwsDiagAllocated) {
+    kwsDiagAllocated = true;
+    for (int i = 0; i < 2; i++) kwsDiagBuffers[i] = (uint8_t *)ps_malloc(32044);
+  }
+  int slot = -1;
+  portENTER_CRITICAL(&kwsDiagMux);
+  for (int i = 0; i < 2; i++) {
+    if (kwsDiagBuffers[i] && kwsDiagStates[i] == 0) { slot = i; kwsDiagStates[i] = 1; break; }
+  }
+  portEXIT_CRITICAL(&kwsDiagMux);
+  if (slot < 0) { espEvent("[kws-diag] skip queue/memory"); return; }
+  recWriteWavHeader(kwsDiagBuffers[slot], 32000);
+  memcpy(kwsDiagBuffers[slot] + 44, kwsInWin, 32000);
+  char eventId[32];
+  snprintf(eventId, sizeof(eventId), "%08x-%u", (unsigned)espLogBootId, (unsigned)now);
+  const bool playing = ampBusy() || streamActive || recAmpOpen;
+  snprintf(kwsDiagQueries[slot], sizeof(kwsDiagQueries[slot]),
+      "&eventId=%s&label=%s&conf=%.4f&peak=%ld&gain=%.3f&playing=%d&firmware=%s",
+      eventId, lab, conf, (long)peak, gain, playing ? 1 : 0, APP_VER);
+  kwsDiagCapturedAt[slot] = now;
+  portENTER_CRITICAL(&kwsDiagMux);
+  kwsDiagStates[slot] = 2;
+  portEXIT_CRITICAL(&kwsDiagMux);
+  espEvent("[kws-diag] captured event=%s label=%s conf=%.2f", eventId, lab, conf);
+}
+
+// 每轮只发最多 1024 字节；活动音频到来立即丢弃正在上传的诊断连接。
+static void kwsDiagNetService() {
+  static WiFiClient client;
+  static int slot = -1;
+  static size_t sent = 0;
+  static uint32_t started = 0;
+  static String header;
+  static size_t headerSent = 0;
+  static String statusLine;
+  const uint32_t now = millis();
+  if (!kwsDiagnostic || kwsDiagAudioBusy() || !netEnabled || WiFi.status() != WL_CONNECTED) {
+    if (slot >= 0) {
+      client.stop();
+      portENTER_CRITICAL(&kwsDiagMux);
+      kwsDiagStates[slot] = 0;
+      portEXIT_CRITICAL(&kwsDiagMux);
+      slot = -1;
+      espEvent("[kws-diag] skipped active upload: audio/offline/disabled");
+    }
+    // 关闭开关清空待发；音频忙时保留最多60秒，之后丢弃。
+    portENTER_CRITICAL(&kwsDiagMux);
+    for (int i = 0; i < 2; i++) {
+      if (kwsDiagStates[i] == 2 && (!kwsDiagnostic || now - kwsDiagCapturedAt[i] > 60000)) kwsDiagStates[i] = 0;
+    }
+    portEXIT_CRITICAL(&kwsDiagMux);
+    return;
+  }
+  if (slot < 0) {
+    portENTER_CRITICAL(&kwsDiagMux);
+    for (int i = 0; i < 2; i++) {
+      if (kwsDiagStates[i] != 2) continue;
+      if (now - kwsDiagCapturedAt[i] > 60000) { kwsDiagStates[i] = 0; continue; }
+      slot = i; kwsDiagStates[i] = 3; break;
+    }
+    portEXIT_CRITICAL(&kwsDiagMux);
+    if (slot < 0) return;
+    // 现有设备服务为 HTTP；不对未知协议降级或猜测 TLS。
+    String base = serverBase;
+    bool ok = base.startsWith("http://");
+    base.remove(0, 7);
+    int slash = base.indexOf('/');
+    String prefix = slash >= 0 ? base.substring(slash) : String();
+    String host = slash >= 0 ? base.substring(0, slash) : base;
+    while (prefix.endsWith("/")) prefix.remove(prefix.length() - 1);
+    int colon = host.indexOf(':');
+    uint16_t port = colon >= 0 ? (uint16_t)host.substring(colon + 1).toInt() : 80;
+    String hostname = colon >= 0 ? host.substring(0, colon) : host;
+    IPAddress ip;
+    // 避免诊断 DNS 阻塞网络任务；非 IP 地址不上传诊断，不影响原业务。
+    ok = ok && ip.fromString(hostname) && port > 0;
+    client.setTimeout(100);
+    ok = ok && client.connect(ip, port, 100);
+    if (!ok || kwsDiagAudioBusy() || !kwsDiagnostic) {
+      client.stop();
+      portENTER_CRITICAL(&kwsDiagMux); kwsDiagStates[slot] = 0; portEXIT_CRITICAL(&kwsDiagMux);
+      slot = -1;
+      espEvent("[kws-diag] skip connection unavailable/busy");
+      return;
+    }
+    header = "POST " + prefix + "/api/device/kws/diagnostic?deviceId=" + deviceId
+        + String(kwsDiagQueries[slot]) + " HTTP/1.1\r\nHost: " + host
+        + "\r\nContent-Type: audio/wav\r\nContent-Length: 32044\r\nConnection: close\r\n\r\n";
+    sent = 0; headerSent = 0; statusLine = ""; started = now;
+    return;
+  }
+  bool done = now - started > 5000 || (!client.connected() && !client.available());
+  if (!done && (headerSent < header.length() || sent < 32044)) {
+    int available = client.availableForWrite();
+    if (available > 0) {
+      const uint8_t *data = headerSent < header.length() ? (const uint8_t *)header.c_str() + headerSent : kwsDiagBuffers[slot] + sent;
+      size_t left = headerSent < header.length() ? header.length() - headerSent : 32044 - sent;
+      size_t amount = left < 1024 ? left : 1024;
+      if (amount > (size_t)available) amount = available;
+      size_t written = client.write(data, amount);
+      if (headerSent < header.length()) headerSent += written; else sent += written;
+    }
+  }
+  for (int n = 0; !done && n < 128 && client.available(); n++) {
+    char c = (char)client.read();
+    if (c == '\n') {
+      espEvent("[kws-diag] upload %s", statusLine.c_str());
+      done = true;
+    } else if (statusLine.length() < 100) statusLine += c;
+    else done = true;
+  }
+  if (done) {
+    if (statusLine.isEmpty()) espEvent("[kws-diag] upload incomplete/timeout");
+    client.stop();
+    portENTER_CRITICAL(&kwsDiagMux); kwsDiagStates[slot] = 0; portEXIT_CRITICAL(&kwsDiagMux);
+    slot = -1;
+  }
+}
+
 // 录音/试听/配网/OTA 期间必须让出麦克风。
 static bool kwsInPaused() {
   return PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0
@@ -4392,9 +4540,11 @@ static void kwsInRun() {
     int32_t v = kwsInWin[i] < 0 ? -(int32_t)kwsInWin[i] : kwsInWin[i];
     if (v > peak) peak = v;
   }
+  float diagnosticGain = 1.0f;
   if (peak < 30000) {
     float gain = 30000.0f / (float)peak;
     if (gain > 64.0f) gain = 64.0f;
+    diagnosticGain = gain;
     for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
       int32_t v = (int32_t)(kwsInWin[i] * gain);
       if (v > 32767) v = 32767;
@@ -4462,6 +4612,7 @@ static void kwsInRun() {
   if (!hit) return;
   if (millis() - kwsInLastHit < KWS_HIT_GAP_MS) return;
   kwsInLastHit = millis();
+  kwsDiagCapture(lab, bestV, peak, diagnosticGain);
   lastActivityAt = millis();   // 有语音交互就重置休眠计时
   if (strcmp(lab, "wake") == 0) kwsCmdUntil = millis() + 4000;
 
@@ -4555,8 +4706,8 @@ void kwsService() {
   }
   if (kwsInSinceHop < KWS_INFER_HOP) return;
   kwsInSinceHop -= KWS_INFER_HOP;
-  // 播报/提示音期间麦克风会收到喇叭声，先不推理（避免自己触发自己）。
-  if (ampBusy()) return;
+  // 播放时是否识别统一由后台开关决定；正式录音互斥由 kwsInPaused 保留。
+  if (kwsQuietOnPlay && ampBusy()) return;
   kwsInRun();
 }
 
@@ -8538,6 +8689,7 @@ void netTask(void *) {
     // netTask 只做 HTTP，不碰 I2S；播放由主循环分块写。
     serviceAmpRequests();
     aiSubtitleNet();
+    kwsDiagNetService();
     // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
     // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
     if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
