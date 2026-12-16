@@ -30,6 +30,15 @@ test('music.js 电台走 pending 通道且 resume 不带 posMs', () => {
     has(s, /source: s\.cmd\.source/, 'current 暴露 source 供 pending 区分');
 });
 
+test('ffmpeg 用 /opt/pk-audio-tools 显式路径 + LD_LIBRARY_PATH（不依赖 PATH）', () => {
+    const s = read('radio.js');
+    has(s, /\/opt\/pk-audio-tools/, '显式工具根路径');
+    has(s, /path\.join\(TOOL_ROOT, 'bin\/ffmpeg'\)/, '默认 ffmpeg 二进制走工具根');
+    has(s, /LD_LIBRARY_PATH/, '设置 LD_LIBRARY_PATH');
+    has(s, /ffmpegBin = DEFAULT_FFMPEG/, '会话层默认使用探测到的 ffmpeg');
+    has(s, /ffmpegEnv = DEFAULT_ENV/, '会话层默认使用带库路径的 env');
+});
+
 test('job 全程 24hex，不出现 13 位毫秒时间戳下发设备', () => {
     const s = read('radio.js');
     has(s, /crypto\.randomBytes\(12\)\.toString\('hex'\)/, '电台 ID 24hex');

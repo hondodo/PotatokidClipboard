@@ -10,8 +10,18 @@
 // - 输出不设 Content-Length（chunked）：streamTask 靠 getSize()<0 且持续有字节一直读，正合直播无限流。
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const fs = require('fs');
+const path = require('path');
 const net = require('net');
 const ID = /^[a-f0-9]{24}$/;
+// 与 esp_audio_transcode.js 一致：aliyun 系统源无 ffmpeg，工具打包在 /opt/pk-audio-tools，
+// 需带 LD_LIBRARY_PATH 才能跑。绝不能依赖 PATH 里的 'ffmpeg'（实测 NO_PATH_FFMPEG）。
+const TOOL_ROOT = '/opt/pk-audio-tools';
+const DEFAULT_FFMPEG = process.env.PK_ES_FFMPEG
+    || (fs.existsSync(path.join(TOOL_ROOT, 'bin/ffmpeg')) ? path.join(TOOL_ROOT, 'bin/ffmpeg') : 'ffmpeg');
+const DEFAULT_ENV = fs.existsSync(path.join(TOOL_ROOT, 'lib'))
+    ? { ...process.env, LD_LIBRARY_PATH: [path.join(TOOL_ROOT, 'lib'), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
+    : process.env;
 
 // SSRF 防护：只放公网 http/https，禁内网/回环/链路本地/元数据地址。
 // 源站 URL 只允许来自后台目录（管理员填写），语音只传电台名不传 URL。
@@ -47,7 +57,7 @@ function safeRedirect(location, currentUrl) {
     return isPublicHostname(next.hostname);
 }
 
-function createRadioStreamService({ stationOf = () => null, ffmpegBin = 'ffmpeg', ffmpegEnv = process.env, idleMs = 30000, log = () => {}, spawnFn = spawn }) {
+function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_FFMPEG, ffmpegEnv = DEFAULT_ENV, idleMs = 30000, log = () => {}, spawnFn = spawn }) {
     // key = 源站 URL。同台（同 URL）复用一路 ffmpeg；每台设备只是这条流的一个 subscriber。
     const sessions = new Map();
     function station(id) {
