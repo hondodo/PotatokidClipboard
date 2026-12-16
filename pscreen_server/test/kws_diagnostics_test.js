@@ -7,6 +7,19 @@ const path = require('node:path');
 const express = require('../server/node_modules/express');
 const { attachKwsDataset } = require('../server/kws_dataset');
 
+test('remote device configuration sends JSON rather than an object body', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/11-esp.js'), 'utf8');
+  const line = source.split('\n').find((s) => s.includes('/devicecfg`') && s.includes('await api(') && s.includes("method: 'PUT'"));
+  assert.ok(line);
+  let captured;
+  const api = async (url, options) => { captured = options; };
+  const payload = { kwsDiagnostic: true, kwsQuietOnPlay: false };
+  const machine = { id: 'test-device' };
+  await new Function('api', 'payload', 'machine', `return (async () => { ${line} })();`)(api, payload, machine);
+  assert.equal(typeof captured.body, 'string');
+  assert.deepEqual(JSON.parse(captured.body), payload);
+});
+
 test('firmware diagnostics keep bounded snapshots and honor playback configuration', () => {
   const source = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
   assert.match(source, /kwsDiagBuffers\[2\]/);

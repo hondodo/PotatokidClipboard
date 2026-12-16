@@ -3300,7 +3300,7 @@
           pins: Array.from(host.querySelectorAll('[data-pin]'))
             .map((el) => (el.value === '' ? -1 : Number(el.value))),
         };
-        await api(`/api/admin/machines/${encodeURIComponent(machine.id)}/devicecfg`, { method: 'PUT', body: payload });
+        await api(`/api/admin/machines/${encodeURIComponent(machine.id)}/devicecfg`, { method: 'PUT', body: JSON.stringify(payload) });
       },
     });
   }
