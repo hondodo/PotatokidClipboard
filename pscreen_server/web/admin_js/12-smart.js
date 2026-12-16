@@ -412,7 +412,7 @@
       ? `<div class="card" style="margin:0 0 12px">
           <h4 style="margin:0 0 6px">每日有人次数（近 ${history.days.length} 天）</h4>
           ${presenceDailySvg(history)}
-          <p class="smart-note">口径：PIR 每次「无人 → 有人」算 1 次。从 oled-8.15 开始记录，更早的日期补不回来。</p>
+          <p class="smart-note">口径：PIR 每次「无人 → 有人」算 1 次。从 2026-12-17 上线起开始记录，更早的日期补不回来。</p>
         </div>`
       : '';
     const box = document.createElement('div');
