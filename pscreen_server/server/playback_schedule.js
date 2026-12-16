@@ -70,7 +70,13 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         if (!src || !['play', 'stop'].includes(src.action)) throw new Error('播放任务动作无效');
         if (typeof src.deviceId !== 'string' || !src.deviceId) throw new Error('请选择设备');
         if (existing && src.deviceId !== existing.deviceId) throw new Error('任务不能更换目标设备，请新建');
-        const schedule = normalizeSchedule(src.schedule);
+        let requested = src.schedule;
+        if (src.afterMin !== undefined) {
+            const minutes = integer(src.afterMin, 1, 525600, '相对分钟');
+            const local = new Date(now() + minutes * 60000 + OFFSET).toISOString();
+            requested = { mode: 'once', date: local.slice(0, 10), at: local.slice(11, 16) };
+        }
+        const schedule = normalizeSchedule(requested);
         const durationMin = src.durationMin == null ? 0 : integer(src.durationMin, 0, 1440, '播放时长');
         if (src.action === 'stop' && durationMin) throw new Error('停止任务不能设置播放时长');
         const command = src.action === 'play' ? validateTarget(src.deviceId, src.command, origin) : null;
@@ -174,6 +180,8 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         const next = clone(data), target = next.runs.find(r => r.id === id);
         Object.assign(target, { status: ok === true ? 'applied' : 'failed', reason, updatedAt: now() });
         if (ok === true && run.action === 'play' && run.durationMin) {
+            for (const prior of next.runs) if (prior.deviceId === deviceId && prior.parentRunId &&
+                ['queued', 'retry', 'dispatching', 'sent'].includes(prior.status)) prior.status = 'cancelled';
             const dueAt = now() + run.durationMin * 60000;
             next.runs.push({ id: run.id + ':stop', taskId: run.taskId, deviceId, action: 'stop',
                 origin: run.origin, dueAt, expiresAt: dueAt + DAY, status: 'queued',
@@ -181,7 +189,32 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         }
         save(next); return true;
     }
-    return { list, history, create, update, remove, tick, acknowledge };
+    function cancelCountdown(deviceId) {
+        const next = clone(data);
+        for (const run of next.runs) if (run.deviceId === deviceId && run.parentRunId &&
+            ['queued', 'retry', 'dispatching', 'sent'].includes(run.status)) {
+            run.status = 'cancelled'; run.updatedAt = now(); run.reason = '倒计时被停止或替换';
+        }
+        save(next);
+    }
+    function voice(deviceId, command) {
+        const c = command || {};
+        if (c.op === 'list') return list(deviceId);
+        if (c.op === 'create') {
+            if (c.task?.deviceId) throw new Error('只允许控制本机');
+            return create({ ...c.task, deviceId }, 'voice');
+        }
+        const matches = list(deviceId).filter(t => c.id ? t.id === c.id : c.name && t.name === c.name);
+        if (matches.length !== 1) throw new Error(matches.length ? '有多个同名任务，请明确任务编号' : '未找到唯一任务，请先查询任务列表');
+        if (c.op === 'update') {
+            if (c.patch?.deviceId) throw new Error('不能更换目标设备');
+            return update(matches[0].id, c.patch || {}, deviceId);
+        }
+        if (c.op === 'cancel') return update(matches[0].id, { enabled: false }, deviceId);
+        if (c.op === 'remove') { remove(matches[0].id, deviceId); return { removed: true }; }
+        throw new Error('不支持的任务操作');
+    }
+    return { list, history, create, update, remove, tick, acknowledge, cancelCountdown, voice };
 }
 // HTTP wiring is deliberately independent of music delivery. The caller must supply
 // a capability-gated dispatch implementation before starting the timer.

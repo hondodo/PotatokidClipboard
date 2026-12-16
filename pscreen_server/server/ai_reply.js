@@ -1258,7 +1258,7 @@ ${readLines}
 音乐格式：{"intent":"music","say":"简短回应","music":{"op":"play","source":"track或playlist或all","id":"目录中的ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"}}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 排除条件已支持：play可添加excludeTracks:["目录中的歌曲ID"]和excludePlaylists:["目录中的歌单ID"]，不排除时省略。不要儿歌、不要圣诞歌等要求应匹配目录的“儿歌”“Christmas”等歌单，source=all，并把相应歌单ID放入excludePlaylists；排除指定歌曲用excludeTracks。服务端会先排除再选歌，歌单成员即使也在其他歌单中仍排除。只按目录已有歌曲/歌单匹配，不猜曲风、不编造ID；找不到对应分类时chat澄清，不能忽略条件直接随机。历史回答声称不支持排除已经过时，以本规则为准。用户说“换另外三首，不要儿歌”等带数量或新筛选条件的请求，使用新的play和limit及排除参数，不用next。候选不足时服务端报告实际数量，禁止承诺一定凑够。已有排除条件下仅说“再换一首”用next，服务端自动保留条件。
-定时播放或定时停止音乐使用 intent:"playback_schedule"，playbackSchedule:{"op":"create","task":{"name":"任务名称","action":"play或stop","command":完整music播放指令,"durationMin":播放分钟数或0,"schedule":{"mode":"once","date":"YYYY-MM-DD","at":"HH:MM"}}}。每周重复schedule使用{"mode":"weekly","anchorDate":"YYYY-MM-DD","at":"HH:MM","days":[1,2,3,4,5],"intervalWeeks":1}，0周日6周六；时间按北京时间。禁止指定deviceId，只能本机。查任务用playbackSchedule:{"op":"list"}，取消须先查询确切任务id后用{"op":"remove","id":"任务id"}；缺时间/歌曲或歧义时chat追问，绝不立即播放替代定时任务。
+定时播放或定时停止音乐使用 intent:"playback_schedule"，playbackSchedule:{"op":"create","task":{"name":"任务名称","action":"play或stop","command":完整music播放指令,"durationMin":播放分钟数或0,"schedule":{"mode":"once","date":"YYYY-MM-DD","at":"HH:MM"}}}。每周重复schedule使用{"mode":"weekly","anchorDate":"YYYY-MM-DD","at":"HH:MM","days":[1,2,3,4,5],"intervalWeeks":1}，0周日6周六；时间按北京时间。禁止指定deviceId，只能本机。查任务用playbackSchedule:{"op":"list"}，取消须先查询确切任务id后用{"op":"remove","id":"任务id"}；缺时间/歌曲或歧义时chat追问，绝不立即播放替代定时任务。相对时间使用task.afterMin整数分钟（一小时=60分钟），由服务端计算日期，不自行计算时间戳。修改用{"op":"update","id":"已查询的编号","patch":{"enabled":true或false,"afterMin":分钟数}}，也可patch完整schedule/command/durationMin/name。取消用op:"cancel"（停用不删除）。id可替换为name精确名称，但多个同名或多目标时必须先澄清，禁止任意选一个。
 下一首/上一首/停止/暂停/继续播放使用 music:{"op":"next或previous或stop或pause或resume"}，不携带其他字段（“停止播放/别放了/不听了”用 stop；“暂停一下”用 pause；音乐暂停后说“继续播放/接着放”用 resume）。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
 
 电台（广播）播放仅限当前提问主机，语音只给电台名不传任何网址。本机可用电台目录：${JSON.stringify(radioStations ? radioStations(deviceId) : [])}
@@ -2852,8 +2852,8 @@ mute_off｜取消静音
                 } else if (c.op === 'list') {
                     const tasks = playbackScheduler.list(deviceId);
                     answer = tasks.length ? tasks.map(t => t.name + '，北京时间' + t.schedule.at + '，编号' + t.id).join('；') : '本机暂无定时播放任务';
-                } else if (c.op === 'remove') {
-                    playbackScheduler.remove(String(c.id || ''), deviceId); answer = '已删除定时任务';
+                } else if (['remove', 'update', 'cancel'].includes(c.op)) {
+                    playbackScheduler.voice(deviceId, c); answer = c.op === 'remove' ? '已删除定时任务' : '已更新定时任务';
                 } else throw new Error('不支持的定时任务操作');
                 echo = answer;
             } else if (cmdObj && intent === 'inbox') {
@@ -3277,10 +3277,10 @@ mute_off｜取消静音
         }
         if (obj.intent === 'playback_schedule') {
             const c = obj.playbackSchedule || {};
-            if (!playbackScheduler || !['create', 'list', 'remove'].includes(c.op)) throw new Error('定时任务参数无效');
+            if (!playbackScheduler || !['create', 'list', 'remove', 'update', 'cancel'].includes(c.op)) throw new Error('定时任务参数无效');
             if (c.op === 'create') {
                 if (c.task?.deviceId) throw new Error('定时播放只能控制本机');
-                require('./playback_schedule').normalizeSchedule(c.task?.schedule);
+                if (c.task?.afterMin === undefined) require('./playback_schedule').normalizeSchedule(c.task?.schedule);
                 if (c.task?.action === 'play') music.plan(id, c.task.command, 'voice');
                 else if (c.task?.action !== 'stop') throw new Error('任务动作无效');
             }
@@ -3391,7 +3391,7 @@ mute_off｜取消静音
                 let result;
                 if (c.op === 'create') result = playbackScheduler.create({ ...c.task, deviceId: test.id }, 'voice');
                 else if (c.op === 'list') result = playbackScheduler.list(test.id);
-                else { playbackScheduler.remove(String(c.id || ''), test.id); result = { removed: true }; }
+                else result = playbackScheduler.voice(test.id, c);
                 return jsonOk(res, { intent: 'playback_schedule', results: [result], answer: c.op === 'create' ? '定时任务已创建' : c.op === 'remove' ? '定时任务已删除' : '已查询本机任务' });
             }
             if (fresh.intent === 'device') {

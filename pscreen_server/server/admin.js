@@ -2312,6 +2312,7 @@ function attachAdmin(app, options = {}) {
     });
     let playbackScheduler;
     const music = require('./music').attachMusic(app, {
+        onManualStop: id => playbackScheduler?.cancelCountdown(id),
         scheduleRun: (id, runId) => playbackScheduler?.history(id).find(r => r.id === runId),
         scheduleAck: (id, runId) => playbackScheduler?.history(id).some(r => r.id === runId && r.status === 'applied') || playbackScheduler?.acknowledge(runId, id, true),
         inboxVoice,
@@ -2332,10 +2333,6 @@ function attachAdmin(app, options = {}) {
             return plan.cmd;
         },
         dispatch: run => {
-            const active = music.current(run.deviceId);
-            if (run.action === 'play' && active && !active.stopped && !music.scheduleState(run.deviceId)) {
-                return { retry: true, reason: '等待现有音乐会话结束' };
-            }
             const result = music.scheduleExecute(run.deviceId, run.action === 'play' ? run.command : { op: 'stop' }, run.origin, run.id, run.parentRunId);
             if (result.skipped) playbackScheduler.acknowledge(run.id, run.deviceId, false, result.reason);
             return result;

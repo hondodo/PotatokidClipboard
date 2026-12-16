@@ -350,7 +350,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           或闹钟先暂停音乐、播完再续播；语音/按键支持暂停/继续；音乐屏默认仅状态变化短暂提示，
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.16";
+static const char *APP_VER             = "oled-9.17";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9970,7 +9970,7 @@ void loop() {
           ampReqPush(ack);
           cmd = ""; // Retry acknowledgement, never repeat an applied command.
         } else if (speechJobQueued || alarmRinging || voiceListMode ||
-            ((ampBusy() || streamActive) && (cmd == "schedule_play" || !musicBusyNow))) {
+            ((ampBusy() || streamActive) && !musicBusyNow)) {
           cmd = ""; // Busy: do not preempt speech, alarms or recording. Poll retries later.
         } else cmd = cmd == "schedule_play" ? "play" : "stop";
       }

@@ -52,29 +52,45 @@ async function editMusicAction(spec, changed) {
 async function editPlaybackSchedules() {
   const overlay = document.createElement('div'); overlay.className = 'overlay'; document.body.appendChild(overlay);
   const spec = { param: '' };
+  let editing = null;
+  const overview = await api('/api/admin/overview');
+  const hosts = (overview.machines || []).filter(m => /^esp/i.test(m.id || m.deviceId || '') && (m.role || m.espCfg?.role) !== 'slave');
   const render = async () => {
     try {
       const data = await api('/api/admin/playback-schedule');
       overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true"><div class="dialog-head"><h3>定时播放（北京时间）</h3><button class="icon-btn" data-close>×</button></div><div class="dialog-body">
       <p class="hint">设备忙时等待，超过两分钟不补播；需要 oled-9.16。限时停止仅作用于本次播放会话。</p>
-      <label>名称<input data-name></label><label>设备ID<input data-device placeholder="esp32s3-..."></label>
+      <label>名称<input data-name></label><label>目标主机<select data-device>${hosts.map(m => `<option value="${esc(m.id || m.deviceId)}">${esc(m.name || m.id || m.deviceId)}</option>`).join('')}</select></label>
       <label>日期 / 周计划起始日期<input type="date" data-date></label><label>时间<input type="time" data-time></label>
       <label>重复<select data-mode><option value="once">仅一次</option><option value="weekly">按周</option></select></label>
-      <label>星期（0周日，1周一…6周六，逗号分隔）<input data-days value="1,2,3,4,5"></label><label>间隔周数<input type="number" min="1" max="52" value="1" data-weeks></label>
+      <label>周期快捷<select data-preset><option value="">自定义</option><option value="1,2,3,4,5,6,0">每天</option><option value="1,2,3,4,5">工作日</option><option value="6,0">周末</option></select></label><label>星期（0周日，1周一…6周六，逗号分隔）<input data-days value="1,2,3,4,5"></label><label>间隔周数<input type="number" min="1" max="52" value="1" data-weeks></label>
       <label>动作<select data-action><option value="play">播放</option><option value="stop">停止音乐</option></select></label><button class="btn" data-target>选择歌曲/列表/电台</button><span data-summary></span>
       <label>播放分钟数（0不限制）<input type="number" min="0" max="1440" value="0" data-duration></label>
-      <h4>已有任务</h4>${data.tasks.map(t => `<div><b>${esc(t.name)}</b> · ${esc(t.deviceId)} · ${esc(t.schedule.at)} · ${t.enabled ? '启用' : '停用'} <button class="btn small" data-toggle="${esc(t.id)}">${t.enabled ? '停用' : '启用'}</button> <button class="btn small" data-delete="${esc(t.id)}">删除</button></div>`).join('') || '<p>暂无任务</p>'}
+      <h4>已有任务</h4>${data.tasks.map(t => `<div><b>${esc(t.name)}</b> · ${esc(t.deviceId)} · ${esc(t.schedule.at)} · ${esc(t.origin)} · 下次${t.nextAt ? esc(new Date(t.nextAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })) : '无'} · ${t.enabled ? '启用' : '停用'} <button class="btn small" data-edit="${esc(t.id)}">编辑</button> <button class="btn small" data-toggle="${esc(t.id)}">${t.enabled ? '停用' : '启用'}</button> <button class="btn small" data-delete="${esc(t.id)}">删除</button></div>`).join('') || '<p>暂无任务</p>'}
       <h4>最近执行</h4>${data.runs.slice(-20).reverse().map(r => `<p>${esc(r.deviceId)} · ${esc(r.status)} · ${esc(r.reason || '')}</p>`).join('')}</div><div class="dialog-foot"><button class="btn" data-close>关闭</button><button class="btn primary" data-create>新建任务</button></div></div>`;
       overlay.querySelectorAll('[data-close]').forEach(b => b.onclick = () => overlay.remove());
+      overlay.querySelector('[data-preset]').onchange = e => { if (e.target.value) { overlay.querySelector('[data-days]').value = e.target.value; overlay.querySelector('[data-mode]').value = 'weekly'; } };
       overlay.querySelector('[data-target]').onclick = () => editMusicAction(spec, () => { overlay.querySelector('[data-summary]').textContent = musicActionSummary(spec.param); });
       overlay.querySelectorAll('[data-toggle]').forEach(b => b.onclick = async () => { try { const t = data.tasks.find(t => t.id === b.dataset.toggle); await api('/api/admin/playback-schedule/' + t.id, { method: 'PUT', body: JSON.stringify({ enabled: !t.enabled }) }); await render(); } catch(e) { toast(e.message, 'err'); } });
       overlay.querySelectorAll('[data-delete]').forEach(b => b.onclick = async () => { if (!confirm('删除此任务？')) return; try { await api('/api/admin/playback-schedule/' + b.dataset.delete, { method: 'DELETE' }); await render(); } catch(e) { toast(e.message, 'err'); } });
+      overlay.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
+        editing = data.tasks.find(t => t.id === b.dataset.edit);
+        const set = (key, value) => { overlay.querySelector('[data-' + key + ']').value = value; };
+        set('name', editing.name); set('device', editing.deviceId); set('action', editing.action);
+        set('date', editing.schedule.date || editing.schedule.anchorDate); set('time', editing.schedule.at);
+        set('mode', editing.schedule.mode); set('days', (editing.schedule.days || [1,2,3,4,5]).join(','));
+        set('weeks', editing.schedule.intervalWeeks || 1); set('duration', editing.durationMin);
+        spec.param = JSON.stringify(editing.command || {});
+        overlay.querySelector('[data-summary]').textContent = musicActionSummary(spec.param);
+        overlay.querySelector('[data-create]').textContent = '保存修改';
+      });
       overlay.querySelector('[data-create]').onclick = async () => {
         const value = key => overlay.querySelector('[data-' + key + ']').value;
         try {
           const mode = value('mode'), action = value('action');
           const schedule = mode === 'once' ? { mode, date: value('date'), at: value('time') } : { mode, anchorDate: value('date'), at: value('time'), days: value('days').split(',').map(Number), intervalWeeks: Number(value('weeks')) };
-          await api('/api/admin/playback-schedule', { method: 'POST', body: JSON.stringify({ name: value('name'), deviceId: value('device'), action, schedule, durationMin: action === 'play' ? Number(value('duration')) : 0, command: action === 'play' ? JSON.parse(spec.param || '{}') : null }) });
+          await api('/api/admin/playback-schedule' + (editing ? '/' + editing.id : ''), { method: editing ? 'PUT' : 'POST', body: JSON.stringify({ name: value('name'), deviceId: value('device'), action, schedule, durationMin: action === 'play' ? Number(value('duration')) : 0, command: action === 'play' ? JSON.parse(spec.param || '{}') : null }) });
+          editing = null;
           await render();
         } catch(e) { toast(e.message, 'err'); }
       };
