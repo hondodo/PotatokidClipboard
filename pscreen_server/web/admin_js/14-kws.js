@@ -412,15 +412,41 @@
     }
   }
 
+  function reviewCellHtml(name, review) {
+    const buttons = ['noise', 'unknown', 'wake'].map((v) =>
+      `<button class="btn small${review === v ? ' primary' : ''}" type="button" data-diag-review="${esc(name)}" data-review="${v}" title="${review === v ? '再次点击可撤销' : '标记为 ' + v}">${v}</button>`).join(' ');
+    return `${buttons}${review ? ' <span class="hint review-mark">已标</span>' : ''}`;
+  }
+
+  // 只切换当前行的按钮状态，不重建整表：避免闪屏、滚动跳动和试听播放器被重置。
+  function applyReviewState(td, review) {
+    if (!td) return;
+    Array.from(td.querySelectorAll('[data-diag-review]')).forEach((b) => {
+      const active = b.dataset.review === review;
+      b.classList.toggle('primary', active);
+      b.title = active ? '再次点击可撤销' : '标记为 ' + b.dataset.review;
+      b.disabled = false;
+    });
+    let mark = td.querySelector('.review-mark');
+    if (review) {
+      if (!mark) {
+        mark = document.createElement('span');
+        mark.className = 'hint review-mark';
+        td.appendChild(mark);
+      }
+      mark.textContent = ' 已标';
+    } else if (mark) {
+      mark.remove();
+    }
+  }
+
   async function loadKwsDiagnostics() {
     const box = $('kws-diag-result');
     if (!box) return;
     box.textContent = '正在读取诊断音频…';
     try {
       const result = await api('/api/admin/kws/diagnostics');
-      const reviewBtns = (r) => ['noise', 'unknown', 'wake'].map((v) =>
-        `<button class="btn small${r.review === v ? ' primary' : ''}" type="button" data-diag-review="${esc(r.name)}" data-review="${v}" title="${r.review === v ? '再次点击可撤销' : '标记为 ' + v}">${v}</button>`).join(' ');
-      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，已人工复核 ${Number(result.reviewed) || 0} 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度；复核只在 7 天内有效，导出的 wav 以 noise./unknown./wake. 开头，可直接上传 Edge Impulse。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th><th>人工复核</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td><td>${reviewBtns(r)}${r.review ? ' <span class="hint">已标</span>' : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
+      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，已人工复核 <span class="review-count">${Number(result.reviewed) || 0}</span> 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度；复核只在 7 天内有效，导出的 wav 以 noise./unknown./wake. 开头，可直接上传 Edge Impulse。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th><th>人工复核</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td><td>${reviewCellHtml(r.name, r.review)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
     } catch (error) { box.textContent = `读取诊断失败：${error.message}`; }
   }
 
@@ -520,7 +546,10 @@
         await api('/api/admin/kws/diagnostics/review', {
           method: 'POST', body: JSON.stringify({ name, review }),
         });
-        await loadKwsDiagnostics();
+        // 局部提交即可，不重新拉整表：页面不闪、不跳滚动，试听播放器也不重置。
+        applyReviewState(btn.closest('td'), review);
+        const countEl = $('kws-diag-result')?.querySelector('.review-count');
+        if (countEl) countEl.textContent = String(Math.max(0, (Number(countEl.textContent) || 0) + (review ? 1 : -1)));
       } catch (error) { toast(error.message, 'error'); btn.disabled = false; }
     });
 

@@ -208,3 +208,18 @@ test('diagnostic opt-in, validation, idempotency, rate limit and admin audio acc
     fs.rmdirSync(dir);
   }
 });
+
+test('诊断打标只更新当前行，不重载整张表（避免页面闪烁）', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/14-kws.js'), 'utf8');
+  const start = source.indexOf('// 诊断行内复核');
+  const end = source.indexOf('// 事件委托：改标签 / 删除');
+  assert.ok(start >= 0 && end > start);
+  const handler = source.slice(start, end);
+  assert.ok(!handler.includes('loadKwsDiagnostics'), '打标成功后不应重新加载整表');
+  assert.match(handler, /applyReviewState\(/);
+  assert.match(handler, /review-count/);
+  const loader = source.slice(source.indexOf('async function loadKwsDiagnostics()'), start);
+  assert.match(loader, /reviewCellHtml\(/);
+  assert.doesNotMatch(loader, /const reviewBtns/);
+  assert.match(loader, /class="review-count"/);
+});
