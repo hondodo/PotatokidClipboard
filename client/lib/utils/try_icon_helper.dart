@@ -17,6 +17,12 @@ class TryIconHelper {
   static final List<nativeapi.MenuItem> _menuItems = <nativeapi.MenuItem>[];
   static nativeapi.ListenerId? _trayListenerId;
 
+  /// 菜单当前是否处于弹出状态（MenuOpenedEvent ~ MenuClosedEvent）
+  static bool _menuVisible = false;
+
+  /// 菜单展开期间收到重挂请求时先记下来，等菜单关闭后再刷新
+  static bool _menuRefreshPending = false;
+
   /// 托盘左键点击回调（显示窗口），由 main.dart 注册
   static void Function()? onTrayIconClicked;
 
@@ -44,8 +50,12 @@ class TryIconHelper {
       return null;
     }
     trayIcon.setTooltip('薯仔工具箱 - 剪贴板'.tr);
-    // 右键直接弹出菜单，对应旧版 onTrayIconRightMouseDown 里的 popUpContextMenu()
-    trayIcon.setContextMenuTrigger(nativeapi.ContextMenuTrigger.rightClicked);
+    // macOS 绝不能让原生层在右键回调里 OpenContextMenu()：它内部走
+    // performClick(nil) -> popUpStatusBarMenu，会在 NSControlTrackMouse 回调栈里
+    // 开嵌套模态循环，主线程（与 Dart UI 线程合并）直接卡死。
+    // 改由 Dart 侧收到右键事件后用 menu.open 弹出；其它平台保持原生触发。
+    trayIcon.setContextMenuTrigger(
+        Platform.isMacOS ? nativeapi.ContextMenuTrigger.none : nativeapi.ContextMenuTrigger.rightClicked);
 
     final menu = nativeapi.Menu.create()!;
     final menuItems = <nativeapi.MenuItem>[];
@@ -80,10 +90,16 @@ class TryIconHelper {
     // 每次弹出菜单都重新读系统状态，外部（如桌面的自启动管理）改过后勾选不会过期
     _menuListenerId = menu.addListener((event) {
       if (event is nativeapi.MenuOpenedEvent) {
+        _menuVisible = true;
         debugPrint('TryIconHelper] MenuOpenedEvent → 重新查询开机启动状态');
         _syncLaunchAtLoginState();
       } else if (event is nativeapi.MenuClosedEvent) {
+        _menuVisible = false;
         debugPrint('TryIconHelper] MenuClosedEvent');
+        if (_menuRefreshPending) {
+          _menuRefreshPending = false;
+          _refreshContextMenu();
+        }
       }
     });
 
@@ -96,8 +112,7 @@ class TryIconHelper {
     return trayIcon;
   }
 
-  static Future<void> updateTrayIcon(
-      {required TrayIconState trayIconState}) async {
+  static Future<void> updateTrayIcon({required TrayIconState trayIconState}) async {
     if (Platform.isAndroid || Platform.isIOS) {
       return;
     }
@@ -111,10 +126,8 @@ class TryIconHelper {
     }
   }
 
-  static void _addMenuItem(nativeapi.Menu menu, List<nativeapi.MenuItem> items,
-      String label, String action) {
-    final item = nativeapi.MenuItem.createWithLabelAndType(
-        label, nativeapi.MenuItemType.normal)!;
+  static void _addMenuItem(nativeapi.Menu menu, List<nativeapi.MenuItem> items, String label, String action) {
+    final item = nativeapi.MenuItem.createWithLabelAndType(label, nativeapi.MenuItemType.normal)!;
     item.addListener((event) {
       if (event is nativeapi.MenuItemClickedEvent) {
         onMenuAction?.call(action);
@@ -148,17 +161,14 @@ class TryIconHelper {
     return launchAtLogin != null && launchAtLogin.isEnabled;
   }
 
-  static nativeapi.MenuItem _addLaunchAtLoginItem(nativeapi.Menu menu,
-      List<nativeapi.MenuItem> items, nativeapi.LaunchAtLogin launchAtLogin) {
+  static nativeapi.MenuItem _addLaunchAtLoginItem(
+      nativeapi.Menu menu, List<nativeapi.MenuItem> items, nativeapi.LaunchAtLogin launchAtLogin) {
     final enabled = launchAtLogin.isEnabled;
     debugPrint('TryIconHelper] 构建开机启动项: id=${launchAtLogin.id} '
         'enabled=$enabled');
     _lastSyncedEnabled = enabled;
-    final item = nativeapi.MenuItem.createWithLabelAndType(
-        '开机启动'.tr, nativeapi.MenuItemType.checkbox)!;
-    item.state = enabled
-        ? nativeapi.MenuItemState.checked
-        : nativeapi.MenuItemState.unchecked;
+    final item = nativeapi.MenuItem.createWithLabelAndType('开机启动'.tr, nativeapi.MenuItemType.checkbox)!;
+    item.state = enabled ? nativeapi.MenuItemState.checked : nativeapi.MenuItemState.unchecked;
     item.addListener((event) {
       if (event is nativeapi.MenuItemClickedEvent) {
         debugPrint('TryIconHelper] MenuItemClickedEvent → 切换开机启动');
@@ -192,6 +202,11 @@ class TryIconHelper {
     if (trayIcon == null || menu == null) {
       return;
     }
+    if (_menuVisible) {
+      // 菜单正在展开，等 MenuClosedEvent 再重挂，避免展开期间改动菜单状态
+      _menuRefreshPending = true;
+      return;
+    }
     trayIcon.setContextMenu(menu);
   }
 
@@ -202,9 +217,7 @@ class TryIconHelper {
       return;
     }
     final enabled = _launchAtLoginEnabled;
-    item.state = enabled
-        ? nativeapi.MenuItemState.checked
-        : nativeapi.MenuItemState.unchecked;
+    item.state = enabled ? nativeapi.MenuItemState.checked : nativeapi.MenuItemState.unchecked;
     item.label = '开机启动'.tr;
     debugPrint('TryIconHelper] 同步状态: enabled=$enabled');
     if (enabled == _lastSyncedEnabled) {
@@ -224,21 +237,47 @@ class TryIconHelper {
     _trayListenerId = trayIcon.addListener((event) {
       if (event is nativeapi.TrayIconClickedEvent) {
         onTrayIconClicked?.call();
+      } else if (event is nativeapi.TrayIconRightClickedEvent) {
+        if (Platform.isMacOS) {
+          _openMacContextMenu();
+        }
       }
     });
   }
 
-  static void _setIcon(
-      nativeapi.TrayIcon trayIcon, TrayIconState trayIconState) {
+  /// macOS 右键菜单：走 Menu.open（内部 dispatch_async + popUpMenuPositioningItem），
+  /// 不占用 status item 的 menu 属性，也不经过 performClick，不会再嵌套原生模态循环。
+  static void _openMacContextMenu() {
+    final trayIcon = _trayIcon;
+    final menu = _menu;
+    if (trayIcon == null || menu == null || _menuVisible) {
+      return;
+    }
+    // 弹出前先按系统真实状态刷新开机启动勾选
+    _syncLaunchAtLoginState();
+    final bounds = trayIcon.getBounds();
+    final anchor = nativeapi.Point(
+      x: bounds.x + bounds.width,
+      y: bounds.y + bounds.height,
+    );
+    final strategy = nativeapi.PositioningStrategy.absolute(anchor);
+    if (strategy == null) {
+      debugPrint('TryIconHelper] 创建菜单定位策略失败');
+      return;
+    }
+    final opened = menu.open(strategy, nativeapi.Placement.bottomEnd);
+    strategy.dispose();
+    if (!opened) {
+      debugPrint('TryIconHelper] 打开右键菜单失败');
+    }
+  }
+
+  static void _setIcon(nativeapi.TrayIcon trayIcon, TrayIconState trayIconState) {
     final String assetName;
     if (trayIconState == TrayIconState.on) {
-      assetName = Platform.isWindows
-          ? Assets.images.icon.iconOnIco
-          : Assets.images.icon.iconOnPng.path;
+      assetName = Platform.isWindows ? Assets.images.icon.iconOnIco : Assets.images.icon.iconOnPng.path;
     } else {
-      assetName = Platform.isWindows
-          ? Assets.images.icon.iconOffIco
-          : Assets.images.icon.iconOffPng.path;
+      assetName = Platform.isWindows ? Assets.images.icon.iconOffIco : Assets.images.icon.iconOffPng.path;
     }
     final image = ImageAsset.fromAsset(assetName);
     if (image == null) {
