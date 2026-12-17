@@ -149,39 +149,34 @@ function bindMusicBulkPicker(host, rows, changed, options = {}) {
     if (!membership.has(id)) membership.set(id, new Set());
     membership.get(id).add(p.id);
   }));
-  let picked = [], mode = 'include', chips = null, modeButton = null;
+  let mode = 'include', checkboxes = [];
+  const picked = () => checkboxes.filter(box => box.checked).map(box => box.value);
   const update = () => {
+    const ids = picked();
     const query = search.value.trim().toLocaleLowerCase();
     rows.forEach(row => {
       const trackId = row.querySelector('input').value;
-      const ok = (!picked.length || musicPlaylistFilter(trackId, picked, mode, membership)) && row.textContent.toLocaleLowerCase().includes(query);
+      const ok = (!ids.length || musicPlaylistFilter(trackId, ids, mode, membership)) && row.textContent.toLocaleLowerCase().includes(query);
       row.hidden = !ok; row.style.display = row.hidden ? 'none' : 'flex';
     });
     count.textContent = `显示 ${rows.filter(r => !r.hidden).length} 项 / 已选 ${rows.filter(r => r.querySelector('input').checked).length} 项`;
   };
-  const renderChips = () => {
-    if (!chips) return;
-    chips.textContent = '';
-    picked.forEach(id => {
-      const p = playlists.find(x => x.id === id);
-      if (!p) return;
-      const chip = document.createElement('button'); chip.type = 'button'; chip.className = 'btn small';
-      chip.textContent = p.name + ' ×'; chip.title = '移除此列表条件';
-      chip.onclick = () => { picked = picked.filter(x => x !== id); renderChips(); update(); };
-      chips.appendChild(chip);
-    });
-    if (modeButton) modeButton.textContent = mode === 'exclude' ? '排除所选列表' : '只看所选列表';
-  };
   if (playlists.length) {
     const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:1 0 100%';
     const label = document.createElement('span'); label.className = 'hint'; label.textContent = '按列表筛';
-    const select = document.createElement('select');
-    select.innerHTML = '<option value="">选择列表…</option>' + playlists.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
-    select.onchange = () => { const id = select.value; if (id && !picked.includes(id)) picked.push(id); select.value = ''; renderChips(); update(); };
-    modeButton = document.createElement('button'); modeButton.type = 'button'; modeButton.className = 'btn small';
-    modeButton.onclick = () => { mode = mode === 'include' ? 'exclude' : 'include'; renderChips(); update(); };
-    chips = document.createElement('span'); chips.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
-    bar.appendChild(label); bar.appendChild(select); bar.appendChild(modeButton); bar.appendChild(chips);
+    const modeSelect = document.createElement('select');
+    modeSelect.innerHTML = '<option value="include">只看所选列表</option><option value="exclude">排除所选列表</option>';
+    modeSelect.value = mode; modeSelect.title = '切换只看 / 排除';
+    modeSelect.onchange = () => { mode = modeSelect.value; update(); };
+    const boxWrap = document.createElement('div'); boxWrap.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;max-height:96px;overflow:auto';
+    checkboxes = playlists.map(p => {
+      const item = document.createElement('label'); item.style.cssText = 'display:inline-flex;align-items:center;gap:4px;cursor:pointer'; item.title = '筛选列表：' + p.name;
+      const box = document.createElement('input'); box.type = 'checkbox'; box.value = p.id; box.checked = false; box.onchange = update;
+      const name = document.createElement('span'); name.textContent = p.name;
+      item.appendChild(box); item.appendChild(name); boxWrap.appendChild(item);
+      return box;
+    });
+    bar.appendChild(label); bar.appendChild(modeSelect); bar.appendChild(boxWrap);
     toolbar.appendChild(bar);
   }
   toolbar.appendChild(search);
@@ -192,7 +187,7 @@ function bindMusicBulkPicker(host, rows, changed, options = {}) {
   }
   toolbar.appendChild(count); host.prepend(toolbar); search.oninput = update;
   rows.forEach(r => r.querySelector('input').addEventListener('change', () => { changed(); update(); }));
-  renderChips(); update();
+  update();
 }
 async function editMusicPlaylist(id) {
   try { musicLibrary = await api('/api/admin/music'); } catch(e) { toast(e.message,'err'); return; }

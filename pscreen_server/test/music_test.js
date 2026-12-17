@@ -80,7 +80,7 @@ test('批量选择只影响筛选结果，隐藏项已选状态保留', () => {
     assert.equal(rows[0].querySelector().checked, false); assert.equal(rows[1].querySelector().checked, true);
     assert.equal(rows[1].hidden, true); assert.equal(dirty, 2);
 });
-test('歌单维度筛选：并集只看、排除取反、叠加文字、跨筛选保留勾选', () => {
+test('歌单维度筛选：复选框多选并集、下拉排除取反、叠加文字、跨筛选保留勾选', () => {
     const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
     const snippet = source.slice(source.indexOf('function musicPlaylistFilter('), source.indexOf('async function editMusicPlaylist('));
     const element = () => {
@@ -101,29 +101,31 @@ test('歌单维度筛选：并集只看、排除取反、叠加文字、跨筛�
     });
     assert.equal(toolbar.children.length, 5, '筛选条/搜索/全选/取消/计数各占一项');
     const bar = toolbar.children[0], search = toolbar.children[1];
-    const select = bar.children[1], modeButton = bar.children[2], chips = bar.children[3];
-    assert.equal(select.children.length, 3, '当前编辑的列表被排除，只剩占位 + A + B');
-    assert.equal(modeButton.textContent, '只看所选列表');
+    const modeSelect = bar.children[1], boxWrap = bar.children[2];
+    assert.equal(modeSelect.children.length, 2, '下拉只有只看/排除两项');
+    assert.equal(modeSelect.value, 'include', '默认只看');
+    const boxes = boxWrap.children.map(label => label.children[0]);
+    assert.deepEqual(boxes.map(b => b.value), ['pa', 'pb'], '列表平铺为复选框，当前编辑列表被排除');
+    assert.equal(boxes.every(b => b.checked === false), true, '默认不勾任何列表');
 
-    select.value = 'pa'; select.onchange();
-    assert.deepEqual(rows.map(r => r.hidden), [false, false, true, true], '只看 A = 属于 A 的并集');
+    boxes[0].checked = true; boxes[0].onchange();
+    assert.deepEqual(rows.map(r => r.hidden), [false, false, true, true], '只勾 A = 只看 A');
     assert.equal(toolbar.children[4].textContent.includes('显示 2 项'), true);
     rows[0].querySelector().checked = true;
 
-    select.value = 'pb'; select.onchange();
+    boxes[1].checked = true; boxes[1].onchange();
     assert.deepEqual(rows.map(r => r.hidden), [false, false, false, true], 'A+B 并集：t1 去重仍只显示一次');
-    assert.equal(chips.children.length, 2, '两个已选列表各生成一个可移除标签');
+    assert.equal(toolbar.children[4].textContent.includes('显示 3 项'), true);
 
     search.value = 'beyond'; search.oninput();
     assert.deepEqual(rows.map(r => r.hidden), [true, true, false, true], '文字搜索在歌单并集结果内叠加');
     assert.equal(rows[0].querySelector().checked, true, '隐藏项的勾选不丢失');
 
-    modeButton.onclick();
-    assert.deepEqual(rows.map(r => r.hidden), [true, true, true, false], '排除 A∪B：不属于任一选中列表的 t4 保留');
-    assert.equal(modeButton.textContent, '排除所选列表');
+    modeSelect.value = 'exclude'; modeSelect.onchange();
+    assert.deepEqual(rows.map(r => r.hidden), [true, true, true, false], '下拉切排除 A∪B：不属于任一选中列表的 t4 保留');
 
-    chips.children[0].onclick();
-    assert.deepEqual(rows.map(r => r.hidden), [true, true, true, false], '移除筛选标签后条件即时生效');
+    boxes[0].checked = false; boxes[0].onchange();
+    assert.deepEqual(rows.map(r => r.hidden), [true, true, true, false], '取消勾选 A 后条件即时生效');
     assert.equal(dirty, 0, '筛选本身不触发变更回调');
 });
 test('上传按名称判重：归一化序号/括号/标点，批内同名与曲库别名命中，默认跳过', () => {
