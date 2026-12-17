@@ -209,16 +209,134 @@ test('diagnostic opt-in, validation, idempotency, rate limit and admin audio acc
   }
 });
 
+test('清空命中日志只删 [kws] hit 行，保留其它日志；诊断分页/删除/清空', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-clear-'));
+  const app = express();
+  app.use(express.json());
+  const admin = { headers: { 'x-test-admin': 'yes' } };
+  const logDir = path.join(dir, 'esp_log');
+  attachKwsDataset(app, {
+    adminDir: dir,
+    espLogDir: logDir,
+    requireAdmin: (req, res, next) => req.headers['x-test-admin'] === 'yes' ? next() : res.sendStatus(401),
+    readJson: (file, fallback) => { try { return JSON.parse(fs.readFileSync(file)); } catch { return fallback; } },
+    writeJson: (file, value) => fs.writeFileSync(file, JSON.stringify(value)),
+    jsonOk: (res, data) => res.json(data),
+    jsonFail: (res, message, code, status = 400) => res.status(status).json({ message }),
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (p, body) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...admin.headers }, body: JSON.stringify(body) });
+  try {
+    // --- 命中日志：混入命中行 + 普通日志行 ---
+    fs.mkdirSync(logDir, { recursive: true });
+    const logFile = path.join(logDir, 'events-2026-12-17.jsonl');
+    const hit = JSON.stringify({ serverAt: Date.now(), deviceId: 'd1', s: '[kws] hit wake conf=0.7' });
+    const keep = JSON.stringify({ serverAt: Date.now(), deviceId: 'd1', s: 'heartbeat ok' });
+    fs.writeFileSync(logFile, [hit, keep, hit, keep].join('\n') + '\n');
+    assert.equal((await (await fetch(base + '/api/admin/kws/hitanalyze?days=1', admin)).json()).total, 2);
+    const cleared = await (await post('/api/admin/kws/hits/clear', {})).json();
+    assert.equal(cleared.removed, 2);
+    const after = fs.readFileSync(logFile, 'utf8');
+    assert.ok(after.includes('heartbeat ok'));
+    assert.ok(!after.includes('[kws] hit'));
+    assert.equal((await (await fetch(base + '/api/admin/kws/hitanalyze?days=1', admin)).json()).total, 0);
+    const secondClear = await (await post('/api/admin/kws/hits/clear', {})).json();
+    assert.equal(secondClear.removed, 0, '幂等：再清空无命中');
+    assert.equal((await fetch(base + '/api/admin/kws/hits/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 401, '需管理员');
+
+    // --- 诊断分页：造 250 条合法行 ---
+    const diagDir = path.join(dir, 'kws_diagnostics');
+    fs.mkdirSync(diagDir, { recursive: true });
+    const index = path.join(diagDir, 'index.json');
+    const rows = Array.from({ length: 250 }, (_, i) => {
+      const name = String(i).padStart(32, 'a');
+      fs.writeFileSync(path.join(diagDir, name + '.wav'), Buffer.alloc(44));
+      return { name: name + '.wav', deviceId: 'd1', eventId: 'e' + i, label: 'wake', conf: 0.7, ts: Date.now() - i, firmware: 'oled-9.20' };
+    });
+    fs.writeFileSync(index, JSON.stringify(rows));
+    const p1 = await (await fetch(base + '/api/admin/kws/diagnostics?page=1', admin)).json();
+    assert.equal(p1.page, 1); assert.equal(p1.totalPages, 3); assert.equal(p1.pageSize, 100);
+    assert.equal(p1.items.length, 100); assert.equal(p1.total, 250); assert.equal(p1.displayed, 250);
+    const p3 = await (await fetch(base + '/api/admin/kws/diagnostics?page=3', admin)).json();
+    assert.equal(p3.items.length, 50);
+    const p99 = await (await fetch(base + '/api/admin/kws/diagnostics?page=99', admin)).json();
+    assert.equal(p99.page, 3, '超范围页码夹到最后一页');
+
+    // --- 单条删除 ---
+    const firstName = rows[0].name;
+    const del1 = await (await post('/api/admin/kws/diagnostics/delete', { names: [firstName] })).json();
+    assert.equal(del1.removed, 1);
+    assert.equal(fs.existsSync(path.join(diagDir, firstName)), false);
+    // --- 批量删除：非法文件名整体拒绝 ---
+    assert.equal((await post('/api/admin/kws/diagnostics/delete', { names: ['bad.wav'] })).status, 400);
+    const batch = rows.slice(1, 4).map((r) => r.name);
+    const delN = await (await post('/api/admin/kws/diagnostics/delete', { names: batch })).json();
+    assert.equal(delN.removed, 3);
+    // --- 清空全部 ---
+    const clearAll = await (await post('/api/admin/kws/diagnostics/clear', {})).json();
+    assert.equal(clearAll.removed, 246);
+    assert.equal((await (await fetch(base + '/api/admin/kws/diagnostics', admin)).json()).total, 0);
+    assert.equal(fs.readdirSync(diagDir).filter((n) => /^[a-f0-9]{32}\.wav$/.test(n)).length, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    for (const sub of ['esp_log', 'kws_diagnostics', 'kws_dataset/wav', 'kws_dataset']) {
+      const folder = path.join(dir, sub);
+      if (!fs.existsSync(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        const file = path.join(folder, name);
+        if (fs.statSync(file).isFile()) fs.unlinkSync(file);
+      }
+      fs.rmdirSync(folder);
+    }
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      if (fs.statSync(file).isFile()) fs.unlinkSync(file);
+    }
+    fs.rmdirSync(dir);
+  }
+});
+
+test('清空按钮、诊断勾选删除与分页的前端接线', () => {
+  const js = fs.readFileSync(path.join(__dirname, '../web/admin_js/14-kws.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../web/admin.html'), 'utf8');
+  // 两个清空按钮都在页面上
+  assert.match(html, /id="kws-hit-clear-log"[^>]*>清空命中日志/);
+  assert.match(html, /id="kws-diag-clear"[^>]*>清空全部诊断/);
+  assert.match(html, /id="kws-diag-delete-sel"[^>]*>删除所选/);
+  assert.match(html, /最多展示最近400条（每页100条）/);
+  assert.match(html, /14-kws\.js\?v=20261217kwsclear/);
+  // 清日志接口 + 二次确认 + 只删命中行由后端保证，前端不能漏确认
+  assert.match(js, /\/api\/admin\/kws\/hits\/clear/);
+  assert.match(js, /清空全部命中日志记录/);
+  // 分页
+  assert.match(js, /function diagPagerHtml/);
+  assert.match(js, /\/api\/admin\/kws\/diagnostics\?page=\$\{kwsDiagPage\}/);
+  assert.match(js, /data-diag-page/);
+  // 勾选 + 单条删除 + 批量删除 + 清空全部
+  assert.match(js, /class="kws-diag-sel" data-diag-sel/);
+  assert.match(js, /#kws-diag-sel-all/);
+  assert.match(js, /\/api\/admin\/kws\/diagnostics\/delete/);
+  assert.match(js, /\/api\/admin\/kws\/diagnostics\/clear/);
+  assert.match(js, /data-diag-del/);
+  assert.match(js, /确定删除所选的 \$\{names\.length\} 条/);
+  // 复核打标仍局部更新，不整表重载（防止本次改动回退）
+  const handler = js.slice(js.indexOf('// 诊断行内复核'), js.indexOf('// 全选/取消本页'));
+  assert.ok(!handler.includes('loadKwsDiagnostics('), '复核分支不应重载整表');
+  assert.match(handler, /applyReviewState\(/);
+});
+
 test('诊断打标只更新当前行，不重载整张表（避免页面闪烁）', () => {
   const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/14-kws.js'), 'utf8');
   const start = source.indexOf('// 诊断行内复核');
-  const end = source.indexOf('// 事件委托：改标签 / 删除');
+  const end = source.indexOf('// 全选/取消本页');
   assert.ok(start >= 0 && end > start);
   const handler = source.slice(start, end);
   assert.ok(!handler.includes('loadKwsDiagnostics'), '打标成功后不应重新加载整表');
   assert.match(handler, /applyReviewState\(/);
   assert.match(handler, /review-count/);
-  const loader = source.slice(source.indexOf('async function loadKwsDiagnostics()'), start);
+  const loader = source.slice(source.indexOf('async function loadKwsDiagnostics('), start);
   assert.match(loader, /reviewCellHtml\(/);
   assert.doesNotMatch(loader, /const reviewBtns/);
   assert.match(loader, /class="review-count"/);

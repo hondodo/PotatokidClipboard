@@ -12,6 +12,7 @@
   let kwsLoading = false;
   let kwsBound = false;
   let kwsWordsLoading = false;
+  let kwsDiagPage = 1;   // 诊断音频当前页（每页 100 条，由后端分页）
 
   function kwsWordName(label) {
     const w = (state.kwsWords || []).find((x) => x.id === label);
@@ -440,13 +441,28 @@
     }
   }
 
-  async function loadKwsDiagnostics() {
+  function diagPagerHtml(result) {
+    const pages = Number(result.totalPages) || 1;
+    const cur = Number(result.page) || 1;
+    return `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px">
+      <button class="btn small" type="button" data-diag-page="1"${cur <= 1 ? ' disabled' : ''}>首页</button>
+      <button class="btn small" type="button" data-diag-page="${cur - 1}"${cur <= 1 ? ' disabled' : ''}>上一页</button>
+      <span class="hint">第 ${cur} / ${pages} 页 · 本页 ${result.items.length} 条 · 共 ${result.total} 条${result.total > (result.displayed || 0) ? `（最多展示最近 ${result.displayed} 条）` : ''}</span>
+      <button class="btn small" type="button" data-diag-page="${cur + 1}"${cur >= pages ? ' disabled' : ''}>下一页</button>
+      <button class="btn small" type="button" data-diag-page="${pages}"${cur >= pages ? ' disabled' : ''}>末页</button>
+    </div>`;
+  }
+
+  async function loadKwsDiagnostics(page) {
     const box = $('kws-diag-result');
     if (!box) return;
+    if (typeof page === 'number') kwsDiagPage = page;
     box.textContent = '正在读取诊断音频…';
     try {
-      const result = await api('/api/admin/kws/diagnostics');
-      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，已人工复核 <span class="review-count">${Number(result.reviewed) || 0}</span> 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度；复核只在 7 天内有效，导出的 wav 以 noise./unknown./wake. 开头，可直接上传 Edge Impulse。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th><th>人工复核</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td><td>${reviewCellHtml(r.name, r.review)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
+      const result = await api(`/api/admin/kws/diagnostics?page=${kwsDiagPage}`);
+      kwsDiagPage = Number(result.page) || 1;
+      const rows = result.items || [];
+      box.innerHTML = rows.length ? `<p class="hint">共 ${result.total} 条，已人工复核 <span class="review-count">${Number(result.reviewed) || 0}</span> 条。音频为归一化后的模型输入，非原始响度；复核只在 7 天内有效，导出的 wav 以 noise./unknown./wake. 开头，可直接上传 Edge Impulse。</p><label class="hint" style="display:inline-flex;align-items:center;gap:6px;margin-bottom:8px"><input type="checkbox" id="kws-diag-sel-all"> 全选本页</label><div class="table-wrap"><table><thead><tr><th>选择</th><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th><th>人工复核</th><th>操作</th></tr></thead><tbody>${rows.map((r) => `<tr><td><input type="checkbox" class="kws-diag-sel" data-diag-sel="${esc(r.name)}"></td><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td><td>${reviewCellHtml(r.name, r.review)}</td><td><button class="btn small" type="button" data-diag-del="${esc(r.name)}">删除</button></td></tr>`).join('')}</tbody></table></div>${diagPagerHtml(result)}` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
     } catch (error) { box.textContent = `读取诊断失败：${error.message}`; }
   }
 
@@ -524,7 +540,20 @@
       } catch (error) { toast(error.message, 'error'); }
     });
     $('kws-hit-analyze')?.addEventListener('click', runKwsHitAnalyze);
-    $('kws-diag-refresh')?.addEventListener('click', loadKwsDiagnostics);
+    // 清空命中日志：只删 [kws] hit 行，其它日志不动；用于换固件后从零统计误触。
+    $('kws-hit-clear-log')?.addEventListener('click', async () => {
+      if (!window.confirm('清空全部命中日志记录？\n只删除 [kws] hit 命中行，其它设备日志保留；清空后统计数据归零。此操作不可恢复。')) return;
+      const btn = $('kws-hit-clear-log');
+      if (btn) btn.disabled = true;
+      try {
+        const r = await api('/api/admin/kws/hits/clear', { method: 'POST', body: JSON.stringify({}) });
+        kwsHitAnalysis = null;
+        const box = $('kws-hit-result'); if (box) box.innerHTML = '';
+        toast(`已清除 ${Number(r.removed) || 0} 条命中记录`, 'ok');
+      } catch (error) { toast(error.message, 'error'); }
+      finally { if (btn) btn.disabled = false; }
+    });
+    $('kws-diag-refresh')?.addEventListener('click', () => loadKwsDiagnostics(kwsDiagPage));
     $('kws-diag-export')?.addEventListener('click', () => {
       const a = document.createElement('a');
       a.href = '/api/admin/kws/diagnostics/export';
@@ -534,8 +563,25 @@
       a.remove();
       toast('已开始下载：文件名以 noise./unknown./wake. 开头，Edge Impulse 多文件上传会按前缀自动归类');
     });
+    // 诊断区分页 / 单条删除：与复核 handler 分开，避免打标逻辑混入重载整表的分支。
+    $('kws-diag-result')?.addEventListener('click', async (event) => {
+      const pg = event.target.closest('[data-diag-page]');
+      if (pg) { if (!pg.disabled) await loadKwsDiagnostics(Number(pg.dataset.diagPage)); return; }
+      const delBtn = event.target.closest('[data-diag-del]');
+      if (!delBtn) return;
+      const name = delBtn.dataset.diagDel;
+      if (!window.confirm(`确定删除这条诊断音频？\n${name}`)) return;
+      delBtn.disabled = true;
+      try {
+        await api('/api/admin/kws/diagnostics/delete', { method: 'POST', body: JSON.stringify({ names: [name] }) });
+        toast('已删除', 'ok');
+        await loadKwsDiagnostics(kwsDiagPage);
+      } catch (error) { toast(error.message, 'error'); delBtn.disabled = false; }
+    });
+
     // 诊断行内复核：三选一，点已选中的按钮可撤销。
     $('kws-diag-result')?.addEventListener('click', async (event) => {
+      if (event.target.closest('#kws-diag-sel-all')) return;
       const btn = event.target.closest('[data-diag-review]');
       if (!btn) return;
       const name = btn.dataset.diagReview;
@@ -551,6 +597,37 @@
         const countEl = $('kws-diag-result')?.querySelector('.review-count');
         if (countEl) countEl.textContent = String(Math.max(0, (Number(countEl.textContent) || 0) + (review ? 1 : -1)));
       } catch (error) { toast(error.message, 'error'); btn.disabled = false; }
+    });
+    // 全选/取消本页
+    $('kws-diag-result')?.addEventListener('change', (event) => {
+      if (!event.target.closest('#kws-diag-sel-all')) return;
+      const checked = !!event.target.checked;
+      Array.from(document.querySelectorAll('.kws-diag-sel')).forEach((c) => { c.checked = checked; });
+    });
+    // 批量删除所选
+    $('kws-diag-delete-sel')?.addEventListener('click', async () => {
+      const names = Array.from(document.querySelectorAll('.kws-diag-sel:checked')).map((c) => c.dataset.diagSel).filter(Boolean);
+      if (!names.length) { toast('先勾选要删除的诊断音频', 'error'); return; }
+      if (!window.confirm(`确定删除所选的 ${names.length} 条诊断音频？此操作不可恢复。`)) return;
+      const btn = $('kws-diag-delete-sel'); btn.disabled = true;
+      try {
+        const r = await api('/api/admin/kws/diagnostics/delete', { method: 'POST', body: JSON.stringify({ names }) });
+        toast(`已删除 ${Number(r.removed) || 0} 条`, 'ok');
+        await loadKwsDiagnostics(kwsDiagPage);
+      } catch (error) { toast(error.message, 'error'); }
+      finally { btn.disabled = false; }
+    });
+    // 清空全部诊断音频
+    $('kws-diag-clear')?.addEventListener('click', async () => {
+      if (!window.confirm('清空全部诊断音频？\n索引和 wav 都会删除，不可恢复。建议先导出已复核样本。')) return;
+      const btn = $('kws-diag-clear'); btn.disabled = true;
+      try {
+        const r = await api('/api/admin/kws/diagnostics/clear', { method: 'POST', body: JSON.stringify({}) });
+        kwsDiagPage = 1;
+        toast(`已清空 ${Number(r.removed) || 0} 条诊断音频`, 'ok');
+        await loadKwsDiagnostics(1);
+      } catch (error) { toast(error.message, 'error'); }
+      finally { btn.disabled = false; }
     });
 
     // 事件委托：改标签 / 删除

@@ -301,6 +301,28 @@ function analyzeKwsHits(espLogDir, hitState, days, testLabel) {
   };
 }
 
+// 清空命中日志：只删 events-*.jsonl 中的 [kws] hit 命中行，其它日志行（心跳/开关等）原样保留。
+// 判定口径与 analyzeKwsHits 一致（line.indexOf('[kws] hit ')），但不过滤 JSON 合法性，
+// 连历史脏行一并清掉，避免清完仍被分析误读。不限 days —— 换固件要从零开始统计。
+function clearKwsHitLogs(espLogDir) {
+  let removed = 0, files = 0;
+  let names = [];
+  try { names = fs.readdirSync(espLogDir); } catch (_error) { return { removed, files }; }
+  for (const name of names) {
+    if (!/^events-\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)) continue;
+    const file = path.join(espLogDir, name);
+    let content = '';
+    try { content = fs.readFileSync(file, 'utf8'); } catch (_error) { continue; }
+    if (content.indexOf('[kws] hit ') < 0) continue;
+    const lines = content.split('\n');
+    const kept = lines.filter((line) => line.indexOf('[kws] hit ') < 0);
+    removed += lines.length - kept.length;
+    fs.writeFileSync(file, kept.join('\n'));
+    files++;
+  }
+  return { removed, files };
+}
+
 function attachKwsDataset(app, opts) {
     const {
         adminDir,
@@ -638,6 +660,15 @@ function attachKwsDataset(app, opts) {
         } catch (error) { return jsonFail(res, `分析命中日志失败：${error.message}`); }
     });
 
+    // 清空命中日志：只删 [kws] hit 命中行，其它日志原样保留；不动打点窗口（打点独立按钮清）。
+    app.post('/api/admin/kws/hits/clear', requireAdmin, (req, res) => {
+        try {
+            const result = clearKwsHitLogs(espLogDir);
+            log(`[kws] 命中日志已清空 removed=${result.removed} files=${result.files}`);
+            return jsonOk(res, result, `已清除 ${result.removed} 条命中记录（涉及 ${result.files} 个日志文件）`);
+        } catch (error) { return jsonFail(res, `清空命中日志失败：${error.message}`); }
+    });
+
     // 命中诊断与训练样本隔离：默认关闭、最多 1000 条/设备、全局 5000 条、保留七天。
     const diagDir = path.join(adminDir, 'kws_diagnostics');
     const diagIndex = path.join(diagDir, 'index.json');
@@ -680,12 +711,21 @@ function attachKwsDataset(app, opts) {
         try { cleanDiagnostics(); } catch (error) { log(`KWS diagnostic cleanup: ${error.message}`); }
     }, 3600000);
     diagCleanup.unref();
+    const DIAG_DISPLAY_MAX = 400;   // 最多展示最近 400 条（存储仍保留 7 天/5000 条上限）
+    const DIAG_PAGE_SIZE = 100;     // 每页 100 条
     app.get('/api/admin/kws/diagnostics', requireAdmin, (req, res) => {
         try {
             const id = String(req.query.deviceId || '');
             const rows = cleanDiagnostics().filter((r) => !id || r.deviceId === id);
             const reviewed = rows.filter((r) => DIAG_REVIEWS.includes(r.review)).length;
-            return jsonOk(res, { total: rows.length, reviewed, items: rows.slice(0, 200) });
+            const capped = rows.slice(0, DIAG_DISPLAY_MAX);
+            const totalPages = Math.max(1, Math.ceil(capped.length / DIAG_PAGE_SIZE));
+            let page = Math.max(1, Math.min(totalPages, Number(req.query.page) || 1));
+            const items = capped.slice((page - 1) * DIAG_PAGE_SIZE, page * DIAG_PAGE_SIZE);
+            return jsonOk(res, {
+                total: rows.length, reviewed, displayed: capped.length,
+                page, pageSize: DIAG_PAGE_SIZE, totalPages, items,
+            });
         } catch (error) { return jsonFail(res, `读取诊断失败：${error.message}`); }
     });
     // 人工复核打标：review 独立于设备原始 label；传空串/null 表示撤销。仅作用于未过期的诊断行。
@@ -703,6 +743,45 @@ function attachKwsDataset(app, opts) {
             return jsonOk(res, { name, review: review || null }, review ? '复核标签已保存' : '复核标签已撤销');
         } catch (error) { return jsonFail(res, `保存复核标签失败：${error.message}`); }
     });
+    // 删除诊断音频：names 为文件名数组（同时支持单条删除）；只删合法且存在于索引的行。
+    app.post('/api/admin/kws/diagnostics/delete', requireAdmin, (req, res) => {
+        try {
+            const rawNames = (req.body && req.body.names);
+            const names = Array.isArray(rawNames) ? rawNames.map((n) => String(n || '')) : [];
+            if (!names.length) return jsonFail(res, '未指定要删除的诊断音频');
+            if (names.length > DIAG_DISPLAY_MAX) return jsonFail(res, `一次最多删除 ${DIAG_DISPLAY_MAX} 条`);
+            if (names.some((n) => !diagNameRe.test(n))) return jsonFail(res, '诊断文件名不合法');
+            const wanted = new Set(names);
+            const rows = readDiagnostics();
+            const kept = rows.filter((r) => !wanted.has(r.name));
+            const removed = rows.length - kept.length;
+            let deleted = 0;
+            for (const name of wanted) {
+                const file = path.join(diagDir, name);
+                try { fs.unlinkSync(file); deleted++; }
+                catch (error) { if (error.code !== 'ENOENT') throw error; }
+            }
+            writeJson(diagIndex, kept);
+            log(`[kws] 诊断删除 ${removed} 条，实际删除 wav ${deleted} 个`);
+            return jsonOk(res, { removed, deleted }, `已删除 ${removed} 条诊断音频`);
+        } catch (error) { return jsonFail(res, `删除诊断失败：${error.message}`); }
+    });
+    // 清空全部诊断音频：删索引 + 目录下所有合法 wav（含已过期残留）。
+    app.post('/api/admin/kws/diagnostics/clear', requireAdmin, (req, res) => {
+        try {
+            const rows = readDiagnostics();
+            let deleted = 0;
+            for (const name of fs.readdirSync(diagDir)) {
+                if (!diagNameRe.test(name)) continue;
+                try { fs.unlinkSync(path.join(diagDir, name)); deleted++; }
+                catch (error) { if (error.code !== 'ENOENT') throw error; }
+            }
+            writeJson(diagIndex, []);
+            log(`[kws] 诊断已清空 ${rows.length} 条索引 / ${deleted} 个 wav`);
+            return jsonOk(res, { removed: rows.length, deleted }, `已清空 ${rows.length} 条诊断音频`);
+        } catch (error) { return jsonFail(res, `清空诊断失败：${error.message}`); }
+    });
+
     // 导出 EI 格式 zip：仅已复核、未过期、音频尚存的行。
     // 文件名 <review>.<设备_事件_时间>.wav —— Edge Impulse 多文件上传靠文件名点号前缀识别标签，不依赖目录/CSV。
     app.get('/api/admin/kws/diagnostics/export', requireAdmin, (req, res) => {

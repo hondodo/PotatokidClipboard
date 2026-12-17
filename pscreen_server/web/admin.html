@@ -824,14 +824,17 @@
           <button class="btn small" id="kws-hit-stop" type="button">■ 结束测试</button>
           <button class="btn small primary" id="kws-hit-analyze" type="button">开始分析</button>
           <button class="btn small" id="kws-hit-clear" type="button">清空打点</button>
+          <button class="btn small" id="kws-hit-clear-log" type="button">清空命中日志</button>
         </div>
         <div id="kws-hit-result"></div>
         <h3>命中录音诊断</h3>
-        <p class="hint">在硬件设备的配置中按设备开启。这里展示最近200条；时间为收到音频的时间，事件ID对应设备命中日志。旧日志无法恢复声音。</p>
+        <p class="hint">在硬件设备的配置中按设备开启。这里最多展示最近400条（每页100条）；时间为收到音频的时间，事件ID对应设备命中日志。旧日志无法恢复声音。</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0">
           <button class="btn small" id="kws-diag-refresh" type="button">刷新诊断音频</button>
           <button class="btn small primary" id="kws-diag-export" type="button">导出已复核样本 (EI zip)</button>
-          <span class="hint">在右侧给每条命中标注 noise / unknown / wake，再导出；wav 以标签前缀命名供 EI 多文件识别，只导出已标注且 7 天内未过期的音频。</span>
+          <button class="btn small" id="kws-diag-delete-sel" type="button">删除所选</button>
+          <button class="btn small" id="kws-diag-clear" type="button">清空全部诊断</button>
+          <span class="hint">勾选后可批量删除；在右侧给每条命中标注 noise / unknown / wake，再导出；wav 以标签前缀命名供 EI 多文件识别，只导出已标注且 7 天内未过期的音频。</span>
         </div>
         <div id="kws-diag-result"></div>
       </div>
@@ -1269,7 +1272,7 @@
   <script src="admin_js/12-smart.js?v=20261217presence"></script>
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
-  <script src="admin_js/14-kws.js?v=20261217kwsnorefresh"></script>
+  <script src="admin_js/14-kws.js?v=20261217kwsclear"></script>
   <script src="admin_js/15-ai-reply.js?v=20261217granttab"></script>
   <script src="admin_js/16-music.js?v=20261217granttab"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
