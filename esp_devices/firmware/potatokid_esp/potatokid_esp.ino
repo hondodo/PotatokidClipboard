@@ -351,8 +351,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           后台新增「音乐播放时保持音乐屏常驻」开关（默认关）。
 // oled-9.20：KWS 模型从 EI deploy 8 升级到 1.0.9（deploy 9，三分类 noise/unknown/wake），
 //           参数不变，仅替换 Arduino 模型库重编，用于观察新版误唤醒情况。
+// oled-9.21：KWS 模型从 EI 1.0.9（deploy 9）升级到 1.0.10（deploy 10），
+//           参数不变，仅替换 Arduino 模型库重编。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.20";
+static const char *APP_VER             = "oled-9.21";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
