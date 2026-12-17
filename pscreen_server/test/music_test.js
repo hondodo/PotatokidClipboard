@@ -104,6 +104,7 @@ test('歌单维度筛选：复选框多选并集、下拉排除取反、叠加�
     const modeSelect = bar.children[1], boxWrap = bar.children[2];
     assert.equal(modeSelect.children.length, 2, '下拉只有只看/排除两项');
     assert.equal(modeSelect.value, 'include', '默认只看');
+    assert.ok(modeSelect.style.cssText.includes('width:auto'), '模式下拉不占满整行');
     const boxes = boxWrap.children.map(label => label.children[0]);
     assert.deepEqual(boxes.map(b => b.value), ['pa', 'pb'], '列表平铺为复选框，当前编辑列表被排除');
     assert.equal(boxes.every(b => b.checked === false), true, '默认不勾任何列表');

@@ -164,9 +164,10 @@ function bindMusicBulkPicker(host, rows, changed, options = {}) {
   if (playlists.length) {
     const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:1 0 100%';
     const label = document.createElement('span'); label.className = 'hint'; label.textContent = '按列表筛';
-    const modeSelect = document.createElement('select');
-    modeSelect.innerHTML = '<option value="include">只看所选列表</option><option value="exclude">排除所选列表</option>';
-    modeSelect.value = mode; modeSelect.title = '切换只看 / 排除';
+    const modeSelect = document.createElement('select'); modeSelect.className = 'btn small';
+    modeSelect.style.cssText = 'flex:0 0 auto;width:auto';
+    modeSelect.innerHTML = '<option value="include">只看</option><option value="exclude">排除</option>';
+    modeSelect.value = mode; modeSelect.title = '只看所选列表 / 排除所选列表';
     modeSelect.onchange = () => { mode = modeSelect.value; update(); };
     const boxWrap = document.createElement('div'); boxWrap.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;max-height:96px;overflow:auto';
     checkboxes = playlists.map(p => {
