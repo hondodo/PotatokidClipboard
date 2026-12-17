@@ -101,3 +101,46 @@ test('ownership, disabled tasks and corrupted storage fail closed', async () => 
     f.setTime(at('2026-12-17T07:00:00')); await f.service.tick(); assert.equal(f.calls.length, 0);
     assert.throws(() => createPlaybackScheduler({ read: () => ({}), write() {} }));
 });
+test('afterMin:0 runs immediately and auto-stops after durationMin (连续任务)', async () => {
+    const f = setup();
+    const created = f.service.create({ deviceId: 'host', action: 'play', command: { op: 'play', source: 'radio', id: 'radio' },
+        afterMin: 0, durationMin: 1, name: '立即播放一分钟' });
+    assert.equal(created.immediate, true);
+    assert.equal(created.nextAt, at('2026-12-17T06:59:00'));
+    assert.equal(created.schedule.at, '06:59');
+    await f.service.tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0].action, 'play');
+    assert.equal(f.calls[0].dueAt, at('2026-12-17T06:59:00'));
+    // 立即执行任务触发后不留在任务列表里，避免占满 300 条上限
+    assert.equal(f.service.list().length, 0);
+    const run = f.service.history()[0];
+    assert.equal(run.status, 'sent');
+    assert.equal(f.service.acknowledge(run.id, 'host', true), true);
+    await f.service.tick();
+    f.setTime(at('2026-12-17T06:59:59')); await f.service.tick();
+    assert.equal(f.calls.length, 1, '未到时长不得提前停止');
+    f.setTime(at('2026-12-17T07:00:00')); await f.service.tick();
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].action, 'stop');
+    assert.equal(f.calls[1].parentRunId, run.id);
+    assert.equal(f.service.history().find(r => r.parentRunId).status, 'sent');
+});
+test('afterMin:0 rejects stop tasks and play tasks without durationMin', () => {
+    const f = setup();
+    const base = { deviceId: 'host', action: 'play', command: { op: 'play', source: 'radio', id: 'radio' }, afterMin: 0 };
+    assert.throws(() => f.service.create({ ...base, durationMin: 0 }), /播放时长/);
+    assert.throws(() => f.service.create(base), /播放时长/);
+    assert.throws(() => f.service.create({ ...base, action: 'stop', command: null }), /立即执行只支持播放任务/);
+    assert.throws(() => f.service.create({ ...base, durationMin: 1, action: 'stop', command: null }), /停止任务不能设置播放时长/);
+    assert.throws(() => f.service.create({ ...base, durationMin: 1.5 }), /播放时长无效/);
+    assert.throws(() => f.service.voice('host', { op: 'create', task: { ...base, durationMin: 1, deviceId: 'host', schedule: once } }), /只允许控制本机/);
+    assert.equal(f.service.list().length, 0);
+    const immediate = f.service.create({ ...base, durationMin: 1, name: '立即' });
+    assert.throws(() => f.service.update(immediate.id, { enabled: false }, 'host'), /立即执行任务不能停用/);
+    assert.throws(() => f.service.update(immediate.id, { afterMin: 5 }, 'host'), /立即执行任务不能改成定时任务/);
+    const edited = f.service.update(immediate.id, { durationMin: 3 }, 'host');
+    assert.equal(edited.durationMin, 3);
+    assert.equal(edited.immediate, true);
+    assert.equal(edited.nextAt, at('2026-12-17T06:59:00'));
+});

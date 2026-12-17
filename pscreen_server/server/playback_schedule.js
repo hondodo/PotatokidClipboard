@@ -70,23 +70,31 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         if (!src || !['play', 'stop'].includes(src.action)) throw new Error('播放任务动作无效');
         if (typeof src.deviceId !== 'string' || !src.deviceId) throw new Error('请选择设备');
         if (existing && src.deviceId !== existing.deviceId) throw new Error('任务不能更换目标设备，请新建');
-        let requested = src.schedule;
+        let requested = src.schedule, immediate = false;
         if (src.afterMin !== undefined) {
-            const minutes = integer(src.afterMin, 1, 525600, '相对分钟');
+            // 0 = 立即执行（现在就开始，由 durationMin 决定何时自动停止），用于「播放X，N分钟后结束」这类连续任务。
+            const minutes = integer(src.afterMin, 0, 525600, '相对分钟');
+            immediate = minutes === 0;
             const local = new Date(now() + minutes * 60000 + OFFSET).toISOString();
             requested = { mode: 'once', date: local.slice(0, 10), at: local.slice(11, 16) };
         }
         const schedule = normalizeSchedule(requested);
         const durationMin = src.durationMin == null ? 0 : integer(src.durationMin, 0, 1440, '播放时长');
+        // 立即执行任务触发前被编辑（如改时长）时没有 afterMin，需继承其立即属性；显式改回定时则拒绝。
+        if (existing?.immediate && src.afterMin !== undefined && !immediate) throw new Error('立即执行任务不能改成定时任务，请新建');
+        const runNow = immediate || !!existing?.immediate;
         if (src.action === 'stop' && durationMin) throw new Error('停止任务不能设置播放时长');
+        if (immediate && src.action !== 'play') throw new Error('立即执行只支持播放任务');
+        if (runNow && !durationMin) throw new Error('立即播放必须设置播放时长');
+        if (runNow && src.enabled === false) throw new Error('立即执行任务不能停用，请直接新建定时任务');
         const command = src.action === 'play' ? validateTarget(src.deviceId, src.command, origin) : null;
         // validateTarget also validates host identity for stop-only tasks.
         if (src.action === 'stop') validateTarget(src.deviceId, null, origin);
-        const nextAt = nextOccurrence(schedule, now() - 1);
+        const nextAt = runNow ? now() : nextOccurrence(schedule, now() - 1);
         if (src.enabled !== false && nextAt === null) throw new Error('执行时间已过');
         return { id: existing?.id || token(), deviceId: src.deviceId,
             name: String(src.name || (src.action === 'play' ? '定时播放' : '定时停止')).trim().slice(0, 80),
-            action: src.action, command, durationMin, schedule,
+            action: src.action, command, durationMin, schedule, ...(runNow ? { immediate: true } : {}),
             enabled: src.enabled !== false, origin, createdAt: existing?.createdAt || now(),
             updatedAt: now(), nextAt: src.enabled === false ? null : nextAt };
     }
@@ -128,8 +136,13 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
                         dueAt, expiresAt: dueAt + (task.action === 'play' ? 120000 : 86400000),
                         status: time > dueAt + (task.action === 'play' ? 120000 : 86400000) ? 'missed' : 'queued', updatedAt: time });
                 }
-                task.nextAt = nextOccurrence(task.schedule, time);
-                if (task.schedule.mode === 'once') task.enabled = false;
+                if (task.immediate) {
+                    // 立即执行任务只负责触发这一次（之后由 run 记录跟踪）；任务本身不再保留，避免占满任务列表。
+                    next.tasks = next.tasks.filter(t => t !== task);
+                } else {
+                    task.nextAt = nextOccurrence(task.schedule, time);
+                    if (task.schedule.mode === 'once') task.enabled = false;
+                }
                 changed = true;
             }
             if (changed) save(next); // Persist occurrence before attempting delivery.

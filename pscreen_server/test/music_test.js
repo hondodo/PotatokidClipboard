@@ -25,6 +25,11 @@ test('模型诊断脱敏并保留嵌套结构与非法字段', () => {
     assert.equal(diagnostic.invalidFields[0], '$.music');
     assert.ok(source.includes('afterMin必须在task层，不能放在schedule内'));
     assert.ok(!source.includes('"command":完整music播放指令'));
+    // 连续任务（立即播放 + N分钟后自动停止）必须有明确的提示词出口，不能只输出 music 丢掉停止时间
+    assert.ok(source.includes('「立即播放，然后N分钟后结束/停止」属于连续任务'));
+    assert.ok(source.includes('"afterMin":0,"durationMin":1'));
+    assert.ok(source.includes('严禁只输出 music 意图而丢掉“N分钟后结束”'));
+    assert.ok(source.includes("'好的，现在开始播放，' + task.durationMin + '分钟后自动停止'"));
     const actualFailure = '{"intent":"chat","say":"珠江经济台已经在放了，还有别的要帮忙吗？"}\n\nuser{"intent":"chat","say":"珠江经济台已经在放了，还有别的要帮忙吗？","listenNext":false,"endConversation":false}';
     assert.equal(sandbox.parseCommand(actualFailure), null);
     for (const raw of ['{"intent":"music"}{"intent":"playback_schedule"}', '[{"intent":"music"}]', 'user{"intent":"music"}', '{"intent":"music"} tail', '{"say":"SECRET']) {
