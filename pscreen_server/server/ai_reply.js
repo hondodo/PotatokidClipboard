@@ -28,6 +28,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AsyncLocalStorage } = require('async_hooks');
 const { createTtsScheduler } = require('./tts_scheduler');
+const { sanitizeMusicCommand, MUSIC_KEYS } = require('./music');
 
 // Azure TTS：该 F0+eastasia 资源上 REST POST /cognitiveservices/v1 恒 400（网关拒绝），
 // 但官方 SDK 的 WebSocket 通道可用。因此优先走 SDK，失败再回退 REST（兼容其他区域/资源）。
@@ -367,6 +368,175 @@ function stripRefusalEcho(history) {
         out.push(m);
     }
     return out;
+}
+
+// ---------- 音乐/定时指令的字段清洗与一次重写 ----------
+// 模型偶尔会在 music 载荷里多写字段（deviceId、say、name、durationMin…）。normalize 必须保持严格拒绝，
+// 所以这里在调用前做分类：无害多余键清洗丢弃并记日志；带定时语义或指向别台设备的字段让模型重写一次，
+// 绝不静默丢弃后把「定时/限时」变成立即播放。纯函数，便于测试。
+const COMMAND_INTENTS = ['action', 'query', 'music', 'device', 'reminder', 'inbox', 'playback_schedule', 'chat'];
+const PLAYABLE_TIMING_KEY_RE = /(?:^|\.)(afterMin|durationMin|schedule|at|time|date|days|anchorDate|intervalWeeks|delayMin|stopAfterMin)$/;
+const PLAYABLE_DEVICE_KEY_RE = /(?:^|\.)(deviceId|machineId|targetDeviceId|target|speaker|host)$/;
+// music 里不会出现、但与「找歌/找电台/指目标」有关的业务键：模型用它们指向别处，丢弃就必须让模型重写而不是当作无害键。
+const PLAYABLE_MEANINGFUL_EXTRA_RE = /(?:^|\.)(station|radioId|stationId|trackId|playlistId|song|songName|trackName|title|query|keyword|search|songs|tracks|playlists|stations|queue|job|url|path|command|cmd)$/;
+
+function inspectPlayableCommand(cmdObj, intent, deviceId) {
+    const out = { ...cmdObj };
+    const dropped = [], conflicts = [];
+    // 顶层信封只允许 intent/say/music(或 playbackSchedule)/listenNext/endConversation；
+    // 把 afterMin/durationMin/schedule 或 deviceId 写在 music 外面同属定时/目标设备要求，同样不能静默丢弃。
+    const envelope = ['intent', 'say', intent === 'music' ? 'music' : 'playbackSchedule', 'listenNext', 'endConversation'];
+    for (const key of Object.keys(cmdObj)) {
+        if (envelope.includes(key)) continue;
+        const value = cmdObj[key];
+        delete out[key];
+        if (value === undefined || value === null || value === '') { dropped.push(key); continue; }
+        if (PLAYABLE_TIMING_KEY_RE.test(key) || PLAYABLE_DEVICE_KEY_RE.test(key)) conflicts.push(key);
+        else dropped.push(key);
+    }
+    // 业务目标键（station/song/query/url…）不能被悄悄丢弃后凭别的字段猜目标：归入冲突，让模型对照目录重写；
+    // 重写后若仍带这些键，第二次 inspect 会把它算作冲突而判 still_conflict。
+    const reclassify = (list, prefix) => {
+        const keep = [];
+        for (const k of list) (PLAYABLE_MEANINGFUL_EXTRA_RE.test(k) ? conflicts : keep).push(prefix + k);
+        return keep;
+    };
+    if (intent === 'music') {
+        const r = sanitizeMusicCommand(cmdObj.music, { deviceId });
+        dropped.push(...reclassify(r.dropped, 'music.'));
+        conflicts.push(...r.conflicts.map(k => 'music.' + k));
+        if (r.ok && cmdObj.music && typeof cmdObj.music === 'object' && !Array.isArray(cmdObj.music)) out.music = r.command;
+    } else if (intent === 'playback_schedule') {
+        const c = cmdObj.playbackSchedule;
+        if (!c || typeof c !== 'object' || Array.isArray(c)) return { cmdObj: out, dropped, conflicts };
+        let nextC = { ...c };
+        // playbackSchedule 自身只认 op/task/id/name/patch；混写进来的定时/设备字段同样算冲突。
+        const allowedC = ['op', 'task', 'id', 'name', 'patch'];
+        for (const k of Object.keys(c).filter(k => !allowedC.includes(k))) {
+            delete nextC[k];
+            if (PLAYABLE_TIMING_KEY_RE.test(k) || PLAYABLE_DEVICE_KEY_RE.test(k) || PLAYABLE_MEANINGFUL_EXTRA_RE.test(k)) conflicts.push('playbackSchedule.' + k);
+            else dropped.push('playbackSchedule.' + k);
+        }
+        const task = nextC.op === 'create' && nextC.task && typeof nextC.task === 'object' && !Array.isArray(nextC.task) ? nextC.task : null;
+        if (task) {
+            let nextTask = { ...task };
+            if (Object.prototype.hasOwnProperty.call(task, 'deviceId')) {
+                delete nextTask.deviceId;
+                if (task.deviceId === deviceId) dropped.push('playbackSchedule.task.deviceId');
+                else conflicts.push('playbackSchedule.task.deviceId');
+            }
+            if (task.action === 'play' && task.command !== undefined && task.command !== null && (typeof task.command !== 'object' || Array.isArray(task.command))) {
+                conflicts.push('playbackSchedule.task.command');
+            } else if (task.action === 'play' && task.command && typeof task.command === 'object') {
+                const r = sanitizeMusicCommand(task.command, { deviceId });
+                dropped.push(...reclassify(r.dropped, 'playbackSchedule.task.command.'));
+                conflicts.push(...r.conflicts.map(k => 'playbackSchedule.task.command.' + k));
+                nextTask.command = r.ok ? r.command : task.command;
+            }
+            nextC = { ...nextC, task: nextTask };
+        }
+        out.playbackSchedule = nextC;
+    }
+    return { cmdObj: out, dropped, conflicts };
+}
+
+// 重写后的指令仍必须满足原语义：定时/限时要求不能丢，不能被改成无关意图。
+// 返回空串=合格，否则返回给诊断/日志用的原因。
+function playbackRewriteProblem(originalIntent, conflicts, fixedObj, nextIntent) {
+    const timing = conflicts.some(c => PLAYABLE_TIMING_KEY_RE.test(c));
+    const device = conflicts.some(c => PLAYABLE_DEVICE_KEY_RE.test(c));
+    const allowed = originalIntent === 'music' ? ['music', 'playback_schedule', 'chat'] : ['playback_schedule', 'chat'];
+    if (!allowed.includes(nextIntent)) return nextIntent === originalIntent ? '字段仍不合法' : '不能改成 ' + nextIntent;
+    if (timing) {
+        if (nextIntent === 'music') return '定时/限时要求不能丢，应改用 playback_schedule';
+        if (nextIntent === 'playback_schedule') {
+            const c = fixedObj.playbackSchedule;
+            const task = c && typeof c === 'object' && c.op === 'create' && c.task && typeof c.task === 'object' ? c.task : null;
+            if (!task) return '定时任务缺少 task';
+            if (task.action !== 'play') return '定时播放任务必须是 action:"play"';
+            if (task.afterMin === undefined && !(task.schedule && typeof task.schedule === 'object')) return '定时任务缺少 afterMin 或 schedule';
+            if (conflicts.some(k => /(?:^|\.)(durationMin|stopAfterMin)$/.test(k)) && !(Number.isInteger(task.durationMin) && task.durationMin > 0))
+                return '限时停止要求不能丢，task.durationMin 必须大于0';
+            if (device && task.deviceId) return '不得指定目标设备';
+        }
+    }
+    if (device && nextIntent === 'playback_schedule' && fixedObj.playbackSchedule?.task?.deviceId) return '不得指定目标设备';
+    return '';
+}
+
+// 校验模型重写后的结果：必须能解析、无冲突字段、不丢原语义（定时/限时/本机）。
+// 纯函数（只依赖 parseCommand/inspectPlayableCommand/playbackRewriteProblem），供 repairPlayableCommand 与单测共用。
+function parseCommandText(raw) {
+    const s = String(raw || '').trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
+    try {
+        const obj = JSON.parse(s);
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+        return obj;
+    } catch (e) { return null; }
+}
+
+function judgePlayableRewrite(originalIntent, conflicts, retryRaw, deviceId) {
+    const retryObj = parseCommandText(retryRaw);
+    if (!retryObj) return { outcome: 'unparseable' };
+    const wanted = String(retryObj.intent || '').trim();
+    const nextIntent = COMMAND_INTENTS.includes(wanted) ? wanted : 'chat';
+    // 模型改答为 chat（追问/澄清）：不执行任何动作，不需要再校验音乐字段。
+    if (nextIntent === 'chat') {
+        if (!String(retryObj.say || '').trim()) return { outcome: 'semantic_drift', problem: '改为 chat 但没有说清楚要追问什么' };
+        return { outcome: 'fixed', intent: 'chat', cmdObj: retryObj, dropped: [], raw: retryRaw };
+    }
+    const second = inspectPlayableCommand(retryObj, nextIntent, deviceId);
+    if (second.conflicts.length) return { outcome: 'still_conflict', conflicts: second.conflicts };
+    const problem = playbackRewriteProblem(originalIntent, conflicts, second.cmdObj, nextIntent);
+    if (problem) return { outcome: 'semantic_drift', problem };
+    return { outcome: 'fixed', intent: nextIntent, cmdObj: nextIntent === 'chat' ? retryObj : second.cmdObj,
+        dropped: second.dropped, raw: retryRaw };
+}
+
+function buildPlayableRetryMessages(systemContent, question, raw, intent, reason, conflicts) {
+    const focus = [];
+    if (conflicts.some(c => PLAYABLE_TIMING_KEY_RE.test(c))) {
+        focus.push('music 对象和定时任务的 command 里都不得出现 afterMin、durationMin、schedule、at、time 等定时/限时字段。'
+            + '用户要求定时、立即并限时、或多少分钟后停止时，必须改用 {"intent":"playback_schedule","playbackSchedule":{"op":"create","task":{"name":"任务名称","action":"play","command":{"op":"play","source":"沿用原播放来源（电台用radio，歌单用playlist，歌曲用track，全部歌曲用all）","id":"沿用原目录ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"},"afterMin":0,"durationMin":1}}}：'
+            + 'afterMin 和 durationMin 只能放在 task 层（afterMin:0 表示现在开始，durationMin 表示播放多少分钟后自动停止；定时播放用 schedule 代替 afterMin）；command 只放播放字段，且必须沿用用户原本指定的歌曲/歌单/电台，不能改变播放目标。用户只是现在播放、没有定时或限时要求时才用 intent:"music"。');
+    }
+    if (conflicts.some(c => PLAYABLE_DEVICE_KEY_RE.test(c))) {
+        focus.push('music 对象和 command 里不得出现 deviceId、machineId、targetDeviceId、target 等目标设备字段：只能控制当前提问主机，删掉这些字段。');
+    }
+    const meaningful = conflicts.filter(c => PLAYABLE_MEANINGFUL_EXTRA_RE.test(c));
+    if (meaningful.length) {
+        focus.push('你多写的 ' + meaningful.join('、') + ' 无法直接执行：歌曲/歌单/电台只能从 system 里的可用目录选择，把用户要的内容匹配成目录里的真实 ID 放进 id，'
+            + '并按来源选 source（电台=radio、歌曲=track、歌单=playlist、全部授权歌曲=all；all 时 id 留空）；目录里找不到对应目标时改用 {"intent":"chat","say":"简短说明没找到并追问"}，不能编造。');
+    }
+    focus.push('music 对象/command 只允许以下字段：' + MUSIC_KEYS.join('、') + '；不得附加 url、name、say、station、song、query 等未列出的字段，id 只能用可用目录里已有的 ID。');
+    return [
+        { role: 'system', content: String(systemContent || '') + '\n\n【输出修正，必须遵守】你上一次输出的指令被服务端参数校验拒绝：' + reason + '\n'
+            + focus.join('\n') + '\n现在重新输出并只输出一个修正后的完整 JSON 对象（包含 intent 和 say），不要解释、不要 Markdown，不要沿用上一次多余的字段。' },
+        { role: 'user', content: '用户原话：' + String(question || '').slice(0, 200) + '\n上一次被拒绝的输出：' + String(raw || '').slice(0, 800) },
+    ];
+}
+
+// 指令被拒时播报的兜底话术（旧版一律说「请重新说明播放内容和定时时间」，没有定时任务时很误导）。
+// 任何分支都保留「未完成本次操作」的明确口径；不再让用户重报「定时时间」除非确实是定时任务参数问题。
+function commandRejectedText(stage, error) {
+    const code = error?.code || '';
+    const message = String(error?.message || '');
+    if (code === 'NO_MUSIC_QUEUE' || /没有音乐队列/.test(message)) {
+        return '本机现在没有正在播放或暂停的音乐，未完成本次操作。请先说要播放的歌曲、歌单或电台。';
+    }
+    if (code === 'INVALID_COMMAND_JSON' || stage === 'command.parse') {
+        return '指令没听明白，未完成本次操作。请再说一次要播放的内容或要做的操作。';
+    }
+    if (message === '本机未授权音乐播放' || message === '音乐功能不可用') {
+        return '这台主机还没有可用的音乐授权，未完成本次操作。请先在后台给主机授权歌曲或歌单。';
+    }
+    if (/定时播放|定时任务|执行时间已过|日期无效|时间必须为|请选择星期|播放时长无效|相对分钟无效|立即播放必须设置播放时长|立即执行只支持播放任务|立即执行任务不能|停止任务不能设置播放时长|未找到唯一任务/.test(message)) {
+        return '定时任务的时间或参数不正确，未完成本次操作。请重新说明定时时间和要播放或停止的内容。';
+    }
+    if (/不允许目标设备或额外参数|只允许|播放模式无效|播放数量必须|请选择歌曲|不支持的音乐操作|不能指定其他目标|不支持列表模式|排除条件|没有可播放的歌曲|不存在或未授权|未授权|不存在或已停用/.test(message)) {
+        return '指令参数没通过校验，未完成本次操作，没有改动播放状态。请重新说明要播放的内容。';
+    }
+    return '指令格式或参数校验失败，未完成本次操作。请重新说明要播放的内容或定时任务。';
 }
 
 // 返回 { used, hits, ms, query, cached, error, text }；任何失败都只返回空 text，
@@ -1259,7 +1429,7 @@ ${readLines}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 排除条件已支持：play可添加excludeTracks:["目录中的歌曲ID"]和excludePlaylists:["目录中的歌单ID"]，不排除时省略。不要儿歌、不要圣诞歌等要求应匹配目录的“儿歌”“Christmas”等歌单，source=all，并把相应歌单ID放入excludePlaylists；排除指定歌曲用excludeTracks。服务端会先排除再选歌，歌单成员即使也在其他歌单中仍排除。只按目录已有歌曲/歌单匹配，不猜曲风、不编造ID；找不到对应分类时chat澄清，不能忽略条件直接随机。历史回答声称不支持排除已经过时，以本规则为准。用户说“换另外三首，不要儿歌”等带数量或新筛选条件的请求，使用新的play和limit及排除参数，不用next。候选不足时服务端报告实际数量，禁止承诺一定凑够。已有排除条件下仅说“再换一首”用next，服务端自动保留条件。
 定时播放或定时停止音乐使用 intent:"playback_schedule"，playbackSchedule:{"op":"create","task":{"name":"任务名称","action":"play或stop","command":{"op":"play","source":"radio","id":"目录中的电台ID"},"durationMin":播放分钟数或0,"schedule":{"mode":"once","date":"YYYY-MM-DD","at":"HH:MM"}}}。每周重复schedule使用{"mode":"weekly","anchorDate":"YYYY-MM-DD","at":"HH:MM","days":[1,2,3,4,5],"intervalWeeks":1}，0周日6周六；时间按北京时间。禁止指定deviceId，只能本机。查任务用playbackSchedule:{"op":"list"}，取消须先查询确切任务id后用{"op":"remove","id":"任务id"}；缺时间/歌曲或歧义时chat追问，绝不立即播放替代定时任务。command只能是music内部的播放参数对象，绝不能包含intent、say、music包装层，也不能包含定时字段。相对时间使用task.afterMin整数分钟（一小时=60分钟），由服务端计算日期，不自行计算时间戳。afterMin必须在task层，不能放在schedule内；相对时间时省略整个schedule。完整相对时间示例：{"intent":"playback_schedule","say":"五分钟后播放十分钟","playbackSchedule":{"op":"create","task":{"name":"定时广播","action":"play","command":{"op":"play","source":"radio","id":"目录中的电台ID"},"afterMin":5,"durationMin":10}}}。禁止输出op:new，应为op:create；schedule不支持mode:new。修改用{"op":"update","id":"已查询的编号","patch":{"enabled":true或false,"afterMin":分钟数}}，也可patch完整schedule/command/durationMin/name。取消用op:"cancel"（停用不删除）。id可替换为name精确名称，但多个同名或多目标时必须先澄清，禁止任意选一个。「立即播放，然后N分钟后结束/停止」属于连续任务，必须一次创建 playback_schedule：action:"play"、afterMin:0、durationMin:N（N为从开始播放算起的分钟数）。例：“放一首歌，一分钟后结束”={"intent":"playback_schedule","say":"好的，现在播放，一分钟后自动停止","playbackSchedule":{"op":"create","task":{"name":"播放一分钟后停止","action":"play","command":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":1},"afterMin":0,"durationMin":1}}}；“一分钟后播放X，两分钟后结束”={"intent":"playback_schedule","say":"好的，一分钟后播放，两分钟后自动停止","playbackSchedule":{"op":"create","task":{"name":"定时播放并限时停止","action":"play","command":{"op":"play","source":"radio","id":"目录中的电台ID"},"afterMin":1,"durationMin":2}}}。严禁只输出 music 意图而丢掉“N分钟后结束”，严禁在 music 内附带定时字段；afterMin:0 只支持 action:"play" 且 durationMin 必须大于0，此时省略 schedule。say 必须同时说明开始播放和N分钟后自动停止，只说“先放歌”属于漏说。
-下一首/上一首/停止/暂停/继续播放使用 music:{"op":"next或previous或stop或pause或resume"}，不携带其他字段（“停止播放/别放了/不听了”用 stop；“暂停一下”用 pause；音乐暂停后说“继续播放/接着放”用 resume）。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。
+下一首/上一首/停止/暂停/继续播放使用 music:{"op":"next或previous或stop或pause或resume"}，不携带其他字段（“停止播放/别放了/不听了”用 stop；“暂停一下”用 pause；音乐暂停后说“继续播放/接着放”用 resume）。单曲仅sequential，循环仅none或one。随机不代表循环。不明确曲目或同名有歧义时chat追问，禁止猜ID。music 对象（以及 playbackSchedule 的 task.command）内只允许 op、source、id、order、repeat、limit、excludeTracks、excludePlaylists 这些字段，禁止附加 deviceId、url、name、say、station、artist、afterMin、durationMin、schedule 等未列出的字段；需要定时、立即限时或多少分钟后停止时只能按上面的规则放进 playbackSchedule 的 task 层（afterMin/durationMin/schedule 都不能写进 music 或 command）。
 
 电台（广播）播放仅限当前提问主机，语音只给电台名不传任何网址。本机可用电台目录：${JSON.stringify(radioStations ? radioStations(deviceId) : [])}
 用户说“播放电台X/听XX广播/放XX电台”且能在本目录按名称或别名明确命中时：{"intent":"music","say":"简短回应","music":{"op":"play","source":"radio","id":"目录中的电台ID"}}。换到另一个台请重新说台名发起一次 play（不要编造 ID）；停止/暂停/继续电台与音乐相同。目录里没有或多个同名歧义时用chat追问，禁止编造电台ID或URL。直播电台被打断后自动续到当前直播，不指定字节位置。
@@ -1961,6 +2131,53 @@ mute_off｜取消静音
         const answer = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
         if (!answer) throw new Error('DeepSeek 空回答');
         return String(answer);
+    }
+
+    // 音乐/定时指令的字段清洗与一次重写：
+    // 1) 无害多余键（say/name/url/当前主机 deviceId/零值占位）清洗丢弃；
+    // 2) 带定时语义（afterMin/durationMin/schedule…）或指向其他设备的字段，回喂字段名与允许字段清单让模型重写一次；
+    //    重写仍不合规就保留原指令走既有拒绝与兜底，绝不静默丢弃定时要求。
+    async function repairPlayableCommand(cmdObj, intent, deviceId, cfg, ctx, raw, question) {
+        const first = inspectPlayableCommand(cmdObj, intent, deviceId);
+        if (first.dropped.length) log('[ai] ' + deviceId + ' 丢弃音乐指令多余字段：' + first.dropped.join('、'));
+        if (!first.conflicts.length) {
+            const attempt = first.dropped.length ? { reason: '', fields: [], dropped: first.dropped, outcome: 'cleaned', nextIntent: intent } : null;
+            return { cmdObj: first.cmdObj, intent, raw, retried: false, attempt };
+        }
+        const reason = '不允许目标设备或额外参数：' + first.conflicts.join('、')
+            + (first.conflicts.some(c => PLAYABLE_TIMING_KEY_RE.test(c)) ? '（其中含定时/限时字段，不能忽略，否则会把定时或限时播放变成永久的立即播放）' : '');
+        log('[ai] ' + deviceId + ' 音乐指令字段冲突：' + first.conflicts.join('、') + '，尝试模型重写一次');
+        if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
+        const finish = (result) => {
+            // 重写期间用户又提问/被打断：放弃这次结果，且绝不能继续执行原指令。
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
+            const attempt = { reason, fields: first.conflicts, dropped: first.dropped, outcome: result.outcome,
+                nextIntent: result.outcome === 'fixed' ? result.intent : '' };
+            if (result.outcome !== 'fixed') attempt.retryRaw = String(retryRaw || '').slice(0, 600);
+            return { cmdObj: result.cmdObj, intent: result.intent, raw: result.raw, retried: result.outcome === 'fixed', attempt };
+        };
+        let retryRaw = '';
+        // 重写只预算 6s，且不占用主模型已经用掉的时间：总超时从进入重写开始算。
+        const retryBudget = Math.min(Number(cfg.llmTimeoutMs) || 12000, 6000);
+        try {
+            const retryMessages = buildPlayableRetryMessages(ctx.messages?.[0]?.content || '', question, raw, intent, reason, first.conflicts);
+            retryRaw = await llm(retryMessages, { ...cfg, llmTimeoutMs: Math.max(3000, Math.min(retryBudget, 4500)) });
+        } catch (e) {
+            if (e?.message === 'TTS_CANCELLED') throw e;
+            log('[ai] ' + deviceId + ' 音乐指令重写失败：' + e.message);
+            return finish({ cmdObj, intent, raw, outcome: 'llm_failed' });
+        }
+        const verdict = judgePlayableRewrite(intent, first.conflicts, retryRaw, deviceId);
+        if (verdict.outcome !== 'fixed') {
+            const why = verdict.outcome === 'unparseable' ? '重写结果无法解析'
+                : verdict.outcome === 'still_conflict' ? '重写后仍有冲突字段：' + verdict.conflicts.join('、')
+                : '重写不合规：' + verdict.problem;
+            log('[ai] ' + deviceId + ' 音乐指令' + why + '，保留原指令');
+            return finish({ cmdObj, intent, raw, outcome: verdict.outcome });
+        }
+        if (verdict.dropped.length) log('[ai] ' + deviceId + ' 重写结果仍有无害多余字段，已丢弃：' + verdict.dropped.join('、'));
+        log('[ai] ' + deviceId + ' 音乐指令已重写为 ' + verdict.intent);
+        return finish({ cmdObj: verdict.cmdObj, intent: verdict.intent, raw: retryRaw, outcome: 'fixed' });
     }
 
     // SDK 合成：输出 24k 48kbps mono mp3，与设备 minimp3 链路一致。
@@ -2718,7 +2935,8 @@ mute_off｜取消静音
         const qid = begunAt.toString(36) + '-' + (Number(sid) || 0);
         const traceStart = process.hrtime.bigint();
         const timing = {};
-        let diagnosticRaw = '', diagnosticStage = 'start';
+        // attempt：每次模型输出（含音乐/定时指令被拒时的一次重写）的「被拒字段 / 重写结果」留痕，落历史供后台核对。
+        let diagnosticRaw = '', diagnosticStage = 'start', attempt = {};
         const timed = async (stage, fn) => {
             diagnosticStage = stage;
             const start = process.hrtime.bigint();
@@ -2777,7 +2995,7 @@ mute_off｜取消静音
             const now = Date.now();
             // 指令模式：system 里追加「当前设备 + 白名单 + JSON 格式」，并要求模型只输出 JSON。
             const ctx = await timed('context', () => buildMessages(deviceId, question, cfg, now, hintLang, cfg.cmdEnabled));
-            const raw = await timed('llm', () => llm(ctx.messages, cfg));
+            let raw = await timed('llm', () => llm(ctx.messages, cfg));
             diagnosticRaw = raw;
             diagnosticStage = 'command.dispatch';
             if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
@@ -2785,7 +3003,7 @@ mute_off｜取消静音
             const lang = hintLang;
             const voice = (cfg.ttsEngine || 'azure') === 'bailian'
                 ? bailianVoiceFor(lang, cfg) : voiceFor(lang, cfg);
-            const cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
+            let cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
             if (cfg.cmdEnabled && !cmdObj) {
                 diagnosticStage = 'command.parse';
                 const error = new Error('模型返回不是唯一有效的指令JSON');
@@ -2796,6 +3014,25 @@ mute_off｜取消静音
             if (cmdObj) {
                 const wanted = String(cmdObj.intent || '').trim();
                 if (wanted === 'action' || wanted === 'query' || wanted === 'music' || wanted === 'device' || wanted === 'reminder' || wanted === 'inbox' || wanted === 'playback_schedule') intent = wanted;
+            }
+            // music / 播放定时任务：先清洗无害多余键；带定时字段或指向别台设备的，回喂字段名让模型重写一次（见 repairPlayableCommand）。
+            if (cfg.cmdEnabled && cmdObj && (intent === 'music' || (intent === 'playback_schedule' && cmdObj.playbackSchedule?.op === 'create'))) {
+                const checkStart = process.hrtime.bigint();
+                try {
+                    const fixed = await repairPlayableCommand(cmdObj, intent, deviceId, cfg, ctx, raw, question);
+                    if (fixed.raw !== raw) { raw = fixed.raw; diagnosticRaw = raw; }
+                    cmdObj = fixed.cmdObj; intent = fixed.intent;
+                    if (fixed.attempt) attempt.last = fixed.attempt;
+                    // 冲突字段重写失败：绝不执行原指令（定时/限时/目标设备要求可能被调度层静默忽略而变味），走拒绝与兜底。
+                    if (fixed.attempt && fixed.attempt.outcome !== 'fixed' && fixed.attempt.outcome !== 'cleaned') {
+                        diagnosticStage = intent === 'music' ? 'music.execute' : 'playbackScheduler.voice';
+                        const error = new Error('音乐指令不允许目标设备或额外参数：' + fixed.attempt.fields.join('、'));
+                        error.invalidFields = fixed.attempt.fields.map(k => '$.' + k);
+                        throw error;
+                    }
+                } finally {
+                    timing['command.repair'] = Math.round(Number(process.hrtime.bigint() - checkStart) / 1e6);
+                }
             }
             if (intent !== 'inbox' && inboxVoice) inboxVoice.clearConfirmation(deviceId);
             let mark = { lang: '', text: '', marked: false };
@@ -3145,6 +3382,8 @@ mute_off｜取消静音
                 cmdCalls, cmdReads, cmdResults, cmdStatus,
                 // 本机系统动作（音量/静音）：随应答下发，设备播报前执行
                 sys: selfActions, timing, followupDecision,
+                // 音乐/定时指令被拒过并重写过时留痕（脱敏：只记字段名/结果，不记原文）
+                ...(attempt.last ? { commandAttempt: attempt.last } : {}),
                 // 实际发给模型的请求摘要（system 尾部 + 上下文），后台可展开核对
                 llmReq: ctx.debug,
             }, qMedia, qTrim));
@@ -3158,17 +3397,21 @@ mute_off｜取消静音
             timing.total = totalMs();
             log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' failed totalMs=' + timing.total);
             log('[ai] ' + deviceId + ' 编排失败: ' + e.message);
-            log('[ai-diagnostic] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(commandDiagnostic(diagnosticRaw, diagnosticStage, e)));
+            const failedDiagnostic = {
+                ...commandDiagnostic(diagnosticRaw, diagnosticStage, e),
+                ...(attempt.last ? { repair: { ...attempt.last, ...(attempt.retryRaw ? { retryRaw: attempt.retryRaw } : {}) } } : {}),
+            };
+            log('[ai-diagnostic] device=' + deviceId + ' sid=' + sid + ' ' + JSON.stringify(failedDiagnostic));
             const commandRejected = ['command.parse', 'command.dispatch', 'music.execute', 'playbackScheduler.voice'].includes(diagnosticStage);
             const fb = commandRejected
-                ? { sentences: [{ t: '指令格式或参数校验失败，未完成本次操作。请重新说明播放内容和定时时间。', u: '' }] }
+                ? { sentences: [{ t: commandRejectedText(diagnosticStage, e), u: '' }] }
                 : fallbackReply(cfg);
             commitReply(deviceId, Object.assign({ sid }, fb));
             appendHistory(Object.assign({
                 id: qid, ts: begunAt,
                 deviceId, sid, question, answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: e.message, timing,
-                diagnostic: commandDiagnostic(diagnosticRaw, diagnosticStage, e),
+                diagnostic: failedDiagnostic,
             }, qMedia, qTrim));
         }
     }
@@ -3385,13 +3628,21 @@ mute_off｜取消静音
                 ? requestedLang : decided.lang;
             const now = Date.now();
             const ctx = await buildMessages(id, question, cfg, now, hintLang, cfg.cmdEnabled, { dryRun: true });
-            const raw = await llm(ctx.messages, cfg);
-            const parsed = parseCommand(raw);
+            let raw = await llm(ctx.messages, cfg);
+            let parsed = parseCommand(raw);
+            // 与真实语音走同一套字段清洗/一次重写，后台「文字测试」看到的就是线上真实行为。
+            let repair = null;
+            if (parsed && (parsed.intent === 'music' || (parsed.intent === 'playback_schedule' && parsed.playbackSchedule?.op === 'create'))) {
+                const fixed = await repairPlayableCommand(parsed, parsed.intent, id, cfg, ctx, raw, question);
+                if (fixed.retried) { raw = fixed.raw; parsed = fixed.cmdObj; }
+                repair = fixed.attempt || null;
+            }
             let plan;
             try { plan = parsed ? await textTestPlan(parsed, id, cfg) : { valid: false, message: '模型返回无法解析为 JSON' }; }
             catch (e) {
                 plan = { valid: false, message: e.message, diagnostic: commandDiagnostic(raw, 'textTestPlan', e) };
             }
+            if (repair) plan.repair = repair;
             if (!plan.valid) {
                 plan.diagnostic = plan.diagnostic || commandDiagnostic(raw, 'textTestPlan');
                 log('[ai-diagnostic] source=text-test device=' + id + ' ' + JSON.stringify(plan.diagnostic));
@@ -3400,7 +3651,7 @@ mute_off｜取消静音
             if (textTests.size >= 100) textTests.delete(textTests.keys().next().value);
             textTests.set(token, { id, question, parsed, plan, expires: Date.now() + 5 * 60 * 1000, owner: JSON.stringify(req.adminUser) });
             return jsonOk(res, {
-                source: '后台文字测试', token, raw, parsed, plan,
+                source: '后台文字测试', token, raw, parsed, plan, ...(repair ? { repair } : {}),
                 lang: hintLang, langSource: requestedLang ? 'manual' : decided.source,
                 env: ctx.debug.env, systemTail: ctx.debug.systemTail, ctx: ctx.debug.ctx,
                 elapsedMs: Date.now() - start, model: cfg.deepseekModel, expiresInSec: 300,
@@ -3898,4 +4149,6 @@ module.exports = { attachAiReply, DEFAULT_CONFIG, buildBailianTtsBody, bailianVo
     // 导出纯函数给 test/web_search_test.js：脱敏、触发判定、注入段落拼接、摘要清噪、改写。
     splitScreenPages, planReplyPages, prepareChunkedReply, sanitizeSearchQuery, shouldSearchWeb, buildWebBlock, searchWeb, cleanSnippet,
     rewriteSearchQuery, FRESHNESS_RULE, needsForecast, formatForecastText,
-    askedDayIndex, formatAskedDay, stripRefusalEcho };
+    askedDayIndex, formatAskedDay, stripRefusalEcho,
+    // 音乐/定时指令字段清洗与重写校验（供 test/music_test.js 直接单测）
+    inspectPlayableCommand, playbackRewriteProblem, judgePlayableRewrite, buildPlayableRetryMessages, commandRejectedText };

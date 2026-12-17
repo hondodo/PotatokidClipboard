@@ -7,6 +7,71 @@ const uid = () => crypto.randomBytes(12).toString('hex');
 // 与 esp_audio_transcode.js 的 OUTPUT_BITRATE='96k' 对应：96kbps = 12000 字节/秒 = 12 字节/毫秒
 const MP3_BYTES_PER_MS = 12;
 
+// music 载荷的白名单字段（必须与 normalize 的校验一致）。
+const MUSIC_KEYS = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
+// 定时语义字段混进 music，说明用户要的是「定时/限时播放」，绝不能静默丢弃后变成立即播放。
+const MUSIC_SCHEDULE_KEYS = ['afterMin', 'durationMin', 'schedule', 'at', 'time', 'date', 'days', 'anchorDate', 'intervalWeeks', 'delayMin', 'stopAfterMin'];
+// 显式指向设备的字段：只允许当前提问主机（由服务端注入）；指向别台设备必须让模型重写，不能悄悄改成本机。
+const MUSIC_DEVICE_KEYS = ['deviceId', 'machineId', 'targetDeviceId'];
+const MUSIC_TARGET_KEYS = ['target', 'device', 'speaker', 'room', 'host'];
+// 整条指令信封被塞进 music 字段时用于解包（{"intent":"music","say":...,"music":{...}}）。
+const MUSIC_ENVELOPE_KEYS = ['intent', 'say', 'music', 'listenNext', 'endConversation'];
+
+function musicFieldError(fields) {
+    // 报错带上具体字段名：后台诊断与模型重写都靠它定位多写了哪个键。
+    const error = new Error('音乐指令不允许目标设备或额外参数：' + fields.join('、'));
+    error.invalidFields = fields.map(k => '$.' + k);
+    return error;
+}
+
+// 只做「分类」，不改变 normalize 的严格校验（normalize 仍然拒绝一切白名单外字段）：
+// - 返回 { ok, command, dropped, conflicts, reason }；
+// - command：只含白名单键的载荷；
+// - dropped：无害多余键（say/name/url/当前主机 deviceId/零值占位等），执行前丢弃并记日志；
+// - conflicts：带定时语义或指向其他设备的字段，必须让模型重写（改走 playback_schedule 或澄清），绝不静默忽略。
+function sanitizeMusicCommand(input, opts = {}) {
+    const deviceId = opts.deviceId ? String(opts.deviceId) : '';
+    const dropped = [], conflicts = [];
+    let source = input;
+    if (input && typeof input === 'object' && !Array.isArray(input) && input.music && typeof input.music === 'object' && !Array.isArray(input.music)
+        && Object.keys(input).every(k => MUSIC_ENVELOPE_KEYS.includes(k))) {
+        dropped.push(...Object.keys(input));
+        source = input.music;
+    }
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return { ok: false, command: source, dropped, conflicts, reason: 'invalid' };
+    const command = {};
+    for (const [key, value] of Object.entries(source)) {
+        if (MUSIC_KEYS.includes(key)) {
+            // 显式 null/空串占位（limit:null 等）不能进 normalize（会因类型校验被拒），按「没填」丢弃。
+            if (key !== 'op' && (value === undefined || value === null || value === '')) dropped.push(key);
+            else command[key] = value;
+            continue;
+        }
+        if (value === undefined || value === null || value === '') { dropped.push(key); continue; }
+        if (MUSIC_SCHEDULE_KEYS.includes(key)) {
+            // 0 是「没有限时」的占位值，丢弃不改变语义；非 0 表示确实要定时。
+            if ((key === 'durationMin' || key === 'afterMin' || key === 'delayMin' || key === 'stopAfterMin') && value === 0) dropped.push(key);
+            else conflicts.push(key);
+            continue;
+        }
+        if (MUSIC_DEVICE_KEYS.includes(key)) {
+            if (key === 'deviceId' && deviceId && String(value) === deviceId) dropped.push(key);
+            else conflicts.push(key);
+            continue;
+        }
+        // 指向其他设备的嵌套对象（如 "target":{"deviceId":"esp2"}）不能当无害键丢掉。
+        if (MUSIC_TARGET_KEYS.includes(key) && value && typeof value === 'object') conflicts.push(key);
+        else dropped.push(key);
+    }
+    if (command.op !== undefined && command.op !== 'play') {
+        // next/previous/stop/pause/resume 只接受 op；即便多写的是白名单字段（id/repeat 等）也不能悄悄改语义，
+        // 交给模型重写；仍不改则走 normalize 的「控制指令只允许 op 字段」拒绝。
+        const extra = Object.keys(command).filter(k => k !== 'op');
+        if (extra.length) { for (const k of extra) delete command[k]; conflicts.push(...extra); }
+    }
+    return { ok: conflicts.length === 0, command, dropped, conflicts };
+}
+
 async function identifyMusic(buffer, filename) {
     const warnings = [];
     let common = {};
@@ -83,17 +148,17 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
     }
     function normalize(input) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
-        const keys = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
-        const invalidFields = Object.keys(input).filter(k => !keys.includes(k));
-        if (invalidFields.length) {
-            const error = new Error('音乐指令不允许目标设备或额外参数');
-            error.invalidFields = invalidFields.map(k => '$.' + k);
-            throw error;
-        }
+        const invalidFields = Object.keys(input).filter(k => !MUSIC_KEYS.includes(k));
+        if (invalidFields.length) throw musicFieldError(invalidFields);
         const op = input.op;
         if (!['play', 'next', 'previous', 'stop', 'pause', 'resume'].includes(op)) throw new Error('不支持的音乐操作');
         if (op !== 'play') {
-            if (Object.keys(input).some(k => k !== 'op')) throw new Error('控制指令只允许 op 字段');
+            const extra = Object.keys(input).filter(k => k !== 'op');
+            if (extra.length) {
+                const error = new Error('控制指令只允许 op 字段，多写了：' + extra.join('、'));
+                error.invalidFields = extra.map(k => '$.' + k);
+                throw error;
+            }
             return { op };
         }
         const { source, id = '', order = 'sequential', repeat = 'none' } = input;
@@ -123,7 +188,11 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         const cmd = normalize(input), d = db();
         if (cmd.op !== 'play') {
             const s = sessions.get(deviceId);
-            if (!s || s.stopped) throw new Error('本机没有音乐队列');
+            if (!s || s.stopped) {
+                const error = new Error('本机没有音乐队列');
+                error.code = 'NO_MUSIC_QUEUE';
+                throw error;
+            }
             if (origin === 'voice') {
                 const c = catalog(deviceId);
                 if (!c.tracks.length) throw new Error('本机未授权音乐播放');
@@ -549,4 +618,4 @@ function attachMusic(app, opts) {
 }
 
 const normalizeMusicCommand = input => createMusicService({ read: () => null, write: () => {}, machineOf: () => null }).normalize(input);
-module.exports = { createMusicService, attachMusic, normalizeMusicCommand, identifyMusic };
+module.exports = { createMusicService, attachMusic, normalizeMusicCommand, identifyMusic, MUSIC_KEYS, sanitizeMusicCommand, musicFieldError };

@@ -14,6 +14,104 @@ test('广播定时误嵌套模型信封必须拒绝且保留非法字段，不�
     assert.throws(() => normalizeMusicCommand({ ...command, schedule: { mode: 'new' } }));
 });
 
+test('字段违规报错带具体字段名，正常载荷报错不带字段', () => {
+    assert.throws(() => normalizeMusicCommand({ op: 'play', source: 'radio', id: '645133115762414a11beafda', deviceId: 'esp2', durationMin: 2 }), e => {
+        assert.match(e.message, /额外参数：deviceId、durationMin/);
+        assert.deepEqual(e.invalidFields, ['$.deviceId', '$.durationMin']);
+        return true;
+    });
+    assert.throws(() => normalizeMusicCommand({ op: 'next', excludeTracks: ['645133115762414a11beafda'] }), e => {
+        assert.match(e.message, /只允许 op 字段，多写了：excludeTracks/);
+        assert.deepEqual(e.invalidFields, ['$.excludeTracks']);
+        return true;
+    });
+});
+
+test('无危害多余键清洗丢弃，定时/别台设备/业务目标键必须重写而非静默忽略', () => {
+    const { sanitizeMusicCommand, MUSIC_KEYS } = require('../server/music');
+    const rid = '645133115762414a11beafda';
+    // 白名单与 normalize 保持一致
+    assert.deepEqual([...MUSIC_KEYS], ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists']);
+    // 无害多余键：say/name/url/当前主机 deviceId/零值占位/整条信封 → 丢键后继续
+    const ok = sanitizeMusicCommand({ op: 'play', source: 'radio', id: rid, say: '好', name: '珠江', url: 'http://x', deviceId: 'esp1', afterMin: 0, durationMin: 0, limit: null }, { deviceId: 'esp1' });
+    assert.equal(ok.ok, true);
+    assert.deepEqual(ok.command, { op: 'play', source: 'radio', id: rid });
+    assert.deepEqual(ok.conflicts, []);
+    assert.ok(ok.dropped.includes('say') && ok.dropped.includes('url') && ok.dropped.includes('deviceId'));
+    assert.deepEqual(sanitizeMusicCommand({ intent: 'music', say: '播', music: { op: 'play', source: 'radio', id: rid } }, { deviceId: 'esp1' }).command, { op: 'play', source: 'radio', id: rid });
+    // 定时/限时字段非零 → 冲突（不能丢掉后变成立即播放）
+    for (const extra of [{ afterMin: 1 }, { durationMin: 2 }, { schedule: { mode: 'once', date: '2026-12-18', at: '07:00' } }, { time: '07:00' }]) {
+        const r = sanitizeMusicCommand({ op: 'play', source: 'radio', id: rid, ...extra }, { deviceId: 'esp1' });
+        assert.equal(r.ok, false, JSON.stringify(extra));
+        assert.ok(r.conflicts.length > 0);
+    }
+    // 指向其他设备/嵌套目标对象 → 冲突
+    for (const extra of [{ deviceId: 'esp2' }, { targetDeviceId: 'esp2' }, { target: { deviceId: 'esp2' } }, { target: { room: '客厅' } }, { speaker: { id: 'esp2' } }]) {
+        const r = sanitizeMusicCommand({ op: 'play', source: 'radio', id: rid, ...extra }, { deviceId: 'esp1' });
+        assert.equal(r.ok, false, JSON.stringify(extra));
+        assert.ok(r.conflicts.length > 0);
+    }
+    // 非 play 控制指令多写了白名单字段也不能悄悄删掉（next 带 repeat 会改变语义）→ 冲突
+    const next = sanitizeMusicCommand({ op: 'next', repeat: 'all', say: '好' }, { deviceId: 'esp1' });
+    assert.equal(next.ok, false);
+    assert.deepEqual(next.command, { op: 'next' });
+    assert.deepEqual(next.conflicts, ['repeat']);
+    assert.equal(sanitizeMusicCommand({ op: 'stop', say: '好' }, { deviceId: 'esp1' }).ok, true);
+});
+
+test('重写判定：转定时/删设备/追问可接受，丢定时或丢时长不可接受', () => {
+    const ai = require('../server/ai_reply');
+    const { MUSIC_KEYS } = require('../server/music');
+    const rid = '645133115762414a11beafda';
+    const r = ai.inspectPlayableCommand({ intent: 'music', say: '播放', music: { op: 'play', source: 'radio', id: rid, deviceId: 'esp1', durationMin: 2 } }, 'music', 'esp1');
+    assert.deepEqual(r.conflicts, ['music.durationMin']);
+    assert.deepEqual(r.dropped, ['music.deviceId']);
+    const sched = { intent: 'playback_schedule', say: '好的', playbackSchedule: { op: 'create', task: { name: '播放', action: 'play', command: { op: 'play', source: 'radio', id: rid }, afterMin: 0, durationMin: 2 } } };
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify(sched), 'esp1').outcome, 'fixed');
+    // 仍用 music → 定时/限时要求丢了
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify({ intent: 'music', say: '好', music: { op: 'play', source: 'radio', id: rid } }), 'esp1').outcome, 'semantic_drift');
+    // 转定时但丢掉 durationMin
+    const noDur = { intent: 'playback_schedule', say: '好', playbackSchedule: { op: 'create', task: { name: '播放', action: 'play', command: { op: 'play', source: 'radio', id: rid }, afterMin: 0 } } };
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify(noDur), 'esp1').outcome, 'semantic_drift');
+    // 改成无关动作 / 不可解析 / 重写后仍有冲突
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify({ intent: 'action', say: 'x', calls: [] }), 'esp1').outcome, 'semantic_drift');
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, 'not json', 'esp1').outcome, 'unparseable');
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify({ intent: 'music', say: 'x', music: { op: 'play', source: 'radio', id: rid, durationMin: 2 } }), 'esp1').outcome, 'still_conflict');
+    // 明确追问：chat 带 say 可接受，带空 say 不接受
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify({ intent: 'chat', say: '你是要现在放，还是两分钟后停？' }), 'esp1').intent, 'chat');
+    assert.equal(ai.judgePlayableRewrite('music', r.conflicts, JSON.stringify({ intent: 'chat', say: '' }), 'esp1').outcome, 'semantic_drift');
+    // 只指了别台设备：重写删掉 deviceId 的 music 可以接受
+    const dev = ai.inspectPlayableCommand({ intent: 'music', say: 'x', music: { op: 'play', source: 'radio', id: rid, deviceId: 'esp2' } }, 'music', 'esp1');
+    assert.deepEqual(dev.conflicts, ['music.deviceId']);
+    assert.equal(ai.judgePlayableRewrite('music', dev.conflicts, JSON.stringify({ intent: 'music', say: '好', music: { op: 'play', source: 'radio', id: rid } }), 'esp1').outcome, 'fixed');
+    // 信封外层的定时字段（写在 music 外面）同样算冲突
+    assert.deepEqual(ai.inspectPlayableCommand({ intent: 'music', say: 'x', afterMin: 2, music: { op: 'play', source: 'radio', id: rid } }, 'music', 'esp1').conflicts, ['afterMin']);
+    // 业务目标键（station/url）不能被悄悄丢弃后凭猜播放：归冲突，重写保留仍算冲突
+    const st = ai.inspectPlayableCommand({ intent: 'music', say: 'x', music: { op: 'play', source: 'all', station: '珠江经济台' } }, 'music', 'esp1');
+    assert.ok(st.conflicts.includes('music.station'));
+    assert.equal(ai.judgePlayableRewrite('music', st.conflicts, JSON.stringify({ intent: 'music', say: '好', music: { op: 'play', source: 'radio', id: rid } }), 'esp1').outcome, 'fixed');
+    assert.equal(ai.judgePlayableRewrite('music', st.conflicts, JSON.stringify({ intent: 'music', say: '好', music: { op: 'play', source: 'all', station: '珠江经济台' } }), 'esp1').outcome, 'still_conflict');
+    // 定时任务 task.command 里的多余字段同样处理；同主机 task.deviceId 是无害键
+    const t = ai.inspectPlayableCommand({ intent: 'playback_schedule', say: 'x', playbackSchedule: { op: 'create', task: { name: 'n', action: 'play', deviceId: 'esp1', command: { op: 'play', source: 'radio', id: rid, say: '好' }, afterMin: 0, durationMin: 1 } } }, 'playback_schedule', 'esp1');
+    assert.deepEqual(t.conflicts, []);
+    assert.ok(t.dropped.includes('playbackSchedule.task.command.say') && t.dropped.includes('playbackSchedule.task.deviceId'));
+    const t2 = ai.inspectPlayableCommand({ intent: 'playback_schedule', say: 'x', playbackSchedule: { op: 'create', task: { name: 'n', action: 'play', command: { op: 'play', source: 'radio', id: rid, afterMin: 5 }, afterMin: 0, durationMin: 1 } } }, 'playback_schedule', 'esp1');
+    assert.deepEqual(t2.conflicts, ['playbackSchedule.task.command.afterMin']);
+    // 重写提示词必须带字段名、允许字段清单与定时出口
+    const msgs = ai.buildPlayableRetryMessages('SYS', '放珠江经济台一分钟结束', '{"raw":1}', 'music', '不允许目标设备或额外参数：music.durationMin', ['music.durationMin']);
+    const all = msgs[0].content + msgs[1].content;
+    assert.ok(msgs[0].content.includes('music.durationMin'), '回喂具体字段名');
+    assert.ok(all.includes(MUSIC_KEYS.join('、')), '列出允许字段');
+    assert.ok(msgs[0].content.includes('"afterMin":0,"durationMin":1'), '给出立即限时的定时任务出口');
+    assert.ok(msgs[1].content.includes('放珠江经济台一分钟结束'));
+    // 兜底话术：没有队列时不再让用户「重新说明定时时间」；所有分支保留「未完成本次操作」
+    assert.ok(!/定时时间/.test(ai.commandRejectedText('music.execute', Object.assign(new Error('本机没有音乐队列'), { code: 'NO_MUSIC_QUEUE' }))));
+    assert.match(ai.commandRejectedText('music.execute', Object.assign(new Error('本机没有音乐队列'), { code: 'NO_MUSIC_QUEUE' })), /没有正在播放或暂停的音乐.*未完成本次操作/);
+    assert.match(ai.commandRejectedText('music.execute', new Error('音乐指令不允许目标设备或额外参数：music.say')), /未完成本次操作/);
+    assert.match(ai.commandRejectedText('playbackScheduler.voice', new Error('立即播放必须设置播放时长')), /定时任务的时间或参数不正确，未完成本次操作。请重新说明定时时间/);
+    assert.match(ai.commandRejectedText('command.parse', new Error('模型返回不是唯一有效的指令JSON')), /未完成本次操作/);
+});
+
 test('模型诊断脱敏并保留嵌套结构与非法字段', () => {
     const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/ai_reply.js'), 'utf8');
     const diagnosticCode = source.slice(source.indexOf('    function commandDiagnostic('), source.indexOf('    async function resolveFollowup('));
