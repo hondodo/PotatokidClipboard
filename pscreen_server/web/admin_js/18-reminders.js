@@ -128,7 +128,7 @@
     const card = (r) => {
       const failed = r.lastResult === 'failed';
       const ring = (state.reminderRings[r.kind] || []).find((x) => x.id === r.ringId);
-      return `<div class="smart-card${r.enabled ? '' : ' off'}" data-id="${remEsc(r.id)}">
+      return `<div class="smart-card${r.enabled ? '' : ' off'}" data-id="${remEsc(r.id)}" data-key="${r.kind}:${remEsc(r.id)}">
         <div class="smart-card-head">
           <label class="smart-switch" title="${r.enabled ? '点一下停用' : '点一下启用'}">
             <input type="checkbox" data-act="toggle"${r.enabled ? ' checked' : ''}>
@@ -160,25 +160,63 @@
         </div>
       </div>`;
     };
-    body.innerHTML = `
+    // 骨架只建一次：之后（15 秒轮询、开关、编辑返回）只同步卡片内容。
+    // 整块 innerHTML 重绘会让页面高度瞬间塌陷再恢复，表现为「刷新时跳一下」。
+    if (!body.querySelector('[data-rem-grid]')) {
+      body.innerHTML = `
       <div class="card smart-section">
-        <h3>停止方式 <span class="muted">全局统一：${remEsc(modeText)}</span></h3>
+        <h3>停止方式 <span class="muted" id="rem-stop-mode"></span></h3>
       </div>
       <div class="card smart-section">
         <h3>闹钟</h3>
-        ${alarms.length ? `<div class="smart-manual-grid">${alarms.map(card).join('')}</div>` : '<div class="empty">还没有闹钟。点右上角「+ 闹钟」建一个。</div>'}
+        <div class="smart-manual-grid" data-rem-grid="alarm"></div>
       </div>
       <div class="card smart-section">
         <h3>定时提醒</h3>
-        ${remind.length ? `<div class="smart-manual-grid">${remind.map(card).join('')}</div>` : '<div class="empty">还没有提醒。点右上角「+ 提醒」建一个。</div>'}
+        <div class="smart-manual-grid" data-rem-grid="reminder"></div>
       </div>
       <div class="card smart-section">
         <h3>播放定时 <span class="muted">含语音「N 分钟后停」的倒计时</span>
           <button class="btn small" type="button" id="rem-playback-new" style="margin-left:auto">+ 新建定时播放</button>
         </h3>
-        <div id="rem-playback-body"><div class="empty">加载中…</div></div>
+        <div id="rem-playback-body"></div>
       </div>`;
+      const newPlay = $('rem-playback-new');
+      if (newPlay) newPlay.onclick = () => editPlaybackSchedules();
+    }
+    const modeEl = $('rem-stop-mode');
+    if (modeEl) modeEl.textContent = `全局统一：${modeText}`;
+    syncCards(body.querySelector('[data-rem-grid="alarm"]'), alarms.map(card), '还没有闹钟。点右上角「+ 闹钟」建一个。');
+    syncCards(body.querySelector('[data-rem-grid="reminder"]'), remind.map(card), '还没有提醒。点右上角「+ 提醒」建一个。');
     renderPlaybackSection();
+  }
+
+  /**
+   * 按 data-key 增量同步卡片：内容完全没变就复用原节点（不重建、不闪、不滚跳），
+   * 变了只替换那一张，新卡片插入，多余的移除。
+   */
+  function syncCards(grid, htmlList, emptyText) {
+    if (!grid) return;
+    const olds = new Map();
+    [...grid.children].forEach((el) => { if (el.dataset.key) olds.set(el.dataset.key, el); });
+    if (!htmlList.length) {
+      const only = grid.children.length === 1 ? grid.firstElementChild : null;
+      if (only && only.classList.contains('empty')) only.textContent = emptyText || '';
+      else grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${emptyText || ''}</div>`;
+      return;
+    }
+    if (grid.children.length === 1 && grid.firstElementChild.classList.contains('empty')) grid.innerHTML = '';
+    const frag = document.createDocumentFragment();
+    for (const html of htmlList) {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const fresh = tmp.firstElementChild;
+      if (!fresh) continue;
+      const key = fresh.dataset.key;
+      const old = key ? olds.get(key) : null;
+      frag.appendChild(old && old.outerHTML === fresh.outerHTML ? old : fresh);
+    }
+    grid.replaceChildren(frag);
   }
 
   // -------- 播放定时（与音乐页「管理定时播放」同一份数据） --------
@@ -215,6 +253,7 @@
     const again = $('rem-playback-body');
     if (!again) return;
     if (!data) {
+      delete again.dataset.ready;
       again.innerHTML = '<div class="empty">播放定时接口不可用（服务端需要更新到最新版本）。</div>';
       return;
     }
@@ -229,7 +268,7 @@
       </div>`;
     const taskCard = (t) => {
       const mine = runs.filter((r) => r.taskId === t.id).slice(-5).reverse();
-      return `<div class="smart-card${t.enabled ? '' : ' off'}" data-task="${remEsc(t.id)}">
+      return `<div class="smart-card${t.enabled ? '' : ' off'}" data-task="${remEsc(t.id)}" data-key="play:${remEsc(t.id)}">
         <div class="smart-card-head">
           <label class="smart-switch" title="${t.enabled ? '点一下停用' : '点一下启用'}">
             <input type="checkbox" data-act="play-toggle"${t.enabled ? ' checked' : ''}>
@@ -259,43 +298,58 @@
         </div>
       </div>`;
     };
-    again.innerHTML = `
-      <div class="smart-manual-grid rem-playback-pending">
-        <div class="smart-card${pending.length ? '' : ' off'}">
-          <div class="smart-card-head"><strong>待执行倒计时</strong><span class="hint">${pending.length} 条</span></div>
-          ${pending.length
-            ? pending.map((r) => `<div class="rem-playback-run">
+    // 骨架只建一次，之后只同步卡片：轮询时内容没变就不动 DOM。
+    if (!again.dataset.ready) {
+      again.innerHTML = '<div class="smart-manual-grid" data-play-grid="pending"></div><div class="smart-manual-grid" data-play-grid="tasks"></div>';
+      again.dataset.ready = '1';
+      bindPlaybackActions(again);
+    }
+    const pendingCard = (list) => `<div class="smart-card${list.length ? '' : ' off'}" data-key="pending">
+        <div class="smart-card-head"><strong>待执行倒计时</strong><span class="hint">${list.length} 条</span></div>
+        ${list.length
+          ? list.map((r) => `<div class="rem-playback-run">
                 <span>${remEsc(remPlayClock(r.dueAt))}</span>
                 <span>停止播放</span>
                 <span>${remEsc(remMachineName(r.deviceId))}</span>
                 <span class="hint">${remPlayLeft(r.dueAt)}</span>
               </div>`).join('')
-            : '<div class="empty">没有待执行的倒计时。</div>'}
-        </div>
-      </div>
-      ${tasks.length ? `<div class="smart-manual-grid">${tasks.map(taskCard).join('')}</div>` : '<div class="empty">还没有定时播放任务。</div>'}`;
-    const newBtn = $('rem-playback-new');
-    if (newBtn) newBtn.onclick = () => editPlaybackSchedules();
-    again.querySelectorAll('[data-task]').forEach((el) => {
-      const id = el.dataset.task;
-      const task = tasks.find((t) => t.id === id);
-      if (!task) return;
-      el.querySelector('[data-act="play-edit"]').onclick = () => editPlaybackSchedules(id);
-      el.querySelector('[data-act="play-del"]').onclick = async () => {
-        if (!confirm(`删除定时「${task.name}」？`)) return;
-        try { await api('/api/admin/playback-schedule/' + id, { method: 'DELETE' }); renderPlaybackSection(); } catch (e) { toast(e.message, 'err'); }
-      };
-      el.querySelector('[data-act="play-detail"]').onclick = () => {
-        const detail = el.querySelector('.rem-playback-runs');
+          : '<div class="empty">没有待执行的倒计时。</div>'}
+      </div>`;
+    syncCards(again.querySelector('[data-play-grid="pending"]'), [pendingCard(pending)], '');
+    syncCards(again.querySelector('[data-play-grid="tasks"]'), tasks.map(taskCard), '还没有定时播放任务。');
+  }
+
+  // 事件委托绑在容器上（只绑一次），卡片被增量替换后依然有效。
+  function bindPlaybackActions(box) {
+    box.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-act]');
+      if (!btn || !box.contains(btn)) return;
+      const act = btn.dataset.act;
+      const card = btn.closest('[data-task]');
+      const id = card ? card.dataset.task : '';
+      if (act === 'play-edit' && id) { editPlaybackSchedules(id); return; }
+      if (act === 'play-detail') {
+        const detail = card && card.querySelector('.rem-playback-runs');
         if (detail) detail.hidden = !detail.hidden;
-      };
-      const toggle = el.querySelector('[data-act="play-toggle"]');
-      if (toggle) toggle.onchange = async () => {
-        try {
-          await api('/api/admin/playback-schedule/' + id, { method: 'PUT', body: JSON.stringify({ enabled: toggle.checked }) });
-          renderPlaybackSection();
-        } catch (e) { toast(e.message, 'err'); renderPlaybackSection(); }
-      };
+        return;
+      }
+      if (act === 'play-del' && id) {
+        const strong = card.querySelector('strong');
+        const name = (strong && strong.textContent) || '该任务';
+        if (!confirm(`删除定时「${name}」？`)) return;
+        try { await api('/api/admin/playback-schedule/' + id, { method: 'DELETE' }); renderPlaybackSection(); } catch (e) { toast(e.message, 'err'); }
+      }
+    });
+    box.addEventListener('change', async (event) => {
+      const input = event.target.closest('[data-act="play-toggle"]');
+      if (!input) return;
+      const card = input.closest('[data-task]');
+      const id = card && card.dataset.task;
+      if (!id) return;
+      try {
+        await api('/api/admin/playback-schedule/' + id, { method: 'PUT', body: JSON.stringify({ enabled: input.checked }) });
+      } catch (e) { toast(e.message, 'err'); }
+      renderPlaybackSection();
     });
   }
 
