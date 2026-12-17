@@ -171,7 +171,132 @@
       <div class="card smart-section">
         <h3>定时提醒</h3>
         ${remind.length ? `<div class="smart-manual-grid">${remind.map(card).join('')}</div>` : '<div class="empty">还没有提醒。点右上角「+ 提醒」建一个。</div>'}
+      </div>
+      <div class="card smart-section">
+        <h3>播放定时 <span class="muted">含语音「N 分钟后停」的倒计时</span>
+          <button class="btn small" type="button" id="rem-playback-new" style="margin-left:auto">+ 新建定时播放</button>
+        </h3>
+        <div id="rem-playback-body"><div class="empty">加载中…</div></div>
       </div>`;
+    renderPlaybackSection();
+  }
+
+  // -------- 播放定时（与音乐页「管理定时播放」同一份数据） --------
+  // 语音说「放歌，30 分钟后停」不会生成任务，而是设备确认播放后由服务端排一条
+  // <runId>:stop 的倒计时记录，所以这里单独列「待执行」，否则在任务列表里看不到。
+  const REM_PLAY_ACTIVE = new Set(['queued', 'retry', 'dispatching', 'sent']);
+
+  function remPlayClock(ms) {
+    if (!ms) return '—';
+    return new Date(ms).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+  }
+
+  function remPlayLeft(ms) {
+    const left = Math.round((ms - Date.now()) / 60000);
+    if (!Number.isFinite(left)) return '';
+    return left > 0 ? `还剩 ${left} 分钟` : '即将执行';
+  }
+
+  function remPlayWhen(schedule) {
+    if (!schedule) return '—';
+    const at = remEsc(schedule.at || '');
+    if (schedule.mode === 'once') return `${remEsc(schedule.date || '')} ${at}（一次性）`;
+    const names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    const days = (schedule.days || []).map((d) => names[d] || d).join('、');
+    const weeks = Number(schedule.intervalWeeks || 1);
+    return `${days} ${at}${weeks > 1 ? ` · 每 ${weeks} 周` : ''}`;
+  }
+
+  async function renderPlaybackSection() {
+    const box = $('rem-playback-body');
+    if (!box) return;
+    let data = null;
+    try { data = await api('/api/admin/playback-schedule'); } catch (_) { data = null; }
+    const again = $('rem-playback-body');
+    if (!again) return;
+    if (!data) {
+      again.innerHTML = '<div class="empty">播放定时接口不可用（服务端需要更新到最新版本）。</div>';
+      return;
+    }
+    const tasks = data.tasks || [];
+    const runs = data.runs || [];
+    const pending = runs.filter((r) => r.parentRunId && REM_PLAY_ACTIVE.has(r.status));
+    const runLine = (r) => `<div class="rem-playback-run">
+        <span>${remEsc(remPlayClock(r.dueAt || r.updatedAt))}</span>
+        <span>${remEsc(r.action === 'stop' ? '停止' : '播放')}${r.parentRunId ? ' · 倒计时' : ''}</span>
+        <span class="${r.status === 'failed' ? 'failed' : ''}">${remEsc(r.status)}${r.reason ? ` · ${remEsc(r.reason)}` : ''}</span>
+        <span class="hint">${remEsc(r.origin || '')}</span>
+      </div>`;
+    const taskCard = (t) => {
+      const mine = runs.filter((r) => r.taskId === t.id).slice(-5).reverse();
+      return `<div class="smart-card${t.enabled ? '' : ' off'}" data-task="${remEsc(t.id)}">
+        <div class="smart-card-head">
+          <label class="smart-switch" title="${t.enabled ? '点一下停用' : '点一下启用'}">
+            <input type="checkbox" data-act="play-toggle"${t.enabled ? ' checked' : ''}>
+            <span></span>
+          </label>
+          <strong title="${remEsc(t.name)}">${remEsc(t.name)}</strong>
+          <span class="smart-card-ops">
+            <button class="icon-btn" type="button" data-act="play-edit" title="编辑">✎</button>
+            <button class="icon-btn danger" type="button" data-act="play-del" title="删除">×</button>
+          </span>
+        </div>
+        <div class="smart-card-desc">
+          <span class="smart-when">${remPlayWhen(t.schedule)}</span>
+          <span class="smart-arrow">→</span>
+          <span class="smart-then">${t.action === 'stop' ? '停止播放' : `播放${t.durationMin ? ` ${t.durationMin} 分钟` : ''}`}</span>
+        </div>
+        <div class="smart-card-desc rem-params" style="color:var(--muted-foreground)">
+          设备 ${remEsc(remMachineName(t.deviceId))}
+          · 下次 ${t.nextAt ? remPlayClock(t.nextAt) : '无'}
+          · 来源 ${remEsc(t.origin || '')}
+          <button class="btn small" type="button" data-act="play-detail" style="margin-left:8px">详情</button>
+        </div>
+        <div class="rem-playback-runs" hidden>
+          ${mine.length ? mine.map(runLine).join('') : '<div class="hint">还没有执行记录</div>'}
+          <div class="hint">计划：${remEsc(JSON.stringify(t.schedule || {}))}</div>
+          ${t.command ? `<div class="hint">动作：${remEsc(JSON.stringify(t.command))}</div>` : ''}
+        </div>
+      </div>`;
+    };
+    again.innerHTML = `
+      <div class="smart-manual-grid rem-playback-pending">
+        <div class="smart-card${pending.length ? '' : ' off'}">
+          <div class="smart-card-head"><strong>待执行倒计时</strong><span class="hint">${pending.length} 条</span></div>
+          ${pending.length
+            ? pending.map((r) => `<div class="rem-playback-run">
+                <span>${remEsc(remPlayClock(r.dueAt))}</span>
+                <span>停止播放</span>
+                <span>${remEsc(remMachineName(r.deviceId))}</span>
+                <span class="hint">${remPlayLeft(r.dueAt)}</span>
+              </div>`).join('')
+            : '<div class="empty">没有待执行的倒计时。</div>'}
+        </div>
+      </div>
+      ${tasks.length ? `<div class="smart-manual-grid">${tasks.map(taskCard).join('')}</div>` : '<div class="empty">还没有定时播放任务。</div>'}`;
+    const newBtn = $('rem-playback-new');
+    if (newBtn) newBtn.onclick = () => editPlaybackSchedules();
+    again.querySelectorAll('[data-task]').forEach((el) => {
+      const id = el.dataset.task;
+      const task = tasks.find((t) => t.id === id);
+      if (!task) return;
+      el.querySelector('[data-act="play-edit"]').onclick = () => editPlaybackSchedules(id);
+      el.querySelector('[data-act="play-del"]').onclick = async () => {
+        if (!confirm(`删除定时「${task.name}」？`)) return;
+        try { await api('/api/admin/playback-schedule/' + id, { method: 'DELETE' }); renderPlaybackSection(); } catch (e) { toast(e.message, 'err'); }
+      };
+      el.querySelector('[data-act="play-detail"]').onclick = () => {
+        const detail = el.querySelector('.rem-playback-runs');
+        if (detail) detail.hidden = !detail.hidden;
+      };
+      const toggle = el.querySelector('[data-act="play-toggle"]');
+      if (toggle) toggle.onchange = async () => {
+        try {
+          await api('/api/admin/playback-schedule/' + id, { method: 'PUT', body: JSON.stringify({ enabled: toggle.checked }) });
+          renderPlaybackSection();
+        } catch (e) { toast(e.message, 'err'); renderPlaybackSection(); }
+      };
+    });
   }
 
   function findReminder(id) {

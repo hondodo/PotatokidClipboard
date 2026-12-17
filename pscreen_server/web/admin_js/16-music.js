@@ -51,7 +51,7 @@ async function editMusicAction(spec, changed) {
     };
   }; render();
 }
-async function editPlaybackSchedules() {
+async function editPlaybackSchedules(editId = '') {
   const overlay = document.createElement('div'); overlay.className = 'overlay'; document.body.appendChild(overlay);
   const spec = { param: '' };
   let editing = null;
@@ -99,6 +99,11 @@ async function editPlaybackSchedules() {
     } catch(e) { toast(e.message, 'err'); overlay.remove(); }
   };
   await render();
+  // 从「提醒与闹钟」页的播放定时卡片点「编辑」进来时，直接展开该任务的编辑态。
+  if (editId) {
+    const editBtn = overlay.querySelector(`[data-edit="${editId}"]`);
+    if (editBtn) editBtn.click();
+  }
 }
 async function refreshMusicLibrary() {
   musicLibrary = await api('/api/admin/music');
