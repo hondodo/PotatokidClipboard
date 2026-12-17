@@ -113,7 +113,7 @@
     refreshStatus.textContent = '刷新设备应答状态'; refreshStatus.onclick = () => loadAiDeviceStatus(aiOverview);
     statusPanel.append(refreshStatus, status); grants.append(statusPanel);
     $('ai-cmd-tabs').insertAdjacentHTML('beforeend', '<button type="button" class="btn small" data-ai-tab="status" role="tab" aria-selected="false">设备应答状态</button>');
-    $('ai-cmd-save').textContent = '保存主机设置与授权（音乐请单独保存）';
+    $('ai-cmd-save').textContent = '保存主机设置与授权';
     const sceneTools = document.createElement('div'); sceneTools.className = 'ai-work-toolbar';
     sceneTools.innerHTML = '<input id="ai-scene-search" aria-label="搜索手动控制" placeholder="搜索手动控制"><button type="button" class="btn" data-scene-select="yes">全选筛选结果</button><button type="button" class="btn" data-scene-select="no">取消筛选结果选择</button>';
     $('ai-cmd-scenes').before(sceneTools);
@@ -314,6 +314,14 @@
 
   let aiWaItems = [], aiWaGrants = new Map(), aiWaDevice = '';
   let aiCmdDirty = false, aiCmdLoadedId = '', aiCmdLoadSeq = 0;
+  let aiCmdActiveTab = 'scenes';
+  function syncAiCmdSaveButton() {
+    const button = $('ai-cmd-save');
+    if (!button) return;
+    const music = aiCmdActiveTab === 'music';
+    button.textContent = music ? '保存音乐授权' : '保存主机设置与授权';
+    button.dataset.scope = music ? 'music' : 'settings';
+  }
   function aiCmdMarkDirty() {
     aiCmdDirty = true;
     const status = $('ai-cmd-status');
@@ -825,6 +833,7 @@
   function bindAiReplyOnce() {
     if (aiReplyBound) return;
     initAiWorkspace();
+    syncAiCmdSaveButton();
     aiReplyBound = true;
     $('ai-followup-panel')?.addEventListener('input', aiCmdMarkDirty);
     $('ai-save-btn')?.addEventListener('click', saveAiConfig);
@@ -851,6 +860,11 @@
         button.setAttribute('aria-selected', String(active));
         $('ai-cmd-panel-' + button.dataset.aiTab).hidden = !active;
       }
+      aiCmdActiveTab = tab.dataset.aiTab;
+      syncAiCmdSaveButton();
+      const status = $('ai-cmd-status');
+      if (status) { status.textContent = '—'; status.style.cssText = ''; }
+      if (aiCmdActiveTab === 'music' && typeof loadMusicGrants === 'function') loadMusicGrants();
     });
     for (const id of ['ai-wa-home', 'ai-wa-room', 'ai-wa-type', 'ai-wa-only']) $(id)?.addEventListener('change', aiWaRender);
     $('ai-wa-search')?.addEventListener('input', aiWaRender);
@@ -880,7 +894,14 @@
       const button = event.target.closest('[data-wa-remove]');
       if (button) { aiWaGrants.delete(button.dataset.waRemove); aiCmdMarkDirty(); aiWaRender(); }
     });
-    $('ai-cmd-save')?.addEventListener('click', saveAiDeviceCommands);
+    $('ai-cmd-save')?.addEventListener('click', () => {
+      if (aiCmdActiveTab === 'music') {
+        if (typeof musicGrantSave === 'function' && musicGrantSave) musicGrantSave();
+        else toast('音乐授权尚未加载，请切换一次页签', 'err');
+        return;
+      }
+      saveAiDeviceCommands();
+    });
     let textTest = null;
     const invalidateTextTest = () => { textTest = null; $('ai-text-test-execute').disabled = true; };
     $('ai-work-config').addEventListener('input', invalidateTextTest);

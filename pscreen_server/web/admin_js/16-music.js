@@ -4,6 +4,7 @@ let musicRadioStations = [];
 let musicGrantsDirty = false;
 let musicGrantsLoadSeq = 0;
 let musicGrantsLoadedId = '';
+let musicGrantSave = null;
 function musicActionSummary(raw) {
   try {
     const c = JSON.parse(raw || '{}');
@@ -229,8 +230,8 @@ async function loadMusicGrants() {
   const seq = ++musicGrantsLoadSeq;
   const id=document.getElementById('ai-cmd-dev')?.value, box=document.getElementById('music-grants');
   if(!box)return;
-  const topStatus=document.getElementById('music-grants-status'), topSave=document.getElementById('music-grants-save-top');
-  const setStatus=text=>{if(topStatus)topStatus.textContent=text;const bottom=box.querySelector('[data-dirty]');if(bottom)bottom.textContent=text;};
+  const setStatus=text=>{const top=document.getElementById('ai-cmd-status');if(top)top.textContent=text;const bottom=box.querySelector('[data-dirty]');if(bottom)bottom.textContent=text;};
+  musicGrantSave=null;
   box.innerHTML=''; setStatus('加载中…');
   if(!id){box.textContent='请先选择语音来源主机';musicGrantsLoadedId='';setStatus('请先选择语音来源主机');return;}
   try {
@@ -251,24 +252,23 @@ async function loadMusicGrants() {
     const save=async()=>{
       const current=document.getElementById('ai-cmd-dev')?.value;
       if(current!==id){toast('主机已切换，请重新加载音乐授权','err');return;}
-      if(musicGrantsLoadedId!==id){toast('请先点「加载所选主机音乐授权」','err');return;}
+      if(musicGrantsLoadedId!==id){toast('请先切换到音乐播放页加载授权','err');return;}
       const bottomSave=box.querySelector('[data-save]');
-      if(bottomSave)bottomSave.disabled=true; if(topSave)topSave.disabled=true;
+      if(bottomSave)bottomSave.disabled=true;
       try{
         const payload={tracks:[],playlists:[]};
         box.querySelectorAll('[data-grant]:checked').forEach(el=>payload[el.dataset.grant].push(el.value));
         await api('/api/admin/music/grants/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify(payload)});
         if(seq===musicGrantsLoadSeq && document.getElementById('ai-cmd-dev')?.value===id){musicGrantsDirty=false;setStatus('已保存');}
       }catch(e){toast(e.message,'err');setStatus('保存失败，请重试');}
-      finally{if(bottomSave)bottomSave.disabled=false;if(topSave)topSave.disabled=false;}
+      finally{if(bottomSave)bottomSave.disabled=false;}
     };
+    musicGrantSave=save;
     box.querySelector('[data-save]').onclick=save;
-    if(topSave)topSave.onclick=save;
-  }catch(e){box.textContent=e.message;musicGrantsLoadedId='';setStatus('加载失败');}
+  }catch(e){box.textContent=e.message;musicGrantsLoadedId='';musicGrantSave=null;setStatus('加载失败');}
 }
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));
 document.getElementById('music-new-list')?.addEventListener('click',()=>editMusicPlaylist());
-document.getElementById('music-grants-load')?.addEventListener('click',loadMusicGrants);
 let musicUploads = [], musicUploading = false, musicUploadCompleted = 0, musicSkipDuplicates = true;
 function musicNameKey(name) {
   return String(name || '')

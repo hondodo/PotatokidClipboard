@@ -1096,15 +1096,7 @@
           <button type="button" class="btn small" data-ai-tab="music" role="tab" aria-selected="false">音乐播放</button>
           <button type="button" class="btn small" data-ai-tab="reads" role="tab" aria-selected="false">高级读取（兜底）</button>
         </div>
-        <div id="ai-cmd-panel-music" role="tabpanel" hidden>
-          <p class="hint">音乐权限独立保存：勾选后点本页「保存音乐授权」即可（页面顶部和列表底部都有，效果相同）；上方的「保存主机设置与授权」不会保存音乐权限。授权列表后，后续加歌自动可播；按钮绑定不会自动授予语音权限。</p>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
-            <button id="music-grants-load" class="btn" type="button">加载所选主机音乐授权</button>
-            <button id="music-grants-save-top" class="btn primary" type="button">保存音乐授权</button>
-            <span id="music-grants-status" class="hint">—</span>
-          </div>
-          <div id="music-grants"></div>
-        </div>
+        <div id="ai-cmd-panel-music" role="tabpanel" hidden><div id="music-grants"></div></div>
         <div id="ai-cmd-panel-scenes" role="tabpanel"><div id="ai-cmd-scenes" class="hint" style="margin-bottom:10px">选择设备后加载可执行的手动控制</div></div>
         <div id="ai-cmd-panel-wrappers" role="tabpanel" hidden>
           <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
@@ -1274,8 +1266,8 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261216kwsdiag"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261217grantsave"></script>
-  <script src="admin_js/16-music.js?v=20261217grantsave"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261217granttab"></script>
+  <script src="admin_js/16-music.js?v=20261217granttab"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261215ringdefault"></script>
   <script src="admin_js/19-radio.js?v=20261216radio-list6"></script>

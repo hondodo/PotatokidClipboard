@@ -556,13 +556,14 @@ test('电台 pending：URL 指向 radio/stream，resume 恒 posMs=0（直播边�
         fs.rmSync(dir, { recursive: true, force: true });
     })();
 });
-test('音乐授权保存入口：音乐页顶部与吸底各有一个保存按钮且共用同一处理函数', () => {
+test('音乐授权保存入口：顶部按钮随页签切换，音乐页不再占用额外行', () => {
     const html = fs.readFileSync(path.join(__dirname, '../web/admin.html'), 'utf8');
     const js = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
     const ai = fs.readFileSync(path.join(__dirname, '../web/admin_js/15-ai-reply.js'), 'utf8');
-    assert.match(html, /id="music-grants-save-top"/, '音乐页顶部有保存按钮');
-    assert.match(html, /id="music-grants-status"/, '音乐页顶部有状态提示');
-    assert.match(js, /topSave\.onclick=save/, '顶部与底部按钮共用同一个保存函数');
+    assert.doesNotMatch(html, /music-grants-save-top|music-grants-load|music-grants-status/, '音乐页内不再放加载/保存/状态行');
+    assert.match(ai, /syncAiCmdSaveButton/, '顶部按钮有随页签同步的函数');
+    assert.match(ai, /music \? '保存音乐授权' : '保存主机设置与授权'/, '音乐页顶部按钮变为保存音乐授权');
+    assert.match(ai, /aiCmdActiveTab === 'music'\)/, '保存点击按当前页签分流');
+    assert.match(js, /musicGrantSave=save/, '顶部按钮复用音乐授权保存函数');
     assert.match(js, /position:sticky;bottom:0/, '底部保存条吸底，长列表滚动时仍可见');
-    assert.match(ai, /音乐请单独保存/, '顶部全局按钮文案明确音乐需单独保存');
 });
