@@ -132,15 +132,58 @@ function editMusicTrack(t) {
   };
   overlay.querySelector('[name="name"]').focus();
 }
-function bindMusicBulkPicker(host, rows, changed) {
-  const search = document.createElement('input'); search.placeholder = '搜索歌曲、歌手、专辑或列表';
+function musicPlaylistFilter(trackId, playlistIds, mode, membership) {
+  if (!playlistIds || !playlistIds.length) return true;
+  const own = membership && membership.get(trackId);
+  const hit = !!own && playlistIds.some(id => own.has(id));
+  return mode === 'exclude' ? !hit : hit;
+}
+function bindMusicBulkPicker(host, rows, changed, options = {}) {
+  const playlists = Array.isArray(options.playlists)
+    ? options.playlists.filter(p => p && p.id && p.id !== options.excludePlaylistId) : [];
+  const search = document.createElement('input'); search.placeholder = options.searchPlaceholder || '搜索歌曲、歌手、专辑或列表';
   const toolbar = document.createElement('div'); toolbar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin:10px 0';
   const count = document.createElement('span');
+  const membership = new Map();
+  playlists.forEach(p => (p.tracks || []).forEach(id => {
+    if (!membership.has(id)) membership.set(id, new Set());
+    membership.get(id).add(p.id);
+  }));
+  let picked = [], mode = 'include', chips = null, modeButton = null;
   const update = () => {
     const query = search.value.trim().toLocaleLowerCase();
-    rows.forEach(row => { row.hidden = !row.textContent.toLocaleLowerCase().includes(query); row.style.display = row.hidden ? 'none' : 'flex'; });
+    rows.forEach(row => {
+      const trackId = row.querySelector('input').value;
+      const ok = (!picked.length || musicPlaylistFilter(trackId, picked, mode, membership)) && row.textContent.toLocaleLowerCase().includes(query);
+      row.hidden = !ok; row.style.display = row.hidden ? 'none' : 'flex';
+    });
     count.textContent = `显示 ${rows.filter(r => !r.hidden).length} 项 / 已选 ${rows.filter(r => r.querySelector('input').checked).length} 项`;
   };
+  const renderChips = () => {
+    if (!chips) return;
+    chips.textContent = '';
+    picked.forEach(id => {
+      const p = playlists.find(x => x.id === id);
+      if (!p) return;
+      const chip = document.createElement('button'); chip.type = 'button'; chip.className = 'btn small';
+      chip.textContent = p.name + ' ×'; chip.title = '移除此列表条件';
+      chip.onclick = () => { picked = picked.filter(x => x !== id); renderChips(); update(); };
+      chips.appendChild(chip);
+    });
+    if (modeButton) modeButton.textContent = mode === 'exclude' ? '排除所选列表' : '只看所选列表';
+  };
+  if (playlists.length) {
+    const bar = document.createElement('div'); bar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex:1 0 100%';
+    const label = document.createElement('span'); label.className = 'hint'; label.textContent = '按列表筛';
+    const select = document.createElement('select');
+    select.innerHTML = '<option value="">选择列表…</option>' + playlists.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+    select.onchange = () => { const id = select.value; if (id && !picked.includes(id)) picked.push(id); select.value = ''; renderChips(); update(); };
+    modeButton = document.createElement('button'); modeButton.type = 'button'; modeButton.className = 'btn small';
+    modeButton.onclick = () => { mode = mode === 'include' ? 'exclude' : 'include'; renderChips(); update(); };
+    chips = document.createElement('span'); chips.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
+    bar.appendChild(label); bar.appendChild(select); bar.appendChild(modeButton); bar.appendChild(chips);
+    toolbar.appendChild(bar);
+  }
   toolbar.appendChild(search);
   for (const [label, checked] of [['全选筛选结果', true], ['取消筛选结果选择', false]]) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'btn small'; button.textContent = label;
@@ -149,7 +192,7 @@ function bindMusicBulkPicker(host, rows, changed) {
   }
   toolbar.appendChild(count); host.prepend(toolbar); search.oninput = update;
   rows.forEach(r => r.querySelector('input').addEventListener('change', () => { changed(); update(); }));
-  update();
+  renderChips(); update();
 }
 async function editMusicPlaylist(id) {
   try { musicLibrary = await api('/api/admin/music'); } catch(e) { toast(e.message,'err'); return; }
@@ -163,7 +206,7 @@ async function editMusicPlaylist(id) {
         <label>列表名称<input data-name maxlength="80" value="${esc(name)}"></label>
         <p class="hint">已授权此列表的主机，下次启动播放时自动包含新增歌曲。</p>
         <div>${tracks.map((id,i) => `<div style="display:flex;gap:8px;align-items:center"><span>${i+1}. ${esc((musicLibrary.tracks.find(t=>t.id===id)||{}).name||'已删除')}</span><button class="btn small" data-up="${i}" ${i?'':'disabled'}>上移</button><button class="btn small" data-down="${i}" ${i<tracks.length-1?'':'disabled'}>下移</button><button class="btn small" data-remove="${i}">移出</button></div>`).join('')}</div>
-        <div><h4>批量添加歌曲</h4><p class="hint" style="margin-top:4px">勾选后直接点「保存列表」即可，无需先点加入</p></div>
+        <div><h4>批量添加歌曲</h4><p class="hint" style="margin-top:4px">勾选后直接点「保存列表」即可；可先按列表筛出范围，再输入文字过滤，勾选会跨筛选保留</p></div>
         <div data-picker>${musicLibrary.tracks.filter(t=>!tracks.includes(t.id)).map(t=>`<label data-pick-row style="display:flex;align-items:center;gap:8px"><input type="checkbox" value="${t.id}" style="width:16px;flex:0 0 16px"><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}</div>
         <button class="btn primary" type="button" data-add>将勾选歌曲加入列表</button>
       </div>
@@ -172,7 +215,9 @@ async function editMusicPlaylist(id) {
     overlay.querySelector('[data-name]').oninput=e=>name=e.target.value;
     overlay.querySelectorAll('[data-close]').forEach(el=>el.onclick=()=>overlay.remove());
     const picker = overlay.querySelector('[data-picker]');
-    bindMusicBulkPicker(picker, Array.from(picker.querySelectorAll('[data-pick-row]')), () => {});
+    bindMusicBulkPicker(picker, Array.from(picker.querySelectorAll('[data-pick-row]')), () => {}, {
+      playlists: musicLibrary.playlists, excludePlaylistId: id,
+    });
     overlay.querySelector('[data-add]').onclick=()=>{picker.querySelectorAll('input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});render();};
     overlay.querySelectorAll('[data-up],[data-down],[data-remove]').forEach(el=>el.onclick=()=>{const k=Number(el.dataset.up??el.dataset.down??el.dataset.remove);if(el.hasAttribute('data-remove'))tracks.splice(k,1);else{const j=k+(el.hasAttribute('data-up')?-1:1);[tracks[k],tracks[j]]=[tracks[j],tracks[k]];}render();});
     overlay.querySelector('[data-save]').onclick=async()=>{try{
