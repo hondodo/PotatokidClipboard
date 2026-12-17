@@ -63,6 +63,9 @@
 - 显隐只由 JSON `visibleWhen` 决定；`_isVisible()` 在 `_spaced`/`wrap` 生成 children 前过滤，隐藏节点不占位，`SizedBox.shrink()` 兜底；禁止 Dart 硬编码判断具体实体/卡片。
 - 配色（多巴胺）：禁灰字灰描边；青绿 `#2DD4BF`(关)、薄荷 `#34D399`/`#4ADE80`、天蓝 `#38BDF8`、琥珀 `#FBBF24`、亮紫 `#A78BFA`、红橙 `#FF7043`(开)、玫瑰 `#FB7185`。状态用 `bg`/`bgMap`+`bgRadius`，按钮用 `color`/`colorMap`，`style:"active"` 28% 透明底；电源大圆按钮 `{"type":"chip","round":true,"value":"power_settings_new","size":56}`。
 
+## 语音连续任务（2026-12-17）
+- 「现在播放X，N分钟后结束」用 playback_schedule 单任务：action:/play/、afterMin:0（立即执行，nextAt=now，触发后 task 自动移除只留 run）、durationMin:N（>0）；afterMin:0 只允许 play 且必须带时长，不能停用或改成定时。ACK 后建 :stop 子 run，手动停止走 cancelCountdown。固件无需改（schedule_play/schedule_stop 同一路径）。
+
 ## 智能 · 手动控制 / 自动化
 - 语音授权按具体设备，不自动覆盖未来同类设备；授权=语音主机→目标 deviceId/typeKey/wrapperId+定义指纹；操作/参数/匹配目标变化需重确认，名称变化不影响。三页签「手动控制/设备能力/高级读取（兜底）」；状态/属性只读。
 - 手动控制 `branches`（独立字段，绝不是 trigger）：顺序判断，第一条命中只跑该分支动作；都不命中跑主动作（可空=空操作）。tick 永不触发手动控制，语音/自动化引用仍 force。
