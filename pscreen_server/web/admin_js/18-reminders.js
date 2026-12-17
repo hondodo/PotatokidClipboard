@@ -223,6 +223,11 @@
   // 语音说「放歌，30 分钟后停」不会生成任务，而是设备确认播放后由服务端排一条
   // <runId>:stop 的倒计时记录，所以这里单独列「待执行」，否则在任务列表里看不到。
   const REM_PLAY_ACTIVE = new Set(['queued', 'retry', 'dispatching', 'sent']);
+  const REM_RUN_STATUS = {
+    queued: '排队中', retry: '重试中', dispatching: '下发中', sent: '已下发',
+    applied: '已执行', failed: '失败', cancelled: '已取消', missed: '已错过',
+  };
+  const remRunStatus = (s) => REM_RUN_STATUS[s] || s || '';
 
   function remPlayClock(ms) {
     if (!ms) return '—';
@@ -260,14 +265,15 @@
     const tasks = data.tasks || [];
     const runs = data.runs || [];
     const pending = runs.filter((r) => r.parentRunId && REM_PLAY_ACTIVE.has(r.status));
+    // setRun 会把未完成记录排到数组前面，数组顺序不等于时间序，这里统一按最后更新时间倒序。
+    const runTime = (r) => r.updatedAt || r.dueAt || 0;
     const runLine = (r) => `<div class="rem-playback-run">
-        <span>${remEsc(remPlayClock(r.dueAt || r.updatedAt))}</span>
+        <span>${remEsc(remPlayClock(r.updatedAt || r.dueAt))}</span>
         <span>${remEsc(r.action === 'stop' ? '停止' : '播放')}${r.parentRunId ? ' · 倒计时' : ''}</span>
-        <span class="${r.status === 'failed' ? 'failed' : ''}">${remEsc(r.status)}${r.reason ? ` · ${remEsc(r.reason)}` : ''}</span>
-        <span class="hint">${remEsc(r.origin || '')}</span>
+        <span class="${r.status === 'failed' ? 'failed' : ''}">${remEsc(remRunStatus(r.status))}${r.reason ? ` · ${remEsc(r.reason)}` : ''}</span>
       </div>`;
     const taskCard = (t) => {
-      const mine = runs.filter((r) => r.taskId === t.id).slice(-5).reverse();
+      const mine = runs.filter((r) => r.taskId === t.id).sort((a, b) => runTime(b) - runTime(a)).slice(0, 5);
       return `<div class="smart-card${t.enabled ? '' : ' off'}" data-task="${remEsc(t.id)}" data-key="play:${remEsc(t.id)}">
         <div class="smart-card-head">
           <label class="smart-switch" title="${t.enabled ? '点一下停用' : '点一下启用'}">
@@ -300,11 +306,15 @@
     };
     // 骨架只建一次，之后只同步卡片：轮询时内容没变就不动 DOM。
     if (!again.dataset.ready) {
-      again.innerHTML = '<div class="smart-manual-grid" data-play-grid="pending"></div><div class="smart-manual-grid" data-play-grid="tasks"></div>';
+      again.innerHTML = `
+        <div class="smart-manual-grid" data-play-grid="pending"></div>
+        <div class="smart-manual-grid" data-play-grid="recent"></div>
+        <div class="rem-play-sub">定时任务</div>
+        <div class="smart-manual-grid" data-play-grid="tasks"></div>`;
       again.dataset.ready = '1';
       bindPlaybackActions(again);
     }
-    const pendingCard = (list) => `<div class="smart-card${list.length ? '' : ' off'}" data-key="pending">
+    const pendingCard = (list) => `<div class="smart-card rem-playback-wide${list.length ? '' : ' off'}" data-key="pending">
         <div class="smart-card-head"><strong>待执行倒计时</strong><span class="hint">${list.length} 条</span></div>
         ${list.length
           ? list.map((r) => `<div class="rem-playback-run">
@@ -315,7 +325,22 @@
               </div>`).join('')
           : '<div class="empty">没有待执行的倒计时。</div>'}
       </div>`;
+    // 语音「放歌」「停下」这种一次性执行不属于任何任务卡片，只能在这里看到。
+    const recent = runs.slice().sort((a, b) => runTime(b) - runTime(a)).slice(0, 12);
+    const recentCard = `<div class="smart-card rem-playback-wide" data-key="recent">
+        <div class="smart-card-head"><strong>最近执行</strong><span class="hint">共 ${runs.length} 条 · 显示最近 ${recent.length} 条</span></div>
+        ${recent.length
+          ? recent.map((r) => `<div class="rem-playback-run">
+                <span>${remEsc(remPlayClock(r.updatedAt || r.dueAt))}</span>
+                <span>${remEsc(r.action === 'stop' ? '停止播放' : '播放')}${r.parentRunId ? ' · 倒计时' : ''}</span>
+                <span>${remEsc(remMachineName(r.deviceId))}</span>
+                <span class="${r.status === 'failed' ? 'failed' : ''}">${remEsc(remRunStatus(r.status))}${r.reason ? ` · ${remEsc(r.reason)}` : ''}</span>
+                <span class="hint">${remEsc(r.origin === 'voice' ? '语音' : r.origin || '')}</span>
+              </div>`).join('')
+          : '<div class="empty">还没有执行记录。</div>'}
+      </div>`;
     syncCards(again.querySelector('[data-play-grid="pending"]'), [pendingCard(pending)], '');
+    syncCards(again.querySelector('[data-play-grid="recent"]'), [recentCard], '');
     syncCards(again.querySelector('[data-play-grid="tasks"]'), tasks.map(taskCard), '还没有定时播放任务。');
   }
 

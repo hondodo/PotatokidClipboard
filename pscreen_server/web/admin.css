@@ -1026,6 +1026,25 @@
     }
     .smart-card-foot { display: flex; align-items: center; gap: 10px; margin-top: auto; }
     .smart-status { font-size: 11px; color: var(--muted-2); }
+    /* 播放定时：待执行 / 最近执行 / 任务详情里的记录行 */
+    .rem-playback-wide { grid-column: 1 / -1; }
+    .rem-play-sub {
+      margin: 14px 0 0; font-size: 12px; font-weight: 600;
+      color: var(--muted); letter-spacing: .02em;
+    }
+    .rem-playback-runs {
+      display: flex; flex-direction: column; gap: 4px;
+      border-top: 1px dashed var(--line); padding-top: 8px;
+    }
+    .rem-playback-run {
+      display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px;
+      font-size: 12px; line-height: 1.7; color: var(--muted);
+    }
+    .rem-playback-run > span:first-child {
+      flex: 0 0 116px; color: var(--muted-2); font-variant-numeric: tabular-nums;
+    }
+    .rem-playback-run > span:last-child { margin-left: auto; }
+    .rem-playback-run > .failed { color: #e5736a; }
     .smart-status.failed { color: var(--danger); }
 
     /* 自动化：与手动控制同款卡片，避免紧凑列表让人误以为还没添加 */
