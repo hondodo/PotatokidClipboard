@@ -1045,6 +1045,20 @@
     }
     .rem-playback-run > span:last-child { margin-left: auto; }
     .rem-playback-run > .failed { color: #e5736a; }
+    /* 最近执行：固定约 10 行高度，超出滚动，避免记录越堆越多把页面撑长 */
+    .rem-playback-scroll {
+      display: flex; flex-direction: column; gap: 4px;
+      max-height: 258px; overflow-y: auto; overscroll-behavior: contain;
+      padding-right: 6px;
+    }
+    .rem-playback-scroll::-webkit-scrollbar { width: 6px; }
+    .rem-playback-scroll::-webkit-scrollbar-thumb {
+      background: var(--line); border-radius: 3px;
+    }
+    .rem-playback-scroll::-webkit-scrollbar-thumb:hover { background: var(--muted-2); }
+    .rem-run-tail { display: inline-flex; align-items: center; gap: 6px; }
+    .rem-run-tail .icon-btn { opacity: .35; }
+    .rem-playback-run:hover .rem-run-tail .icon-btn { opacity: 1; }
     .smart-status.failed { color: var(--danger); }
 
     /* 自动化：与手动控制同款卡片，避免紧凑列表让人误以为还没添加 */

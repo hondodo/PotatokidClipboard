@@ -120,6 +120,18 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         find(id, deviceId); const next = clone(data);
         next.tasks = next.tasks.filter(t => t.id !== id); cancelUnsent(next, id); save(next);
     }
+    // 删除单条执行记录（含它派生出的倒计时记录）。执行中的记录必须先取消，
+    // 否则调度器还在等设备 ACK，删掉会让状态机失去对应关系。
+    function removeRun(id) {
+        const active = r => ['queued', 'retry', 'dispatching', 'sent'].includes(r.status);
+        const run = data.runs.find(r => r.id === id);
+        if (!run) throw new Error('执行记录不存在');
+        if (active(run)) throw new Error('执行中的记录不能删除，请先取消');
+        if (data.runs.some(r => r.parentRunId === id && active(r))) throw new Error('这条记录还有待执行的倒计时，请先取消');
+        const next = clone(data);
+        next.runs = next.runs.filter(r => r.id !== id && r.parentRunId !== id);
+        save(next);
+    }
     async function tick() {
         if (ticking) return;
         ticking = true;
@@ -227,7 +239,7 @@ function createPlaybackScheduler({ read, write, validateTarget, dispatch, now = 
         if (c.op === 'remove') { remove(matches[0].id, deviceId); return { removed: true }; }
         throw new Error('不支持的任务操作');
     }
-    return { list, history, create, update, remove, tick, acknowledge, cancelCountdown, voice };
+    return { list, history, create, update, remove, removeRun, tick, acknowledge, cancelCountdown, voice };
 }
 // HTTP wiring is deliberately independent of music delivery. The caller must supply
 // a capability-gated dispatch implementation before starting the timer.
@@ -244,6 +256,9 @@ function attachPlaybackSchedule(app, { scheduler, requireAdmin, jsonOk, jsonFail
     }));
     app.put('/api/admin/playback-schedule/:id', requireAdmin, wrap((req, res) => {
         jsonOk(res, scheduler.update(req.params.id, req.body || {}));
+    }));
+    app.delete('/api/admin/playback-schedule/runs/:id', requireAdmin, wrap((req, res) => {
+        scheduler.removeRun(req.params.id); jsonOk(res, { removed: true });
     }));
     app.delete('/api/admin/playback-schedule/:id', requireAdmin, wrap((req, res) => {
         scheduler.remove(req.params.id); jsonOk(res, { removed: true });

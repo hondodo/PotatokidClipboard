@@ -326,22 +326,33 @@
           : '<div class="empty">没有待执行的倒计时。</div>'}
       </div>`;
     // 语音「放歌」「停下」这种一次性执行不属于任何任务卡片，只能在这里看到。
-    const recent = runs.slice().sort((a, b) => runTime(b) - runTime(a)).slice(0, 12);
+    // 固定高度滚动：列表再长也不撑高页面；每条右侧可单独删除。
+    const recent = runs.slice().sort((a, b) => runTime(b) - runTime(a)).slice(0, 60);
     const recentCard = `<div class="smart-card rem-playback-wide" data-key="recent">
-        <div class="smart-card-head"><strong>最近执行</strong><span class="hint">共 ${runs.length} 条 · 显示最近 ${recent.length} 条</span></div>
+        <div class="smart-card-head"><strong>最近执行</strong><span class="hint">共 ${runs.length} 条 · 滚动查看最近 ${recent.length} 条</span></div>
+        <div class="rem-playback-scroll">
         ${recent.length
           ? recent.map((r) => `<div class="rem-playback-run">
                 <span>${remEsc(remPlayClock(r.updatedAt || r.dueAt))}</span>
                 <span>${remEsc(r.action === 'stop' ? '停止播放' : '播放')}${r.parentRunId ? ' · 倒计时' : ''}</span>
                 <span>${remEsc(remMachineName(r.deviceId))}</span>
                 <span class="${r.status === 'failed' ? 'failed' : ''}">${remEsc(remRunStatus(r.status))}${r.reason ? ` · ${remEsc(r.reason)}` : ''}</span>
-                <span class="hint">${remEsc(r.origin === 'voice' ? '语音' : r.origin || '')}</span>
+                <span class="rem-run-tail">
+                  <span class="hint">${remEsc(r.origin === 'voice' ? '语音' : r.origin || '')}</span>
+                  <button class="icon-btn" type="button" data-act="run-del" data-run="${remEsc(r.id)}" title="${REM_PLAY_ACTIVE.has(r.status) ? '执行中，先取消再删' : '删除这条记录'}">×</button>
+                </span>
               </div>`).join('')
           : '<div class="empty">还没有执行记录。</div>'}
+        </div>
       </div>`;
+    // 删除一条记录后整张卡会重建，记住滚动位置再恢复，不然会跳回顶部。
+    const oldScroll = again.querySelector('.rem-playback-scroll');
+    const keepScroll = oldScroll ? oldScroll.scrollTop : 0;
     syncCards(again.querySelector('[data-play-grid="pending"]'), [pendingCard(pending)], '');
     syncCards(again.querySelector('[data-play-grid="recent"]'), [recentCard], '');
     syncCards(again.querySelector('[data-play-grid="tasks"]'), tasks.map(taskCard), '还没有定时播放任务。');
+    const scrollEl = again.querySelector('.rem-playback-scroll');
+    if (scrollEl && keepScroll) scrollEl.scrollTop = keepScroll;
   }
 
   // 事件委托绑在容器上（只绑一次），卡片被增量替换后依然有效。
@@ -350,6 +361,14 @@
       const btn = event.target.closest('[data-act]');
       if (!btn || !box.contains(btn)) return;
       const act = btn.dataset.act;
+      if (act === 'run-del') {
+        const runId = btn.dataset.run;
+        if (!runId) return;
+        if (!confirm('删除这条执行记录？')) return;
+        try { await api('/api/admin/playback-schedule/runs/' + encodeURIComponent(runId), { method: 'DELETE' }); renderPlaybackSection(); }
+        catch (e) { toast(e.message, 'err'); }
+        return;
+      }
       const card = btn.closest('[data-task]');
       const id = card ? card.dataset.task : '';
       if (act === 'play-edit' && id) { editPlaybackSchedules(id); return; }
