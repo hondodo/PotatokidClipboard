@@ -126,6 +126,29 @@ test('歌单维度筛选：并集只看、排除取反、叠加文字、跨筛�
     assert.deepEqual(rows.map(r => r.hidden), [true, true, true, false], '移除筛选标签后条件即时生效');
     assert.equal(dirty, 0, '筛选本身不触发变更回调');
 });
+test('上传按名称判重：归一化序号/括号/标点，批内同名与曲库别名命中，默认跳过', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
+    const snippet = source.slice(source.indexOf('let musicUploads = '), source.indexOf('async function uploadMusicBatch('));
+    const sandbox = {}; vm.createContext(sandbox); vm.runInContext(snippet, sandbox);
+    assert.equal(sandbox.musicNameKey('01. 祝福你（群星）.mp3'), '祝福你');
+    assert.equal(sandbox.musicNameKey('2、Beyond - Amani.MP3'), 'amani');
+    assert.equal(sandbox.musicNameKey('恭喜,发财!.mp3'), '恭喜发财');
+
+    const items = [
+        { file: { name: '01.祝福你（群星）.mp3' }, status: '等待上传', failed: false },
+        { file: { name: '02.祝福你 (林子祥).mp3' }, status: '等待上传', failed: false },
+        { file: { name: '03.恭喜发财.mp3' }, status: '等待上传', failed: false },
+        { file: { name: '04.贺新春.mp3' }, status: '等待上传', failed: false },
+    ];
+    const library = { tracks: [{ name: '恭喜发财', aliases: '贺新春, 新春颂' }] };
+    const dupCount = sandbox.musicScanDuplicates(items, library);
+    assert.equal(dupCount, 3, '批内同名 1 首 + 曲库名称/别名命中 2 首');
+    assert.equal(items[0].dup, '', '第一首同名不标记，保留为基准');
+    assert.equal(items[1].dup, '与第 1 首同名', '第二首与第一首同名');
+    assert.equal(items[2].dup, '曲库已有同名', '曲库名归一化后命中');
+    assert.equal(items[3].dup, '曲库已有同名', '别名命中曲库');
+    assert.equal(vm.runInContext('musicSkipDuplicates', sandbox), true, '默认跳过疑似重复');
+});
 test('缺失标签使用文件名且不虚构专辑', async () => {
     const result = await identifyMusic(Buffer.from('invalid audio'), '歌手 - 歌曲.mp3');
     assert.equal(result.name, '歌曲'); assert.equal(result.artist, '歌手'); assert.equal(result.album, '');

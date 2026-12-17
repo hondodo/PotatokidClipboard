@@ -252,11 +252,49 @@ async function loadMusicGrants() {
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));
 document.getElementById('music-new-list')?.addEventListener('click',()=>editMusicPlaylist());
 document.getElementById('music-grants-load')?.addEventListener('click',loadMusicGrants);
-let musicUploads = [], musicUploading = false, musicUploadCompleted = 0;
+let musicUploads = [], musicUploading = false, musicUploadCompleted = 0, musicSkipDuplicates = true;
+function musicNameKey(name) {
+  return String(name || '')
+    .replace(/\.[a-z0-9]{2,4}$/i, '')
+    .replace(/^\s*\d{1,3}\s*[.、\-_]\s*/, '')
+    .split(/\s+-\s+/).slice(-1)[0]
+    .replace(/[（(][^）)]*[）)]/g, '')
+    .replace(/[\s\u3000·•\-_'’"“”!！,，.。]/g, '')
+    .toLocaleLowerCase();
+}
+function musicScanDuplicates(items, library) {
+  const libNames = new Map();
+  ((library && library.tracks) || []).forEach(t => {
+    [t.name, t.artist, ...((t.aliases || '').split(/[,，\/]/))].forEach(v => {
+      const k = musicNameKey(v); if (k) libNames.set(k, t.name);
+    });
+  });
+  const keys = items.map(x => musicNameKey(x.file.name));
+  const seen = new Map();
+  items.forEach((x, i) => {
+    const k = keys[i]; x.dup = '';
+    if (!k) return;
+    const first = seen.get(k);
+    if (first !== undefined) x.dup = `与第 ${first + 1} 首同名`;
+    else seen.set(k, i);
+    if (libNames.has(k)) x.dup = x.dup ? x.dup + ' · 曲库已有同名' : '曲库已有同名';
+  });
+  return items.filter(x => x.dup).length;
+}
 function renderMusicUploads() {
   const box = document.getElementById('music-upload-queue');
   if (!box) return;
-  box.innerHTML = `<p>已完成 ${musicUploadCompleted} 首（含重复文件），剩余 ${musicUploads.length} 首；成功项已自动移出。</p>` + musicUploads.map((x, i) => `<div style="margin:8px 0"><b>${esc(x.file.name)}</b> — ${esc(x.status)} ${x.failed ? `<button class="btn small" type="button" data-retry="${i}" ${musicUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`).join('');
+  const dupCount = musicUploads.filter(x => x.dup && x.status === '等待上传').length;
+  const rows = musicUploads.map((x, i) => {
+    const mark = x.dup ? ` <span style="color:var(--warn)" title="${esc(x.dup)}">⚠ ${esc(x.dup)}</span>` : '';
+    const skipped = x.dup && musicSkipDuplicates && x.status === '等待上传';
+    const status = skipped ? '已跳过（如需上传，取消上方勾选后重试）' : esc(x.status);
+    return `<div style="margin:8px 0"><b>${esc(x.file.name)}</b>${mark} — ${status} ${x.failed ? `<button class="btn small" type="button" data-retry="${i}" ${musicUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`;
+  }).join('');
+  const toggle = dupCount ? `<label style="display:flex;align-items:center;gap:6px;margin:8px 0"><input type="checkbox" data-skip-dup ${musicSkipDuplicates ? 'checked' : ''} ${musicUploading ? 'disabled' : ''} style="width:16px">跳过 ${dupCount} 首疑似重复（同名/曲库已有；只是提示，同名不同版本请取消勾选）</label>` : '';
+  box.innerHTML = `<p>已完成 ${musicUploadCompleted} 首（含服务端判重的重复文件），剩余 ${musicUploads.length} 首；成功项已自动移出。</p>${toggle}${rows}`;
+  const skip = box.querySelector('[data-skip-dup]');
+  if (skip) skip.onchange = () => { musicSkipDuplicates = skip.checked; };
   box.querySelectorAll('[data-retry]').forEach(b => b.onclick = () => uploadMusicBatch([musicUploads[Number(b.dataset.retry)]]));
 }
 async function uploadMusicBatch(items) {
@@ -282,7 +320,11 @@ async function uploadMusicBatch(items) {
   finally { musicUploading = false; form.querySelectorAll('input,button').forEach(el => el.disabled = false); form.querySelector('input[type="file"]').value = ''; renderMusicUploads(); }
 }
 document.querySelector('#music-upload input[type="file"]')?.addEventListener('change', e => {
-  musicUploads.push(...Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false }))); renderMusicUploads();
+  musicUploads.push(...Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false })));
+  musicScanDuplicates(musicUploads, musicLibrary); renderMusicUploads();
 });
-document.getElementById('music-upload')?.addEventListener('submit', e => { e.preventDefault(); uploadMusicBatch(musicUploads.filter(x => x.status === '等待上传' || x.failed)); });
+document.getElementById('music-upload')?.addEventListener('submit', e => {
+  e.preventDefault();
+  uploadMusicBatch(musicUploads.filter(x => (x.status === '等待上传' || x.failed) && !(musicSkipDuplicates && x.dup)));
+});
 window.addEventListener('beforeunload', e => { if (musicUploading) { e.preventDefault(); e.returnValue = ''; } });
