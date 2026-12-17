@@ -3,6 +3,7 @@ let musicLibrary = { tracks: [], playlists: [] };
 let musicRadioStations = [];
 let musicGrantsDirty = false;
 let musicGrantsLoadSeq = 0;
+let musicGrantsLoadedId = '';
 function musicActionSummary(raw) {
   try {
     const c = JSON.parse(raw || '{}');
@@ -227,23 +228,43 @@ async function loadMusicGrants() {
   musicGrantsDirty = false;
   const seq = ++musicGrantsLoadSeq;
   const id=document.getElementById('ai-cmd-dev')?.value, box=document.getElementById('music-grants');
-  if(!box)return; box.innerHTML=''; if(!id){box.textContent='请先选择语音来源主机';return;}
+  if(!box)return;
+  const topStatus=document.getElementById('music-grants-status'), topSave=document.getElementById('music-grants-save-top');
+  const setStatus=text=>{if(topStatus)topStatus.textContent=text;const bottom=box.querySelector('[data-dirty]');if(bottom)bottom.textContent=text;};
+  box.innerHTML=''; setStatus('加载中…');
+  if(!id){box.textContent='请先选择语音来源主机';musicGrantsLoadedId='';setStatus('请先选择语音来源主机');return;}
   try {
     const [lib,g]=await Promise.all([api('/api/admin/music'),api('/api/admin/music/grants/'+encodeURIComponent(id))]);
     if(seq!==musicGrantsLoadSeq || document.getElementById('ai-cmd-dev')?.value!==id)return;
-    box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<p data-dirty style="color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button>';
+    box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<div class="music-grants-save" style="position:sticky;bottom:0;z-index:2;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--panel);padding:8px 0;margin-top:6px"><p data-dirty style="margin:0;color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button></div>';
+    musicGrantsLoadedId=id; setStatus('已加载，尚未修改');
     for (const [index, kind] of ['playlists', 'tracks'].entries()) {
       const heading = box.querySelectorAll('h4')[index];
       const group = document.createElement('div'); heading.after(group);
       const rows = Array.from(box.querySelectorAll(`[data-grant="${kind}"]`)).map(el=>el.closest('label'));
       rows.forEach(row=>group.appendChild(row));
-      bindMusicBulkPicker(group, rows, ()=>{musicGrantsDirty=true;box.querySelector('[data-dirty]').textContent='音乐授权有未保存变更，请保存';});
+      bindMusicBulkPicker(group, rows, ()=>{musicGrantsDirty=true;setStatus('有未保存变更，请保存音乐授权');});
       const search = group.querySelector('input:not([type="checkbox"])');
       search.placeholder = kind === 'tracks' ? '筛选歌曲 / 歌手 / 专辑' : '筛选播放列表';
       search.style.cssText = 'display:block;width:100%;min-width:0;flex:1 0 100%;box-sizing:border-box';
     }
-    box.querySelector('[data-save]').onclick=async()=>{if(document.getElementById('ai-cmd-dev')?.value!==id)return;try{const payload={tracks:[],playlists:[]};box.querySelectorAll('[data-grant]:checked').forEach(el=>payload[el.dataset.grant].push(el.value));await api('/api/admin/music/grants/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify(payload)});if(seq===musicGrantsLoadSeq && document.getElementById('ai-cmd-dev')?.value===id){musicGrantsDirty=false;box.querySelector('[data-dirty]').textContent='已保存';}}catch(e){toast(e.message,'err');}};
-  }catch(e){box.textContent=e.message;}
+    const save=async()=>{
+      const current=document.getElementById('ai-cmd-dev')?.value;
+      if(current!==id){toast('主机已切换，请重新加载音乐授权','err');return;}
+      if(musicGrantsLoadedId!==id){toast('请先点「加载所选主机音乐授权」','err');return;}
+      const bottomSave=box.querySelector('[data-save]');
+      if(bottomSave)bottomSave.disabled=true; if(topSave)topSave.disabled=true;
+      try{
+        const payload={tracks:[],playlists:[]};
+        box.querySelectorAll('[data-grant]:checked').forEach(el=>payload[el.dataset.grant].push(el.value));
+        await api('/api/admin/music/grants/'+encodeURIComponent(id),{method:'POST',body:JSON.stringify(payload)});
+        if(seq===musicGrantsLoadSeq && document.getElementById('ai-cmd-dev')?.value===id){musicGrantsDirty=false;setStatus('已保存');}
+      }catch(e){toast(e.message,'err');setStatus('保存失败，请重试');}
+      finally{if(bottomSave)bottomSave.disabled=false;if(topSave)topSave.disabled=false;}
+    };
+    box.querySelector('[data-save]').onclick=save;
+    if(topSave)topSave.onclick=save;
+  }catch(e){box.textContent=e.message;musicGrantsLoadedId='';setStatus('加载失败');}
 }
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));
 document.getElementById('music-new-list')?.addEventListener('click',()=>editMusicPlaylist());

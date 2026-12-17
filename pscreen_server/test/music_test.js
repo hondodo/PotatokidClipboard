@@ -556,3 +556,13 @@ test('电台 pending：URL 指向 radio/stream，resume 恒 posMs=0（直播边�
         fs.rmSync(dir, { recursive: true, force: true });
     })();
 });
+test('音乐授权保存入口：音乐页顶部与吸底各有一个保存按钮且共用同一处理函数', () => {
+    const html = fs.readFileSync(path.join(__dirname, '../web/admin.html'), 'utf8');
+    const js = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
+    const ai = fs.readFileSync(path.join(__dirname, '../web/admin_js/15-ai-reply.js'), 'utf8');
+    assert.match(html, /id="music-grants-save-top"/, '音乐页顶部有保存按钮');
+    assert.match(html, /id="music-grants-status"/, '音乐页顶部有状态提示');
+    assert.match(js, /topSave\.onclick=save/, '顶部与底部按钮共用同一个保存函数');
+    assert.match(js, /position:sticky;bottom:0/, '底部保存条吸底，长列表滚动时仍可见');
+    assert.match(ai, /音乐请单独保存/, '顶部全局按钮文案明确音乐需单独保存');
+});

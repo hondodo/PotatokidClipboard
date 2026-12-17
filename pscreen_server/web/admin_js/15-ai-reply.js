@@ -113,7 +113,7 @@
     refreshStatus.textContent = '刷新设备应答状态'; refreshStatus.onclick = () => loadAiDeviceStatus(aiOverview);
     statusPanel.append(refreshStatus, status); grants.append(statusPanel);
     $('ai-cmd-tabs').insertAdjacentHTML('beforeend', '<button type="button" class="btn small" data-ai-tab="status" role="tab" aria-selected="false">设备应答状态</button>');
-    $('ai-cmd-save').textContent = '保存主机设置与授权（不含音乐）';
+    $('ai-cmd-save').textContent = '保存主机设置与授权（音乐请单独保存）';
     const sceneTools = document.createElement('div'); sceneTools.className = 'ai-work-toolbar';
     sceneTools.innerHTML = '<input id="ai-scene-search" aria-label="搜索手动控制" placeholder="搜索手动控制"><button type="button" class="btn" data-scene-select="yes">全选筛选结果</button><button type="button" class="btn" data-scene-select="no">取消筛选结果选择</button>';
     $('ai-cmd-scenes').before(sceneTools);
