@@ -262,7 +262,12 @@
       again.innerHTML = '<div class="empty">播放定时接口不可用（服务端需要更新到最新版本）。</div>';
       return;
     }
-    const tasks = data.tasks || [];
+    // 任务按创建时间倒序（新建的排在最前），同一时间再按执行时刻倒序。
+    const tasks = (data.tasks || []).slice().sort((a, b) => {
+      const byCreate = (b.createdAt || 0) - (a.createdAt || 0);
+      if (byCreate) return byCreate;
+      return String((b.schedule && b.schedule.at) || '').localeCompare(String((a.schedule && a.schedule.at) || ''));
+    });
     const runs = data.runs || [];
     const pending = runs.filter((r) => r.parentRunId && REM_PLAY_ACTIVE.has(r.status));
     // setRun 会把未完成记录排到数组前面，数组顺序不等于时间序，这里统一按最后更新时间倒序。
