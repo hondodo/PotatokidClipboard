@@ -418,7 +418,9 @@
     box.textContent = '正在读取诊断音频…';
     try {
       const result = await api('/api/admin/kws/diagnostics');
-      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
+      const reviewBtns = (r) => ['noise', 'unknown', 'wake'].map((v) =>
+        `<button class="btn small${r.review === v ? ' primary' : ''}" type="button" data-diag-review="${esc(r.name)}" data-review="${v}" title="${r.review === v ? '再次点击可撤销' : '标记为 ' + v}">${v}</button>`).join(' ');
+      box.innerHTML = result.items.length ? `<p class="hint">共 ${result.total} 条，已人工复核 ${Number(result.reviewed) || 0} 条，显示最近 ${result.items.length} 条。音频为归一化后的模型输入，非原始响度；复核只在 7 天内有效，导出的 wav 以 noise./unknown./wake. 开头，可直接上传 Edge Impulse。</p><div class="table-wrap"><table><thead><tr><th>接收时间 / 设备</th><th>命中 / 事件ID</th><th>声音信息</th><th>试听</th><th>人工复核</th></tr></thead><tbody>${result.items.map((r) => `<tr><td>${esc(new Date(r.ts).toLocaleString())}<br>${esc(r.deviceId)}</td><td>${esc(r.label)} / ${esc(String(r.conf))}<br>${esc(r.eventId)}<br>${esc(r.firmware)}</td><td>峰值 ${esc(String(r.peak))} / 增益 ${esc(String(r.gain))}<br>${r.playing ? '播放中命中' : '非播放中命中'}</td><td><audio controls preload="none" src="/api/admin/kws/diagnostics/${encodeURIComponent(r.name)}"></audio></td><td>${reviewBtns(r)}${r.review ? ' <span class="hint">已标</span>' : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">暂无诊断音频。请按设备开启开关，更新支持诊断的固件，等待关键词命中。</div>';
     } catch (error) { box.textContent = `读取诊断失败：${error.message}`; }
   }
 
@@ -497,6 +499,30 @@
     });
     $('kws-hit-analyze')?.addEventListener('click', runKwsHitAnalyze);
     $('kws-diag-refresh')?.addEventListener('click', loadKwsDiagnostics);
+    $('kws-diag-export')?.addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = '/api/admin/kws/diagnostics/export';
+      a.download = '';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast('已开始下载：文件名以 noise./unknown./wake. 开头，Edge Impulse 多文件上传会按前缀自动归类');
+    });
+    // 诊断行内复核：三选一，点已选中的按钮可撤销。
+    $('kws-diag-result')?.addEventListener('click', async (event) => {
+      const btn = event.target.closest('[data-diag-review]');
+      if (!btn) return;
+      const name = btn.dataset.diagReview;
+      const wanted = btn.dataset.review;
+      const review = btn.classList.contains('primary') ? '' : wanted; // 点已选中的按钮 = 撤销
+      btn.disabled = true;
+      try {
+        await api('/api/admin/kws/diagnostics/review', {
+          method: 'POST', body: JSON.stringify({ name, review }),
+        });
+        await loadKwsDiagnostics();
+      } catch (error) { toast(error.message, 'error'); btn.disabled = false; }
+    });
 
     // 事件委托：改标签 / 删除
     $('kws-table-wrap')?.addEventListener('change', async (event) => {

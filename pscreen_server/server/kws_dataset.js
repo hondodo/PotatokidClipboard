@@ -642,6 +642,13 @@ function attachKwsDataset(app, opts) {
     const diagDir = path.join(adminDir, 'kws_diagnostics');
     const diagIndex = path.join(diagDir, 'index.json');
     const diagNameRe = /^[a-f0-9]{32}\.wav$/;
+    // 人工复核标签：只认这三类，与设备原始命中 label 分开存，便于对照「模型判成什么 vs 实际是什么」。
+    const DIAG_REVIEWS = ['noise', 'unknown', 'wake'];
+    // Edge Impulse 多文件上传靠文件名的标签前缀识别：<label>.<名称>.wav
+    function diagExportName(row) {
+        const clean = (s) => String(s || '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32);
+        return `${row.review}.${clean(row.deviceId)}_${clean(row.eventId)}_${Number(row.ts) || 0}.wav`;
+    }
     function readDiagnostics() {
         const rows = readJson(diagIndex, []);
         return Array.isArray(rows) ? rows : [];
@@ -677,8 +684,49 @@ function attachKwsDataset(app, opts) {
         try {
             const id = String(req.query.deviceId || '');
             const rows = cleanDiagnostics().filter((r) => !id || r.deviceId === id);
-            return jsonOk(res, { total: rows.length, items: rows.slice(0, 200) });
+            const reviewed = rows.filter((r) => DIAG_REVIEWS.includes(r.review)).length;
+            return jsonOk(res, { total: rows.length, reviewed, items: rows.slice(0, 200) });
         } catch (error) { return jsonFail(res, `读取诊断失败：${error.message}`); }
+    });
+    // 人工复核打标：review 独立于设备原始 label；传空串/null 表示撤销。仅作用于未过期的诊断行。
+    app.post('/api/admin/kws/diagnostics/review', requireAdmin, (req, res) => {
+        try {
+            const name = String((req.body && req.body.name) || '');
+            const review = String((req.body && req.body.review) || '').toLowerCase();
+            if (!diagNameRe.test(name)) return jsonFail(res, '诊断文件名不合法');
+            if (review && !DIAG_REVIEWS.includes(review)) return jsonFail(res, '复核标签仅支持 noise / unknown / wake');
+            const rows = readDiagnostics();
+            const row = rows.find((r) => r.name === name && r.ts >= Date.now() - 7 * 86400000);
+            if (!row) return jsonFail(res, '诊断不存在或已过期');
+            if (review) row.review = review; else delete row.review;
+            writeJson(diagIndex, rows);
+            return jsonOk(res, { name, review: review || null }, review ? '复核标签已保存' : '复核标签已撤销');
+        } catch (error) { return jsonFail(res, `保存复核标签失败：${error.message}`); }
+    });
+    // 导出 EI 格式 zip：仅已复核、未过期、音频尚存的行。
+    // 文件名 <review>.<设备_事件_时间>.wav —— Edge Impulse 多文件上传靠文件名点号前缀识别标签，不依赖目录/CSV。
+    app.get('/api/admin/kws/diagnostics/export', requireAdmin, (req, res) => {
+        try {
+            const rows = cleanDiagnostics().filter((r) => DIAG_REVIEWS.includes(r.review));
+            const entries = [];
+            const used = new Set();
+            for (const row of rows) {
+                const file = path.join(diagDir, row.name);
+                if (!fs.existsSync(file)) continue;
+                const base = diagExportName(row).replace(/\.wav$/, '');
+                let name = base + '.wav';
+                for (let i = 2; used.has(name); i += 1) name = `${base}_${i}.wav`;
+                used.add(name);
+                entries.push({ name, data: fs.readFileSync(file) });
+            }
+            if (!entries.length) return jsonFail(res, '暂无已复核的诊断音频可导出（复核后 7 天内有效）');
+            const zip = buildZip(entries);
+            const stamp = new Date().toISOString().slice(0, 10);
+            res.setHeader('Content-Type', 'application/zip');
+            res.setHeader('Content-Disposition', `attachment; filename="potatokid-kws-diag-${stamp}.zip"`);
+            res.setHeader('Content-Length', String(zip.length));
+            return res.end(zip);
+        } catch (error) { return jsonFail(res, `导出诊断失败：${error.message}`); }
     });
     app.get('/api/admin/kws/diagnostics/:name', requireAdmin, (req, res) => {
         const name = String(req.params.name || '');

@@ -73,6 +73,76 @@ test('upload budget at 200ms cadence, progress-first deadlines and error paths',
   assert.equal(run({ code: 500 }).reason, 'http');
 });
 
+test('人工复核打标与 EI 多文件导出：三选一、撤销、非法拒绝、标签前缀命名、无 CSV', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-review-'));
+  const app = express();
+  app.use(express.json());
+  const admin = { headers: { 'x-test-admin': 'yes' } };
+  attachKwsDataset(app, {
+    adminDir: dir,
+    requireAdmin: (req, res, next) => req.headers['x-test-admin'] === 'yes' ? next() : res.sendStatus(401),
+    readJson: (file, fallback) => { try { return JSON.parse(fs.readFileSync(file)); } catch { return fallback; } },
+    writeJson: (file, value) => fs.writeFileSync(file, JSON.stringify(value)),
+    jsonOk: (res, data) => res.json(data),
+    jsonFail: (res, message, code, status = 400) => res.status(status).json({ message }),
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const diagDir = path.join(dir, 'kws_diagnostics');
+  fs.mkdirSync(diagDir, { recursive: true });
+  const name = 'a'.repeat(32) + '.wav';
+  const wav = Buffer.alloc(32044);
+  fs.writeFileSync(path.join(diagDir, name), wav);
+  const now = Date.now();
+  const index = path.join(diagDir, 'index.json');
+  const rows = [
+    { name, deviceId: 'esp-x', eventId: 'abcd-1', label: 'wake', conf: 0.8, peak: 500, gain: 60, playing: false, ts: now, firmware: 'oled-9' },
+    { name: 'b'.repeat(32) + '.wav', deviceId: 'esp-x', eventId: 'abcd-2', label: 'wake', conf: 0.7, peak: 400, gain: 60, playing: false, ts: now - 1 },
+  ];
+  fs.writeFileSync(index, JSON.stringify(rows));
+  const review = (payload) => fetch(base + '/api/admin/kws/diagnostics/review', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...admin.headers }, body: JSON.stringify(payload),
+  });
+  try {
+    assert.equal((await review({ name, review: 'wake' })).status, 200);
+    assert.equal((await review({ name, review: 'bogus' })).status, 400);
+    assert.equal((await review({ name: 'bad.wav', review: 'noise' })).status, 400);
+    // 只标第一条：第二条未复核，导出应只含一条
+    const list = await (await fetch(base + '/api/admin/kws/diagnostics', admin)).json();
+    assert.equal(list.reviewed, 1);
+    const exp = await fetch(base + '/api/admin/kws/diagnostics/export', admin);
+    assert.equal(exp.status, 200);
+    const zip = Buffer.from(await exp.arrayBuffer());
+    assert.match(zip.toString('latin1'), /wake\.esp-x_abcd-1_\d+\.wav/, '文件名以复核标签点号前缀命名');
+    assert.doesNotMatch(zip.toString('latin1'), /manifest\.csv/, 'EI 多文件不支持 CSV，导出不含 manifest');
+    assert.doesNotMatch(zip.toString('latin1'), /noise\//, '不再按目录分标签');
+    // 撤销后无已复核样本，导出 400
+    assert.equal((await review({ name, review: '' })).status, 200);
+    assert.equal((await fetch(base + '/api/admin/kws/diagnostics/export', admin)).status, 400);
+    // 过期行不可标记
+    rows[0].ts = now - 8 * 86400000;
+    fs.writeFileSync(index, JSON.stringify(rows));
+    assert.equal((await review({ name, review: 'noise' })).status, 400);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    for (const sub of ['kws_dataset/wav', 'kws_dataset', 'kws_diagnostics']) {
+      const folder = path.join(dir, sub);
+      if (!fs.existsSync(folder)) continue;
+      for (const name of fs.readdirSync(folder)) {
+        const file = path.join(folder, name);
+        if (fs.statSync(file).isFile()) fs.unlinkSync(file);
+      }
+      fs.rmdirSync(folder);
+    }
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      if (fs.statSync(file).isFile()) fs.unlinkSync(file);
+    }
+    fs.rmdirSync(dir);
+  }
+});
+
 test('diagnostic opt-in, validation, idempotency, rate limit and admin audio access', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-kws-test-'));
   const app = express();
