@@ -16,6 +16,8 @@ Object.defineProperty(selectPrototype, 'value', {
   set(value) { for (const option of this.options) option.selected = option.value === value; },
 });
 const calls = [];
+// 可变场景清单：模拟在「智能」页新增/编辑/删除手动控制后回到授权页。
+let smartScenes = [{ id: 'm1', kind: 'manual', name: '开客厅灯', actionTexts: ['控制 客厅灯 开'] }];
 const context = vm.createContext({
   window, document: window.document, $: (id) => window.document.getElementById(id), console,
   esc: (s) => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;'),
@@ -28,6 +30,9 @@ const context = vm.createContext({
       { deviceId: 'esp-test', question: 'two', answer: 'second', sentences: [] },
     ] };
     if (url.endsWith('/config')) return { enabled: true };
+    if (url === '/api/admin/scenes') return { scenes: smartScenes, settings: {} };
+    if (url.startsWith('/api/admin/ai-reply/commands/')) return { scenes: ['m1'], reads: [], wrapperActions: [] };
+    if (url === '/api/admin/ai-reply/wrapper-actions') return { items: [] };
     throw Error('Unexpected eager request: ' + url);
   },
 });
@@ -55,5 +60,32 @@ vm.runInContext(fs.readFileSync(path.join(web, 'admin_js/15-ai-reply.js'), 'utf8
   assert.equal(doc.getElementById('ai-work-config').hidden, false);
   doc.querySelector('.ai-config-nav button:last-child').click();
   assert.equal([...doc.querySelectorAll('.ai-config-group')].filter((el) => !el.hidden).length, 1);
-  console.log('PASS: four zones, six config groups, field preservation, unique IDs, test host isolation, single-detail rendering, lazy loading, cached re-entry');
+
+  // 智能页新增/删除手动控制后回到授权页：必须重新拉取场景清单，不能沿用旧缓存。
+  await vm.runInContext("switchAiWorkspace('host')", context);
+  assert.equal(doc.querySelectorAll('[data-ai-cmd-scene]').length, 1, '首次进入授权页渲染已有手动控制');
+  const scenesCallsBefore = calls.filter((u) => u === '/api/admin/scenes').length;
+  // 模拟在智能页新增一条手动控制
+  smartScenes = [
+    { id: 'm1', kind: 'manual', name: '开客厅灯', actionTexts: ['控制 客厅灯 开'] },
+    { id: 'm2', kind: 'manual', name: '关闭客厅灯', actionTexts: ['控制 客厅灯 关'] },
+  ];
+  await vm.runInContext("switchAiWorkspace('host')", context);
+  assert.equal(calls.filter((u) => u === '/api/admin/scenes').length, scenesCallsBefore + 1, '返回授权页必须重新拉取场景清单');
+  assert.equal(doc.querySelectorAll('[data-ai-cmd-scene]').length, 2, '新加的手动控制要出现在授权页勾选列表里');
+  assert.match(doc.getElementById('ai-cmd-status').textContent, /已授权 1 个手动控制/, '授权计数按现存清单统计');
+  // 再从智能页删掉一条：回到授权页同样应刷新
+  smartScenes = [{ id: 'm1', kind: 'manual', name: '开客厅灯', actionTexts: ['控制 客厅灯 开'] }];
+  await vm.runInContext("switchAiWorkspace('host')", context);
+  assert.equal(doc.querySelectorAll('[data-ai-cmd-scene]').length, 1, '删除的手动控制要从授权页消失');
+  // 授权页有未保存勾选时切走再回来：保留现场，不用缓存数据覆盖用户的未保存改动。
+  const box = doc.querySelector('[data-ai-cmd-scene]');
+  box.checked = true; box.dispatchEvent(new window.Event('change', { bubbles: true }));
+  assert.equal(doc.getElementById('ai-cmd-status').textContent.includes('未保存'), true, '勾选后提示未保存');
+  await vm.runInContext("switchAiWorkspace('test')", context);
+  const scenesBeforeDirtyReturn = calls.filter((u) => u === '/api/admin/scenes').length;
+  await vm.runInContext("switchAiWorkspace('host')", context);
+  assert.equal(calls.filter((u) => u === '/api/admin/scenes').length, scenesBeforeDirtyReturn, '有未保存改动时不重载覆盖');
+  assert.equal(doc.querySelector('[data-ai-cmd-scene]').checked, true, '未保存勾选保留');
+  console.log('PASS: four zones, six config groups, field preservation, unique IDs, test host isolation, single-detail rendering, lazy loading, cached re-entry, auth list refresh, dirty state preserved');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

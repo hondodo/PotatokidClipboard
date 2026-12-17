@@ -201,7 +201,17 @@
       } else {
         const overview = await ensureAiOverview();
         if (tab === 'history' && (!aiHistoryLoaded || refresh)) await loadAiHistory(overview);
-        if (tab === 'host' && (!aiCmdLoadedId || refresh)) await loadAiCommandEditor(overview);
+        if (tab === 'host') {
+          // 手动控制清单可能在「智能」页被新增/编辑/删除，回到授权页必须重新拉取，
+          // 不能沿用 aiCmdScenes 旧缓存，否则勾选列表和「已授权 N 个」都是旧数据。
+          // 仅当授权页有未保存勾选时保留现场，避免切换页签丢掉用户改动；手动刷新会二次确认后重载。
+          if (!aiCmdDirty) await loadAiCommandEditor(overview);
+          else if (refresh && confirm('授权页有未保存的变更，重新加载会放弃这些变更，是否继续？')) {
+            aiCmdDirty = false;
+            if ($('ai-cmd-status')) $('ai-cmd-status').style.cssText = '';
+            await loadAiCommandEditor(overview);
+          }
+        }
       }
     } catch (error) { toast('加载失败：' + error.message, 'err'); }
   }
@@ -438,13 +448,16 @@
       const manual = aiCmdScenes.filter((s) => s && s.kind === 'manual');
       const allowed = new Set((allow && allow.scenes) || []);
       renderAiCmdScenes(manual, allowed);
+      // 已删除场景的旧授权 id 仍在白名单里，但界面只展示现存的手动控制；
+      // 计数按现存清单交集算，避免「已授权 N 个」和勾选项数量对不上。
+      const grantedCount = manual.filter((s) => allowed.has(s.id)).length;
       const readsEl = $('ai-cmd-reads');
       if (readsEl) {
         readsEl.value = ((allow && allow.reads) || [])
           .map((r) => [r.entityId, r.name, r.attr].filter(Boolean).join(' ')).join('\n');
       }
       if (status) {
-        status.textContent = `已授权 ${allowed.size} 个手动控制 · ${aiWaGrants.size} 个设备能力 · ${((allow && allow.reads) || []).length} 个状态`;
+        status.textContent = `已授权 ${grantedCount} 个手动控制 · ${aiWaGrants.size} 个设备能力 · ${((allow && allow.reads) || []).length} 个状态`;
       }
     } catch (error) {
       if (seq !== aiCmdLoadSeq) return;
