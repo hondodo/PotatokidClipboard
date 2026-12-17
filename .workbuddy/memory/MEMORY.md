@@ -79,6 +79,7 @@
 ## 我的音乐 / 智能应答
 - 音乐库为顶级独立页「我的音乐」，与「智能应答」并列；歌曲/列表全局共享，按主机授权留在语音白名单，按钮绑定独立；动态列表/本机播放禁止跨设备。
 - 链路：ESP 录音 POST `/api/device/esp/audio?purpose=ai&sid=` → `server/ai_reply.js` → `datas/admin/ai_reply/replies.json`（取走即清）+ `history.json`（200 条，后台试听）。
+- **music/定时指令字段分级**（2026-12-17）：normalize 仍严格拒绝；执行前 sanitizeMusicCommand 清洗无害多余键（say/name/url/当前主机 deviceId/零值占位/整条信封），定时字段、别台设备、业务目标键（station/url/song/query…）绝不静默忽略，回喂字段名让模型重写一次（judgePlayableRewrite 校验不得丢定时/限时/不得指别台，可改 chat 追问）；重写失败绝不执行原指令，报错带字段名「音乐指令不允许目标设备或额外参数：<fields>」。报错兜底按因说话（NO_MUSIC_QUEUE=没有正在播放或暂停的音乐），全部保留「未完成本次操作」。历史留痕 commandAttempt（成功）/diagnostic.repair（失败含 retryRaw）。
 - **Azure REST TTS 在 F0/eastasia 恒 400，必须官方 SDK**（`microsoft-cognitiveservices-speech-sdk` 增量装生产 `server/node_modules`，别跑 npm install）。
 - **TTS 铁律：绝不读 `fromAudioFileOutput` 临时文件**（回调时只写一半）；不传 AudioConfig，`new SpeechSynthesizer(speechConfig)`，用 `Buffer.from(result.audioData)`（24k48kbps mono mp3）。分句并行；心跳 20s 才带 aiReply，固件每 1.2s 轮询 `/api/device/esp/ai-reply/pending?deviceId=&sid=`。
 - **屏幕铁律**：思考中/播放状态屏必须在 `drawMain()` 最先判断并 return；`aiPendingUntil`（75s 兜底）有效即画思考屏。
