@@ -280,6 +280,7 @@
               : `<button class="btn small${machine.parental && machine.parental.mode === 'on' ? ' primary' : ''}" data-action="parental" type="button">儿童模式</button>`}
           <button class="btn small" data-action="rename" type="button">改名</button>
           ${kind === '' ? '<button class="btn small" data-action="esp" type="button">ESP 控制</button>' : ''}
+          ${kind === '' ? '<button class="btn small" data-action="talkqr" type="button">语音面板</button>' : ''}
           ${machine.platform === 'esp32' ? '<button class="btn small" data-action="devicecfg" type="button">设备配置</button>' : ''}
           ${machine.platform === 'esp32' ? '<button class="btn small" data-action="fwpush" type="button">远程更新</button>' : ''}
           ${machine.platform === 'esp32' && Number(machine.runMode) > 0 ? '<button class="btn small primary" data-action="safeoff" type="button">清除安全模式</button>' : ''}
@@ -504,6 +505,48 @@
     return ((state.overview && state.overview.users) || []).find((user) => user.name === name);
   }
 
+  // 语音面板配对二维码：短链稳定（不含设备 IP），扫码后 302 到设备当前局域网 IP。
+  function openTalkQr(machine) {
+    const root = $('dialog-root');
+    root.innerHTML = `
+      <div class="overlay">
+        <div class="card dialog" role="dialog" aria-modal="true">
+          <div class="dialog-head">
+            <h3>语音面板 · ${esc(machine.name)}</h3>
+            <button class="icon-btn" type="button" data-close>×</button>
+          </div>
+          <div class="dialog-body">
+            <p class="hint">手机扫码即可在局域网内说话、调音量、暂停/继续。设备需在同网段且在线；不在局域网则无法打开。</p>
+            <div id="talk-qr-box" style="display:flex;justify-content:center;padding:8px;background:#fff;border-radius:12px"></div>
+            <div class="muted" id="talk-qr-url" style="word-break:break-all;text-align:center"></div>
+            <div class="hint">二维码是固定短链，设备换 IP 后不用重做；打印出来贴在设备旁即可。</div>
+          </div>
+          <div class="dialog-foot">
+            <button class="btn" type="button" data-close>关闭</button>
+          </div>
+        </div>
+      </div>`;
+    const close = () => { root.innerHTML = ''; };
+    root.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', close));
+    const overlay = root.querySelector('.overlay');
+    overlay.addEventListener('mousedown', (e) => { overlay._press = e.target === overlay; });
+    overlay.addEventListener('click', (e) => { if (e.target === overlay && overlay._press) close(); });
+
+    (async () => {
+      try {
+        const data = await api(`/api/admin/talk/qrcode/${encodeURIComponent(machine.id)}`);
+        root.querySelector('#talk-qr-url').textContent = data.url;
+        if (typeof QRCode === 'undefined') throw new Error('二维码库未加载');
+        new QRCode(root.querySelector('#talk-qr-box'), {
+          text: data.url, width: 220, height: 220, colorDark: '#1a1d21', colorLight: '#ffffff',
+          correctLevel: QRCode.CorrectLevel.M,
+        });
+      } catch (error) {
+        root.querySelector('#talk-qr-box').textContent = '二维码生成失败：' + error.message;
+      }
+    })();
+  }
+
   function bindStableListEvents() {
     $('machines-body').addEventListener('click', (event) => {
       const btn = event.target.closest('button[data-action]');
@@ -528,6 +571,8 @@
         // 直接跳到「ESP 设备分类」Tab 并选中这台设备，统一在页面编辑器里配置。
         state.espDevEditId = machine.id;
         activateTab('esp-devices');
+      } else if (btn.dataset.action === 'talkqr') {
+        openTalkQr(machine);
       } else if (btn.dataset.action === 'devicecfg') {
         editDeviceCfg(machine);
       } else if (btn.dataset.action === 'fwpush') {
