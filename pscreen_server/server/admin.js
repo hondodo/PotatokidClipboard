@@ -5693,6 +5693,53 @@ function attachAdmin(app, options = {}) {
         return '';
     }
 
+    // ===== oled-talk 局域网语音面板：配对 token + 音乐命令 + 短链跳转 =====
+    // token 用会话密钥对 deviceId 做 HMAC，确定性、无需落库；扫描二维码后随 /talk 页下发。
+    // 安全边界是局域网可达 + token 防猜，不引入 admin 登录。
+    const talkToken = require('./talk_token');
+    const talkTokenFor = id => talkToken.tokenFor(secret, id);
+    const talkTokenOk = (id, tok) => talkToken.tokenOk(secret, id, tok);
+    // 固件 /talk/command 转发的音乐控制：置 pausePending/resumePending，走现有闭环。
+    app.get('/api/device/esp/music/command', (req, res) => {
+        const id = safeDeviceId(req.query.deviceId);
+        const opRaw = String(req.query.op || '');
+        const token = String(req.query.token || '');
+        if (!id || !talkTokenOk(id, token)) return jsonFail(res, '配对无效，请重新扫码');
+        if (!['pause', 'resume', 'stop', 'playpause'].includes(opRaw)) return jsonFail(res, '不支持的操作');
+        const machine = readMachines()[id];
+        if (!machine) return jsonFail(res, '设备不存在');
+        let op = opRaw;
+        if (op === 'playpause') {
+            // 由服务端当前暂停态决定方向，固件无需维护状态。
+            const cur = music.current(id);
+            op = cur && cur.paused ? 'resume' : 'pause';
+        }
+        try {
+            music.execute(id, { op }, 'button');   // button=设备本机面板，绕过语音授权
+            return jsonOk(res, { op });
+        } catch (e) {
+            return jsonFail(res, e && e.message ? e.message : '执行失败');
+        }
+    });
+    // 固定短链：扫描后 302 到设备当前局域网 IP 的 /talk 页。IP 取心跳上报值，换 IP 不用重做二维码。
+    app.get('/j/:deviceId', (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        const machine = id && readMachines()[id];
+        if (!machine) return res.status(404).type('text/plain').send('设备不存在或已离线');
+        const ip = typeof machine.ip === 'string' ? machine.ip.trim() : '';
+        if (!ip || !/^[0-9.]+$/.test(ip)) return res.status(503).type('text/plain').send('设备暂无局域网 IP，请稍后重试');
+        const token = talkTokenFor(id);
+        res.redirect(302, 'http://' + ip + '/talk?token=' + encodeURIComponent(token));
+    });
+    // 后台生成二维码用：返回短链（不含 IP，稳定）。需登录后取。
+    app.get('/api/admin/talk/qrcode/:deviceId', requireAdmin, (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        if (!id || !readMachines()[id]) return jsonFail(res, '设备不存在');
+        const host = req.get('host') || '';
+        const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0];
+        return jsonOk(res, { url: proto + '://' + host + '/j/' + id, deviceId: id });
+    });
+
     app.post('/api/device/esp/audio',
         express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
         async (req, res) => {
