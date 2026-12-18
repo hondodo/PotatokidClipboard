@@ -353,8 +353,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           参数不变，仅替换 Arduino 模型库重编，用于观察新版误唤醒情况。
 // oled-9.21：KWS 模型从 EI 1.0.9（deploy 9）升级到 1.0.10（deploy 10），
 //           参数不变，仅替换 Arduino 模型库重编。
+// oled-9.22：HTTPS 语音面板远程提问——music/pending 搭车 wake|sid 唤醒，
+//           主循环对齐 aiSid 后走 500ms 快速轮询取应答；AI 轮询已压到 500ms。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.21";
+static const char *APP_VER             = "oled-9.22";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
