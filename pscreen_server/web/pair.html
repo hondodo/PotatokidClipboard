@@ -42,6 +42,9 @@ h1{font-size:22px;font-weight:700;margin:4px 0 10px}
         var d = (j && j.data) || {};
         if (j && j.code === 0 && d.bound && d.deviceId) location.replace('/talk');
       }).catch(function(){ /* 网络异常就留在输码页，不影响手动配对 */ });
+  } else {
+    // 换设备/重跑流程：主动清掉旧绑定 cookie，回到全新未绑定状态。
+    fetch('/api/talk/unbind', { method:'POST', credentials:'same-origin' }).catch(function(){});
   }
   // 只保留数字，最多 8 位（老人不会输字母）
   input.addEventListener('input', function(){
