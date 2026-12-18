@@ -650,6 +650,8 @@ function normalizeEspActionPart(raw, fallbackAction) {
     // recMode 存 UI 的原始模式名（record/quick/...）；action 才用设备协议名
     // （record_quick/rec_send/...）。两者不能混存，否则后台回显会掉回第一项。
     const isRec = raw.kind === 'rec';
+    // 现场配对码键：按下由服务端生成 8 位数字码随 press 回包下发到 OLED。
+    const isTalkCode = raw.kind === 'talkcode';
     const recModeRaw = isRec ? String(raw.recMode || 'record').trim() : '';
     const recMode = isRec
         ? (ESP_REC_MODES.has(recModeRaw) ? recModeRaw
@@ -662,8 +664,8 @@ function normalizeEspActionPart(raw, fallbackAction) {
     const isRemote = raw.kind === 'remote';
     const remoteSpec = isRemote ? REMOTE_CMD_MAP.get(rawAction) : null;
     if (isRemote && !remoteSpec) return null;
-    const entityId = isRemote || isScene || isRec ? '' : String(raw.entityId || '').trim().slice(0, 128);
-    if (!isSys && !isRemote && !isScene && !isRec && !ESP_ENTITY_RE.test(entityId)) return null;
+    const entityId = isRemote || isScene || isRec || isTalkCode ? '' : String(raw.entityId || '').trim().slice(0, 128);
+    if (!isSys && !isRemote && !isScene && !isRec && !isTalkCode && !ESP_ENTITY_RE.test(entityId)) return null;
     // 动作可能是带参写法 `set_temperature(+0.5)` / `select_option(制冷)`；
     // 拆成 {action, param}，只按动作名做白名单校验，参数原样留给 callHaService。
     const m = rawAction.match(/^([a-z_]+)(?:\(([^)]*)\))?$/i);
@@ -671,16 +673,17 @@ function normalizeEspActionPart(raw, fallbackAction) {
         : isRemote ? remoteSpec.cmd
             : isSys ? rawAction
                 : isScene ? 'run'
-                    : (m && ESP_ACTION_KINDS.has(m[1]) ? m[1] : 'toggle');
+                    : isTalkCode ? 'talkcode'
+                        : (m && ESP_ACTION_KINDS.has(m[1]) ? m[1] : 'toggle');
     const param = isRec ? ''
         : isRemote ? normalizeRemoteParam(remoteSpec, raw.param)
-            : (isSys || isScene) ? ''
+            : (isSys || isScene || isTalkCode) ? ''
                 // 优先用动作串里的 `(+0.5)`；没有括号时回落到独立 param 字段，
                 // 兼容「动作选 set_temperature、参数单独填」的配置。
                 : ((m && m[2] != null ? m[2].slice(0, 40) : '')
                     || String(raw.param || '').trim().slice(0, 40));
     return {
-        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : 'ha'))),
+        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : (isTalkCode ? 'talkcode' : 'ha')))),
         // 只有手动控制按键带该字段；切到别的类型时自然清空，不留脏引用。
         sceneId,
         // 录音键细分模式（非录音键为空）。
@@ -691,7 +694,7 @@ function normalizeEspActionPart(raw, fallbackAction) {
         action,
         // 文本协议用 | 分隔，参数里的 | 会串段，统一换成空格。
         param: String(param || '').replace(/[|\r\n]/g, ' ').trim(),
-        entityId: isSys || isRemote || isScene || isRec ? '' : entityId,
+        entityId: isSys || isRemote || isScene || isRec || isTalkCode ? '' : entityId,
     };
 }
 

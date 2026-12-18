@@ -185,6 +185,7 @@
   /** 一句话描述某个手势会做什么，显示在按键行里。 */
   function espGestureSummary(spec) {
     if (spec && spec.kind === 'music') return musicActionSummary(spec.param);
+    if (spec && spec.kind === 'talkcode') return '配对码 · 屏幕显示8位数字';
     if (!spec) return '未配置';
     if (spec.kind === 'rec') {
       const pair = ESP_REC_MODE_LABELS.find(([value]) => value === (spec.recMode || 'record'));
@@ -211,17 +212,19 @@
   function espGesturePayload(spec) {
     const s = spec || espEmptyGesture();
     if (s.kind === 'music') return { on: s.on === true, kind: 'music', action: 'music', param: s.param || '{}', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
+    if (s.kind === 'talkcode') return { on: s.on === true, kind: 'talkcode', action: 'talkcode', param: '', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
     return {
       on: s.on === true,
       kind: s.kind === 'sys' ? 'sys' : s.kind === 'remote' ? 'remote'
-        : s.kind === 'scene' ? 'scene' : s.kind === 'rec' ? 'rec' : 'ha',
+        : s.kind === 'scene' ? 'scene' : s.kind === 'rec' ? 'rec' : s.kind === 'talkcode' ? 'talkcode' : 'ha',
       sceneId: s.kind === 'scene' ? (s.sceneId || '') : '',
       remoteTarget: s.kind === 'remote' ? (s.remoteTarget || '') : '',
       action: s.kind === 'rec' ? (s.recMode || 'record')
         : s.kind === 'remote' ? (s.action || '')
           : s.kind === 'sys' ? (s.action || 'next_page')
             : s.kind === 'scene' ? 'run'
-              : `${s.action || 'toggle'}${s.param ? `(${s.param})` : ''}`,
+              : s.kind === 'talkcode' ? 'talkcode'
+                : `${s.action || 'toggle'}${s.param ? `(${s.param})` : ''}`,
       recMode: s.kind === 'rec' ? (s.recMode || 'record') : '',
       param: s.kind === 'ha' ? (s.param || '') : '',
       entityId: s.kind === 'ha' ? (s.entityId || '') : '',
@@ -1137,6 +1140,7 @@
       // 录音 / 语音键：短按开始录音、再按停止；长按按配置的手势动作执行。
       const isRec = button.kind === 'rec';
       const isMusic = button.kind === 'music';
+      const isTalkCode = button.kind === 'talkcode';
       const recLongLocked = espRecLongLocked(button);
       const sceneObj = isScene ? espSceneOf(button.sceneId) : null;
       const pin = pinOf(button.slot);
@@ -1204,12 +1208,13 @@
         <td><input data-f="name" maxlength="40" value="${esc(button.name || button.label || '')}" placeholder="屏幕显示名称"></td>
         <td><div class="esp-action-cell">
           <select data-f="kind">
-            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec && !isMusic ? 'selected' : ''}>HA 动作</option>
+            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec && !isMusic && !isTalkCode ? 'selected' : ''}>HA 动作</option>
             <option value="remote" ${isRemote ? 'selected' : ''}>设备遥控</option>
             <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
             <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
             <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
             <option value="music" ${isMusic ? 'selected' : ''}>音乐播放</option>
+            <option value="talkcode" ${isTalkCode ? 'selected' : ''}>语音配对码</option>
           </select>
           ${isRemote ? `<select class="esp-remote-target" data-f="remoteTarget" title="${esc(remoteDev ? `本按键控制：${remoteDev.name}` : '本按键要控制的中控/电视')}"><option value="">选择目标设备…</option>${remoteDevOptsFor(btnTarget)}</select>` : ''}
           ${isMusic ? `<button class="btn small" type="button" data-music-edit="${esc(button.id)}">${esc(musicActionSummary(button.param))}</button>` : isRec ? `<div class="esp-rec-cell"><select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
@@ -1220,7 +1225,8 @@
             }).join('')}</optgroup>`).join('')}</select>
             <span class="esp-rec-hint" title="${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}（点击展开/收起）">${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}</span></div>`
             : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
-              : `<select data-f="action">${actionOpts}</select>`}
+              : isTalkCode ? '<span class="esp-scene-hint" title="按下后屏幕显示8位数字配对码，手机在 /pair 输入配对">屏幕显示8位配对码</span>'
+                : `<select data-f="action">${actionOpts}</select>`}
           ${needsHaParam ? `<input data-f="param" class="esp-ha-param" value="${esc(button.param || '')}"
             placeholder="参数：+0.5 / -0.5 / 制冷"
             title="该动作必须填参数，否则 HA 会拒绝"
@@ -1785,7 +1791,8 @@
             }
           } else if (field === 'kind') {
             const kind = el.value === 'sys' ? 'sys' : el.value === 'remote' ? 'remote'
-              : el.value === 'scene' ? 'scene' : el.value === 'rec' ? 'rec' : el.value === 'music' ? 'music' : 'ha';
+              : el.value === 'scene' ? 'scene' : el.value === 'rec' ? 'rec' : el.value === 'music' ? 'music'
+                : el.value === 'talkcode' ? 'talkcode' : 'ha';
             button.kind = kind;
             button.param = '';
             button.entityId = '';
@@ -1806,6 +1813,9 @@
             } else if (kind === 'sys') {
               button.action = 'next_page';
               if (!button.name) button.name = '下一页';
+            } else if (kind === 'talkcode') {
+              button.action = 'talkcode';
+              if (!button.name) button.name = '语音配对';
             } else if (kind === 'remote') {
               const dev = espRemoteDeviceOf(button.remoteTarget || page.remoteTarget || '');
               const cap = dev && (dev.capabilities || [])[0];
@@ -2664,6 +2674,7 @@
       else if (kind === 'sys') { spec.action = 'next_page'; }
       else if (kind === 'scene') { spec.action = 'run'; spec.sceneId = (firstManualScene() || {}).id || ''; }
       else if (kind === 'rec') { spec.action = 'record'; spec.recMode = 'record'; }
+      else if (kind === 'talkcode') { spec.action = 'talkcode'; }
       else if (kind === 'music') { spec.action = 'music'; spec.param = JSON.stringify({ op: 'stop' }); }
       else if (kind === 'remote') {
         const dev = remoteDevices()[0];
@@ -2711,6 +2722,7 @@
       const isSys = kind === 'sys';
       const isScene = kind === 'scene';
       const isRemote = kind === 'remote';
+      const isTalkCode = kind === 'talkcode';
       const remoteDev = isRemote ? espRemoteDeviceOf(spec.remoteTarget || '') : null;
       const remoteSpec = isRemote && remoteDev
         ? (remoteDev.capabilities || []).find((item) => item.cmd === spec.action) : null;
@@ -2722,6 +2734,7 @@
         <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
         <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
         <option value="music" ${kind === 'music' ? 'selected' : ''}>音乐播放</option>
+        <option value="talkcode" ${isTalkCode ? 'selected' : ''}>语音配对码</option>
       </select>`;
       if (kind === 'music') return `<div class="esp-gest-fields">${kindSel}<button class="btn small" type="button" data-g-music="${key}">${esc(musicActionSummary(spec.param))}</button></div>`;
       if (isRec) {
@@ -2746,6 +2759,9 @@
         const opts = ESP_SYS_ACTION_LABELS.map(([value, label]) =>
           `<option value="${esc(value)}" ${value === spec.action ? 'selected' : ''}>${esc(label)}</option>`).join('');
         return `<div class="esp-gest-fields">${kindSel}<select data-g-action="${key}">${opts}</select></div>`;
+      }
+      if (isTalkCode) {
+        return `<div class="esp-gest-fields">${kindSel}<span class="hint">按下后屏幕显示 8 位配对码，手机在 /pair 页面输入即可配对。</span></div>`;
       }
       if (isRemote) {
         const devOpts = remoteDevices().map((dev) => {
@@ -2961,14 +2977,16 @@
           // label 仅保留给旧固件协议，值与完整名称一致，不再截短。
           label: button.name || button.label || '',
           kind: button.kind === 'sys' ? 'sys' : button.kind === 'remote' ? 'remote'
-            : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : button.kind === 'music' ? 'music' : 'ha',
+            : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : button.kind === 'music' ? 'music'
+              : button.kind === 'talkcode' ? 'talkcode' : 'ha',
           sceneId: button.kind === 'scene' ? (button.sceneId || '') : '',
           remoteTarget: button.kind === 'remote' ? (button.remoteTarget || '') : '',
           action: button.kind === 'music' ? 'music' : button.kind === 'rec' ? (button.recMode || 'record')
             : button.kind === 'remote' ? button.action
               : button.kind === 'sys' ? button.action
                 : button.kind === 'scene' ? 'run'
-                  : `${button.action}${button.param ? `(${button.param})` : ''}`,
+                  : button.kind === 'talkcode' ? 'talkcode'
+                    : `${button.action}${button.param ? `(${button.param})` : ''}`,
           recMode: button.kind === 'rec' ? (button.recMode || 'record') : '',
           param: button.param || '',
           entityId: button.kind === 'ha' ? (button.entityId || '') : '',
