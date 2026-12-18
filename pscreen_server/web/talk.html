@@ -12,104 +12,108 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
 .talkbtn:disabled{background:#e5e7eb;color:#9ca3af}
 #hint{font-size:13px;color:#6b7280;min-height:20px;margin-top:14px;line-height:1.5}
 .tip{font-size:12px;color:#9ca3af;line-height:1.6;margin-top:16px;text-align:center}
+.guide{display:none;background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:14px 16px;font-size:14px;color:#9a3412;line-height:1.7;margin-bottom:14px}
 </style></head><body>
 <h1>语音面板</h1>
 <div class="sub" id="dev">正在连接…</div>
+<div class="guide" id="guide">录音无法启动。如果你正在微信里打开，请点右上角「···」→「在浏览器中打开」，再按一次说话。</div>
 <div class="card">
-<button class="talkbtn" id="talk">按住说话</button>
+<button class="talkbtn" id="talk" disabled>检查中…</button>
 <div id="hint"></div>
 </div>
-<div class="tip">按住说话，松开后自动发送。回答由设备喇叭播出。</div>
+<div class="tip">按住说话，松开后自动发送。回答由设备喇叭播出。配对一次，30 天内无需再输码。</div>
+<script src="/recorder.wav.min.js"></script>
 <script>
 (function(){
-  var qs = new URLSearchParams(location.search);
-  var DEVICE = qs.get('deviceId') || '';
-  var TOKEN  = qs.get('token') || '';
   var $ = function(id){ return document.getElementById(id); };
-  var sid = (Date.now() % 2147483647) || 1;
-  var rec = null, chunks = [], ctx = null, busy = false;
-
-  if (!DEVICE) { $('dev').textContent = '缺少设备参数'; $('talk').disabled = true; }
-  else $('dev').textContent = '设备 ' + DEVICE.slice(0, 12) + '…';
+  var DEVICE = '', sid = (Date.now() % 2147483647) || 1;
+  var rec = null, busy = false, ready = false;
+  var isWechat = /MicroMessenger/i.test(navigator.userAgent || '');
 
   function toast(t) { $('hint').textContent = t || ''; }
 
-  // 浏览器录音是 webm/opus，解码重采样成 16k 单声道 PCM，再封装 WAV（后端只认 RIFF/WAVE）。
-  async function encodeWav(blob){
-    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
-    var ab = await blob.arrayBuffer();
-    var decoded = await ctx.decodeAudioData(ab);
-    var rate = 16000;
-    var len = Math.max(1, Math.floor(decoded.duration * rate));
-    // 简单线性重采样到 16k 单声道
-    var src = decoded.getChannelData(0);
-    var ratio = decoded.sampleRate / rate;
-    var pcm = new Int16Array(len);
-    for (var i = 0; i < len; i++) {
-      var s = src[Math.floor(i * ratio)] || 0;
-      s = s < -1 ? -1 : (s > 1 ? 1 : s);
-      pcm[i] = s < 0 ? s * 32768 : s * 32767;
-    }
-    var b = new ArrayBuffer(44 + pcm.length * 2);
-    var v = new DataView(b);
-    function str(o, s){ for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
-    str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVE');
-    str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-    str(36, 'data'); v.setUint32(40, pcm.length * 2, true);
-    new Int16Array(b, 44).set(pcm);
-    return new Blob([b], { type: 'audio/wav' });
+  // 绑定状态：cookie 由浏览器自动携带；未绑定跳 /pair。
+  fetch('/api/talk/session', { credentials:'same-origin' })
+    .then(function(r){ return r.json().catch(function(){ return {}; }); })
+    .then(function(j){
+      if (j && j.bound && j.deviceId) {
+        DEVICE = j.deviceId;
+        $('dev').textContent = '设备 ' + DEVICE.slice(0,12) + '…';
+        checkRecordSupport();
+      } else {
+        location.replace('/pair');
+      }
+    }).catch(function(){ location.replace('/pair'); });
+
+  // 录音库加载状态：库在就允许按；真正能否录音由 open() 回调决定，失败时给引导。
+  function checkRecordSupport(){
+    ready = (typeof Recorder !== 'undefined');
+    $('talk').disabled = false;
+    $('talk').textContent = ready ? '按住说话' : '录音不可用';
+    if (!ready && isWechat) $('guide').style.display = 'block';
   }
 
-  async function upload(){
-    try {
-      toast('正在发送…');
-      var blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-      var wav = await encodeWav(blob);
-      var url = '/api/device/esp/audio?deviceId=' + encodeURIComponent(DEVICE)
-        + '&purpose=ai&src=web&sid=' + (++sid)
-        + '&token=' + encodeURIComponent(TOKEN);
-      var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
-      var j = await r.json().catch(function(){ return {}; });
-      toast(j && j.ok !== false ? '已发送，请听设备回答' : ('发送失败：' + (j.msg || '请重试')));
-    } catch (e) {
-      toast('发送失败：' + (e && e.message ? e.message : '请重试'));
-    } finally {
-      busy = false; $('talk').disabled = false; $('talk').textContent = '按住说话';
-      $('talk').classList.remove('rec');
-    }
-  }
-
+  // Recorder 库直接录 16k 单声道 WAV（兼容微信 X5 / iOS WKWebView），无需 webm→decode 重采样。
   function start(){
-    if (busy || !DEVICE) return;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      toast('当前浏览器不支持录音'); return;
+    if (busy || !DEVICE || !ready) return;
+    try {
+      rec = new Recorder({ type:'wav', sampleRate:16000, bitRate:16 });
+      rec.open(function(){
+        rec.start();
+        busy = true;
+        $('talk').classList.add('rec'); $('talk').textContent = '松开发送'; toast('正在录音…');
+      }, function(){
+        toast('无法使用麦克风，请检查权限');
+        $('guide').style.display = 'block';
+      });
+    } catch(e) {
+      toast('录音启动失败，请重试');
     }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
-      chunks = [];
-      rec = new MediaRecorder(stream);
-      rec.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
-      rec.onstart = function(){ busy = true; $('talk').classList.add('rec'); $('talk').textContent = '松开发送'; toast('正在录音…'); };
-      rec.start();
-    }).catch(function(){
-      toast('无法使用麦克风，请检查权限');
-    });
   }
   function stop(){
-    if (!rec || rec.state === 'inactive') return;
-    rec.onstop = function(){
-      var tracks = rec.stream ? rec.stream.getTracks() : [];
-      tracks.forEach(function(t){ t.stop(); });
-      if (!chunks.length) { toast('没录到声音'); busy = false; $('talk').disabled = false; $('talk').textContent = '按住说话'; $('talk').classList.remove('rec'); return; }
-      upload();
-    };
-    rec.stop();
+    if (!rec || busy === false) return;
+    rec.stop(function(blob){
+      var tracks = (rec.stream && rec.stream.getTracks) ? rec.stream.getTracks() : [];
+      tracks.forEach(function(t){ try{ t.stop(); }catch(e){} });
+      if (!blob || blob.size < 200) {
+        toast('没录到声音，请重试');
+        busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
+        return;
+      }
+      upload(blob);
+    }, function(){
+      toast('录音失败，请重试');
+      busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
+    });
   }
+
+  function upload(wav){
+    try {
+      toast('正在发送…');
+      // 新链路靠 HttpOnly cookie 鉴权，不再依赖 URL token；老二维码带 token 时一并带上兼容。
+      var qs = new URLSearchParams(location.search);
+      var token = qs.get('token') || '';
+      var url = '/api/device/esp/audio?deviceId=' + encodeURIComponent(DEVICE)
+        + '&purpose=ai&src=web&sid=' + (++sid)
+        + (token ? '&token=' + encodeURIComponent(token) : '');
+      fetch(url, { method:'POST', headers:{'Content-Type':'audio/wav'}, body:wav, credentials:'same-origin' })
+        .then(function(r){ return r.json().catch(function(){ return {}; }); })
+        .then(function(j){
+          if (j && j.ok === false) toast('发送失败：' + (j.msg || '请重试'));
+          else toast('已发送，请听设备回答');
+        }).catch(function(){ toast('发送失败：网络异常'); });
+    } catch(e) {
+      toast('发送失败：' + (e && e.message ? e.message : '请重试'));
+    } finally {
+      busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
+    }
+  }
+
   var btn = $('talk');
-  btn.addEventListener('touchstart', function(e){ e.preventDefault(); start(); }, { passive: false });
-  btn.addEventListener('touchend', function(e){ e.preventDefault(); stop(); }, { passive: false });
+  btn.addEventListener('touchstart', function(e){ e.preventDefault(); start(); }, { passive:false });
+  btn.addEventListener('touchend', function(e){ e.preventDefault(); stop(); }, { passive:false });
   btn.addEventListener('mousedown', function(e){ e.preventDefault(); start(); });
   btn.addEventListener('mouseup', function(e){ e.preventDefault(); stop(); });
-  btn.addEventListener('mouseleave', function(){ if (busy && rec && rec.state === 'recording') stop(); });
+  btn.addEventListener('mouseleave', function(){ if (busy && rec) stop(); });
 })();
 </script></body></html>
