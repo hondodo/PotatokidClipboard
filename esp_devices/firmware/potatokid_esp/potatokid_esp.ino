@@ -608,8 +608,13 @@ volatile bool aiPollHit = false;
 // 主循环消费后置思考态并把 aiSid 对齐到该 sid（与服务端 pending 的 sid 过滤对上）。
 volatile bool talkWakeHit = false;
 volatile uint32_t talkWakeSid = 0;
+// 现场配对码（oled-9.23）：press 回包带 talkCode 时，屏幕临时显示 8 位数字，
+// 2 分钟自动消失回前一页；主循环设置/绘制，无跨任务竞争。
+String talkCodeDigits = "";
+uint32_t talkCodeUntil = 0;
 void aiTick();                // 主循环：纯文字句自动推进
 void drawThinking();          // 「思考中…」占屏（drawMain 也走它）
+void drawTalkCode();          // oled-9.23 现场配对码覆盖屏（onButtonPress 也走它）
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
 // count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
@@ -3725,6 +3730,29 @@ void onButtonPress(int slot, const char *gesture = "single") {
   body += "}";
   String resp = pressAction(body);
   bool ok = resp.indexOf("\"code\":0") >= 0;
+
+  // oled-9.23 现场配对码：服务端在 press 回包 data.talkCode 带回 8 位数字，
+  // 这里置覆盖屏（再按一次=服务端作废旧码生成新码→回包新码覆盖，天然实现「再按作废重生成」）。
+  if (ok) {
+    int tp = resp.indexOf("\"talkCode\":\"");
+    if (tp >= 0) {
+      tp += 12; // strlen("\"talkCode\":\"")
+      String code8;
+      for (int i = 0; i < 8 && tp + i < resp.length(); i++) {
+        char c = resp.charAt(tp + i);
+        if (c < '0' || c > '9') break;
+        code8 += c;
+      }
+      if (code8.length() == 8) {
+        talkCodeDigits = code8;
+        talkCodeUntil = millis() + 120000UL; // 2 分钟
+        toastUntil = 0;
+        drawTalkCode();
+        Serial.printf("[talk-pair] code %s shown\n", code8.c_str());
+        return;
+      }
+    }
+  }
 
   // 兜底：老固件缓存里没有 action 段时，仍按服务端回执切页（本地执行）。
   if (resp.indexOf("next_page") >= 0 || resp.indexOf("prev_page") >= 0
@@ -8139,8 +8167,32 @@ void drawThinking() {
            aiUploading ? "" : (waited >= 5 ? "已等待 " + String(waited) + " 秒" : ""), "");
 }
 
+// oled-9.23 现场配对码：满屏画 8 位大数字，老人一眼能看清。
+// 8 位数字用 ncenB18 字体（数字约 11px 宽，8×11=88px < 128px），水平居中。
+void drawTalkCode() {
+  if (!oledOk || screenOff) return;
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  int titleW = u8g2.getUTF8Width("语音配对码");
+  u8g2.drawUTF8((128 - titleW) / 2, 14, "语音配对码");
+  u8g2.setFont(u8g2_font_ncenB18_tr);
+  int w = u8g2.getStrWidth(talkCodeDigits.c_str());
+  u8g2.drawStr((128 - w) / 2, 44, talkCodeDigits.c_str());
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  uint32_t left = (talkCodeUntil > millis()) ? (talkCodeUntil - millis()) / 1000UL : 0;
+  String foot = String("手机打开 potatokid.cn/pair 输入 · ") + String(left) + "s";
+  int fw = u8g2.getUTF8Width(foot.c_str());
+  u8g2.drawUTF8((128 - fw) / 2, 60, foot.c_str());
+  u8g2.sendBuffer();
+}
+
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
+  // oled-9.23 现场配对码覆盖屏：2 分钟内独占，显示 8 位数字；超时自动清除回前一页。
+  if (talkCodeUntil && (int32_t)(talkCodeUntil - millis()) > 0) {
+    drawTalkCode();
+    return;
+  }
   SCENE(P_DRAW);           // 刷屏是 I2C 阻塞点：屏幕定格但心跳还在时，看这里
   // oled-7.58：采集阶段 recPhase 还是 IDLE，但麦克风已开；这里必须优先画
   // 采集屏，否则定时刷新/跑马灯/按键 toast 恢复都会把「录音中」盖掉，闪屏。
