@@ -623,6 +623,114 @@ int ampVolume = 70;                // 软件音量 0~100，后台可配，随心
 // 落盘 NVS 并用 ampVolLocal 标记，下次心跳上报 volLocal=1 让后台跟着改成实际值。
 uint32_t ampVolAt = 0xFFFFFFFF;    // 0xFFFFFFFF = 还没应用过任何后台音量
 bool ampVolLocal = false;
+
+// oled-talk 网页语音面板：multipart 上传缓冲（PSRAM，16k/mono/16bit，最长 30s ≈ 960KB）。
+// WebServer 的 upload handler 在多段回调间累积；只在 /talk/audio 一次请求内使用。
+static const size_t TALK_AUDIO_MAX = (size_t)REC_RATE * 2 * 30 + 44;
+uint8_t *talkAudioBuf = nullptr;
+size_t   talkAudioLen = 0;
+bool     talkAudioOvf = false;
+String   talkToken;                 // 短链下发、网页回传的配对 token（转发音乐命令时带给后端）
+
+// oled-talk 网页语音面板。浏览器 MediaRecorder 录 webm/opus，Web Audio 解码后
+// 重采样成 16k/mono/16bit WAV 上传，设备只收现成 WAV。存 flash，不占 heap。
+const char TALK_HTML[] PROGMEM = R"TALKHTML(
+<!doctype html><html><head><meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>
+<title>语音面板</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;padding:18px;background:#f7f8fa;color:#1a1d21;max-width:480px;margin:0 auto}
+h1{font-size:18px;font-weight:600;margin:4px 0 2px}
+.sub{font-size:13px;color:#6b7280;margin-bottom:16px}
+.card{background:#fff;border-radius:16px;padding:18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+#status{font-size:15px;font-weight:500;margin-bottom:4px}
+#hint{font-size:12px;color:#9ca3af;min-height:18px}
+.talkbtn{width:100%;padding:26px 0;border:none;border-radius:16px;background:#2DD4BF;color:#063b34;font-size:19px;font-weight:700;touch-action:none;user-select:none}
+.talkbtn.rec{background:#FF7043;color:#fff}
+.row{display:flex;gap:10px;margin-top:12px}
+.row button{flex:1;padding:15px 0;border:none;border-radius:12px;background:#eef1f5;color:#1a1d21;font-size:15px;font-weight:600}
+.row button:active{background:#dde3ea}
+.pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;background:#e7f9f5;color:#0b7c6b}
+.pill.off{background:#f3f4f6;color:#9ca3af}
+</style></head><body>
+<h1>语音面板</h1>
+<div class='sub' id='dev'>正在读取设备…</div>
+<div class='card'>
+<div id='status'>—</div><div id='hint'></div>
+<button class='talkbtn' id='talk'>按住说话</button>
+<div class='row'>
+<button id='vdown'>音量 −</button><button id='vup'>音量 +</button>
+</div><div class='row'>
+<button id='playpause'>暂停 / 继续</button><button id='replay'>重听回答</button>
+</div>
+</div>
+<script>
+var TOKEN=new URLSearchParams(location.search).get('token')||'';
+var rec=null,chunks=[],ctx=null,busy=false;
+var $=function(id){return document.getElementById(id)};
+function q(extra){return (extra?extra+'&':'')+'token='+encodeURIComponent(TOKEN)}
+function toast(t,ms){$('hint').textContent=t;clearTimeout(toast._t);if(ms)toast._t=setTimeout(function(){$('hint').textContent=''},ms)}
+async function refresh(){
+  try{
+    var r=await fetch('/talk/status'+q());var j=await r.json();
+    $('dev').textContent=j.id||'设备';
+    var tag=j.playing?'<span class=pill>正在播放</span>':(j.paused?'<span class=pill>已暂停</span>':'<span class=pill off>空闲</span>');
+    $('status').innerHTML='音量 '+j.vol+' &nbsp; '+tag;
+  }catch(e){$('status').textContent='状态读取失败'}
+}
+function resample(dec){
+  var src=dec.getChannelData(0),ratio=dec.sampleRate/16000;
+  var len=Math.floor(src.length/ratio),out=new Int16Array(len);
+  for(var i=0;i<len;i++){var s=src[Math.floor(i*ratio)];s=s<-1?-1:(s>1?1:s);out[i]=s<0?s*32768:s*32767}
+  return out;
+}
+function wav(pcm){
+  var b=new ArrayBuffer(44+pcm.length*2),v=new DataView(b);
+  function ws(o,s){for(var i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i))}
+  ws(0,'RIFF');v.setUint32(4,36+pcm.length*2,true);ws(8,'WAVEfmt ');
+  v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);
+  ws(36,'data');v.setUint32(40,pcm.length*2,true);
+  new Int16Array(b,44).set(pcm);return b;
+}
+async function upload(){
+  try{
+    var blob=new Blob(chunks,{type:rec.mimeType||'audio/webm'});
+    var dec=await ctx.decodeAudioData(await blob.arrayBuffer());
+    var fd=new FormData();fd.append('audio',new Blob([wav(resample(dec))],{type:'audio/wav'}),'talk.wav');
+    toast('已发送，等待回答…');
+    var r=await fetch('/talk/audio'+q(),{method:'POST',body:fd});
+    var j=await r.json();
+    toast(j.ok?'设备已收到问题':'发送失败：'+(j.msg||'未知'),j.ok?2500:4000);
+    refresh();
+  }catch(e){toast('处理录音失败：'+e.message,4000)}
+}
+function begin(){
+  if(busy)return;busy=true;$('talk').classList.add('rec');$('talk').textContent='松开上传';
+  navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+    chunks=[];rec=new MediaRecorder(stream);
+    rec.ondataavailable=function(e){if(e.data.size)chunks.push(e.data)};
+    rec.onstop=function(){stream.getTracks().forEach(function(t){t.stop()});upload().then(function(){busy=false})};
+    rec.start();
+    ctx=ctx||new (window.AudioContext||window.webkitAudioContext)();
+  }).catch(function(e){busy=false;$('talk').classList.remove('rec');$('talk').textContent='按住说话';toast('无法使用麦克风：'+e.message,4000)});
+}
+function end(){if(rec&&rec.state!=='inactive'){rec.stop();$('talk').classList.remove('rec');$('talk').textContent='按住说话'}}
+var tb=$('talk');
+tb.addEventListener('pointerdown',function(e){e.preventDefault();begin()});
+tb.addEventListener('pointerup',function(e){e.preventDefault();end()});
+tb.addEventListener('pointercancel',function(e){e.preventDefault();end()});
+async function cmd(op){
+  try{var r=await fetch('/talk/command'+q('op='+op),{method:'POST'});var j=await r.json();if(!j.ok)toast(j.msg||'执行失败',3000)}catch(e){toast('执行失败',3000)}
+  setTimeout(refresh,400);
+}
+$('vdown').onclick=function(){cmd('vol_down')};
+$('vup').onclick=function(){cmd('vol_up')};
+$('playpause').onclick=function(){cmd('playpause')};
+$('replay').onclick=function(){cmd('replay')};
+setInterval(refresh,2000);refresh();
+</script></body></html>
+)TALKHTML";
 volatile uint8_t ampUiState = 0;   // 0 空闲 / 1 下载中 / 2 播放中（主循环负责刷屏）
 volatile uint32_t ampUiSeq = 0;
 I2SClass i2sAmp;
@@ -5311,7 +5419,56 @@ void aiReplay() {
   aiPlayNext();
 }
 
-// AI 提问上传：写 WAV 头 → POST /api/device/esp/audio?purpose=ai&sid= → 释放缓冲。
+// AI 提问「上传+置位」后半段（oled-talk 拆出，供按键采集与网页 WAV 两条路共用）。
+// 入参 wav 是完整 WAV（44 头 + PCM），音频格式必须是 16k/mono/16bit（REC_RATE）。
+// 调用方负责分配/释放 wav；本函数同步 HTTP 阻塞约 1~3s。
+// 返回 true 表示上传成功并进入「思考中」；失败时已给 toast，调用方据返回值决定是否清缓冲。
+bool aiPostWav(uint8_t *wav, uint32_t wavBytes, uint32_t audioMs) {
+  if (!wav || wavBytes < 44) {
+    oledToast("提问", "录音无效", "再按提问键重来");
+    return false;
+  }
+  // 会话初始化（中断旧应答、sid 递增）由调用方负责：
+  // 按键路径在 aiStartCapture 已做过；网页路径在自己入口里补同样的动作。
+  // 本函数只管上传与置「思考中」，避免两条路重复递增 sid。
+  if (deviceId.isEmpty()) buildDeviceId();
+  String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
+             + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
+  aiWaitSec = audioMs / 1000;
+  aiWaitStartAt = millis();
+  aiUploading = true;
+  drawThinking();   // 上传阶段与服务端等待阶段明确区分
+  bool ok = false;
+  aiTraceUploadAt = millis();
+  espEvent("[ai-trace] sid=%u upload-start audioMs=%u", (unsigned)aiSid, (unsigned)audioMs);
+  if (WiFi.status() == WL_CONNECTED) {
+    WiFiClient client;
+    HTTPClient http;
+    http.setTimeout(20000);
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "audio/wav");
+      int code = http.POST((uint8_t *)wav, wavBytes);
+      http.end();
+      ok = (code == 200);
+      espEvent("[ai-trace] sid=%u upload-end bytes=%u HTTP=%d elapsedMs=%u", (unsigned)aiSid,
+               (unsigned)wavBytes, code, (unsigned)(millis() - aiTraceUploadAt));
+    }
+  }
+  aiUploading = false;
+  if (!ok) {
+    // 上传失败：toast 提示（服务端未生成应答，本地给即时反馈）。
+    oledToast("提问", "发送失败", "检查网络后重试", 3000);
+    return false;   // 不调 drawMain，让 toast 占屏
+  }
+  // 上传成功：保持「思考中」占屏直到应答到达（最长 75s，覆盖心跳/轮询多轮余量）。
+  // drawMain 内部优先画思考屏，所以这里补一次重绘是安全的（也顺便刷新已等待秒数）。
+  aiPendingUntil = millis() + 75000;
+  aiWaitStartAt = millis();
+  drawMain();
+  return true;
+}
+
+// AI 提问上传（按键/I2S 采集路径）：写 WAV 头 → 交给 aiPostWav → 释放缓冲。
 // 在主循环调用（kwsFinishCapture 内），HTTP 阻塞约 1~3s，此期间无采集/播放进行，可接受。
 void aiUploadCapture() {
   if (!recCapBuf || recCapLen < 44) {
@@ -5322,46 +5479,13 @@ void aiUploadCapture() {
   recPostProcess(recCapBuf, recCapLen);
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
-  aiWaitSec = audioMs / 1000;
-  aiWaitStartAt = millis();
-  aiUploading = true;
-  drawThinking();   // 上传阶段与服务端等待阶段明确区分
-  if (deviceId.isEmpty()) buildDeviceId();
-  String url = serverBase + "/api/device/esp/audio?deviceId=" + deviceId
-             + "&purpose=ai&sid=" + String(aiSid) + "&ms=" + String(audioMs);
-  bool ok = false;
-  aiTraceUploadAt = millis();
-  espEvent("[ai-trace] sid=%u upload-start audioMs=%u", (unsigned)aiSid, (unsigned)audioMs);
-  if (WiFi.status() == WL_CONNECTED) {
-    WiFiClient client;
-    HTTPClient http;
-    http.setTimeout(20000);
-    if (http.begin(client, url)) {
-      http.addHeader("Content-Type", "audio/wav");
-      int code = http.POST((uint8_t *)recCapBuf, recCapLen + 44);
-      http.end();
-      ok = (code == 200);
-      espEvent("[ai-trace] sid=%u upload-end bytes=%u HTTP=%d elapsedMs=%u", (unsigned)aiSid,
-               (unsigned)(recCapLen + 44), code, (unsigned)(millis() - aiTraceUploadAt));
-    }
-  }
+  bool ok = aiPostWav(recCapBuf, recCapLen + 44, audioMs);
   free(recCapBuf);
   recCapBuf = nullptr;
   recCapLen = 0;
   recBusy = false;
   recIsAi = false;
-  aiUploading = false;
-  if (!ok) {
-    // 上传失败：toast 提示（服务端未生成应答，本地给即时反馈）。
-    oledToast("提问", "发送失败", "检查网络后重试", 3000);
-    return;   // 不调 drawMain，让 toast 占屏
-  }
-  // 上传成功：保持「思考中」占屏直到应答到达（最长 75s，覆盖心跳/轮询多轮余量）。
-  // 不能在这里 drawMain —— 否则刚画的「思考中」被立刻覆盖回主界面（用户实测的 bug）。
-  // 现在 drawMain 内部优先画思考屏，所以这里补一次重绘是安全的（也顺便刷新已等待秒数）。
-  aiPendingUntil = millis() + 75000;
-  aiWaitStartAt = millis();
-  drawMain();
+  (void)ok;   // toast 已在 aiPostWav 内给出
 }
 
 // 取回本机系统动作（音量/静音）并立即执行。服务端把它与应答分开下发：
@@ -9363,6 +9487,98 @@ void setupServer() {
                 "</h3><p>屏幕会显示进度，完成后设备会自动重启。</p></div>");
     delay(300);
     runOta();
+  });
+
+  // ===== oled-talk 局域网语音面板：免认证路由组 =====
+  // 安全边界 = 局域网可达（不在同网段根本连不上）。敏感配置页仍然 authBlocked。
+  server.on("/talk", []() {
+    talkToken = server.hasArg("token") ? server.arg("token") : String();
+    server.send_P(200, "text/html; charset=utf-8", TALK_HTML);
+  });
+
+  // 状态：音量 + 播放态，供网页轮询显示。
+  server.on("/talk/status", []() {
+    if (deviceId.isEmpty()) buildDeviceId();
+    const bool paused = (musicFlags & MF_PAUSED_UI) != 0;
+    const bool playing = ampBusy() || streamActive;
+    String j = "{\"id\":\"" + deviceId + "\",\"vol\":" + String(ampVolume)
+             + ",\"playing\":" + (playing ? "true" : "false")
+             + ",\"paused\":" + (paused ? "true" : "false") + "}";
+    server.send(200, "application/json", j);
+  });
+
+  // 网页 WAV 上传：multipart 流式写 PSRAM，收齐后走 aiPostWav（与按键提问共用后半段）。
+  server.on("/talk/audio", HTTP_POST,
+    []() {
+      // final：上传结束后由框架调用
+      if (talkAudioOvf || !talkAudioBuf || talkAudioLen < 44) {
+        if (talkAudioBuf) { free(talkAudioBuf); talkAudioBuf = nullptr; }
+        talkAudioLen = 0; talkAudioOvf = false;
+        server.send(200, "application/json", "{\"ok\":false,\"msg\":\"录音过大或为空\"}");
+        return;
+      }
+      // 校验 RIFF/WAVE，重算时长。
+      if (memcmp(talkAudioBuf, "RIFF", 4) != 0 || memcmp(talkAudioBuf + 8, "WAVE", 4) != 0) {
+        free(talkAudioBuf); talkAudioBuf = nullptr; talkAudioLen = 0;
+        server.send(200, "application/json", "{\"ok\":false,\"msg\":\"不是 WAV 音频\"}");
+        return;
+      }
+      uint32_t audioMs = (uint32_t)(((uint64_t)(talkAudioLen - 44) * 1000) / (REC_RATE * 2));
+      // 网页路径缺 aiStartCapture 的会话初始化：中断旧应答 + 递增 sid。
+      if (aiFollowOpening) { /* 跟问态被新提问打断，正常 */ }
+      aiAbort();
+      aiFollowUsed = 0; aiFollowMode = false; aiFollowLocal = true;
+      aiSid++;
+      prefs.begin("cfg", false); prefs.putUInt("aisid", aiSid); prefs.end();
+      aiAutoStopAt = 0;
+      uint8_t *wav = talkAudioBuf;
+      uint32_t wavBytes = (uint32_t)talkAudioLen;
+      talkAudioBuf = nullptr; talkAudioLen = 0;   // 所有权交给 aiPostWav 之后的释放
+      bool ok = aiPostWav(wav, wavBytes, audioMs);
+      free(wav);
+      server.send(200, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false,\"msg\":\"发送失败\"}");
+    },
+    []() {
+      HTTPUpload &up = server.upload();
+      if (up.status == UPLOAD_FILE_START) {
+        if (talkAudioBuf) free(talkAudioBuf);
+        talkAudioBuf = (uint8_t *)ps_malloc(TALK_AUDIO_MAX);
+        talkAudioLen = 0; talkAudioOvf = (talkAudioBuf == nullptr);
+      } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (talkAudioBuf && !talkAudioOvf) {
+          if (talkAudioLen + up.currentSize <= TALK_AUDIO_MAX) {
+            memcpy(talkAudioBuf + talkAudioLen, up.buf, up.currentSize);
+            talkAudioLen += up.currentSize;
+          } else talkAudioOvf = true;
+        }
+      } else if (up.status == UPLOAD_FILE_END) {
+        // final 回调里处理
+      }
+    });
+
+  // 简单控制：音量本地执行；暂停/继续/重听走现成通道（音乐命令转后端，重听本地）。
+  server.on("/talk/command", HTTP_POST, []() {
+    String op = server.hasArg("op") ? server.arg("op") : String();
+    String tok = server.hasArg("token") ? server.arg("token") : String();
+    if (tok.length()) talkToken = tok;
+    sleepHoldUntil = millis() + 120000UL;
+    bool ok = false;
+    if (op == "vol_up" || op == "vol_down") {
+      ok = applySysActionLocal(op);
+    } else if (op == "replay") {
+      aiReplay(); ok = true;
+    } else if (op == "pause" || op == "resume" || op == "stop" || op == "playpause") {
+      // 走后端音乐命令，置 pausePending/resumePending，由现有 1.2s music/pending 闭环执行。
+      // playpause=toggle：后端按当前 paused 态决定发 pause 还是 resume，固件无需维护状态。
+      if (deviceId.isEmpty()) buildDeviceId();
+      String path = "/api/device/esp/music/command?deviceId=" + deviceId + "&op=" + op;
+      // token 为 URL 安全字符集（短链生成时保证，仅 [A-Za-z0-9_-]），可直接拼接。
+      if (tok.length()) path += "&token=" + tok;
+      String resp;
+      ok = getText(path, resp);   // 后端命令路由按 GET 实现
+    }
+    server.send(200, "application/json",
+                String("{\"ok\":") + (ok ? "true" : "false") + "}");
   });
 
   server.onNotFound([]() {
