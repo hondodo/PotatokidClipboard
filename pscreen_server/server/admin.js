@@ -5759,7 +5759,12 @@ function attachAdmin(app, options = {}) {
             if (String(req.query.purpose || '') === 'ai') {
                 const sid = Math.min(4294967295, Math.max(0, Number(req.query.sid) || 0));
                 const src = String(req.query.src || '');
-                // src=web：HTTPS 网页远程提问，需挂唤醒标记让设备搭车 music/pending 进入思考态。
+                // src=web：HTTPS 网页远程提问。短链带了配对 token，必须校验，
+                // 否则任何人猜到 deviceId 就能让设备说话。真机提问不校验（本机链路可信）。
+                if (src === 'web' && !talkTokenOk(id, String(req.query.token || ''))) {
+                    return jsonFail(res, '配对无效，请重新扫码', definds.code.FAILED, 403);
+                }
+                // src=web：挂唤醒标记让设备搭车 music/pending 进入思考态。
                 aiReply.handleAiUpload(buf, id, sid, src);
                 return jsonOk(res, { accepted: true, sid }, '问题已收到');
             }
@@ -8923,6 +8928,15 @@ function attachAdmin(app, options = {}) {
         }
         res.setHeader('Cache-Control', 'no-cache');
         return res.sendFile(adminHtml);
+    });
+
+    // oled-talk 语音面板：HTTPS 域名的安全上下文页，手机录音转 WAV 上传 purpose=ai。
+    // 短链 /j/:id 302 到这里；页面调同源 /api/device/esp/audio 等接口，无跨域。
+    const talkHtml = path.join(webAppPath, 'talk.html');
+    app.get('/talk', (req, res) => {
+        if (!fs.existsSync(talkHtml)) return res.status(404).send('talk.html 未部署');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(talkHtml);
     });
 
     console.log(`[admin] Admin 页面: /admin（管理员账号: ${ADMIN_USERNAME}）`);

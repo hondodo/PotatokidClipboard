@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>语音面板</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0 auto;padding:20px 18px;background:#f7f8fa;color:#1a1d21;max-width:480px}
+h1{font-size:19px;font-weight:600;margin:4px 0 6px}
+.sub{font-size:13px;color:#6b7280;margin-bottom:20px}
+.card{background:#fff;border-radius:16px;padding:22px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06);text-align:center}
+.talkbtn{width:100%;padding:30px 0;border:none;border-radius:16px;background:#2DD4BF;color:#063b34;font-size:20px;font-weight:700;touch-action:none;user-select:none}
+.talkbtn.rec{background:#FF7043;color:#fff}
+.talkbtn:disabled{background:#e5e7eb;color:#9ca3af}
+#hint{font-size:13px;color:#6b7280;min-height:20px;margin-top:14px;line-height:1.5}
+.tip{font-size:12px;color:#9ca3af;line-height:1.6;margin-top:16px;text-align:center}
+</style></head><body>
+<h1>语音面板</h1>
+<div class="sub" id="dev">正在连接…</div>
+<div class="card">
+<button class="talkbtn" id="talk">按住说话</button>
+<div id="hint"></div>
+</div>
+<div class="tip">按住说话，松开后自动发送。回答由设备喇叭播出。</div>
+<script>
+(function(){
+  var qs = new URLSearchParams(location.search);
+  var DEVICE = qs.get('deviceId') || '';
+  var TOKEN  = qs.get('token') || '';
+  var $ = function(id){ return document.getElementById(id); };
+  var sid = (Date.now() % 2147483647) || 1;
+  var rec = null, chunks = [], ctx = null, busy = false;
+
+  if (!DEVICE) { $('dev').textContent = '缺少设备参数'; $('talk').disabled = true; }
+  else $('dev').textContent = '设备 ' + DEVICE.slice(0, 12) + '…';
+
+  function toast(t) { $('hint').textContent = t || ''; }
+
+  // 浏览器录音是 webm/opus，解码重采样成 16k 单声道 PCM，再封装 WAV（后端只认 RIFF/WAVE）。
+  async function encodeWav(blob){
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    var ab = await blob.arrayBuffer();
+    var decoded = await ctx.decodeAudioData(ab);
+    var rate = 16000;
+    var len = Math.max(1, Math.floor(decoded.duration * rate));
+    // 简单线性重采样到 16k 单声道
+    var src = decoded.getChannelData(0);
+    var ratio = decoded.sampleRate / rate;
+    var pcm = new Int16Array(len);
+    for (var i = 0; i < len; i++) {
+      var s = src[Math.floor(i * ratio)] || 0;
+      s = s < -1 ? -1 : (s > 1 ? 1 : s);
+      pcm[i] = s < 0 ? s * 32768 : s * 32767;
+    }
+    var b = new ArrayBuffer(44 + pcm.length * 2);
+    var v = new DataView(b);
+    function str(o, s){ for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+    str(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); str(8, 'WAVE');
+    str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    str(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+    new Int16Array(b, 44).set(pcm);
+    return new Blob([b], { type: 'audio/wav' });
+  }
+
+  async function upload(){
+    try {
+      toast('正在发送…');
+      var blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+      var wav = await encodeWav(blob);
+      var url = '/api/device/esp/audio?deviceId=' + encodeURIComponent(DEVICE)
+        + '&purpose=ai&src=web&sid=' + (++sid)
+        + '&token=' + encodeURIComponent(TOKEN);
+      var r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav });
+      var j = await r.json().catch(function(){ return {}; });
+      toast(j && j.ok !== false ? '已发送，请听设备回答' : ('发送失败：' + (j.msg || '请重试')));
+    } catch (e) {
+      toast('发送失败：' + (e && e.message ? e.message : '请重试'));
+    } finally {
+      busy = false; $('talk').disabled = false; $('talk').textContent = '按住说话';
+      $('talk').classList.remove('rec');
+    }
+  }
+
+  function start(){
+    if (busy || !DEVICE) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      toast('当前浏览器不支持录音'); return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function(stream){
+      chunks = [];
+      rec = new MediaRecorder(stream);
+      rec.ondataavailable = function(e){ if (e.data && e.data.size) chunks.push(e.data); };
+      rec.onstart = function(){ busy = true; $('talk').classList.add('rec'); $('talk').textContent = '松开发送'; toast('正在录音…'); };
+      rec.start();
+    }).catch(function(){
+      toast('无法使用麦克风，请检查权限');
+    });
+  }
+  function stop(){
+    if (!rec || rec.state === 'inactive') return;
+    rec.onstop = function(){
+      var tracks = rec.stream ? rec.stream.getTracks() : [];
+      tracks.forEach(function(t){ t.stop(); });
+      if (!chunks.length) { toast('没录到声音'); busy = false; $('talk').disabled = false; $('talk').textContent = '按住说话'; $('talk').classList.remove('rec'); return; }
+      upload();
+    };
+    rec.stop();
+  }
+  var btn = $('talk');
+  btn.addEventListener('touchstart', function(e){ e.preventDefault(); start(); }, { passive: false });
+  btn.addEventListener('touchend', function(e){ e.preventDefault(); stop(); }, { passive: false });
+  btn.addEventListener('mousedown', function(e){ e.preventDefault(); start(); });
+  btn.addEventListener('mouseup', function(e){ e.preventDefault(); stop(); });
+  btn.addEventListener('mouseleave', function(){ if (busy && rec && rec.state === 'recording') stop(); });
+})();
+</script></body></html>
