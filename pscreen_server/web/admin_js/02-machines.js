@@ -505,7 +505,7 @@
     return ((state.overview && state.overview.users) || []).find((user) => user.name === name);
   }
 
-  // 语音面板配对二维码：短链稳定（不含设备 IP），扫码后 302 到设备当前局域网 IP。
+  // 语音面板配对二维码：短链稳定（不含设备 IP），扫码后 302 到 HTTPS 域名 /talk（公网可达）。
   function openTalkQr(machine) {
     const root = $('dialog-root');
     root.innerHTML = `
@@ -516,7 +516,7 @@
             <button class="icon-btn" type="button" data-close>×</button>
           </div>
           <div class="dialog-body">
-            <p class="hint">手机扫码即可在局域网内说话、调音量、暂停/继续。设备需在同网段且在线；不在局域网则无法打开。</p>
+            <p class="hint">手机扫码打开语音面板，按住说话即可提问；设备在线即可听到回答。页面走公网 HTTPS，手机用流量也能打开，无需和设备同网段。</p>
             <div id="talk-qr-box" style="display:flex;justify-content:center;padding:8px;background:#fff;border-radius:12px"></div>
             <div class="muted" id="talk-qr-url" style="word-break:break-all;text-align:center"></div>
             <div class="hint">二维码是固定短链，设备换 IP 后不用重做；打印出来贴在设备旁即可。</div>
