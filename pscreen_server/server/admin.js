@@ -5721,15 +5721,15 @@ function attachAdmin(app, options = {}) {
             return jsonFail(res, e && e.message ? e.message : '执行失败');
         }
     });
-    // 固定短链：扫描后 302 到设备当前局域网 IP 的 /talk 页。IP 取心跳上报值，换 IP 不用重做二维码。
+    // 固定短链：扫描后 302 到 HTTPS 域名的 /talk 页（安全上下文，手机录音才可用）。
+    // 音频/命令经同源 HTTPS 后端中转，设备靠 music/pending 搭车唤醒取应答——不再依赖设备局域网 IP。
+    // token 随 URL 带到页面，页面调 /api/device/esp/* 时回传校验。
     app.get('/j/:deviceId', (req, res) => {
         const id = safeDeviceId(req.params.deviceId);
         const machine = id && readMachines()[id];
         if (!machine) return res.status(404).type('text/plain').send('设备不存在或已离线');
-        const ip = typeof machine.ip === 'string' ? machine.ip.trim() : '';
-        if (!ip || !/^[0-9.]+$/.test(ip)) return res.status(503).type('text/plain').send('设备暂无局域网 IP，请稍后重试');
         const token = talkTokenFor(id);
-        res.redirect(302, 'http://' + ip + '/talk?token=' + encodeURIComponent(token));
+        res.redirect(302, '/talk?deviceId=' + encodeURIComponent(id) + '&token=' + encodeURIComponent(token));
     });
     // 后台生成二维码用：返回短链（不含 IP，稳定）。需登录后取。
     app.get('/api/admin/talk/qrcode/:deviceId', requireAdmin, (req, res) => {
