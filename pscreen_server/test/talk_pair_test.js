@@ -78,3 +78,41 @@ test('cookie 伪造/篡改/过期被拒', () => {
     assert.equal(pair.verifyBinding(secret, expired), null);              // 过期
     assert.equal(pair.verifyBinding(secret, 'garbage'), null);
 });
+
+test('多设备 cookie：编码/解码全部设备', () => {
+    const secret = 'unit-test-secret';
+    const exp = Date.now() + 30 * 24 * 3600 * 1000;
+    const token = pair.signBindings(secret, ['dev-A', 'dev-B', 'dev-C'], exp);
+    const v = pair.verifyBindings(secret, token);
+    assert.deepEqual(v.deviceIds, ['dev-A', 'dev-B', 'dev-C']);
+    assert.equal(v.exp, exp);
+});
+
+test('多设备 cookie：去重保序', () => {
+    const secret = 's';
+    const exp = Date.now() + 100000;
+    const token = pair.signBindings(secret, ['dev-A', 'dev-B', 'dev-A'], exp);
+    assert.deepEqual(pair.verifyBindings(secret, token).deviceIds, ['dev-A', 'dev-B']);
+});
+
+test('老格式单设备 cookie 能被新 verify 解开（兼容已绑定用户）', () => {
+    const secret = 'unit-test-secret';
+    const exp = Date.now() + 100000;
+    // 模拟老版本签出的 token：旧 signBinding 逻辑 == 新 signBindings([单设备])
+    const oldToken = pair.signBinding(secret, 'esp32s3-legacy', exp);
+    const v = pair.verifyBindings(secret, oldToken);
+    assert.deepEqual(v.deviceIds, ['esp32s3-legacy']);
+    // 新签的单设备 token，老 verifyBinding 也能解开（双向兼容）
+    const newToken = pair.signBindings(secret, ['esp32s3-legacy'], exp);
+    assert.equal(newToken, oldToken);
+    assert.equal(pair.verifyBinding(secret, newToken).deviceId, 'esp32s3-legacy');
+});
+
+test('多设备 cookie：篡改设备列表被拒', () => {
+    const secret = 's';
+    const exp = Date.now() + 100000;
+    const token = pair.signBindings(secret, ['dev-A', 'dev-B'], exp);
+    const parts = token.split('.');
+    const forged = ['dev-A,dev-C', parts[1], parts[2]].join('.'); // 塞入未授权设备
+    assert.equal(pair.verifyBindings(secret, forged), null);
+});

@@ -5714,11 +5714,16 @@ function attachAdmin(app, options = {}) {
             path: '/',
         };
     }
-    // 读请求里的绑定 cookie，校验签名，返回 deviceId 或 null。
-    function talkBindDevice(req) {
+    // 读请求里的绑定 cookie，校验签名，返回已绑定的设备列表（多设备）或空数组。
+    function talkBindDevices(req) {
         const tok = req.cookies && req.cookies[TALK_BIND_COOKIE];
-        const v = talkPair.verifyBinding(secret, tok);
-        return v ? v.deviceId : null;
+        const v = talkPair.verifyBindings(secret, tok);
+        return v ? v.deviceIds : [];
+    }
+    // 向后兼容：返回第一个设备（老逻辑仍按单设备读）。
+    function talkBindDevice(req) {
+        const ids = talkBindDevices(req);
+        return ids.length ? ids[0] : null;
     }
     // 固件 /talk/command 转发的音乐控制：置 pausePending/resumePending，走现有闭环。
     app.get('/api/device/esp/music/command', (req, res) => {
@@ -5752,13 +5757,21 @@ function attachAdmin(app, options = {}) {
         const token = talkTokenFor(id);
         res.redirect(302, '/talk?deviceId=' + encodeURIComponent(id) + '&token=' + encodeURIComponent(token));
     });
-    // 后台生成二维码用：返回短链（不含 IP，稳定）。需登录后取。
+    // 每台设备专属配对短链：扫开落到 /pair?d=<deviceId>（新链路，带设备号）。
+    // 首次需输设备屏幕 8 位码；已绑过则免输直接进 talk?d=<deviceId>。
+    app.get('/p/:deviceId', (req, res) => {
+        const id = safeDeviceId(req.params.deviceId);
+        const machine = id && readMachines()[id];
+        if (!machine) return res.status(404).type('text/plain').send('设备不存在或已离线');
+        res.redirect(302, '/pair?d=' + encodeURIComponent(id));
+    });
+    // 后台生成二维码用：返回每台专属配对短链（不含 IP，稳定）。需登录后取。
     app.get('/api/admin/talk/qrcode/:deviceId', requireAdmin, (req, res) => {
         const id = safeDeviceId(req.params.deviceId);
         if (!id || !readMachines()[id]) return jsonFail(res, '设备不存在');
         const host = req.get('host') || '';
         const proto = (req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0];
-        return jsonOk(res, { url: proto + '://' + host + '/j/' + id, deviceId: id });
+        return jsonOk(res, { url: proto + '://' + host + '/p/' + id, deviceId: id });
     });
 
     // ---- oled-9.23 现场配对：8 位数字码 → 30 天绑定 cookie ----
@@ -5777,22 +5790,34 @@ function attachAdmin(app, options = {}) {
             return jsonFail(res, msg, definds.code.FAILED, 400);
         }
         talkPair.clearWrong(ip);
+        // 多设备：把本次配对的设备追加进已有列表（去重），不覆盖之前绑定的设备。
+        const existing = talkBindDevices(req);
+        const ids = existing.indexOf(result.deviceId) === -1
+            ? existing.concat([result.deviceId]) : existing;
         const exp = nowMs() + talkPair.BIND_TTL_MS;
-        const token = talkPair.signBinding(secret, result.deviceId, exp);
+        const token = talkPair.signBindings(secret, ids, exp);
         res.cookie(TALK_BIND_COOKIE, token, talkBindCookieOptions());
-        console.log(`[talk-pair] 配对成功 deviceId=${result.deviceId} from ${ip}`);
-        return jsonOk(res, { deviceId: result.deviceId }, '配对成功');
+        console.log(`[talk-pair] 配对成功 deviceId=${result.deviceId} 已绑设备数=${ids.length} from ${ip}`);
+        return jsonOk(res, { deviceId: result.deviceId, deviceIds: ids }, '配对成功');
     });
 
     // 页面读当前浏览器绑定状态：/pair 与 /talk 据此决定是否要输码。
+    // ?d=<deviceId> 时判断「这台设备是否已绑」（每台首次输码、之后免输）；
+    // 不传 d 时保持老行为：有任意绑定即 bound，deviceId=列表第一个（兼容旧 /talk 页）。
     app.get('/api/talk/session', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
-        const id = talkBindDevice(req);
-        if (!id) return jsonOk(res, { bound: false });
-        // 滑动续期：只要能用就续 30 天（每次读 session 都重签）。
+        const ids = talkBindDevices(req);
+        const want = safeDeviceId(req.query.d);
+        if (!ids.length) return jsonOk(res, { bound: false, deviceIds: [] });
+        const bound = want ? ids.indexOf(want) !== -1 : true;
+        // 滑动续期：只要能用就续 30 天（每次读 session 都重签整个列表）。
         const exp = nowMs() + talkPair.BIND_TTL_MS;
-        res.cookie(TALK_BIND_COOKIE, talkPair.signBinding(secret, id, exp), talkBindCookieOptions());
-        return jsonOk(res, { bound: true, deviceId: id });
+        res.cookie(TALK_BIND_COOKIE, talkPair.signBindings(secret, ids, exp), talkBindCookieOptions());
+        return jsonOk(res, {
+            bound,
+            deviceId: want || ids[0],
+            deviceIds: ids,
+        });
     });
 
     // 解绑：清 cookie（换设备/隐私），不碰短码。
@@ -5823,16 +5848,16 @@ function attachAdmin(app, options = {}) {
                 // src=web：HTTPS 网页远程提问，必须验证绑定，否则任何人猜到 deviceId 就能让设备说话。
                 // 新链路用 30 天绑定 cookie（deviceId 必须匹配）；老二维码短链 token 仍兼容。
                 if (src === 'web') {
-                    const boundId = talkBindDevice(req);
-                    const cookieOk = boundId && boundId === id;
+                    const boundIds = talkBindDevices(req);
+                    const cookieOk = boundIds.indexOf(id) !== -1;
                     const tokenOk = talkTokenOk(id, String(req.query.token || ''));
                     if (!cookieOk && !tokenOk) {
                         return jsonFail(res, '配对无效，请重新输入配对码', definds.code.FAILED, 403);
                     }
-                    // 有绑定即续期（音频上传也是一次「用」，滑动续 30 天）。
+                    // 有绑定即续期（音频上传也是一次「用」，滑动续 30 天，重签整个列表）。
                     if (cookieOk) {
                         const exp = nowMs() + talkPair.BIND_TTL_MS;
-                        res.cookie(TALK_BIND_COOKIE, talkPair.signBinding(secret, id, exp), talkBindCookieOptions());
+                        res.cookie(TALK_BIND_COOKIE, talkPair.signBindings(secret, boundIds, exp), talkBindCookieOptions());
                     }
                 }
                 // src=web：挂唤醒标记让设备搭车 music/pending 进入思考态。

@@ -105,32 +105,53 @@ function clearWrong(ip) {
     wrongByIp.delete(String(ip || ''));
 }
 
-// ---- 绑定 cookie：HMAC 签名 deviceId+exp，防伪造；滑动续期由调用方重签 ----
+// ---- 绑定 cookie：HMAC 签名 设备列表+exp，防伪造；滑动续期由调用方重签 ----
+// 格式：id1,id2,id3.过期时间.签名（多设备逗号分隔）。
+// 关键兼容：单设备时「id.过期.签名」与老格式完全一致，且签名 payload 规则不变
+// （talk-bind:<第一段>.<exp>），故老 cookie 无需迁移即可通过新校验，反之亦然。
 
-function signBinding(secret, deviceId, expMs) {
-    const id = String(deviceId || '');
+function signBindings(secret, deviceIds, expMs) {
+    const ids = (Array.isArray(deviceIds) ? deviceIds : [deviceIds])
+        .map(function(x){ return String(x || '').trim(); }).filter(Boolean);
+    if (!ids.length) return '';
+    const uniq = [];
+    for (const id of ids) if (uniq.indexOf(id) === -1) uniq.push(id); // 去重保序
+    const list = uniq.join(',');
     const exp = String(expMs || 0);
-    if (!id || !/^\d+$/.test(exp)) return '';
-    const payload = id + '.' + exp;
+    if (!/^\d+$/.test(exp)) return '';
+    const payload = list + '.' + exp;
     const sig = crypto.createHmac('sha256', String(secret || ''))
         .update('talk-bind:' + payload).digest('base64url').slice(0, 24);
     return payload + '.' + sig;
 }
 
-function verifyBinding(secret, token) {
+// 兼容老调用：签单个设备（签名与多设备格式单设备时完全一致）
+function signBinding(secret, deviceId, expMs) {
+    return signBindings(secret, [deviceId], expMs);
+}
+
+function verifyBindings(secret, token) {
     if (typeof token !== 'string') return null;
     const parts = token.split('.');
-    // deviceId 不含点（形如 esp32s3-xxx），故固定 3 段
+    // deviceId 不含点（形如 esp32s3-xxx），逗号列表也不含点，故固定 3 段
     if (parts.length !== 3) return null;
-    const [id, expStr, sig] = parts;
-    if (!id || !/^\d+$/.test(expStr) || !sig) return null;
+    const [list, expStr, sig] = parts;
+    const ids = list.split(',').map(function(x){ return String(x || '').trim(); }).filter(Boolean);
+    if (!ids.length || !/^\d+$/.test(expStr) || !sig) return null;
     const expected = crypto.createHmac('sha256', String(secret || ''))
-        .update('talk-bind:' + id + '.' + expStr).digest('base64url').slice(0, 24);
+        .update('talk-bind:' + list + '.' + expStr).digest('base64url').slice(0, 24);
     const a = Buffer.from(sig), b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     const exp = Number(expStr);
     if (!Number.isFinite(exp) || exp <= Date.now()) return null;
-    return { deviceId: id, exp };
+    return { deviceIds: ids, exp };
+}
+
+// 兼容老调用：返回 deviceId（列表第一个）并附带完整 deviceIds
+function verifyBinding(secret, token) {
+    const v = verifyBindings(secret, token);
+    if (!v) return null;
+    return { deviceId: v.deviceIds[0], deviceIds: v.deviceIds, exp: v.exp };
 }
 
 // 仅供测试/诊断
@@ -141,6 +162,6 @@ function pendingCount() {
 module.exports = {
     issueCode, revokeCode, consumeCode,
     isBlocked, noteWrong, clearWrong,
-    signBinding, verifyBinding,
+    signBinding, verifyBinding, signBindings, verifyBindings,
     pendingCount, CODE_TTL_MS, MAX_WRONG, WRONG_LOCK_MS, BIND_TTL_MS,
 };
