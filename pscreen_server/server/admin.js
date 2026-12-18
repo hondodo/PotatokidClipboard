@@ -5699,6 +5699,24 @@ function attachAdmin(app, options = {}) {
     const talkToken = require('./talk_token');
     const talkTokenFor = id => talkToken.tokenFor(secret, id);
     const talkTokenOk = (id, tok) => talkToken.tokenOk(secret, id, tok);
+    // oled-9.23：现场 8 位数字短码配对（替代扫码），绑定 cookie 30 天滑动续期。
+    const talkPair = require('./talk_pair');
+    const TALK_BIND_COOKIE = 'pk_talk_bind';
+    function talkBindCookieOptions() {
+        return {
+            maxAge: talkPair.BIND_TTL_MS,
+            httpOnly: true,
+            secure: true,       // 生产全站 HTTPS（nginx 反代），仅 HTTPS 传输
+            sameSite: 'lax',
+            path: '/',
+        };
+    }
+    // 读请求里的绑定 cookie，校验签名，返回 deviceId 或 null。
+    function talkBindDevice(req) {
+        const tok = req.cookies && req.cookies[TALK_BIND_COOKIE];
+        const v = talkPair.verifyBinding(secret, tok);
+        return v ? v.deviceId : null;
+    }
     // 固件 /talk/command 转发的音乐控制：置 pausePending/resumePending，走现有闭环。
     app.get('/api/device/esp/music/command', (req, res) => {
         const id = safeDeviceId(req.query.deviceId);
@@ -5740,6 +5758,46 @@ function attachAdmin(app, options = {}) {
         return jsonOk(res, { url: proto + '://' + host + '/j/' + id, deviceId: id });
     });
 
+    // ---- oled-9.23 现场配对：8 位数字码 → 30 天绑定 cookie ----
+    // 手机打开 /pair 输码；校验成功写 HttpOnly+Secure cookie，之后 /talk 免输。
+    app.post('/api/talk/pair', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const ip = req.ip || (req.connection && req.connection.remoteAddress) || '';
+        if (talkPair.isBlocked(ip)) {
+            return jsonFail(res, '输错次数过多，请 10 分钟后再试', definds.code.FAILED, 429);
+        }
+        const code = String((req.body && req.body.code) || '');
+        const result = talkPair.consumeCode(code);
+        if (!result.ok) {
+            talkPair.noteWrong(ip);
+            const msg = result.reason === 'expired' ? '配对码已过期，请重新按设备按键' : '配对码不正确，请重新输入';
+            return jsonFail(res, msg, definds.code.FAILED, 400);
+        }
+        talkPair.clearWrong(ip);
+        const exp = nowMs() + talkPair.BIND_TTL_MS;
+        const token = talkPair.signBinding(secret, result.deviceId, exp);
+        res.cookie(TALK_BIND_COOKIE, token, talkBindCookieOptions());
+        console.log(`[talk-pair] 配对成功 deviceId=${result.deviceId} from ${ip}`);
+        return jsonOk(res, { deviceId: result.deviceId }, '配对成功');
+    });
+
+    // 页面读当前浏览器绑定状态：/pair 与 /talk 据此决定是否要输码。
+    app.get('/api/talk/session', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const id = talkBindDevice(req);
+        if (!id) return jsonOk(res, { bound: false });
+        // 滑动续期：只要能用就续 30 天（每次读 session 都重签）。
+        const exp = nowMs() + talkPair.BIND_TTL_MS;
+        res.cookie(TALK_BIND_COOKIE, talkPair.signBinding(secret, id, exp), talkBindCookieOptions());
+        return jsonOk(res, { bound: true, deviceId: id });
+    });
+
+    // 解绑：清 cookie（换设备/隐私），不碰短码。
+    app.post('/api/talk/unbind', (req, res) => {
+        res.clearCookie(TALK_BIND_COOKIE, { path: '/' });
+        return jsonOk(res, { ok: true }, '已解绑');
+    });
+
     app.post('/api/device/esp/audio',
         express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
         async (req, res) => {
@@ -5759,10 +5817,20 @@ function attachAdmin(app, options = {}) {
             if (String(req.query.purpose || '') === 'ai') {
                 const sid = Math.min(4294967295, Math.max(0, Number(req.query.sid) || 0));
                 const src = String(req.query.src || '');
-                // src=web：HTTPS 网页远程提问。短链带了配对 token，必须校验，
-                // 否则任何人猜到 deviceId 就能让设备说话。真机提问不校验（本机链路可信）。
-                if (src === 'web' && !talkTokenOk(id, String(req.query.token || ''))) {
-                    return jsonFail(res, '配对无效，请重新扫码', definds.code.FAILED, 403);
+                // src=web：HTTPS 网页远程提问，必须验证绑定，否则任何人猜到 deviceId 就能让设备说话。
+                // 新链路用 30 天绑定 cookie（deviceId 必须匹配）；老二维码短链 token 仍兼容。
+                if (src === 'web') {
+                    const boundId = talkBindDevice(req);
+                    const cookieOk = boundId && boundId === id;
+                    const tokenOk = talkTokenOk(id, String(req.query.token || ''));
+                    if (!cookieOk && !tokenOk) {
+                        return jsonFail(res, '配对无效，请重新输入配对码', definds.code.FAILED, 403);
+                    }
+                    // 有绑定即续期（音频上传也是一次「用」，滑动续 30 天）。
+                    if (cookieOk) {
+                        const exp = nowMs() + talkPair.BIND_TTL_MS;
+                        res.cookie(TALK_BIND_COOKIE, talkPair.signBinding(secret, id, exp), talkBindCookieOptions());
+                    }
                 }
                 // src=web：挂唤醒标记让设备搭车 music/pending 进入思考态。
                 aiReply.handleAiUpload(buf, id, sid, src);
@@ -7233,6 +7301,19 @@ function attachAdmin(app, options = {}) {
                 const result = music.execute(id, JSON.parse(action.param || '{}'), 'button');
                 return { ok: true, msg: '音乐指令已提交', data: result };
             } catch (e) { return { ok: false, msg: e.message }; }
+        }
+
+        // 现场配对：生成 8 位数字短码，随 press 回包 data.talkCode 带到 OLED 显示。
+        // 同一设备再按一次会作废旧码、生成新码（issueCode 内部处理）。
+        if (action.kind === 'talkcode') {
+            const code = talkPair.issueCode(id);
+            if (!code) return { ok: false, msg: '生成配对码失败' };
+            console.log(`[talk-pair] ${id} ${source} → 配对码 ${code}`);
+            return {
+                ok: true,
+                msg: '配对码已生成',
+                data: { name: action.name, talkCode: code, page: pageNo },
+            };
         }
 
         // 手动控制（场景）：按下即执行「智能」页里那条场景的动作组。
@@ -8937,6 +9018,13 @@ function attachAdmin(app, options = {}) {
         if (!fs.existsSync(talkHtml)) return res.status(404).send('talk.html 未部署');
         res.setHeader('Cache-Control', 'no-cache');
         return res.sendFile(talkHtml);
+    });
+    // oled-9.23 现场配对页：8 位数字码手输（老人友好，无字母）。
+    const pairHtml = path.join(webAppPath, 'pair.html');
+    app.get('/pair', (req, res) => {
+        if (!fs.existsSync(pairHtml)) return res.status(404).send('pair.html 未部署');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(pairHtml);
     });
 
     console.log(`[admin] Admin 页面: /admin（管理员账号: ${ADMIN_USERNAME}）`);
