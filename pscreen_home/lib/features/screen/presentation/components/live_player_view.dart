@@ -12,6 +12,7 @@ import 'package:pscreen_screen/core/utils/app_settings.dart';
 import 'package:pscreen_screen/core/utils/device_credentials.dart';
 import 'package:pscreen_screen/features/iptv/application/buffer_stall_watchdog.dart';
 import 'package:pscreen_screen/features/iptv/application/channel_info_provider.dart';
+import 'package:pscreen_screen/features/iptv/application/channel_source_cache.dart';
 import 'package:pscreen_screen/features/iptv/application/home_now_playing_controller.dart';
 import 'package:pscreen_screen/features/iptv/application/live_channel_controller.dart';
 import 'package:pscreen_screen/features/iptv/application/media_kind_probe.dart';
@@ -59,6 +60,17 @@ class _LivePlayerViewState extends State<LivePlayerView> {
 
   /// 最近一次 open 的时间（播放事件上报的耗时基准）。
   DateTime _lastOpenAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 打开请求序号（并发保护）：每次 `_openCurrent` / 手动换源自增，`_openSource`
+  /// 在 await 期间发现序号已变化即丢弃过期请求，避免旧源的 open 晚于新源完成
+  /// 造成串台/重复 open（与电视端 `_openSeq` 一致）。
+  int _openSeq = 0;
+
+  /// 当前源是否已记录过一次「忽略音频解码错误」，避免同一错误反复刷日志。
+  bool _audioDecodeErrorLogged = false;
+
+  /// 最近一次记住的「频道名|源URL」，避免重复写盘（与电视端一致）。
+  String? _lastRemembered;
 
   StreamSubscription<bool>? _playingSub;
   StreamSubscription<String>? _errorSub;
@@ -147,7 +159,12 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     // 进入播放：本轮退避清零；推进看门狗结算；按电视端标准报成功
     // （视频要出过真实画面帧，音频要已判定为音频）。
     _playingSub = _player.stream.playing.listen((bool value) {
-      if (value) _retry.resetRound();
+      if (value) {
+        // 真的开始播放了：本轮退避清零，下次再坏重新从 1 秒起算。
+        _retry.resetRound();
+        // 记住当前可用源，下次换台优先从它起播（与电视端一致）。
+        _rememberCurrentSource();
+      }
       _watchdog.notifyState();
       // 音频节目「已出声」的证据之一 → 声条可以开始跳。
       _syncBarsActive();
@@ -158,6 +175,16 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     _errorSub = _player.stream.error.listen((String msg) {
       final String trimmed = msg.trim();
       if (trimmed.contains('Cannot seek in this stream') || trimmed.contains('--force-seekable')) {
+        return;
+      }
+      // 音轨解码失败但画面正常：重开整个流只会黑屏一下、声音中断，单源频道
+      // 还会陷入「重开→报错→重开」循环。这类源的问题只在音轨，画面既已正常
+      // 就让它继续播（与电视端 `_isAudioDecodeError && _isPlaybackHealthy` 一致）。
+      if (_isAudioDecodeError(trimmed) && _isPlaybackHealthy()) {
+        if (!_audioDecodeErrorLogged) {
+          _audioDecodeErrorLogged = true;
+          debugPrint('[LivePlayerView] 忽略音频解码错误(画面正常，不重开该源): $trimmed');
+        }
         return;
       }
       final String detail = trimmed.length > 120 ? '${trimmed.substring(0, 120)}…' : trimmed;
@@ -372,11 +399,55 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     }
     // 记录身份锚点：列表重排/替换时据此把序号校准回同一个频道。
     LiveChannelController.instance.setPlayingName(channel.name);
+    // 换台是全新一轮试源：源序号回 0、退避从 1 秒重新起算，
+    // 并推进世代号，让退避中的过期回退自动作废。
     _retry.resetForChannel(0);
+    // 本次打开请求的序号：await 期间若又切了台，过期请求直接丢弃，
+    // 避免两次 open 交错（重复 open/stop 正是长按卡顿的成因）。
+    final int seq = ++_openSeq;
     // 换台期间抑制旧流残留的 error/completed 干扰（与电视端一致）。
     _retry.setBusy(true);
-    unawaited(_openSource(_retry.sourceIndex).whenComplete(() => _retry.setBusy(false)));
+    unawaited(_openCurrentInner(index, channel, seq));
   }
+
+  /// `_openCurrent` 的异步续段：先查「上次可用源」再打开。
+  ///
+  /// 优先从 [ChannelSourceCache] 记住的可用源起播（记忆的 URL 已不在此频道
+  /// 则回落首源），避免每次换台都从失效源 0 起、白等看门狗 60 秒（与电视端
+  /// `_openChannel` 一致）；等待期间若已切台/离页则丢弃本次打开。
+  Future<void> _openCurrentInner(int index, IptvChannel channel, int seq) async {
+    final String? preferred = await ChannelSourceCache.instance.preferredSourceOf(channel.name);
+    if (!mounted || seq != _openSeq) return;
+    if (preferred != null) {
+      final int idx = channel.sources.indexOf(preferred);
+      if (idx >= 0) _retry.sourceIndex = idx;
+    }
+    await _openSource(_retry.sourceIndex);
+    if (mounted && seq == _openSeq) _retry.setBusy(false);
+  }
+
+  /// 当前源播放成功后，记住这个频道可用源的 URL（与电视端 `_rememberCurrentSource` 一致）。
+  void _rememberCurrentSource() {
+    final int index = LiveChannelController.instance.index;
+    if (index < 0 || index >= widget.channels.length) return;
+    final IptvChannel channel = widget.channels[index];
+    if (channel.sources.isEmpty) return;
+    final int idx = _retry.sourceIndex.clamp(0, channel.sources.length - 1);
+    final String url = channel.sources[idx];
+    if (url.isEmpty) return;
+    final String marker = '${channel.name}|$url';
+    if (marker == _lastRemembered) return; // 未变化则跳过写盘
+    _lastRemembered = marker;
+    // 异步记盘，不阻塞播放。
+    unawaited(ChannelSourceCache.instance.rememberSource(channel.name, url));
+  }
+
+  /// 是否为「音轨解码失败」类错误（画面可能完全正常）。
+  static bool _isAudioDecodeError(String msg) =>
+      msg.contains('Error decoding audio') || msg.contains('Failed to decode audio');
+
+  /// 画面是否已经健康：出过真实视频帧、已判定为「有视频轨的节目」、或已在播放。
+  bool _isPlaybackHealthy() => _probe.playedVideo || _mediaKind == MediaKind.video || _player.state.playing;
 
   /// 打开当前频道的第 [sourceIndex] 个源（重试状态机的 open 回调）。
   ///
@@ -384,6 +455,7 @@ class _LivePlayerViewState extends State<LivePlayerView> {
   /// （否则额度永不消耗会无限重载）；其余调用恢复满额。
   Future<void> _openSource(int sourceIndex, {bool isReload = false}) async {
     if (!mounted) return;
+    final int seq = _openSeq;
     if (!isReload) _bufferStall.onFreshOpen();
     final int index = LiveChannelController.instance.index;
     if (index < 0 || index >= widget.channels.length) return;
@@ -410,14 +482,19 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     // 末尾追加稳定设备号，relay 可识别同一设备换源并立即淘汰旧转码进程。
     final String relay = AppConfig.relaySource;
     if (relay.isNotEmpty && await RelayPolicy.instance.shouldRelay(url)) {
+      if (!mounted || seq != _openSeq) return;
       url = '$relay${Uri.encodeComponent(url)}';
       try {
         final String devId = await DeviceCredentials.deviceId();
+        if (!mounted || seq != _openSeq) return;
         if (devId.isNotEmpty) url = '$url&dev=$devId';
       } catch (_) {
         // 设备号不可用时省略 dev 参数，不阻断播放。
       }
     }
+    if (!mounted || seq != _openSeq) return;
+    // 每次 open 重新允许记录一次「忽略音频解码错误」。
+    _audioDecodeErrorLogged = false;
     // 换源后媒体类型重新判定：地址/名称都不作依据，只看新源的真实轨道；
     // 声条一并停掉（此刻 playing 很可能还是上一个源的值，会误判成「已出声」）。
     _probe.reset();
@@ -431,15 +508,18 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     try {
       // 确保解码方式（软解/硬解）已应用到播放器（mpv 的 hwdec 需在 open 前设置才生效）。
       await _applyHwdecSetting();
+      if (!mounted || seq != _openSeq) return;
       await _applyAudioOutput();
+      if (!mounted || seq != _openSeq) return;
 
       /// 直播真的很小声，只能调整到120，可能出现爆音；遥控的音量指的是改系统全局，不要将遥控的音量接入到这里修改
       _player.setVolume(120);
       // 进程内本地代理：最终地址交给代理，播放器 open 本地地址，录制从同一
       // 缓存取流（外网只拉一路）。失败时 prepare 原样返回，回退直连。
       final String openUrl = await HlsLocalProxy.instance.prepare(url);
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       await _player.open(Media(openUrl));
+      if (!mounted || seq != _openSeq) return;
       _report('play_start', index: index);
     } catch (_) {
       // 打开失败由 error 流 / 看门狗进入重试；不向上抛，避免卡住状态机的 busy 位。
@@ -471,8 +551,14 @@ class _LivePlayerViewState extends State<LivePlayerView> {
     );
     if (!allowed) return;
     _retry.setSource(next);
+    // 手动换源同样推进请求序号：作废在途的旧源 open（并发保护）。
+    final int seq = ++_openSeq;
     _retry.setBusy(true);
-    unawaited(_openSource(next).whenComplete(() => _retry.setBusy(false)));
+    unawaited(
+      _openSource(next).whenComplete(() {
+        if (mounted && seq == _openSeq) _retry.setBusy(false);
+      }),
+    );
   }
 
   /// 应用解码方式设置（软解/硬解）：每次打开前读取最新设置（默认软解，
