@@ -36,8 +36,11 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
   fetch('/api/talk/session', { credentials:'same-origin' })
     .then(function(r){ return r.json().catch(function(){ return {}; }); })
     .then(function(j){
-      if (j && j.bound && j.deviceId) {
-        DEVICE = j.deviceId;
+      // 后端 jsonOk 统一把结果放在 data 字段：{code:0,msg:'成功',data:{bound,deviceId}}。
+      // 之前误读顶层 j.bound，导致配对成功后又被踢回 /pair（同一个码再输必然失败）。
+      var d = (j && j.data) || {};
+      if (j && j.code === 0 && d.bound && d.deviceId) {
+        DEVICE = d.deviceId;
         $('dev').textContent = '设备 ' + DEVICE.slice(0,12) + '…';
         checkRecordSupport();
       } else {
@@ -99,7 +102,9 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
       fetch(url, { method:'POST', headers:{'Content-Type':'audio/wav'}, body:wav, credentials:'same-origin' })
         .then(function(r){ return r.json().catch(function(){ return {}; }); })
         .then(function(j){
-          if (j && j.ok === false) toast('发送失败：' + (j.msg || '请重试'));
+          // 后端 jsonFail 用非零 code + msg，不是 {ok:false}；按 code 判断才不会把失败当成功。
+          if (j && j.code !== 0) toast('发送失败：' + (j.msg || '请重试'));
+          else if (!j) toast('发送失败：请重试');
           else toast('已发送，请听设备回答');
         }).catch(function(){ toast('发送失败：网络异常'); });
     } catch(e) {
