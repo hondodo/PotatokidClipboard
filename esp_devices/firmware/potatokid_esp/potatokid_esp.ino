@@ -357,8 +357,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           主循环对齐 aiSid 后走 500ms 快速轮询取应答；AI 轮询已压到 500ms。
 // oled-9.23：现场 8 位数字配对码——按键动作 talkcode 由服务端生成码随 press 回包下发，
 //           OLED 覆盖屏显示 8 位大数字(2分钟)，配 /pair 页面输码换 30 天绑定 cookie。
+// oled-9.24：配对码覆盖屏再按配对键即退出（不必等 2 分钟）；底部「打开 pair 输入」提示
+//           改走现有 marqueeLine 跑马灯，长文字完整可见。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.23";
+static const char *APP_VER             = "oled-9.24";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -614,9 +616,12 @@ volatile uint32_t talkWakeSid = 0;
 // 2 分钟自动消失回前一页；主循环设置/绘制，无跨任务竞争。
 String talkCodeDigits = "";
 uint32_t talkCodeUntil = 0;
+float talkCodeFootPhase = 0;  // oled-9.24 配对码底部提示行跑马灯相位（独占覆盖屏，不走 scrScrollRows）
+uint32_t talkCodeFootAt = 0;  // 换码后行首停顿计时
 void aiTick();                // 主循环：纯文字句自动推进
 void drawThinking();          // 「思考中…」占屏（drawMain 也走它）
 void drawTalkCode();          // oled-9.23 现场配对码覆盖屏（onButtonPress 也走它）
+void drawMain();              // oled-9.24 onButtonPress 退出配对码屏时需立即重绘常规页
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
 // count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
@@ -3746,8 +3751,20 @@ void onButtonPress(int slot, const char *gesture = "single") {
         code8 += c;
       }
       if (code8.length() == 8) {
+        // oled-9.24：覆盖屏显示期间再按一次配对键 = 退出，不再重置 2 分钟倒计时。
+        // 服务端这次仍会作废旧码发新码，但我们丢弃新码直接退屏；想换码退出后再按一次即可。
+        if (talkCodeUntil > millis()) {
+          talkCodeUntil = 0;
+          talkCodeDigits = "";
+          toastUntil = 0;
+          drawMain();
+          Serial.printf("[talk-pair] toggled off by 2nd press\n");
+          return;
+        }
         talkCodeDigits = code8;
         talkCodeUntil = millis() + 120000UL; // 2 分钟
+        talkCodeFootPhase = 0;               // 新码：底部提示从行首重新起滚
+        talkCodeFootAt = millis();
         toastUntil = 0;
         drawTalkCode();
         Serial.printf("[talk-pair] code %s shown\n", code8.c_str());
@@ -8182,9 +8199,10 @@ void drawTalkCode() {
   u8g2.drawStr((128 - w) / 2, 44, talkCodeDigits.c_str());
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
   uint32_t left = (talkCodeUntil > millis()) ? (talkCodeUntil - millis()) / 1000UL : 0;
+  // oled-9.24：底部提示走现有跑马灯（超长才滚、放得下就静止），解决静态一行显示不全。
+  // 末尾秒数每秒在变，宽度基本稳定；相位由 tickMarquee 的配对码分支推进。
   String foot = String("手机打开 potatokid.cn/pair 输入 · ") + String(left) + "s";
-  int fw = u8g2.getUTF8Width(foot.c_str());
-  u8g2.drawUTF8((128 - fw) / 2, 60, foot.c_str());
+  marqueeLine(foot, 2, 60, 124, talkCodeFootPhase, true);
   u8g2.sendBuffer();
 }
 
@@ -9030,6 +9048,18 @@ void tickMarquee() {
   if (recPhase != REC_IDLE) return;           // 录音会话屏由 serviceRecSession 刷新
   static uint32_t lastTickMs = 0;
   uint32_t now = millis();
+  // oled-9.24 配对码覆盖屏独占：scrScrollRows 反映的是普通页，这里单独推进底部提示行。
+  // 秒数每秒变化会重画，但相位推进仍走本分支，保证长文字持续滚动。
+  if (talkCodeUntil > now) {
+    if (now - lastTickMs < 60) return;
+    uint32_t dt = now - lastTickMs;
+    lastTickMs = now;
+    if (now - talkCodeFootAt >= MARQUEE_HOLD_MS) {
+      talkCodeFootPhase += 15.0f * dt / 1000.0f * 1.6f; // 底行用最快档，长提示滚得顺
+    }
+    drawTalkCode();
+    return;
+  }
   uint32_t interval = scrScrollRows ? 60 : 100;   // 有滚动才提帧率
   if (now - lastTickMs < interval) return;
   uint32_t dt = now - lastTickMs;
