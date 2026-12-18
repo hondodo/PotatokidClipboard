@@ -602,6 +602,10 @@ uint32_t aiWaitStartAt = 0;   // 进入「思考中」的时刻（显示已等�
 // 心跳要 20s 才带应答，这里拿到就交给主循环解析，回应快一个量级。
 String aiPollRaw;
 volatile bool aiPollHit = false;
+// oled-talk 远程提问唤醒：netTask 在 music/pending 里看到 wake|sid 时只置标志，
+// 主循环消费后置思考态并把 aiSid 对齐到该 sid（与服务端 pending 的 sid 过滤对上）。
+volatile bool talkWakeHit = false;
+volatile uint32_t talkWakeSid = 0;
 void aiTick();                // 主循环：纯文字句自动推进
 void drawThinking();          // 「思考中…」占屏（drawMain 也走它）
 
@@ -8885,17 +8889,28 @@ void netTask(void *) {
       lastMusicPoll = millis();
       String musicBody;
       if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&deviceId=" + deviceId, musicBody)) {
-        portENTER_CRITICAL(&musicMailboxMux);
-        if (musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
-          musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
-          musicPendingHit = true;
+        // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
+        // 只置标志交给主循环处理（netTask 不碰 NVS/绘制）；不写音乐邮箱，不当音乐命令。
+        if (musicBody.startsWith("wake|")) {
+          String sidStr = musicBody.substring(5);
+          sidStr.trim();
+          uint32_t wSid = (uint32_t)strtoul(sidStr.c_str(), NULL, 10);
+          talkWakeSid = wSid;
+          talkWakeHit = true;
+          espEvent("[talk-wake] got wake sid=%u", (unsigned)wSid);
         } else {
-          // oled-9.10：服务端返回空（如用户暂停停稳后）必须清掉旧邮箱，
-          // 否则主循环可能拿上一条 resume 旧指令重复执行。
-          musicMailbox[0] = 0;
-          musicPendingHit = false;
+          portENTER_CRITICAL(&musicMailboxMux);
+          if (musicBody.length() > 24 && musicBody.length() < sizeof(musicMailbox)) {
+            musicBody.toCharArray(musicMailbox, sizeof(musicMailbox));
+            musicPendingHit = true;
+          } else {
+            // oled-9.10：服务端返回空（如用户暂停停稳后）必须清掉旧邮箱，
+            // 否则主循环可能拿上一条 resume 旧指令重复执行。
+            musicMailbox[0] = 0;
+            musicPendingHit = false;
+          }
+          portEXIT_CRITICAL(&musicMailboxMux);
         }
-        portEXIT_CRITICAL(&musicMailboxMux);
       }
     }
     // 到点刷新：翻页是立即，按键动作后延迟 ~0.7 秒等 HA 状态机更新。
@@ -10164,6 +10179,23 @@ void loop() {
     sleepScreen();
   }
 
+  // oled-talk 远程提问唤醒：把 aiSid 对齐到后端 sid，进入思考态，500ms 轮询接管取应答。
+  // 必须在 aiPollHit 消费之前——旧会话可能残留 in-flight 的轮询结果，醒来后一并丢弃。
+  if (talkWakeHit) {
+    talkWakeHit = false;
+    uint32_t wSid = talkWakeSid;
+    aiAbort();                       // 中断旧应答播放/旧会话，但不动 NVS 里的 sid
+    aiSid = wSid;                    // 对齐后端应答的 sid，pending 接口按此过滤
+    prefs.begin("cfg", false);       // 落 NVS，避免下次开机 aiSid 回退撞上旧会话
+    prefs.putUInt("aisid", aiSid);
+    prefs.end();
+    aiPollHit = false;
+    if (aiPollRaw.length()) aiPollRaw = "";
+    aiPendingUntil = millis() + 75000;
+    aiWaitStartAt = millis();
+    drawMain();                      // 立即画「思考中」
+    espEvent("[talk-wake] enter thinking sid=%u", (unsigned)wSid);
+  }
   // 思考中快速轮询取回的应答：在主循环解析（netTask 不碰 NVS / voiceList / 播放链）。
   if (aiPollHit) {
     aiPollHit = false;
