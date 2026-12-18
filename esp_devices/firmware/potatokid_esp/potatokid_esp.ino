@@ -355,8 +355,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           参数不变，仅替换 Arduino 模型库重编。
 // oled-9.22：HTTPS 语音面板远程提问——music/pending 搭车 wake|sid 唤醒，
 //           主循环对齐 aiSid 后走 500ms 快速轮询取应答；AI 轮询已压到 500ms。
+// oled-9.23：现场 8 位数字配对码——按键动作 talkcode 由服务端生成码随 press 回包下发，
+//           OLED 覆盖屏显示 8 位大数字(2分钟)，配 /pair 页面输码换 30 天绑定 cookie。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.22";
+static const char *APP_VER             = "oled-9.23";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
