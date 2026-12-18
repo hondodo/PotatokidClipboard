@@ -3882,11 +3882,20 @@ mute_off｜取消静音
 
     // 设备提交提问音频：由 esp/audio 上传接口在 purpose=ai 时调用（fire-and-forget）。
     // 暴露给 admin.js 的 processQuestion 引用；路由本体仍在 esp/audio。
-    function handleAiUpload(reqBuf, deviceId, sid) {
+    function handleAiUpload(reqBuf, deviceId, sid, src) {
         const id = safeDeviceId ? safeDeviceId(deviceId) : String(deviceId || '').replace(/[^A-Za-z0-9_-]/g, '');
         if (!id) return false;
+        const sidNum = Number(sid) || 0;
+        // 远程（HTTPS 网页）提问：设备不知情，挂唤醒标记，等它空闲拉 music/pending 时搭车带回。
+        // 真机按键提问不传 src=web，不挂标记——设备自己已置思考态，无需唤醒。
+        if (src === 'web') {
+            try {
+                require('./talk_wake').setWake(id, sidNum);
+                log('[talk-wake] 挂唤醒标记 device=' + id + ' sid=' + sidNum);
+            } catch (e) { log('[talk-wake] 写标记失败: ' + (e && e.message)); }
+        }
         // 异步执行，不阻塞上传响应；Promise 内已全量 try/catch。
-        Promise.resolve(processQuestion(id, Number(sid) || 0, reqBuf)).catch((e) => {
+        Promise.resolve(processQuestion(id, sidNum, reqBuf)).catch((e) => {
             log('[ai] 未捕获异常: ' + (e && e.message));
         });
         return true;

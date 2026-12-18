@@ -514,6 +514,13 @@ function attachMusic(app, opts) {
     app.get('/api/device/esp/music/pending', wrap((req, res) => {
         const id = String(req.query.deviceId || ''), s = service.current(id);
         res.setHeader('Cache-Control', 'no-store');
+        // oled-talk 远程提问唤醒：手机上传音频后挂的标记，设备空闲轮询时搭车带回。
+        // 格式 wake|<sid>，固件识别后置思考态并用该 sid 走 500ms 快速轮询取应答。
+        // 优先级最高——唤醒是用户主动提问，不能被音乐/inbox 命令挡住。
+        try {
+            const wake = require('./talk_wake').takeWake(id);
+            if (wake) return res.type('text/plain').send('wake|' + wake.sid);
+        } catch (e) { /* wake 模块异常不影响音乐闭环 */ }
         const inbox = opts.inboxVoice && req.query.inbox === '1' ? opts.inboxVoice.pending(id) : null;
         if (inbox) {
             const body = inbox.stopped ? inbox.job + '|inbox_stop' : inbox.job + '|inbox_play|'

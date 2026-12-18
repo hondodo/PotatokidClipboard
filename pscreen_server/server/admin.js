@@ -5758,7 +5758,9 @@ function attachAdmin(app, options = {}) {
             // sid 由设备生成，中断后换新 sid，迟到的旧应答被设备丢弃。
             if (String(req.query.purpose || '') === 'ai') {
                 const sid = Math.min(4294967295, Math.max(0, Number(req.query.sid) || 0));
-                aiReply.handleAiUpload(buf, id, sid);
+                const src = String(req.query.src || '');
+                // src=web：HTTPS 网页远程提问，需挂唤醒标记让设备搭车 music/pending 进入思考态。
+                aiReply.handleAiUpload(buf, id, sid, src);
                 return jsonOk(res, { accepted: true, sid }, '问题已收到');
             }
             const slot = Math.min(MAX_ESP_BUTTONS, Math.max(0, Number(req.query.slot) || 0));
