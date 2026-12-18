@@ -8733,10 +8733,11 @@ void netTask(void *) {
       speechPollNow = false;
       if (netEnabled) pollSpeechPlayback();
     }
-    // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 1.2s 问一次，
+    // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 500ms 问一次，
     // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
+    // oled-talk：操作类指令动作已做完、只差应答，1.2s 空等会被感知成「办完了没反应」，压到 500ms。
     if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
-        && !otaInProgress && millis() - lastAiPoll >= 1200) {
+        && !otaInProgress && millis() - lastAiPoll >= 500) {
       static uint32_t tracePollSid = 0;
       uint32_t pollGap = tracePollSid == aiSid ? millis() - lastAiPoll : 0;
       tracePollSid = aiSid;
