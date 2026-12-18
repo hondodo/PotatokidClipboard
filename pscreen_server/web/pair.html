@@ -32,6 +32,17 @@ h1{font-size:22px;font-weight:700;margin:4px 0 10px}
 (function(){
   var $ = function(id){ return document.getElementById(id); };
   var input = $('code'), btn = $('ok'), hint = $('hint');
+  // 打印的是 /pair 二维码：已绑定过就自动进语音面板，30 天内不必再输一次性码。
+  // 需换设备时用 /pair?rebind=1 强制停留本页输新码。
+  var rebind = new URLSearchParams(location.search).get('rebind') === '1';
+  if (!rebind) {
+    fetch('/api/talk/session', { credentials:'same-origin' })
+      .then(function(r){ return r.json().catch(function(){ return {}; }); })
+      .then(function(j){
+        var d = (j && j.data) || {};
+        if (j && j.code === 0 && d.bound && d.deviceId) location.replace('/talk');
+      }).catch(function(){ /* 网络异常就留在输码页，不影响手动配对 */ });
+  }
   // 只保留数字，最多 8 位（老人不会输字母）
   input.addEventListener('input', function(){
     var digits = input.value.replace(/\D/g,'').slice(0,8);
