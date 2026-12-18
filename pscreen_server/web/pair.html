@@ -16,7 +16,7 @@ h1{font-size:22px;font-weight:700;margin:4px 0 10px}
 .tip{font-size:13px;color:#9ca3af;line-height:1.6;margin-top:18px;text-align:center}
 </style></head><body>
 <h1>语音配对</h1>
-<div class="sub">请输入设备上显示的 8 位数字，配对一次即可长期免输。</div>
+<div class="sub" id="sub">请输入设备上显示的 8 位数字，配对一次即可长期免输。</div>
 <div class="card">
 <ol class="steps">
 <li>按一下设备上的「语音配对」键</li>
@@ -32,15 +32,23 @@ h1{font-size:22px;font-weight:700;margin:4px 0 10px}
 (function(){
   var $ = function(id){ return document.getElementById(id); };
   var input = $('code'), btn = $('ok'), hint = $('hint');
-  // 打印的是 /pair 二维码：已绑定过就自动进语音面板，30 天内不必再输一次性码。
-  // 需换设备时用 /pair?rebind=1 强制停留本页输新码。
-  var rebind = new URLSearchParams(location.search).get('rebind') === '1';
+  var qs = new URLSearchParams(location.search);
+  // 每台设备专属二维码 /p/<id> 会带 ?d=<deviceId> 过来，决定这次跟哪台说话。
+  // 该设备已绑过（30 天内）→ 免输直接进 talk?d=；没绑过 → 停留本页输一次码。
+  // 不带 d 的老 /pair 二维码：沿用旧逻辑（有任意绑定就跳 talk）。
+  var DEV = qs.get('d') || '';
+  var rebind = qs.get('rebind') === '1';
+  var talkUrl = DEV ? ('/talk?d=' + encodeURIComponent(DEV)) : '/talk';
+  if (DEV) {
+    $('sub').textContent = '请输入这台设备屏幕上显示的 8 位数字，配对一次后长期免输。';
+  }
   if (!rebind) {
-    fetch('/api/talk/session', { credentials:'same-origin' })
+    var sessionUrl = '/api/talk/session' + (DEV ? ('?d=' + encodeURIComponent(DEV)) : '');
+    fetch(sessionUrl, { credentials:'same-origin' })
       .then(function(r){ return r.json().catch(function(){ return {}; }); })
       .then(function(j){
         var d = (j && j.data) || {};
-        if (j && j.code === 0 && d.bound && d.deviceId) location.replace('/talk');
+        if (j && j.code === 0 && d.bound && d.deviceId) location.replace(talkUrl);
       }).catch(function(){ /* 网络异常就留在输码页，不影响手动配对 */ });
   } else {
     // 换设备/重跑流程：主动清掉旧绑定 cookie，回到全新未绑定状态。
@@ -60,13 +68,13 @@ h1{font-size:22px;font-weight:700;margin:4px 0 10px}
     btn.disabled = true; hint.style.color = '#6b7280'; hint.textContent = '正在配对…';
     fetch('/api/talk/pair', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({ code: input.value }),
+      body: JSON.stringify({ code: input.value, d: DEV }),
       credentials: 'same-origin'
     }).then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){ return { status:r.status, j:j }; }); })
       .then(function(res){
         if (res.j && res.j.code === 0) {
           hint.style.color='#0f766e'; hint.textContent='配对成功，正在打开语音面板…';
-          setTimeout(function(){ location.replace('/talk'); }, 500);
+          setTimeout(function(){ location.replace(talkUrl); }, 500);
         } else {
           hint.style.color='#b91c1c';
           hint.textContent = (res.j && res.j.msg) || '配对失败，请重试';

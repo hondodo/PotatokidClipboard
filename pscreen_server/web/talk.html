@@ -29,24 +29,27 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
   var DEVICE = '', sid = (Date.now() % 2147483647) || 1;
   var rec = null, busy = false, ready = false;
   var isWechat = /MicroMessenger/i.test(navigator.userAgent || '');
+  // 每台设备专属二维码会带 ?d=<deviceId>，锁定本次说话对象；老页面无 d 时用绑定列表第一个。
+  var WANT = new URLSearchParams(location.search).get('d') || '';
 
   function toast(t) { $('hint').textContent = t || ''; }
 
-  // 绑定状态：cookie 由浏览器自动携带；未绑定跳 /pair。
-  fetch('/api/talk/session', { credentials:'same-origin' })
+  // 绑定状态：cookie 由浏览器自动携带。带 d 时校验「这台设备是否已绑」，未绑回 /pair?d=。
+  var sessionUrl = '/api/talk/session' + (WANT ? ('?d=' + encodeURIComponent(WANT)) : '');
+  fetch(sessionUrl, { credentials:'same-origin' })
     .then(function(r){ return r.json().catch(function(){ return {}; }); })
     .then(function(j){
-      // 后端 jsonOk 统一把结果放在 data 字段：{code:0,msg:'成功',data:{bound,deviceId}}。
-      // 之前误读顶层 j.bound，导致配对成功后又被踢回 /pair（同一个码再输必然失败）。
+      // 后端 jsonOk 统一把结果放在 data 字段：{code:0,msg:'成功',data:{bound,deviceId,deviceIds}}。
       var d = (j && j.data) || {};
       if (j && j.code === 0 && d.bound && d.deviceId) {
         DEVICE = d.deviceId;
         $('dev').textContent = '设备 ' + DEVICE.slice(0,12) + '…';
         checkRecordSupport();
       } else {
-        location.replace('/pair');
+        // 专属码这台没绑过 → 回 pair 页输一次码；老页面 → 回普通 pair。
+        location.replace(WANT ? ('/pair?d=' + encodeURIComponent(WANT)) : '/pair');
       }
-    }).catch(function(){ location.replace('/pair'); });
+    }).catch(function(){ location.replace(WANT ? ('/pair?d=' + encodeURIComponent(WANT)) : '/pair'); });
 
   // 录音库加载状态：库在就允许按；真正能否录音由 open() 回调决定，失败时给引导。
   function checkRecordSupport(){

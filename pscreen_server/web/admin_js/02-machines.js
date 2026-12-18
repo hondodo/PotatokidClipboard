@@ -516,10 +516,10 @@
             <button class="icon-btn" type="button" data-close>×</button>
           </div>
           <div class="dialog-body">
-            <p class="hint">手机扫码打开语音面板，按住说话即可提问；设备在线即可听到回答。页面走公网 HTTPS，手机用流量也能打开，无需和设备同网段。</p>
+            <p class="hint">每台设备一张专属二维码，打印贴在机身。手机首次扫需输一次设备屏幕上的 8 位码，之后免输，按住说话即可提问。页面走公网 HTTPS，手机用流量也能打开。</p>
             <div id="talk-qr-box" style="display:flex;justify-content:center;padding:8px;background:#fff;border-radius:12px"></div>
             <div class="muted" id="talk-qr-url" style="word-break:break-all;text-align:center"></div>
-            <div class="hint">二维码是固定短链，设备换 IP 后不用重做；打印出来贴在设备旁即可。</div>
+            <div class="hint">一台手机可绑定多台设备：扫哪台的二维码就跟哪台说话，互不覆盖。二维码固定，设备换 IP 不用重做。</div>
           </div>
           <div class="dialog-foot">
             <button class="btn" type="button" data-close>关闭</button>
