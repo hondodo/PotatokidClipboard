@@ -3,25 +3,45 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>语音面板</title><style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0 auto;padding:20px 18px;background:#f7f8fa;color:#1a1d21;max-width:480px}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0 auto;padding:16px 18px 130px;background:#f7f8fa;color:#1a1d21;max-width:480px}
 h1{font-size:19px;font-weight:600;margin:4px 0 6px}
-.sub{font-size:13px;color:#6b7280;margin-bottom:20px}
-.card{background:#fff;border-radius:16px;padding:22px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.06);text-align:center}
-.talkbtn{width:100%;padding:30px 0;border:none;border-radius:16px;background:#2DD4BF;color:#063b34;font-size:20px;font-weight:700;touch-action:none;user-select:none}
-.talkbtn.rec{background:#FF7043;color:#fff}
-.talkbtn:disabled{background:#e5e7eb;color:#9ca3af}
-#hint{font-size:13px;color:#6b7280;min-height:20px;margin-top:14px;line-height:1.5}
-.tip{font-size:12px;color:#9ca3af;line-height:1.6;margin-top:16px;text-align:center}
-.guide{display:none;background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:14px 16px;font-size:14px;color:#9a3412;line-height:1.7;margin-bottom:14px}
+.sub{font-size:13px;color:#6b7280;margin-bottom:14px}
+.card{background:#fff;border-radius:16px;padding:18px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.cur-label{font-size:13px;color:#6b7280;margin-bottom:6px}
+.cur-label.processing{color:#0f766e}
+.cur-label.done{color:#0f766e;font-weight:600}
+.cur-label.err{color:#c2410c}
+.cur-msg{font-size:16px;line-height:1.6;min-height:24px}
+.qa-q{font-size:14px;color:#6b7280;margin-top:12px;line-height:1.6}
+.qa-a{font-size:17px;line-height:1.7;margin-top:6px;color:#134e4a;font-weight:600}
+.hist-title{font-size:13px;color:#6b7280;margin-bottom:8px}
+.hist-item{padding:10px 0;border-top:1px solid #f0f1f3}
+.hist-item:first-of-type{border-top:none}
+.hist-ts{font-size:12px;color:#9ca3af}
+.hist-q{font-size:14px;color:#374151;line-height:1.5}
+.hist-a{font-size:14px;color:#0f766e;line-height:1.5;margin-top:2px}
+.dock{position:fixed;bottom:0;left:0;right:0;max-width:480px;margin:0 auto;padding:16px 18px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(to bottom,rgba(247,248,250,0),#f7f8fa 22%);z-index:10}
+.talkbtn{width:100%;padding:22px 0;border:none;border-radius:16px;background:#2DD4BF;color:#063b34;font-size:20px;font-weight:700;touch-action:none;user-select:none;box-shadow:0 3px 10px rgba(45,212,191,.35)}
+.talkbtn.rec{background:#FF7043;color:#fff;box-shadow:0 3px 10px rgba(255,112,67,.35)}
+.talkbtn:disabled{background:#e5e7eb;color:#9ca3af;box-shadow:none}
+.tip{font-size:12px;color:#9ca3af;line-height:1.6;text-align:center;margin-top:10px}
+.guide{display:none;background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:14px 16px;font-size:14px;color:#9a3412;line-height:1.7;margin-bottom:12px}
 </style></head><body>
 <h1>语音面板</h1>
 <div class="sub" id="dev">正在连接…</div>
 <div class="guide" id="guide">录音无法启动。如果你正在微信里打开，请点右上角「···」→「在浏览器中打开」，再按一次说话。</div>
-<div class="card">
-<button class="talkbtn" id="talk" disabled>检查中…</button>
-<div id="hint"></div>
+<div class="card" id="curCard">
+  <div class="cur-label" id="curLabel">准备就绪</div>
+  <div class="cur-msg" id="curMsg">按住下方按钮说话，松开自动发送</div>
+  <div class="qa-q" id="curQ" hidden></div>
+  <div class="qa-a" id="curA" hidden></div>
 </div>
-<div class="tip">按住说话，松开后自动发送。回答由设备喇叭播出。配对一次，30 天内无需再输码。</div>
+<div class="card" id="histCard" hidden>
+  <div class="hist-title">最近问答</div>
+  <div id="histList"></div>
+</div>
+<div class="tip">回答由设备喇叭播出，这里同步显示文字。配对一次，30 天内无需再输码。</div>
+<div class="dock"><button class="talkbtn" id="talk" disabled>检查中…</button></div>
 <script src="/recorder.wav.min.js"></script>
 <script>
 (function(){
@@ -31,8 +51,62 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
   var isWechat = /MicroMessenger/i.test(navigator.userAgent || '');
   // 每台设备专属二维码会带 ?d=<deviceId>，锁定本次说话对象；老页面无 d 时用绑定列表第一个。
   var WANT = new URLSearchParams(location.search).get('d') || '';
+  var pendingSid = 0, pollTimer = null, pollDeadline = 0;
 
-  function toast(t) { $('hint').textContent = t || ''; }
+  function setStatus(cls, label, msg) {
+    var l = $('curLabel'); l.textContent = label; l.className = 'cur-label' + (cls ? ' ' + cls : '');
+    $('curMsg').textContent = msg || '';
+    $('curQ').hidden = true; $('curA').hidden = true;
+  }
+  function showAnswer(item) {
+    var l = $('curLabel');
+    var bad = item.fallback || item.error;
+    l.textContent = bad ? '已回复（兜底）' : '已回复';
+    l.className = 'cur-label ' + (bad ? 'err' : 'done');
+    $('curMsg').textContent = '';
+    $('curQ').hidden = false; $('curQ').textContent = '你说的：' + (item.question || '（没听清）');
+    $('curA').hidden = false; $('curA').textContent = '回答：' + (item.answer || '（无回复内容）');
+  }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function fmtTime(ts) { var d = new Date(Number(ts) || Date.now()); return ('0'+d.getHours()).slice(-2) + ':' + ('0'+d.getMinutes()).slice(-2); }
+  function renderRecent(items) {
+    if (!items || !items.length) return;
+    $('histCard').hidden = false;
+    $('histList').innerHTML = items.slice(0, 8).map(function(it){
+      return '<div class="hist-item"><div class="hist-ts">' + fmtTime(it.ts) + '</div>'
+        + '<div class="hist-q">你说的：' + esc(it.question || '（没听清）') + '</div>'
+        + '<div class="hist-a">回答：' + esc(it.answer || '（无回复内容）') + '</div></div>';
+    }).join('');
+  }
+  function loadHistory() {
+    fetch('/api/talk/history?d=' + encodeURIComponent(DEVICE) + '&limit=8', { credentials:'same-origin' })
+      .then(function(r){ return r.json().catch(function(){ return {}; }); })
+      .then(function(j){ renderRecent((j && j.data && j.data.items) || []); }).catch(function(){});
+  }
+  function pollHistory() {
+    if (Date.now() > pollDeadline) {
+      clearInterval(pollTimer); pollTimer = null;
+      setStatus('err', '处理超时', '还没收到回答，请听设备喇叭；稍后刷新可看最近问答');
+      loadHistory(); return;
+    }
+    fetch('/api/talk/history?d=' + encodeURIComponent(DEVICE) + '&limit=20', { credentials:'same-origin' })
+      .then(function(r){ return r.json().catch(function(){ return {}; }); })
+      .then(function(j){
+        var items = (j && j.data && j.data.items) || [];
+        renderRecent(items);
+        var hit = null;
+        for (var i = 0; i < items.length; i++) { if (String(items[i].sid) === String(pendingSid)) { hit = items[i]; break; } }
+        if (hit) { clearInterval(pollTimer); pollTimer = null; showAnswer(hit); }
+      }).catch(function(){});
+  }
+  function beginPoll(thisSid) {
+    pendingSid = thisSid;
+    pollDeadline = Date.now() + 60000;
+    setStatus('processing', '正在识别…', '已发送，设备正在思考，请稍候');
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollHistory, 2000);
+    pollHistory();
+  }
 
   // 绑定状态：cookie 由浏览器自动携带。带 d 时校验「这台设备是否已绑」，未绑回 /pair?d=。
   var sessionUrl = '/api/talk/session' + (WANT ? ('?d=' + encodeURIComponent(WANT)) : '');
@@ -45,6 +119,7 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
         DEVICE = d.deviceId;
         $('dev').textContent = '设备 ' + DEVICE.slice(0,12) + '…';
         checkRecordSupport();
+        loadHistory();
       } else {
         // 专属码这台没绑过 → 回 pair 页输一次码；老页面 → 回普通 pair。
         location.replace(WANT ? ('/pair?d=' + encodeURIComponent(WANT)) : '/pair');
@@ -67,13 +142,13 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
       rec.open(function(){
         rec.start();
         busy = true;
-        $('talk').classList.add('rec'); $('talk').textContent = '松开发送'; toast('正在录音…');
+        $('talk').classList.add('rec'); $('talk').textContent = '松开发送'; setStatus('', '录音中…', '正在录音，松开即发送');
       }, function(){
-        toast('无法使用麦克风，请检查权限');
+        setStatus('err', '无法录音', '无法使用麦克风，请检查权限');
         $('guide').style.display = 'block';
       });
     } catch(e) {
-      toast('录音启动失败，请重试');
+      setStatus('err', '录音启动失败', '请重试');
     }
   }
   function stop(){
@@ -82,36 +157,38 @@ h1{font-size:19px;font-weight:600;margin:4px 0 6px}
       var tracks = (rec.stream && rec.stream.getTracks) ? rec.stream.getTracks() : [];
       tracks.forEach(function(t){ try{ t.stop(); }catch(e){} });
       if (!blob || blob.size < 200) {
-        toast('没录到声音，请重试');
+        setStatus('err', '没录到声音', '请重试');
         busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
         return;
       }
       upload(blob);
     }, function(){
-      toast('录音失败，请重试');
+      setStatus('err', '录音失败', '请重试');
       busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
     });
   }
 
   function upload(wav){
     try {
-      toast('正在发送…');
+      setStatus('', '发送中…', '正在发送录音');
       // 新链路靠 HttpOnly cookie 鉴权，不再依赖 URL token；老二维码带 token 时一并带上兼容。
       var qs = new URLSearchParams(location.search);
       var token = qs.get('token') || '';
+      sid = sid + 1; if (sid > 2147483647) sid = 1;
+      var thisSid = sid;
       var url = '/api/device/esp/audio?deviceId=' + encodeURIComponent(DEVICE)
-        + '&purpose=ai&src=web&sid=' + (++sid)
+        + '&purpose=ai&src=web&sid=' + thisSid
         + (token ? '&token=' + encodeURIComponent(token) : '');
       fetch(url, { method:'POST', headers:{'Content-Type':'audio/wav'}, body:wav, credentials:'same-origin' })
         .then(function(r){ return r.json().catch(function(){ return {}; }); })
         .then(function(j){
           // 后端 jsonFail 用非零 code + msg，不是 {ok:false}；按 code 判断才不会把失败当成功。
-          if (j && j.code !== 0) toast('发送失败：' + (j.msg || '请重试'));
-          else if (!j) toast('发送失败：请重试');
-          else toast('已发送，请听设备回答');
-        }).catch(function(){ toast('发送失败：网络异常'); });
+          if (j && j.code !== 0) setStatus('err', '发送失败', j.msg || '请重试');
+          else if (!j) setStatus('err', '发送失败', '请重试');
+          else beginPoll(thisSid);
+        }).catch(function(){ setStatus('err', '发送失败', '网络异常'); });
     } catch(e) {
-      toast('发送失败：' + (e && e.message ? e.message : '请重试'));
+      setStatus('err', '发送失败', e && e.message ? e.message : '请重试');
     } finally {
       busy = false; $('talk').disabled=false; $('talk').textContent='按住说话'; $('talk').classList.remove('rec');
     }
