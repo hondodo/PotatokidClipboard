@@ -5820,6 +5820,32 @@ function attachAdmin(app, options = {}) {
         });
     });
 
+    // 手机语音面板读「最近问答」：受绑定 cookie 保护，只能读自己绑定的设备。
+    // 前端发送后按 sid 轮询，命中这次的问答就显示「识别文字 + 回复内容」；
+    // 进页面也拉一次渲染最近列表。只回精简字段，绝不泄露 llmReq/answerRaw/diagnostic 等内部数据。
+    app.get('/api/talk/history', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        const ids = talkBindDevices(req);
+        const want = safeDeviceId(req.query.d || req.query.deviceId);
+        const tokenOk = want && talkTokenOk(want, String(req.query.token || ''));
+        if (!want || (ids.indexOf(want) === -1 && !tokenOk)) {
+            return jsonOk(res, { items: [] });
+        }
+        const limit = Math.min(20, Math.max(1, Number(req.query.limit) || 8));
+        let list = aiReply.readHistory();
+        list = list.filter(h => h && h.deviceId === want);
+        return jsonOk(res, {
+            items: list.slice(0, limit).map(h => ({
+                sid: h.sid,
+                ts: h.ts,
+                question: h.question || '',
+                answer: h.answer || '',
+                fallback: !!h.fallback,
+                error: h.error || '',
+            })),
+        });
+    });
+
     // 解绑：清 cookie（换设备/隐私），不碰短码。
     app.post('/api/talk/unbind', (req, res) => {
         res.clearCookie(TALK_BIND_COOKIE, { path: '/' });
