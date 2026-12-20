@@ -382,8 +382,15 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.29：恢复提问时长上限为 recMaxSec(30s，后台可配10/20/30)，移除 9.26 加的 15s 硬上限。
 //           用户明确要求「30秒提问就录30秒」，不要被 15s 砍断。
 //           说完自动停(vad-silence 累计制)、双麦对消、no-speech 全部保留不动。
+// oled-9.30：修「安静环境下说完仍要 9 秒才收尾」。9.29 现场无外界声时两次识别正确，
+//           但收尾都花 9s：aiVadNoise 冻结在 25(开口后不再更新)，thr 被 MIN_RMS 兜底到 90，
+//           保持门限 thr*0.75=67.5 偏低——说完后残留(对消残差+电路底噪) rms 45~88 约一半窗
+//           超 67.5 被判"还在说话"，累计静音 acc 反复扣减，攒够 1200ms 要 9s。
+//           本版只把「保持门限」thr*0.75 抬到 thr(90)：开口门限/底噪/对消/上传格式全不动，
+//           识别不受影响；说完后残留全落门限下 acc 快速累积约 2~3s 收尾。
+//           说话期间高能量窗(rms 181/146)仍 > 90 判尖峰扣回 acc，不会误停。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.29";
+static const char *APP_VER             = "oled-9.30";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5093,7 +5100,10 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
         if (rms < thr * 0.6f) aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
       }
-    } else if (rms > thr * 0.75f) { // 已确认讲话用较低保持门限，保留轻声尾音
+    } else if (rms > thr) { // oled-9.30：保持门限从 thr*0.75(67.5) 抬到 thr(90)。
+      // 9.29 无外界声现场：说完后残留 rms 45~88 约一半窗超 67.5 被判"还在说话"，
+      // 累计静音 acc 反复扣减，攒够 1200ms 要 9s。抬到 thr 后残留全落门限下，2~3s 收尾。
+      // 开口门限 thr 不动(识别已验证)；说话期间高能量窗仍 >90 判尖峰扣回 acc，不会误停。
       aiVadSilentSince = 0;
       if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
       // oled-9.28：尖峰只扣减累计静音、不清零。原来是「连续 1200ms」判定，
