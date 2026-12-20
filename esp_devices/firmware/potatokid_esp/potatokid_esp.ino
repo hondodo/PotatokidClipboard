@@ -379,8 +379,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //              残留电视声忽高忽低使其只累计到 12.76s 没到 15s，max-speech 没触发 → 撞 30s。
 //           3) 静音收尾改「累计制」：原来是连续 1200ms 低于门限，电视声零星尖峰就清零重来；
 //              现在累计静音时长，尖峰只扣减 1 窗不清零，零星电视声不再打断收尾。
+// oled-9.29：恢复提问时长上限为 recMaxSec(30s，后台可配10/20/30)，移除 9.26 加的 15s 硬上限。
+//           用户明确要求「30秒提问就录30秒」，不要被 15s 砍断。
+//           说完自动停(vad-silence 累计制)、双麦对消、no-speech 全部保留不动。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.28";
+static const char *APP_VER             = "oled-9.29";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4933,9 +4936,7 @@ static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允�
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
 static const uint32_t AI_VAD_SILENCE_MS = 1200;   // 说完后连续静音多久自动提交
 static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：取消本次提问
-// oled-9.26：连续说话硬上限。电视人声/持续噪声把 rms 顶在门限上方时，静音收尾永远不触发，
-// 一路录满 30s。超过此时长强制上传收尾（真人一句话远小于此值，不误伤）。
-static const uint32_t AI_VAD_MAX_SPEECH_MS = 15000;
+// oled-9.29：15s 硬上限已移除（AI_VAD_MAX_SPEECH_MS），提问时长恢复由 recMaxSec(30s) 控制。
 // oled-7.99：判定的高通从 40Hz 提到 100Hz。上传音频仍走 recPostProcess 的 40Hz，
 // 这里只影响「判定用」的 RMS——麦克风上电后的近直流漂移（实测约 7Hz）过 40Hz 一阶
 // 高通还剩 116 的 RMS，压在固定下限 90 上，会被当成一直在说话。
@@ -4990,7 +4991,7 @@ static int16_t aecProcess(int16_t d, int16_t x) {
   if (e > 32767.0f) e = 32767.0f; else if (e < -32768.0f) e = -32768.0f;
   return (int16_t)e;
 }
-// aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话，3=连续说话超硬上限(oled-9.26)。
+// aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话，3=连续说话超硬上限(oled-9.26，9.29已移除不再产生)。
 static uint8_t  aiStopReason = 0;
 // oled-8.03：本地 VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
 // 用户「说完再按一次」想兜底提交时，VAD 可能已经抢先自动提交了；这补按会在
@@ -5073,16 +5074,8 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
                (unsigned)wall, (unsigned)aiVadSpeechMs, (int)aiVadNoise, (int)thr);
       return true;
     }
-    // oled-9.28：真实墙钟硬上限。9.27 用 aiVadSpeechMs（只在 rms>门限才累加），
-    // 残留电视声忽高忽低使其只累计到 12.76s、没到 15s，硬上限没触发 → 一路录满 30s。
-    // 改用 wall 后开口满 15s 必触发，任何噪声都不可能再录满 30s。
-    if (wall >= AI_VAD_MAX_SPEECH_MS) {
-      aiStopReason = 3;
-      espEvent("[vad] max-speech ms=%ums wall=%ums rms=%d rmsR=%u thr=%d",
-               (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms,
-               (unsigned)aiVadRmsR, (int)thr);
-      return true;
-    }
+    // oled-9.29：移除 15s 硬上限——提问时长上限恢复由 recMaxSec(30s) 控制，
+    // 与「按住说话/远程录音」一致。说完自动停仍由下方累计静音(vad-silence)负责。
     if (!aiVadSpeech) {
       if (wall < AI_VAD_GUARD_MS) {
         // 首窗不参与噪声学习，防止用户一按就说话污染背景估计。
