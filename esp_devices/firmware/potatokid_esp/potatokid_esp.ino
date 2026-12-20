@@ -359,8 +359,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           OLED 覆盖屏显示 8 位大数字(2分钟)，配 /pair 页面输码换 30 天绑定 cookie。
 // oled-9.24：配对码覆盖屏再按配对键即退出（不必等 2 分钟）；底部「打开 pair 输入」提示
 //           改走现有 marqueeLine 跑马灯，长文字完整可见。
+// oled-9.25：麦克风 I2S 从 16bit slot 改回 32bit stereo。INMP441 是 24bit 器件，
+//           16bit slot 下右 slot（L/R=VDD）时序错乱读出杂音；改回 32bit 后两个 slot
+//           才能都正确出数，为双麦 TDM（第二颗接右声道）打底。本版仍只读左声道
+//           （>>16 截 16bit），不做波束成形，仅验证 32bit 下单麦/右 slot 是否清晰。
+//           风险：DMA 连续块 ~5.7KB→~11.5KB，需现场看 [rec]/[kws] mic-begin 有无 NO_MEM。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.24";
+static const char *APP_VER             = "oled-9.25";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4256,10 +4261,11 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
       delay(recMicDelay[attempt]);
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    // oled-7.72：mic DMA 由 32bit stereo 降到 16bit stereo。I2S MSB 优先，
-    // 16bit slot 取的就是原来 32bit 高16位有效数据，WAV 仍是 16bit stereo；
-    // DMA 连续块需求 ~11.5KB → ~5.7KB，19KB 空闲堆下能稳定拿到。
-    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT,
+    // oled-9.25：从 16bit stereo 改回 32bit stereo。INMP441 是 24bit 器件，16bit slot
+    // 下右 slot（L/R=VDD）时序错乱读出杂音；32bit 时两个 slot 都正确出数。
+    // I2S MSB 优先，32bit slot 的高 16 位即有效样本，取左声道时 >>16。
+    // DMA 连续块需求 ~5.7KB → ~11.5KB，需实测空闲堆是否够（NO_MEM 会打日志）。
+    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
                             I2S_SLOT_MODE_STEREO);
     recMicErr = i2sMic.lastError();
     espEvent("[rec] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
@@ -4278,8 +4284,8 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 
   // 丢掉启动瞬态：DMA 刚启动的前 100ms 常有满幅毛刺，留着会顶住归一化的峰值。
   {
-    static uint8_t dump[REC_READ_FRAMES * 4];
-    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
+    static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
+    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
     while (drop) {
       size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
       size_t got = i2sMic.readBytes((char *)dump, want);
@@ -4294,17 +4300,18 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   uint32_t startedAt = millis();
   uint32_t releasedAt = 0;
   uint32_t lastUiAt = startedAt;
-  // oled-7.72：16bit stereo 后 I2S 直接给出高16位有效样本，不用再 >>16。
-  static int16_t recRaw[REC_READ_FRAMES * 2];   // 左/右声道各 16bit
+  // oled-9.25：32bit stereo，每帧 8 字节（左 32bit + 右 32bit），MSB 优先。
+  // 取左声道 >>16 得原 24bit 的高 16 位有效样本，与 16bit slot 听感一致。
+  static int32_t recRaw[REC_READ_FRAMES * 2];   // 左/右声道各 32bit slot
   while (len < dataCap) {
     size_t framesWant = (dataCap - len) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
-    size_t got = i2sMic.readBytes((char *)recRaw, framesWant * 4);
-    got -= got % 4;               // 只处理完整帧
-    size_t frames = got / 4;
+    size_t got = i2sMic.readBytes((char *)recRaw, framesWant * 8);
+    got -= got % 8;               // 只处理完整帧
+    size_t frames = got / 8;
     int16_t *dst = (int16_t *)(buf + 44 + len);
     for (size_t f = 0; f < frames; f++) {
-      dst[f] = recRaw[f * 2];     // 左声道（16bit slot 已是原 32bit 高16位）
+      dst[f] = (int16_t)(recRaw[f * 2] >> 16);  // 左声道 32bit slot 高 16 位
     }
     len += frames * 2;
     uint32_t now = millis();
@@ -4679,10 +4686,11 @@ static bool kwsOpenMic() {
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
       i2sMic.setTimeout(40);
     }
-    if (i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    // oled-9.25：改回 32bit stereo（16bit slot 右声道是杂音）。
+    if (i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO)) {
       // 丢掉 I2S 启动的满幅毛刺（与采集路径一致）。
-      static uint8_t dump[REC_READ_FRAMES * 4];
-      size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
+      static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
+      size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
       while (drop) {
         size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
         size_t got = i2sMic.readBytes((char *)dump, want);
@@ -4865,17 +4873,18 @@ void kwsService() {
   if (!kwsInMicOpen) { kwsOpenMic(); return; }
   if (i2sMic.getPort() < 0) { kwsCloseMic(); return; }   // 端口被其他路径关掉
 
-  static int16_t raw[REC_READ_FRAMES * 2];
+  // oled-9.25：32bit stereo，每帧 8 字节；取左声道 >>16。
+  static int32_t raw[REC_READ_FRAMES * 2];
   // 每轮最多两块（32ms），保证按键/屏幕不被拖住；DMA 缓冲 ~90ms 足够覆盖推理耗时。
   for (int n = 0; n < 2; n++) {
     size_t got = i2sMic.readBytes((char *)raw, sizeof(raw));
     if (!got) break;
-    got -= got % 4;
-    size_t frames = got / 4;
+    got -= got % 8;
+    size_t frames = got / 8;
     if (!frames) break;
     const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
     for (size_t f = 0; f < frames; f++) {
-      int32_t x = raw[f * 2];                 // 左声道
+      int32_t x = raw[f * 2] >> 16;           // 左声道 32bit slot 高 16 位
       if (!kwsInHpInit) { kwsInHpInit = true; kwsInHpX = x; kwsInHpY = 0.0f; }
       float y = hpA * (kwsInHpY + (float)x - (float)kwsInHpX);
       kwsInHpX = x;
@@ -5104,8 +5113,8 @@ void kwsStartCapture(bool isKws) {
       delay(micRetryDelay[attempt]);
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    // oled-7.72：同 recordAndUpload，降到 16bit stereo 减半 DMA 需求。
-    micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO);
+    // oled-9.25：同 recordAndUpload，改回 32bit stereo（16bit slot 右声道是杂音）。
+    micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
     micErr = i2sMic.lastError();
     micAttempt = attempt;
     espEvent("[kws] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
@@ -5129,8 +5138,8 @@ void kwsStartCapture(bool isKws) {
   espEvent("[kws] mic begin ok attempt=%d", micAttempt + 1);
   recCapMicOpen = true;
   // 丢启动瞬态毛刺。
-  static uint8_t dump[REC_READ_FRAMES * 4];
-  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 4;
+  static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
+  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
   while (drop) {
     size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
     size_t got = i2sMic.readBytes((char *)dump, want);
@@ -5210,21 +5219,21 @@ void kwsStepCapture() {
   if (aiRemoteCapture && !aiRemoteVad) dataCap = (size_t)REC_RATE * 2 * 5;
   size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
-  // oled-7.72：16bit stereo，同上。
-  static int16_t raw[REC_READ_FRAMES * 2];
+  // oled-9.25：32bit stereo，每帧 8 字节；取左声道 >>16。
+  static int32_t raw[REC_READ_FRAMES * 2];
   size_t lenBefore = recCapLen;   // oled-7.97：只看本轮新样本喂静音检测
   for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
     size_t framesWant = (dataCap - recCapLen) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
     if (!framesWant) break;
-    size_t got = i2sMic.readBytes((char *)raw, framesWant * 4);
-    got -= got % 4;
-    size_t frames = got / 4;
+    size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
+    got -= got % 8;
+    size_t frames = got / 8;
     if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
     uint32_t level = 0;
     for (size_t f = 0; f < frames; f++) {
-      dst[f] = raw[f * 2];
+      dst[f] = (int16_t)(raw[f * 2] >> 16);
       level += abs((int)dst[f]);
     }
     if (recIsAi && frames) aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
