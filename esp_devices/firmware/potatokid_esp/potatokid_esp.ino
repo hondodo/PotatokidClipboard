@@ -389,8 +389,20 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           本版只把「保持门限」thr*0.75 抬到 thr(90)：开口门限/底噪/对消/上传格式全不动，
 //           识别不受影响；说完后残留全落门限下 acc 快速累积约 2~3s 收尾。
 //           说话期间高能量窗(rms 181/146)仍 > 90 判尖峰扣回 acc，不会误停。
+// oled-9.31：修双麦对消「电视没消干净、人声反而变小，离远点就听不见」。
+//           现场：前后麦相距约 10cm（后=电视侧、前=人声侧），但 [vad] stat 里
+//           rmsR(参考) 与 bef(主) 同量级、aft/bef 只有 0.4~0.7，个别窗口 aft>bef（发散）。
+//           1) AEC_MU 0.25→0.10、LEAK 0.9995→0.9998：步长过大时人声的反射残留会被
+//              当成回声学进权重，等于自己把人声消掉；步长小、泄漏大后只跟慢变的电视路径。
+//           2) 电视静音（参考麦平均幅度 < 30）时冻结权重：没有电视可消时继续自适应
+//              只会学走人声；只在参考活跃（电视在响）时更新。
+//           3) 发散保护：对消后反而比输入大 25% 连续两个窗口就清零权重重来。
+//           4) VAD 电平补偿：按 bef/aft 把判定值补回（上限 2.5 倍），只影响开口/静音判定，
+//              上传音频一律不动——之前对消后 rms 常掉到 40~90，阈值 90 判不到人声。
+//           5) 开场 1 秒做一次两路互相关，打 [aec] dir lag=/corr=：lag>0 表示参考麦先收到
+//              电视声（因果对消成立）；lag<0 说明左右接反，电视进不了因果模型，只能消人声。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.30";
+static const char *APP_VER             = "oled-9.31";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4961,19 +4973,55 @@ static const uint32_t AI_VAD_STAT_MS    = 1000;
 // 设 AEC_ENABLE=false 可一键回退到 9.26（只读左声道）行为。
 static const bool     AEC_ENABLE        = true;
 static const int      AEC_LEN           = 48;    // 48 抽头 @16kHz = 3ms，覆盖电视直达+早期反射
-static const float    AEC_MU            = 0.25f; // 归一化步长（0~1，越大收敛越快但越易抖动）
-static const float    AEC_LEAK          = 0.9995f;// 权重泄漏，防止参考静音时权重漂移放大
+// oled-9.31：0.25 → 0.10。前后麦相距 10cm，人声在两路里只差约 5 个样本（反因果方向），
+// 步长过大时残留反射会被当成回声学进权重，表现为「人声被吃掉、离远点就听不见」。
+static const float    AEC_MU            = 0.10f; // 归一化步长（0~1，越大收敛越快但越易抖动）
+static const float    AEC_LEAK          = 0.9998f;// 权重泄漏，防止参考静音时权重漂移放大
 static const float    AEC_HP_HZ         = 80.0f; // 参考去 DC（电源/风噪直流分量）
+// 参考麦平均幅度低于此值 = 电视静音：此时没有东西可消，冻结自适应，别把人声学走。
+static const float    AEC_REF_MIN       = 30.0f;
+// VAD 电平补偿上限：对消压掉多少就按比例补回判定值，最多补到 2.5 倍（不改上传音频）。
+static const float    AEC_MAKEUP_MAX    = 2.5f;
 static float   aecW[AEC_LEN];                    // 自适应权重
 static float   aecX[AEC_LEN];                    // 参考信号环形缓冲（最新在 aecXi）
 static int     aecXi = 0;
 static float   aecHpY = 0.0f, aecHpPrev = 0.0f;  // 参考高通状态
+static bool    aecAdapt = true;                  // 本窗口是否允许更新权重（电视静音时冻结）
+static uint8_t aecBadWin = 0;                    // 连续「越消越大」的窗口数（发散保护）
+static float   aiVadMakeup = 1.0f;               // 对消后的电平补偿系数（仅 VAD 判定用）
+// 前后麦方向自检（只打日志，不改接线）：两麦相距约 10cm，电视那侧会先收到电视声约 5 个样本。
+// lag>0 表示参考麦(右)领先 → 因果对消成立；lag<0 说明左右接反，电视根本进不了因果模型，
+// 只能消掉两路共有的东西（人声/混响），这正是「电视没消、人声变小」的典型现场。
+static const int   AEC_LAG_MAX = 16;
+static float       aecLagSum[2 * AEC_LAG_MAX + 1];
+static int16_t     aecLagL[640], aecLagR[640];
+static int         aecLagN = 0, aecLagWin = 0;
+static bool        aecDirDone = false;
 static void aecReset() {
   for (int i = 0; i < AEC_LEN; i++) { aecW[i] = 0.0f; aecX[i] = 0.0f; }
   aecXi = 0; aecHpY = 0.0f; aecHpPrev = 0.0f;
+  aecAdapt = true; aecBadWin = 0; aiVadMakeup = 1.0f;
 }
-// 输入：d=主麦(左), x=参考麦(右)；返回对消后 int16 样本。
-static int16_t aecProcess(int16_t d, int16_t x) {
+// 累计两路互相关，满 25 个窗口（约 1 秒）打一次方向结论。
+static void aecLagWindow() {
+  for (int k = -AEC_LAG_MAX; k <= AEC_LAG_MAX; k++) {
+    float s = 0.0f;
+    for (int n = AEC_LAG_MAX; n < 640 - AEC_LAG_MAX; n++)
+      s += (float)aecLagL[n] * (float)aecLagR[n - k];
+    aecLagSum[k + AEC_LAG_MAX] += s;
+  }
+  if (aecDirDone) return;
+  if (++aecLagWin < 25) return;
+  aecDirDone = true;
+  int best = 0; float bestV = -1e30f;
+  for (int i = 0; i <= 2 * AEC_LAG_MAX; i++)
+    if (aecLagSum[i] > bestV) { bestV = aecLagSum[i]; best = i - AEC_LAG_MAX; }
+  float base = fabsf(aecLagSum[AEC_LAG_MAX]) + 1.0f;
+  espEvent("[aec] dir lag=%d corr=%.2f (%s)", best, bestV / base,
+           best >= 0 ? "ref-leads-ok" : "ref-late-check-wiring");
+}
+// 输入：d=主麦(左), x=参考麦(右)，adapt=false 时只对消不更新权重；返回对消后 int16 样本。
+static int16_t aecProcess(int16_t d, int16_t x, bool adapt) {
   // 参考去直流（一阶高通），避免 DC 常驻让权重锁死在均值上
   const float a = 1.0f / (1.0f + 2.0f * PI * AEC_HP_HZ / (float)REC_RATE);
   float xf = a * (aecHpY + (float)x - aecHpPrev);
@@ -4989,10 +5037,13 @@ static int16_t aecProcess(int16_t d, int16_t x) {
   }
   float e = (float)d - y;
   // NLMS 权重更新：w += MU * e * x / (||x||^2 + eps)，再乘泄漏
-  float muE = AEC_MU * e / x2;
-  for (int i = 0; i < AEC_LEN; i++) {
-    int idx = aecXi - i; if (idx < 0) idx += AEC_LEN;
-    aecW[i] = aecW[i] * AEC_LEAK + muE * aecX[idx];
+  // oled-9.31：adapt=false（参考麦那边没声音 = 电视静音）时不更新，只对消。
+  if (adapt) {
+    float muE = AEC_MU * e / x2;
+    for (int i = 0; i < AEC_LEN; i++) {
+      int idx = aecXi - i; if (idx < 0) idx += AEC_LEN;
+      aecW[i] = aecW[i] * AEC_LEAK + muE * aecX[idx];
+    }
   }
   if (++aecXi >= AEC_LEN) aecXi = 0;
   if (e > 32767.0f) e = 32767.0f; else if (e < -32768.0f) e = -32768.0f;
@@ -5065,6 +5116,8 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     if (aiVadAccN < 0xFFFF) aiVadAccN++;
     if (aiVadAccN < AI_VAD_WIN) continue;
     float rms = sqrtf(aiVadAccSq / (float)aiVadAccN);
+    // oled-9.31：双麦对消会确定性压低电平，判定前按比例补回来（只影响 VAD，不改上传音频）。
+    if (aiVadMakeup > 1.0f) rms *= aiVadMakeup;
     aiVadAccSq = 0.0f;
     aiVadAccN = 0;
     uint32_t wall = millis() - recCapStartAt;
@@ -5130,9 +5183,9 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       aiVadStatAt = wall;
       // oled-9.26：rmsR=右声道(仅诊断)。oled-9.27：rms=对消后判定值(喂 VAD 的就是 e)，
       // aecBefore/aecAfter=主麦对消前/后平均幅度。三者同报，现场可看对消压制了多少电视声。
-      espEvent("[vad] stat wall=%ums rms=%d rmsR=%u bef=%u aft=%u noise=%d thr=%d speech=%d ms=%ums acc=%ums",
+      espEvent("[vad] stat wall=%ums rms=%d rmsR=%u bef=%u aft=%u gain=%.2f noise=%d thr=%d speech=%d ms=%ums acc=%ums",
                (unsigned)wall, (int)rms, (unsigned)aiVadRmsR,
-               (unsigned)aecBefore, (unsigned)aecAfter, (int)aiVadNoise, (int)thr,
+               (unsigned)aecBefore, (unsigned)aecAfter, aiVadMakeup, (int)aiVadNoise, (int)thr,
                aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs, (unsigned)aiVadSilentAcc);
     }
   }
@@ -5340,9 +5393,14 @@ void kwsStepCapture() {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左，你身边）
       int16_t x = (int16_t)(raw[f * 2 + 1] >> 16);   // 参考麦（右，电视旁）
       if (aecOn) {
-        dst[f] = aecProcess(d, x);                    // 对消后信号写回上传 buffer
+        dst[f] = aecProcess(d, x, aecAdapt);          // 对消后信号写回上传 buffer
         beforeSum += (uint32_t)abs((int)d);
         afterSum  += (uint32_t)abs((int)dst[f]);
+        // oled-9.31：开场 1 秒顺手做一次两路互相关，判断电视先到哪一路（只打日志）。
+        if (!aecDirDone) {
+          aecLagL[aecLagN] = d; aecLagR[aecLagN] = x;
+          if (++aecLagN >= 640) { aecLagN = 0; aecLagWindow(); }
+        }
       } else {
         dst[f] = d;
       }
@@ -5354,6 +5412,17 @@ void kwsStepCapture() {
       aiVadRmsR = levelR / frames;   // 右声道平均绝对值，供 [vad] stat 上报
       if (aecOn) {
         aecBefore = beforeSum / frames; aecAfter = afterSum / frames;  // 本轮平均，供 stat 打印
+        // oled-9.31：电视静音（参考麦那边很轻）就冻结权重——没有电视可消，继续自适应
+        // 只会把你的人声学进权重，这正是「离远点就听不见」的来源。
+        aecAdapt = (levelR / frames) > AEC_REF_MIN;
+        // 发散保护：对消后反而比输入更大，连续两个窗口就清零重来。
+        if (aecAfter > aecBefore * 5.0f / 4.0f) { if (++aecBadWin >= 2) { aecBadWin = 0; aecReset(); } }
+        else if (aecBadWin) aecBadWin = 0;
+        // VAD 电平补偿：对消确定性压掉多少，判定时按比例补回（只影响判定，不改上传音频）。
+        float g = 1.0f;
+        if (aecAfter > 0 && aecBefore > aecAfter) g = (float)aecBefore / (float)aecAfter;
+        if (g < 1.0f) g = 1.0f; else if (g > AEC_MAKEUP_MAX) g = AEC_MAKEUP_MAX;
+        aiVadMakeup = aiVadMakeup * 0.7f + g * 0.3f;
       }
     }
     recCapLen += frames * 2;
