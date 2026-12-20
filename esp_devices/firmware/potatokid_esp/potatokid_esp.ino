@@ -364,8 +364,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           才能都正确出数，为双麦 TDM（第二颗接右声道）打底。本版仍只读左声道
 //           （>>16 截 16bit），不做波束成形，仅验证 32bit 下单麦/右 slot 是否清晰。
 //           风险：DMA 连续块 ~5.7KB→~11.5KB，需现场看 [rec]/[kws] mic-begin 有无 NO_MEM。
+// oled-9.26：看电视等持续背景声下 VAD 止血 + 双声道数据留痕（现场 9.25 验证左右 slot 都出声）。
+//           1) 连续说话硬上限 15s：电视人声持续顶住 rms 时静音收尾永远不触发，一路录满 30s；
+//              超过 15s 强制上传收尾(stopReason=3)，无论何种噪声都不会再录满 30s。真人一句话远小于 15s，不误伤。
+//           2) [vad] stat 同时打印左右声道 RMS(rmsL/rmsR)：9.25 起右声道数据已在 I2S 缓冲里，
+//              只记日志不改上传格式，为后续近场对消/波束提供真实两路数据，不再凭空定参数。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.25";
+static const char *APP_VER             = "oled-9.26";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4918,6 +4923,9 @@ static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允�
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
 static const uint32_t AI_VAD_SILENCE_MS = 1200;   // 说完后连续静音多久自动提交
 static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：取消本次提问
+// oled-9.26：连续说话硬上限。电视人声/持续噪声把 rms 顶在门限上方时，静音收尾永远不触发，
+// 一路录满 30s。超过此时长强制上传收尾（真人一句话远小于此值，不误伤）。
+static const uint32_t AI_VAD_MAX_SPEECH_MS = 15000;
 // oled-7.99：判定的高通从 40Hz 提到 100Hz。上传音频仍走 recPostProcess 的 40Hz，
 // 这里只影响「判定用」的 RMS——麦克风上电后的近直流漂移（实测约 7Hz）过 40Hz 一阶
 // 高通还剩 116 的 RMS，压在固定下限 90 上，会被当成一直在说话。
@@ -4927,7 +4935,7 @@ static const float    AI_VAD_HP_HZ      = 100.0f;
 static const uint32_t AI_VAD_GUARD_MS   = 40; // 仅隔离首个硬件瞬态窗口，不拿开场语音标定底噪
 // 采集期每秒打一行 [vad] stat，事后按现场对阈值。
 static const uint32_t AI_VAD_STAT_MS    = 1000;
-// aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话。
+// aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话，3=连续说话超硬上限(oled-9.26)。
 static uint8_t  aiStopReason = 0;
 // oled-8.03：本地 VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
 // 用户「说完再按一次」想兜底提交时，VAD 可能已经抢先自动提交了；这补按会在
@@ -4952,6 +4960,8 @@ static float    aiVadNoise = 0.0f;
 static float    aiVadHpY = 0.0f;
 static int32_t  aiVadHpX = 0;
 static bool     aiVadHpInit = false;
+// oled-9.26：右声道 RMS 累加（采集循环里写，aiVadFeed 的 stat 日志读），仅诊断用。
+static uint32_t aiVadRmsR = 0;
 
 // 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
 static void aiVadArm(bool autoMode) {
@@ -4967,6 +4977,7 @@ static void aiVadArm(bool autoMode) {
   aiVadHpY = 0.0f;
   aiVadHpX = 0;
   aiVadHpInit = false;
+  aiVadRmsR = 0;
   aiStopReason = 0;
 }
 
@@ -5019,6 +5030,15 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     } else if (rms > thr * 0.75f) { // 已确认讲话用较低保持门限，保留轻声尾音
       aiVadSilentSince = 0;
       if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
+      // oled-9.26：连续说话硬上限。电视人声/持续噪声把 rms 一直顶在门限上方时，
+      // aiVadSilentSince 反复清零、静音收尾永不触发，旧逻辑只能录满 30s。超时强制上传。
+      if (aiVadSpeechMs >= AI_VAD_MAX_SPEECH_MS) {
+        aiStopReason = 3;
+        espEvent("[vad] max-speech ms=%ums wall=%ums rms=%d rmsR=%u thr=%d",
+                 (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms,
+                 (unsigned)aiVadRmsR, (int)thr);
+        return true;
+      }
     } else if (!aiVadSilentSince) {
       aiVadSilentSince = millis();
     } else if (aiVadSpeechMs >= AI_VAD_MIN_SPEECH_MS
@@ -5032,8 +5052,10 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     // 每秒一行现场：判成什么、阈值离底噪多远，事后一眼能对上。
     if (wall - aiVadStatAt >= AI_VAD_STAT_MS) {
       aiVadStatAt = wall;
-      espEvent("[vad] stat wall=%ums rms=%d noise=%d thr=%d speech=%d ms=%ums",
-               (unsigned)wall, (int)rms, (int)aiVadNoise, (int)thr,
+      // oled-9.26：rms=左声道(判定用)，rmsR=右声道(仅诊断)。两路同时上报，
+      // 现场可看出电视声在两路的能量分布，为后续对消/波束定参数提供真实依据。
+      espEvent("[vad] stat wall=%ums rmsL=%d rmsR=%u noise=%d thr=%d speech=%d ms=%ums",
+               (unsigned)wall, (int)rms, (unsigned)aiVadRmsR, (int)aiVadNoise, (int)thr,
                aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs);
     }
   }
@@ -5232,11 +5254,17 @@ void kwsStepCapture() {
     if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
     uint32_t level = 0;
+    // oled-9.26：右声道只做诊断，不写进上传 buffer（WAV 仍是单声道）。
+    uint32_t levelR = 0;
     for (size_t f = 0; f < frames; f++) {
       dst[f] = (int16_t)(raw[f * 2] >> 16);
       level += abs((int)dst[f]);
+      levelR += (uint32_t)abs((int)(int16_t)(raw[f * 2 + 1] >> 16));  // 右声道 slot
     }
-    if (recIsAi && frames) aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
+    if (recIsAi && frames) {
+      aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
+      aiVadRmsR = levelR / frames;   // 右声道平均绝对值，供 [vad] stat 上报
+    }
     recCapLen += frames * 2;
   }
   // 智能提问（自动检测静音提交）：说完就收尾。检测到一直没说话时直接丢弃，
@@ -5277,6 +5305,7 @@ void kwsFinishCapture() {
   // oled-7.97：静音检测的两种自动收尾单独标注，便于现场核对误判。
   const char *stopBy = aiStopReason == 1 ? "vad-silence"
                      : aiStopReason == 2 ? "vad-no-speech"
+                     : aiStopReason == 3 ? "vad-maxspeech"
                      : (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key";
   uint8_t stopReason = aiStopReason;
   aiStopReason = 0;
