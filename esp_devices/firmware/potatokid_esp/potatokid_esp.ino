@@ -369,8 +369,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //              超过 15s 强制上传收尾(stopReason=3)，无论何种噪声都不会再录满 30s。真人一句话远小于 15s，不误伤。
 //           2) [vad] stat 同时打印左右声道 RMS(rmsL/rmsR)：9.25 起右声道数据已在 I2S 缓冲里，
 //              只记日志不改上传格式，为后续近场对消/波束提供真实两路数据，不再凭空定参数。
+// oled-9.27：双麦 NLMS 自适应对消（仅 AI 提问采集路径）。参考麦=右声道(电视旁)、主麦=左声道(你身边)，
+//           从主麦里减掉与参考相关的电视声，误差 e 写回上传 buffer 并喂给 VAD。
+//           摆位现场已验证有效（识别从电视台词变成用户本人说话）。48 抽头 float（FPU），
+//           默认开启，AEC_ENABLE=false 可一键回退。诊断 [vad] stat 加 aecBefore/aecAfter。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.26";
+static const char *APP_VER             = "oled-9.27";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4935,6 +4939,51 @@ static const float    AI_VAD_HP_HZ      = 100.0f;
 static const uint32_t AI_VAD_GUARD_MS   = 40; // 仅隔离首个硬件瞬态窗口，不拿开场语音标定底噪
 // 采集期每秒打一行 [vad] stat，事后按现场对阈值。
 static const uint32_t AI_VAD_STAT_MS    = 1000;
+
+// ============ 双麦 NLMS 自适应对消（oled-9.27，仅 AI 提问静音提交路径） ============
+// 摆位：参考麦=右声道(电视旁)，主麦=左声道(你身边)。主麦里是「你的话+电视声」，
+// 参考麦主要是电视声。NLMS 用参考自适应逼近主麦里的电视成分，误差 e=主麦-估计
+// 即「消掉电视后你的话」，写回上传 buffer 与 VAD 判定。
+// 设 AEC_ENABLE=false 可一键回退到 9.26（只读左声道）行为。
+static const bool     AEC_ENABLE        = true;
+static const int      AEC_LEN           = 48;    // 48 抽头 @16kHz = 3ms，覆盖电视直达+早期反射
+static const float    AEC_MU            = 0.25f; // 归一化步长（0~1，越大收敛越快但越易抖动）
+static const float    AEC_LEAK          = 0.9995f;// 权重泄漏，防止参考静音时权重漂移放大
+static const float    AEC_HP_HZ         = 80.0f; // 参考去 DC（电源/风噪直流分量）
+static float   aecW[AEC_LEN];                    // 自适应权重
+static float   aecX[AEC_LEN];                    // 参考信号环形缓冲（最新在 aecXi）
+static int     aecXi = 0;
+static float   aecHpY = 0.0f, aecHpPrev = 0.0f;  // 参考高通状态
+static void aecReset() {
+  for (int i = 0; i < AEC_LEN; i++) { aecW[i] = 0.0f; aecX[i] = 0.0f; }
+  aecXi = 0; aecHpY = 0.0f; aecHpPrev = 0.0f;
+}
+// 输入：d=主麦(左), x=参考麦(右)；返回对消后 int16 样本。
+static int16_t aecProcess(int16_t d, int16_t x) {
+  // 参考去直流（一阶高通），避免 DC 常驻让权重锁死在均值上
+  const float a = 1.0f / (1.0f + 2.0f * PI * AEC_HP_HZ / (float)REC_RATE);
+  float xf = a * (aecHpY + (float)x - aecHpPrev);
+  aecHpPrev = (float)x; aecHpY = xf;
+  aecX[aecXi] = xf;
+  // y = w·x（点积，环形对齐：aecW[i] 对应 aecX[aecXi-i]）
+  float y = 0.0f;
+  float x2 = 1e-6f;
+  for (int i = 0; i < AEC_LEN; i++) {
+    int idx = aecXi - i; if (idx < 0) idx += AEC_LEN;
+    y += aecW[i] * aecX[idx];
+    x2 += aecX[idx] * aecX[idx];
+  }
+  float e = (float)d - y;
+  // NLMS 权重更新：w += MU * e * x / (||x||^2 + eps)，再乘泄漏
+  float muE = AEC_MU * e / x2;
+  for (int i = 0; i < AEC_LEN; i++) {
+    int idx = aecXi - i; if (idx < 0) idx += AEC_LEN;
+    aecW[i] = aecW[i] * AEC_LEAK + muE * aecX[idx];
+  }
+  if (++aecXi >= AEC_LEN) aecXi = 0;
+  if (e > 32767.0f) e = 32767.0f; else if (e < -32768.0f) e = -32768.0f;
+  return (int16_t)e;
+}
 // aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话，3=连续说话超硬上限(oled-9.26)。
 static uint8_t  aiStopReason = 0;
 // oled-8.03：本地 VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
@@ -4962,6 +5011,8 @@ static int32_t  aiVadHpX = 0;
 static bool     aiVadHpInit = false;
 // oled-9.26：右声道 RMS 累加（采集循环里写，aiVadFeed 的 stat 日志读），仅诊断用。
 static uint32_t aiVadRmsR = 0;
+// oled-9.27：对消前后主麦能量（诊断：判断对消是否生效/过度消除）。
+static uint32_t aecBefore = 0, aecAfter = 0;
 
 // 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
 static void aiVadArm(bool autoMode) {
@@ -4979,6 +5030,8 @@ static void aiVadArm(bool autoMode) {
   aiVadHpInit = false;
   aiVadRmsR = 0;
   aiStopReason = 0;
+  aecReset();   // oled-9.27：每次提问重置 NLMS 权重/环形缓冲
+  aecBefore = 0; aecAfter = 0;
 }
 
 // 喂一段刚采到的 PCM（左声道 16bit），返回 true = 该立即收尾。
@@ -5052,10 +5105,11 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     // 每秒一行现场：判成什么、阈值离底噪多远，事后一眼能对上。
     if (wall - aiVadStatAt >= AI_VAD_STAT_MS) {
       aiVadStatAt = wall;
-      // oled-9.26：rms=左声道(判定用)，rmsR=右声道(仅诊断)。两路同时上报，
-      // 现场可看出电视声在两路的能量分布，为后续对消/波束定参数提供真实依据。
-      espEvent("[vad] stat wall=%ums rmsL=%d rmsR=%u noise=%d thr=%d speech=%d ms=%ums",
-               (unsigned)wall, (int)rms, (unsigned)aiVadRmsR, (int)aiVadNoise, (int)thr,
+      // oled-9.26：rmsR=右声道(仅诊断)。oled-9.27：rms=对消后判定值(喂 VAD 的就是 e)，
+      // aecBefore/aecAfter=主麦对消前/后平均幅度。三者同报，现场可看对消压制了多少电视声。
+      espEvent("[vad] stat wall=%ums rms=%d rmsR=%u bef=%u aft=%u noise=%d thr=%d speech=%d ms=%ums",
+               (unsigned)wall, (int)rms, (unsigned)aiVadRmsR,
+               (unsigned)aecBefore, (unsigned)aecAfter, (int)aiVadNoise, (int)thr,
                aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs);
     }
   }
@@ -5256,14 +5310,28 @@ void kwsStepCapture() {
     uint32_t level = 0;
     // oled-9.26：右声道只做诊断，不写进上传 buffer（WAV 仍是单声道）。
     uint32_t levelR = 0;
+    // oled-9.27：仅 AI 提问静音提交路径启用双麦对消；普通留言/训练采集只读左声道。
+    bool aecOn = AEC_ENABLE && aiVadAuto && recIsAi;
+    uint32_t beforeSum = 0, afterSum = 0;
     for (size_t f = 0; f < frames; f++) {
-      dst[f] = (int16_t)(raw[f * 2] >> 16);
+      int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左，你身边）
+      int16_t x = (int16_t)(raw[f * 2 + 1] >> 16);   // 参考麦（右，电视旁）
+      if (aecOn) {
+        dst[f] = aecProcess(d, x);                    // 对消后信号写回上传 buffer
+        beforeSum += (uint32_t)abs((int)d);
+        afterSum  += (uint32_t)abs((int)dst[f]);
+      } else {
+        dst[f] = d;
+      }
       level += abs((int)dst[f]);
-      levelR += (uint32_t)abs((int)(int16_t)(raw[f * 2 + 1] >> 16));  // 右声道 slot
+      levelR += (uint32_t)abs((int)x);
     }
     if (recIsAi && frames) {
       aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
       aiVadRmsR = levelR / frames;   // 右声道平均绝对值，供 [vad] stat 上报
+      if (aecOn) {
+        aecBefore = beforeSum / frames; aecAfter = afterSum / frames;  // 本轮平均，供 stat 打印
+      }
     }
     recCapLen += frames * 2;
   }
