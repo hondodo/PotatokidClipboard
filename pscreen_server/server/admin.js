@@ -5654,6 +5654,37 @@ function attachAdmin(app, options = {}) {
         const bytesPerSec = (Number(rate) || 16000) * 2;
         return Math.max(0, Math.round(((Number(size) || 0) - 44) * 1000 / bytesPerSec));
     }
+    /** 从 WAV 头读真实采样率/声道数/位深按真实通道数算时长，兼容双声道。 */
+    function wavMsFromHeader(head, size) {
+        if (!head || head.length < 44) return 0;
+        if (head.slice(0, 4).toString('ascii') !== 'RIFF'
+            || head.slice(8, 12).toString('ascii') !== 'WAVE') return 0;
+        const channels = head.readUInt16LE(22);
+        const rate = head.readUInt32LE(24);
+        const bits = head.readUInt16LE(34);
+        if (!channels || !rate || !bits) return 0;
+        const bytesPerSec = rate * channels * (bits / 8);
+        return Math.max(0, Math.round(((Number(size) || 0) - 44) * 1000 / bytesPerSec));
+    }
+    /**
+     * 录音真实时长：优先用上传时固件带上来的墙钟 ms（存进索引）；
+     * 否则读本地 WAV 头按真实通道数算；两者都没有再退回单声道估算。
+     */
+    function audioMsFor(safeId, name, size, localPath) {
+        const hit = readAudioIndex()[`${safeId}/${name}`];
+        if (hit && Number(hit.ms) > 0) return Number(hit.ms);
+        if (localPath) {
+            try {
+                const fd = fs.openSync(localPath, 'r');
+                const head = Buffer.alloc(44);
+                fs.readSync(fd, head, 0, 44, 0);
+                fs.closeSync(fd);
+                const wavMs = wavMsFromHeader(head, size);
+                if (wavMs > 0) return wavMs;
+            } catch (_) { /* 读不到头就退回估算 */ }
+        }
+        return audioMsFromSize(size);
+    }
 
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
     function yuntuAudioUrl(fileId) {
@@ -5910,6 +5941,14 @@ function attachAdmin(app, options = {}) {
                     fs.unlinkSync(path.join(espAudioDir, item.n));
                 }
             } catch (_) { /* 忽略清理错误 */ }
+            // oled-9.39：把固件上传时带上的真实墙钟时长写进索引，列表直接显示，
+            // 不再按单声道从文件大小反推（双声道会被算成 2 倍）。转发成功时保留该字段。
+            {
+                const index = readAudioIndex();
+                const prev = index[`${safeId}/${name}`] || {};
+                index[`${safeId}/${name}`] = Object.assign(prev, { ms, ts: nowMs() });
+                writeAudioIndex(index);
+            }
             // 转发到 yuntu，成功后删本地；失败保留本地兜底。
             if (forward && readYuntuConfig().audioEnabled) {
                 try {
@@ -5917,7 +5956,8 @@ function attachAdmin(app, options = {}) {
                         path.join(espAudioDir, name), `esp_audio/${safeId}/${name}`);
                     if (result && result.id) {
                         const index = readAudioIndex();
-                        index[`${safeId}/${name}`] = { id: result.id, ts: nowMs() };
+                        const prev = index[`${safeId}/${name}`] || {};
+                        index[`${safeId}/${name}`] = Object.assign(prev, { id: result.id, ts: nowMs() });
                         writeAudioIndex(index);
                         try { fs.unlinkSync(path.join(espAudioDir, name)); } catch (_) { /* 已删 */ }
                     }
@@ -5950,7 +5990,7 @@ function attachAdmin(app, options = {}) {
                         ts: Number(ts) || 0,
                         slot: Number(slot) || 0,
                         size,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, n, size, path.join(espAudioDir, n)),
                         url: `/api/admin/esp/audio/${encodeURIComponent(n)}`,
                     };
                 })
@@ -5973,7 +6013,7 @@ function attachAdmin(app, options = {}) {
                         ts: Number(ts) || Date.parse(item.createdAt) || 0,
                         slot: Number(slot) || 0,
                         size,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, name, size),
                         url: yuntuAudioUrl(item.id),
                         remote: true,
                     };
@@ -6022,7 +6062,7 @@ function attachAdmin(app, options = {}) {
                     return {
                         name,
                         ts: Number(name.slice(safeId.length + 1).split('_')[0]) || Date.parse(item.createdAt) || 0,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, name, size),
                         size,
                         url: yuntuAudioUrl(item.id) || `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`,
                     };
@@ -6041,7 +6081,7 @@ function attachAdmin(app, options = {}) {
                     return {
                         name: n,
                         ts: Number(n.slice(safeId.length + 1).split('_')[0]) || 0,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, n, size, path.join(espAudioDir, n)),
                         size,
                         url: `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(n)}`,
                     };
@@ -7089,7 +7129,7 @@ function attachAdmin(app, options = {}) {
                     return {
                         name,
                         ts: Number(name.slice(safeId.length + 1).split('_')[0]) || Date.parse(item.createdAt) || 0,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, name, size),
                         size,
                         url: yuntuAudioUrl(item.id)
                             || `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(name)}`,
@@ -7109,7 +7149,7 @@ function attachAdmin(app, options = {}) {
                     return {
                         name: n,
                         ts: Number(n.slice(safeId.length + 1).split('_')[0]) || 0,
-                        ms: audioMsFromSize(size),
+                        ms: audioMsFor(safeId, n, size, path.join(espAudioDir, n)),
                         size,
                         url: `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}&name=${encodeURIComponent(n)}`,
                     };
