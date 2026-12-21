@@ -486,7 +486,10 @@ bool btnStatesInit = false;
 static const uint32_t REC_RATE            = 16000;
 // 每次读 256 帧（32bit × 左右声道 = 8 字节/帧），转成 256 个 16bit 采样。
 static const size_t   REC_READ_FRAMES     = 256;
-static const uint32_t REC_SKIP_MS         = 100;   // 丢掉 I2S 起的满幅毛刺
+static const uint32_t REC_SKIP_MS         = 100;   // 仅用于无法复用常驻麦克风时的启动毛刺保护
+// AI 提问优先复用常驻唤醒词采样，保留最近一小段预录，避免快速开口被截掉。
+// 预录直接复用现有 kwsInRing，不新增 PSRAM 大缓冲；没有常驻麦克风时仍走旧路径。
+static const uint32_t REC_PREROLL_MS      = 240;
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
@@ -548,6 +551,7 @@ size_t   recCapLen = 0;           // 已写入的 PCM 字节数
 uint32_t recCapStartAt = 0;
 uint32_t recCapUiAt = 0;       // oled-7.58：采集屏 250ms 节流，避免刷屏拖慢采样
 bool     recCapMicOpen = false;
+bool     recMicReused = false;  // 本次录音复用常驻唤醒词 I2S，收尾时不能 end()
 
 // 新留言未读数：心跳下发，>0 时状态栏右上角显示角标，新留言播短提示音。
 int  inboxUnread = 0;
@@ -4901,6 +4905,8 @@ static void kwsInRun() {
 
 // 主循环每轮调用：按块读麦克风填环形缓冲；每 500ms 推理一次。
 void kwsService() {
+  // 录音复用常驻 I2S 时，录音状态机独占 readBytes；不要让唤醒词服务再次读/关同一端口。
+  if (recCapMicOpen) return;
   if (kwsInPaused()) { kwsCloseMic(); return; }
   if (!kwsInRing) {
     kwsInRing = (int16_t *)ps_malloc(KWS_INFER_SAMPLES * 2);
@@ -5232,12 +5238,17 @@ void kwsStartCapture(bool isKws) {
     return;
   }
   espEvent("[kws] pass start-mic");
-  kwsCloseMic();   // 常驻监听先让出麦克风，采集路径自己 begin
+  // 已有常驻唤醒词麦克风时直接复用；只有常驻未打开才走旧 begin 路径。
+  // 这样不新增任务/栈/DMA，也避免 begin/end 反复泄漏内部 DMA 内存。
+  const bool reuseMic = kwsInMicOpen && kwsInRing;
+  recMicReused = reuseMic;
+  if (!reuseMic) kwsCloseMic();
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
     // oled-7.64：定位 pass 后闪退——PSRAM 分配失败会直接弹 toast 退回主屏。
     espEvent("[kws] fail nomem need=%u free=%u", (unsigned)(dataCap + 44), (unsigned)ESP.getFreePsram());
+    recMicReused = false;
     oledToast("采集", "内存不足", "PSRAM 分配失败");
     return;
   }
@@ -5271,7 +5282,12 @@ void kwsStartCapture(bool isKws) {
   int micErr = 0;
   int micAttempt = 0;
   static const uint16_t micRetryDelay[3] = { 80, 500, 1500 };
-  for (int attempt = 0; attempt < 3; attempt++) {
+  if (reuseMic) {
+    micOk = true;
+    micAttempt = -1;
+    espEvent("[kws] reuse resident mic port=%d heap=%u", (int)i2sMic.getPort(),
+             (unsigned)ESP.getFreeHeap());
+  } else for (int attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) {
       i2sMic.end();              // 清掉上一轮失败残留的半初始化状态
       delay(micRetryDelay[attempt]);
@@ -5293,6 +5309,7 @@ void kwsStartCapture(bool isKws) {
     recCapBuf = nullptr;
     recBusy = false;
     recCapMicOpen = false;
+    recMicReused = false;
     // oled-7.72：删掉自动重启兜底。现场日志证明 NO_MEM 是内部 SRAM 被常驻
     // 任务栈挤占所致，重启后 heap 依然 ~19KB，重启只会造成「一按就重启」死循环。
     espEvent("[kws] mic NO reboot err=%d heap=%u", micErr, (unsigned)ESP.getFreeHeap());
@@ -5301,16 +5318,31 @@ void kwsStartCapture(bool isKws) {
   }
   espEvent("[kws] mic begin ok attempt=%d", micAttempt + 1);
   recCapMicOpen = true;
-  // 丢启动瞬态毛刺。
-  static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
-  size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
-  while (drop) {
-    size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
-    size_t got = i2sMic.readBytes((char *)dump, want);
-    if (!got) { delay(1); continue; }
-    drop -= got;
+  // 仅旧 begin 路径需要丢 DMA 启动毛刺；常驻路径不重启 I2S，不再人为延迟录音。
+  if (!reuseMic) {
+    static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
+    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
+    while (drop) {
+      size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
+      size_t got = i2sMic.readBytes((char *)dump, want);
+      if (!got) { delay(1); continue; }
+      drop -= got;
+    }
   }
-  recCapStartAt = millis();   // 丢完毛刺再计时
+  // 常驻环形缓冲目前只作为安全预录来源；先复制最近不超过 REC_PREROLL_MS 的样本。
+  // 录音容量已按 recMaxSec 分配，额外预录最多 240ms，绝不新增大块内存。
+  size_t prerollFrames = 0;
+  if (reuseMic && recIsAi && kwsInRing && kwsInPos) {
+    prerollFrames = min((size_t)REC_RATE * REC_PREROLL_MS / 1000, (size_t)KWS_INFER_SAMPLES);
+    const size_t start = (kwsInPos + KWS_INFER_SAMPLES - prerollFrames) % KWS_INFER_SAMPLES;
+    int16_t *dst = (int16_t *)(recCapBuf + 44);
+    for (size_t i = 0; i < prerollFrames; i++) dst[i] = kwsInRing[(start + i) % KWS_INFER_SAMPLES];
+    recCapLen = prerollFrames * sizeof(int16_t);
+    espEvent("[kws] resident preroll=%ums bytes=%u", (unsigned)(prerollFrames * 1000 / REC_RATE),
+             (unsigned)recCapLen);
+  }
+  // 预录已占用这段时间轴，避免下一轮按 expected 误等 240ms、造成 DMA 溢出丢掉刚开始的话。
+  recCapStartAt = millis() - (uint32_t)(prerollFrames * 1000 / REC_RATE);
   recCapUiAt = 0;
   // oled-7.64：走到这里=采集真正开始且屏幕画了「采集中」；
   // 若用户仍看到闪回主屏，说明是主循环 drawMain 覆盖了覆盖层，不是启动失败。
@@ -5460,7 +5492,12 @@ void kwsStepCapture() {
 void kwsFinishCapture() {
   if (!recCapMicOpen) return;
   recCapMicOpen = false;
-  i2sMic.end();
+  // 复用常驻 I2S 时只结束录音消费者，不能 end()；否则会破坏唤醒词常驻链路。
+  if (recMicReused) {
+    recMicReused = false;
+  } else {
+    i2sMic.end();
+  }
   bool isKws = recIsKws;   // 保留启动时的通道选择
   if (recIsAi) espEvent("[ai-trace] sid=%u record-end wallMs=%u audioMs=%u remote=%d",
       (unsigned)aiSid, (unsigned)(millis() - recCapStartAt),
