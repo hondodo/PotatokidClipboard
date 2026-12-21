@@ -411,7 +411,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           1.2 秒。改用峰值跟随：峰值每窗衰减 1/4 门限，最近约 200ms 有过超门限能量就继续说话，
 //           真正的停顿要连续 1.2 秒没有任何超门限能量才收尾。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.35";
+static const char *APP_VER             = "oled-9.36";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4954,9 +4954,9 @@ void kwsService() {
 // 40Hz 高通后算 RMS，与自适应噪声底比较，判断「在说话 / 说完了」。
 // 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
 static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
-static const float    AI_VAD_MIN_RMS    = 120.0f; // 绝对下限：避免电子底噪贴着门限被当作说话
-static const float    AI_VAD_NOISE_MULT = 4.0f;   // 高于噪声底 4 倍才算说话，降低安静房间误触发
-static const uint8_t  AI_VAD_SPEECH_WIN = 2;      // 连续 2 窗（80ms）才认开口
+static const float    AI_VAD_MIN_RMS    = 220.0f; // 安静房间底噪仍高时，避免把电子噪声当成说话
+static const float    AI_VAD_NOISE_MULT = 5.0f;   // 高于噪声底 5 倍才算说话
+static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 连续 3 窗（120ms）才认开口
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
 // 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
@@ -4980,7 +4980,7 @@ static const uint32_t AI_VAD_STAT_MS    = 1000;
 // 参考麦主要是电视声。NLMS 用参考自适应逼近主麦里的电视成分，误差 e=主麦-估计
 // 即「消掉电视后你的话」，写回上传 buffer 与 VAD 判定。
 // 设 AEC_ENABLE=false 可一键回退到 9.26（只读左声道）行为。
-static const bool     AEC_ENABLE        = true;
+static const bool     AEC_ENABLE        = false; // 安静环境先禁用双麦自适应，避免参考噪声污染主麦
 static const int      AEC_LEN           = 48;    // 48 抽头 @16kHz = 3ms，覆盖电视直达+早期反射
 // oled-9.31：0.25 → 0.10。前后麦相距 10cm，人声在两路里只差约 5 个样本（反因果方向），
 // 步长过大时残留反射会被当成回声学进权重，表现为「人声被吃掉、离远点就听不见」。
