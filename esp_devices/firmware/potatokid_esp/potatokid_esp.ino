@@ -411,7 +411,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           1.2 秒。改用峰值跟随：峰值每窗衰减 1/4 门限，最近约 200ms 有过超门限能量就继续说话，
 //           真正的停顿要连续 1.2 秒没有任何超门限能量才收尾。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.33";
+static const char *APP_VER             = "oled-9.34";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
