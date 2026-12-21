@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.40";
+static const char *APP_VER             = "oled-9.41";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5014,7 +5014,8 @@ void kwsService() {
 // 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
 static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
 static const float    AI_VAD_MIN_RMS    = 220.0f; // 安静房间底噪仍高时，避免把电子噪声当成说话
-static const float    AI_VAD_NOISE_MULT = 5.0f;   // 高于噪声底 5 倍才算说话
+static const float    AI_VAD_NOISE_MULT = 3.0f;   // 电视背景下不再用 5 倍噪声底压死人声
+static const float    AI_VAD_MAX_RMS    = 260.0f; // 动态噪声底上限，避免电视把阈值抬到人声之上
 static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 连续 3 窗（120ms）才认开口
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
 // 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
@@ -5189,8 +5190,11 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     aiVadAccSq = 0.0f;
     aiVadAccN = 0;
     uint32_t wall = millis() - recCapStartAt;
+    // 电视持续播放时，动态噪声底可能被抬到 100 以上；既不能让倍数过高
+    // 把人声挡掉，也不能让背景声无限抬高阈值。上限只约束 VAD 判定，不改上传音频。
     float thr = aiVadNoise * AI_VAD_NOISE_MULT;
     if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
+    if (thr > AI_VAD_MAX_RMS) thr = AI_VAD_MAX_RMS;
     // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
     // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
     // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
@@ -5219,7 +5223,16 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       } else {
         aiVadHits = 0;
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
-        if (rms < thr * 0.6f) aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
+        // 只跟随低于当前判定阈值的窗口，且限制噪声底上升速度；电视声不能在几秒内
+        // 把阈值推到人声之上。人声窗口不参与学习，避免开口后门限继续被抬高。
+        if (rms < thr * 0.6f) {
+          float nextNoise = aiVadNoise * 0.92f + rms * 0.08f;
+          if (nextNoise > aiVadNoise + 8.0f) nextNoise = aiVadNoise + 8.0f;
+          if (nextNoise > AI_VAD_MAX_RMS / AI_VAD_NOISE_MULT) {
+            nextNoise = AI_VAD_MAX_RMS / AI_VAD_NOISE_MULT;
+          }
+          aiVadNoise = nextNoise;
+        }
       }
     } else {
       // oled-9.33：说话保持改成「峰值跟随」——语音每 40ms 窗起伏极大（现场 60~313），
