@@ -1146,13 +1146,11 @@
           <button class="btn small" id="ai-history-clear" type="button">清空当前</button>
           <span class="hint" id="ai-history-count">—</span>
         </div>
-        <div style="padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px;margin-bottom:10px">
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-            <button class="btn small primary" id="ai-test-btn" type="button">远程录音提问（自动检测结束）</button>
-            <select id="ai-test-dev"><option value="">选择要测试的 ESP 主机</option></select>
-            <span class="hint" id="ai-test-status"></span>
-          </div>
-          <p class="hint" style="margin:6px 0 10px">经确认后让主机开麦录音，检测到说完即自动上传提问；一直不说话约 8 秒后自动取消，最长 30 秒。忙碌拒绝，90 秒未领取取消。需 oled-8.00 或更新固件</p>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px">
+          <button class="btn small primary" id="ai-test-btn" type="button">远程录音提问（自动检测结束）</button>
+          <select id="ai-test-dev"><option value="">选择要测试的 ESP 主机</option></select>
+          <span class="hint" id="ai-test-status"></span>
+          <span class="hint" style="flex-basis:100%">经确认后让主机开麦录音，检测到说完即自动上传提问；一直不说话约 8 秒后自动取消，最长 30 秒。忙碌拒绝，90 秒未领取取消。需 oled-8.00 或更新固件</span>
         </div>
         <div id="ai-msg-rec-group" style="padding:8px 10px;border:1px solid rgba(128,128,128,.28);border-radius:8px;margin-bottom:10px">
           <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -1283,7 +1281,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261217kwsclear"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261221recgroup"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261221askhint"></script>
   <script src="admin_js/16-music.js?v=20261217unifyplay"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
