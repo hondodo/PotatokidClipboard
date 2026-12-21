@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.42";
+static const char *APP_VER             = "oled-9.43";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5014,11 +5014,11 @@ void kwsService() {
 // 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
 static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
 static const float    AI_VAD_MIN_RMS    = 110.0f; // 远场人声约100~170 RMS，降低固定下限以允许远距离开口
-static const float    AI_VAD_NOISE_MULT = 3.0f;   // 电视背景下不再用 5 倍噪声底压死人声
-static const float    AI_VAD_MAX_RMS    = 260.0f; // 动态噪声底上限，避免电视把阈值抬到人声之上
+static const float    AI_VAD_NOISE_MULT = 2.4f;   // 降低电视背景下噪声底对远场人声的压制
+static const float    AI_VAD_MAX_RMS    = 190.0f; // 动态噪声底上限，避免右侧电视把阈值抬高
 static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 强人声连续 3 窗（120ms）才认开口
 static const uint8_t  AI_VAD_WEAK_SPEECH_WIN = 5; // 低电平远场人声连续 5 窗（200ms），抑制电视单个波峰误触发
-static const float    AI_VAD_WEAK_RMS = 180.0f;   // 低于此值按远场弱人声处理
+static const float    AI_VAD_WEAK_RMS = 170.0f;   // 低于此值按远场弱人声处理
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
 // 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
@@ -5199,6 +5199,9 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     float thr = aiVadNoise * AI_VAD_NOISE_MULT;
     if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
     if (thr > AI_VAD_MAX_RMS) thr = AI_VAD_MAX_RMS;
+    // 右麦靠近电视时，噪声底可能短时升高；远场人声仍以主麦连续性为准，
+    // 不让单次背景估计把阈值推过远场标定上限。
+    if (thr > AI_VAD_WEAK_RMS) thr = AI_VAD_WEAK_RMS;
     // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
     // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
     // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
@@ -5530,6 +5533,8 @@ void kwsStepCapture() {
         float mainMean = (float)mainAbs / (float)(f + 1);
         float refMean = (float)refAbs / (float)(f + 1);
         bool refDominant = refMean > mainMean * 1.35f && refMean > AEC_REF_MIN;
+        // 电视侧参考麦明显更强时才消除；旁路时不更新 NLMS，避免把人声学进背景模型。
+        aecAdapt = refDominant;
         dst[f] = refDominant ? aecProcess(d, x, aecAdapt) : d;
         beforeSum += (uint32_t)abs((int)d);
         afterSum  += (uint32_t)abs((int)dst[f]);
