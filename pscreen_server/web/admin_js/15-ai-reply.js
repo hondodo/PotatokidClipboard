@@ -1067,6 +1067,31 @@
         if (btn) btn.disabled = false;
       }
     });
+    // oled-9.38：远程留言录音测试——走 /api/admin/esp/record-test，不依赖智能应答配置/TTS。
+    // 复用 ai-test-dev 主机下拉；录完在「ESP 设备 → 最近录音」试听双声道 WAV。
+    $('esp-rec-test-btn')?.addEventListener('click', async () => {
+      const sel = $('ai-test-dev');
+      const device = sel ? sel.value : '';
+      const status = $('esp-rec-test-status');
+      if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      if (!confirm('将让所选 ESP 主机开麦录满 30 秒（双声道），录完直接上传，可在「ESP 设备 → 最近录音」试听。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。需 oled-9.38 或更新固件。是否继续？')) return;
+      const btn = $('esp-rec-test-btn');
+      if (btn) btn.disabled = true;
+      if (status) status.textContent = '提交中…';
+      try {
+        const res = await api('/api/admin/esp/record-test', {
+          method: 'POST',
+          body: JSON.stringify({ deviceId: device, confirmed: true }),
+        });
+        if (status) status.textContent = '录音请求已排队，等待主机领取录满 30 秒（90 秒过期）；领取不等于录音成功，请到「ESP 设备 → 最近录音」查看是否上传';
+        toast('远程录音请求已排队', 'ok');
+      } catch (error) {
+        if (status) status.textContent = '提交失败：' + error.message;
+        toast('测试失败：' + error.message, 'err');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $('ai-dev-body')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-ai-clear]');
       if (!btn) return;
