@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.46";
+static const char *APP_VER             = "oled-9.47";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5040,6 +5040,14 @@ static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
 // 凑不满连续 8 窗 → 8 秒 no-speech 丢弃；安静环境噪声底仅 15~39，下限降到 55
 // 后远场人声能稳定越过，同时仍远高于噪声底，不会误把静音当说话。
 static const float    AI_VAD_MIN_RMS    = 55.0f;
+// oled-9.47：把「开口阈值」和「收尾/保持阈值」拆开。
+// 开口仍用动态 thr（下限 55、硬上限 65），保证 70~94 的远场弱声能触发；
+// 收尾/保持用独立高阈值 80——实测 9.46 用同一个 55 门限时，56~85 的低电平
+// 环境声/混响都高于它，被当成「还在说话」反复清零静音计时，一次提问拖到
+// 23 秒、STT 拿到混合音频识别错。抬到 80 后这些低电平窗口不再清零。
+// 噪声倍数保持 2.4，只给 thr 加硬上限 65，防止 noise 升高时 noise×2.4 把远场挡住。
+static const float    AI_VAD_HARD_MAX_RMS = 65.0f; // oled-9.47：判定 thr 硬上限（不是噪声底上限）
+static const float    AI_VAD_HOLD_RMS   = 80.0f; // oled-9.47：收尾/保持阈值，高于开口阈值
 static const float    AI_VAD_NOISE_MULT = 2.4f;   // 降低电视背景下噪声底对远场人声的压制
 static const float    AI_VAD_MAX_RMS    = 190.0f; // 动态噪声底上限，避免右侧电视把阈值抬高
 static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 强人声连续 3 窗（120ms）才认开口
@@ -5228,10 +5236,11 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     // 把人声挡掉，也不能让背景声无限抬高阈值。上限只约束 VAD 判定，不改上传音频。
     float thr = aiVadNoise * AI_VAD_NOISE_MULT;
     if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
-    if (thr > AI_VAD_MAX_RMS) thr = AI_VAD_MAX_RMS;
-    // 右麦靠近电视时，噪声底可能短时升高；远场人声仍以主麦连续性为准，
-    // 不让单次背景估计把阈值推过远场标定上限。
-    if (thr > AI_VAD_WEAK_RMS) thr = AI_VAD_WEAK_RMS;
+    // oled-9.47：硬上限 65。噪声底一升高 noise×2.4 就会冲到 80+ 把远场挡在门外
+    // （9.46 实测 noise=28→thr=83 直接 no-speech），这里钳到 65，让 70~94 的
+    // 远场人声仍能越过开口阈值。注意 AI_VAD_MAX_RMS 仍用于噪声底学习上限，
+    // AI_VAD_WEAK_RMS 仍用于分级确认，二者都不再充当 thr 上限。
+    if (thr > AI_VAD_HARD_MAX_RMS) thr = AI_VAD_HARD_MAX_RMS;
     // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
     // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
     // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
@@ -5307,13 +5316,17 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       // 只要最近 200ms 内有过超过门限的能量，就认为还在说话、静音计时清零。
       // 9.32 用「连续 2 窗超过 1.25 倍门限」现场仍会在 15.4 秒收尾：那次的语音窗
       // 大半落在 60~117，很难连出两个 112 以上的窗，计时就被当成停顿走满 1.2 秒。
+      // oled-9.47：收尾/保持改用独立阈值 AI_VAD_HOLD_RMS(80)，不再用开口阈值 thr。
+      // 开口 thr 只有 55~65，56~85 的环境声/混响都高于它，会被当成「还在说话」
+      // 反复清零静音计时，实测把一次提问拖到 23 秒。抬到 80 后这些窗口不再清零。
+      // 注意：累计说话时长仍用 thr（低阈值），保留真实的远场说话时长统计。
       if (rms > aiVadKeepPeak) aiVadKeepPeak = rms;
       else {
-        aiVadKeepPeak -= thr * 0.25f;
+        aiVadKeepPeak -= AI_VAD_HOLD_RMS * 0.25f;
         if (aiVadKeepPeak < 0.0f) aiVadKeepPeak = 0.0f;
       }
       if (rms > thr && aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，过滤咳嗽/关门声
-      if (aiVadKeepPeak >= thr) aiVadSilentSince = 0;
+      if (aiVadKeepPeak >= AI_VAD_HOLD_RMS) aiVadSilentSince = 0;
       else if (!aiVadSilentSince) aiVadSilentSince = millis();
     }
     // oled-9.33：静音收尾 = 连续 1.2 秒没有任何超门限能量（峰值跟随已含 200ms 容忍）。
@@ -5321,8 +5334,8 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
         && aiVadSpeechMs >= AI_VAD_MIN_SPEECH_MS
         && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS) {
       aiStopReason = 1;
-      espEvent("[vad] auto-stop silence=%ums keep=%d speech=%ums wall=%ums rms=%d thr=%d",
-               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak,
+      espEvent("[vad] auto-stop silence=%ums keep=%d hold=%d speech=%ums wall=%ums rms=%d thr=%d",
+               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak, (int)AI_VAD_HOLD_RMS,
                (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms, (int)thr);
       return true;
     }
