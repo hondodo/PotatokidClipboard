@@ -4119,6 +4119,37 @@ mute_off｜取消静音
         log('[ai-remote] device=' + device + ' queued mode=vad ttlMs=90000');
         return jsonOk(res, { device, mode: 'vad' }, '等待设备领取；90 秒未领取自动取消');
     });
+    // 固定时长 AI 提问测试：仍走 recordfixed -> recIsAi -> /audio?purpose=ai，
+    // 与自动检测版完全相同的单声道、预录、后处理、原始提问保存和后台试听链路。
+    app.post('/api/admin/ai-reply/test-fixed', requireAdmin, (req, res) => {
+        const cfg = readConfig();
+        if (!cfg.enabled) return jsonFail(res, '智能应答未开启，请先开启');
+        if ((cfg.ttsEngine || 'azure') === 'bailian') {
+            if (!cfg.bailianKey || !cfg.bailianWorkspaceId) return jsonFail(res, '未配置百炼 API Key/WorkspaceId');
+        } else if (!cfg.azureKey || !cfg.azureRegion) {
+            return jsonFail(res, '未配置 Azure 密钥/区域');
+        }
+        if (!req.body || req.body.confirmed !== true) return jsonFail(res, '请确认现场录音授权');
+        const device = safeDeviceId(String(req.body.deviceId || ''));
+        const machine = commandMachineOf(device);
+        if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
+            return jsonFail(res, '请选择有效的 ESP 主机');
+        const version = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
+        if (!version || Number(version[1]) < 9 || (Number(version[1]) === 9 && Number(version[2]) < 37))
+            return jsonFail(res, '请先等待设备升级至 oled-9.37 或更新版本');
+        if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
+            return jsonFail(res, '设备近期未上报，请确认在线后再测试');
+        const previous = remoteTests.get(device);
+        if (previous && Date.now() < previous.expiresAt) return jsonFail(res, '已有测试请求，请等待本次结束或过期');
+        for (const [id, job] of remoteTests) if (Date.now() - job.createdAt > 600000) remoteTests.delete(id);
+        if (remoteTests.size >= 100) return jsonFail(res, '测试队列已满');
+        const now = Date.now();
+        remoteTests.set(device, { token: require('crypto').randomBytes(24).toString('hex'),
+            state: 'queued', createdAt: now, expiresAt: now + 90000, mode: 'fixed-ai', sec: 10 });
+        log('[ai-remote] device=' + device + ' queued mode=fixed-ai sec=10 ttlMs=90000');
+        return jsonOk(res, { device, mode: 'fixed-ai', sec: 10 }, '等待设备领取；90 秒未领取自动取消');
+    });
+
     // oled-9.38：留言双声道录音远程测试。与 AI 提问测试共用 remoteTests 队列
     // （同一设备同时只允许一个远程测试），但不需要智能应答/TTS 密钥——它是纯录音。
     app.post('/api/admin/esp/record-test', requireAdmin, (req, res) => {
@@ -4158,7 +4189,9 @@ mute_off｜取消静音
         const floor = Number((readReplies()[id] || {}).sid) || 0;
         log('[ai-remote] device=' + id + ' claimed mode=' + (job.mode || 'vad')
             + ' queueMs=' + (job.claimedAt - job.createdAt));
-        return res.end(job.mode === 'msg' ? ('recordmsg|' + (Number(job.sec) || 30)) : ('recordvad|' + floor));
+        if (job.mode === 'msg') return res.end('recordmsg|' + (Number(job.sec) || 30));
+        if (job.mode === 'fixed-ai') return res.end('recordfixed|' + (Number(job.sec) || 10));
+        return res.end('recordvad|' + floor);
     });
     app.get('/api/admin/ai-reply/remote-status/:deviceId', requireAdmin, (req, res) => {
         const job = remoteTests.get(safeDeviceId(req.params.deviceId));

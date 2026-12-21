@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.39";
+static const char *APP_VER             = "oled-9.40";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -590,6 +590,7 @@ bool aiRemoteCapture = false;
 // oled-8.00：远程触发改为「静音自动收尾」。true=本次远程采集由本地 VAD 判结束，
 // 复用物理按键的 aiTalkToggle(true) 同一条路径；false 仅兼容旧服务端 record5。
 bool aiRemoteVad = false;
+uint32_t aiRemoteFixedSec = 0; // 固定时长远程 AI 提问；0=非固定时长
 uint32_t aiTraceUploadAt = 0;
 uint32_t aiTraceReplyAt = 0;
 String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任务 String
@@ -5421,7 +5422,8 @@ static void drawRecCapture() {
     snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   }
   if (aiRemoteCapture && aiRemoteVad) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
-  else if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / 5s 自动提交", elapsed / 1000.0f);
+  else if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / %lus 自动提交", elapsed / 1000.0f,
+                                     (unsigned long)(aiRemoteFixedSec ? aiRemoteFixedSec : 5));
   else if (recIsAi && aiVadAuto) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
   else if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
   else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
@@ -5542,7 +5544,9 @@ void kwsStepCapture() {
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
   // 到上限自动收尾；停止请求由按键/433 设置。
   elapsed = millis() - recCapStartAt;
-  if (aiRemoteCapture && !aiRemoteVad && elapsed >= 5000) recStopReq = true;
+  if (aiRemoteCapture && !aiRemoteVad && aiRemoteFixedSec
+      && elapsed >= aiRemoteFixedSec * 1000UL) recStopReq = true;
+  if (aiRemoteCapture && !aiRemoteVad && !aiRemoteFixedSec && elapsed >= 5000) recStopReq = true;
   if (recCapLen >= dataCap || (!aiRemoteCapture && elapsed >= (uint32_t)recMaxSec * 1000)) recStopReq = true;
   if (recStopReq) kwsFinishCapture();
 }
@@ -5564,6 +5568,7 @@ void kwsFinishCapture() {
       aiRemoteCapture ? (aiRemoteVad ? 2 : 1) : 0);  // 2=远程VAD自动收尾
   aiRemoteCapture = false;
   aiRemoteVad = false;
+  aiRemoteFixedSec = 0;
   recStopReq = false;
   bool discard = kwsDiscardPending;
   kwsDiscardPending = false;
@@ -10772,8 +10777,9 @@ void loop() {
     // oled-9.38：recordmsg|秒 → 留言双声道录音，固定时长直传（后台远程点测试用）。
     bool vadClaim = claim.startsWith("recordvad|");
     bool fixedClaim = claim.startsWith("record5|");
+    bool fixedAiClaim = claim.startsWith("recordfixed|");
     bool msgClaim = claim.startsWith("recordmsg|");
-    if (claimed && (vadClaim || fixedClaim || msgClaim) && millis() - claimAt < 10000) {
+    if (claimed && (vadClaim || fixedClaim || fixedAiClaim || msgClaim) && millis() - claimAt < 10000) {
       if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
           || voiceListMode || ampUiState || streamActive || otaInProgress
           || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
@@ -10784,6 +10790,24 @@ void loop() {
         uint32_t msgSec = constrain((uint32_t)strtoul(claim.substring(10).c_str(), nullptr, 10), 1U, 30U);
         espEvent("[rec-remote] start sec=%u", (unsigned)msgSec);
         recordAndUpload(0, true, msgSec);   // slot=0 远程无槽位，quick=true 录完直传
+      } else if (fixedAiClaim) {
+        // 固定时长 AI 提问：复用真实提问采集链路（常驻 I2S、240ms 预录、单声道、
+        // recPostProcess、/audio?purpose=ai、原始提问历史），只是关闭 VAD 并在指定秒数收尾。
+        uint32_t fixedSec = constrain((uint32_t)strtoul(claim.substring(12).c_str(), nullptr, 10), 1U, 30U);
+        aiTalkToggle(false);
+        if (recBusy && recCapMicOpen && recIsAi) {
+          aiRemoteCapture = true;
+          aiRemoteVad = false;
+          aiRemoteFixedSec = fixedSec;
+          espEvent("[ai-trace] sid=%u remote-record-start mode=fixed sec=%u", (unsigned)aiSid,
+                   (unsigned)fixedSec);
+          drawRecCapture();
+        } else {
+          aiRemoteCapture = false;
+          aiRemoteVad = false;
+          aiRemoteFixedSec = 0;
+          espEvent("[ai-remote] rejected mic-start-failed sid=%u", (unsigned)aiSid);
+        }
       } else {
         uint32_t floorSid = (uint32_t)strtoul(claim.substring(vadClaim ? 10 : 8).c_str(), nullptr, 10);
         if (floorSid > aiSid) aiSid = floorSid;

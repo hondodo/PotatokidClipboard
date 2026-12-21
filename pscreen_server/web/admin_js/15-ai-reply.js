@@ -1070,6 +1070,30 @@
         if (btn) btn.disabled = false;
       }
     });
+    // 固定 10 秒 AI 提问测试：复用真实提问链路，后台历史中的「原始提问」可直接试听。
+    $('ai-test-fixed-btn')?.addEventListener('click', async () => {
+      const sel = $('ai-test-dev');
+      const device = sel ? sel.value : '';
+      const status = $('ai-test-status');
+      if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      if (aiConfigDirty || aiCmdDirty || musicGrantsDirty) { toast('请先保存配置与授权再进行远程测试', 'err'); return; }
+      if (!confirm('将让所选 ESP 主机按真实 AI 提问链路录音 10 秒，录音会上传并进入提问历史，可直接与留言录音对比。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
+      const btn = $('ai-test-fixed-btn');
+      if (btn) btn.disabled = true;
+      if (status) status.textContent = '提交中…';
+      try {
+        await api('/api/admin/ai-reply/test-fixed', {
+          method: 'POST', body: JSON.stringify({ deviceId: device, confirmed: true }),
+        });
+        if (status) status.textContent = '10 秒提问录音请求已排队，等待主机领取；完成后到应答历史试听“原始提问”';
+        toast('10 秒提问录音请求已排队', 'ok');
+        setTimeout(() => { aiRefreshHistory(); }, 12000);
+      } catch (error) {
+        if (status) status.textContent = '提交失败：' + error.message;
+        toast('测试失败：' + error.message, 'err');
+      } finally { if (btn) btn.disabled = false; }
+    });
+
     // oled-9.38：远程留言录音测试——走 /api/admin/esp/record-test，不依赖智能应答配置/TTS。
     // 复用 ai-test-dev 主机下拉；录完在「ESP 设备 → 最近录音」试听双声道 WAV。
     $('esp-rec-test-btn')?.addEventListener('click', async () => {
