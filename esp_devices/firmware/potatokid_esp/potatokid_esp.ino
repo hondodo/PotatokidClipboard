@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.38";
+static const char *APP_VER             = "oled-9.39";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4296,12 +4296,18 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
     oledToast("录音", "从机暂不支持", "请在主机上录音");
     return;
   }
-  kwsCloseMic();   // 常驻监听先让出麦克风，避免与录音路径抢 I2S
+  // oled-9.39：与 AI 提问一样复用常驻唤醒词麦克风。常驻链路早就 begin 过并丢过
+  // 启动瞬态，复用时没有 DMA 启动毛刺，也就不需要下面那段拍脑袋的 100ms 丢弃。
+  // 只有常驻未打开时才走旧的 begin 路径，并保留瞬态保护。
+  const bool reuseMic = kwsInMicOpen && kwsInRing;
+  recMicReused = reuseMic;
+  if (!reuseMic) kwsCloseMic();
   uint32_t capSec = remote ? constrain(fixedSec, 1U, 30U) : (uint32_t)recMaxSec;
   // oled-9.38：双声道 16bit = 每帧 4 字节（左 2 + 右 2），容量比单声道翻倍。
   const size_t dataCap = (size_t)REC_RATE * 4 * capSec;
   uint8_t *buf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!buf) {
+    recMicReused = false;
     oledToast("录音", "内存不足", "PSRAM 分配失败");
     return;
   }
@@ -4327,7 +4333,12 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   bool recMicOk = false;
   int recMicErr = 0;
   static const uint16_t recMicDelay[3] = { 40, 400, 1200 };
-  for (int attempt = 0; attempt < 3; attempt++) {
+  if (reuseMic) {
+    // 常驻监听已经是 32bit stereo，且早就丢过启动瞬态——直接复用，不再 begin。
+    recMicOk = true;
+    espEvent("[rec] reuse resident mic port=%d heap=%u", (int)i2sMic.getPort(),
+             (unsigned)ESP.getFreeHeap());
+  } else for (int attempt = 0; attempt < 3; attempt++) {
     if (attempt > 0) {
       i2sMic.end();
       delay(recMicDelay[attempt]);
@@ -4347,15 +4358,19 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
     if (recMicOk) break;
   }
   if (!recMicOk) {
-    i2sMic.end();
+    if (!recMicReused) i2sMic.end();   // 复用路径没 begin，不需要 end
+    recMicReused = false;
+    recCapMicOpen = false;
     free(buf);
     recBusy = false;
     oledToast("录音", "麦克风初始化失败", "检查 14/15/16 接线");
     return;
   }
+  // oled-9.39：复用常驻 I2S 时也要置位，否则 kwsService() 会抢读/关掉麦克风。
+  recCapMicOpen = true;
 
-  // 丢掉启动瞬态：DMA 刚启动的前 100ms 常有满幅毛刺，留着会顶住归一化的峰值。
-  {
+  // 只有旧 begin 路径才丢 DMA 启动毛刺；常驻路径没重启 I2S，不再人为丢 100ms。
+  if (!reuseMic) {
     static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
     size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
     while (drop) {
@@ -4409,7 +4424,13 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
     }
     if (!frames) delay(1);
   }
-  i2sMic.end();
+  // oled-9.39：复用常驻 I2S 时只结束录音消费者，不能 end()；否则破坏唤醒词常驻链路。
+  if (recMicReused) {
+    recMicReused = false;
+  } else {
+    i2sMic.end();
+  }
+  recCapMicOpen = false;
 
   // 录音后处理：必须先去直流，再按峰值归一化。
   // INMP441 + DMA 启动后残留一个缓慢衰减的直流偏置（实测开头均值 ~18500、
@@ -4462,7 +4483,7 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   }
 
   uint32_t recordedMs = millis() - startedAt;
-  if (len < REC_RATE / 2) {   // < 250ms 视为误触（双声道每秒 64000 字节）
+  if (len < REC_RATE) {   // < 250ms 视为误触：双声道 16000*4 B/s，250ms = 16000 B
     free(buf);
     recBusy = false;
     oledToast("录音", "太短未上传", "按住再说话");
