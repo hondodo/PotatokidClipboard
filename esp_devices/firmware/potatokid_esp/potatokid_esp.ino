@@ -411,7 +411,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           1.2 秒。改用峰值跟随：峰值每窗衰减 1/4 门限，最近约 200ms 有过超门限能量就继续说话，
 //           真正的停顿要连续 1.2 秒没有任何超门限能量才收尾。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.34";
+static const char *APP_VER             = "oled-9.35";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4465,8 +4465,8 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 // 与留言录音共用同一套采样/后处理，但由主循环分片驱动，物理键和 433 的停止信号
 // 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
-// 录音后处理：必须先去直流，再按峰值归一化（与 recordAndUpload 完全一致）。
-// 返回高通后、归一化前的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
+// 录音后处理：先去直流，再保留真实电平；禁止按整段峰值放大安静房间的底噪。
+// 返回高通后的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
 static int32_t recPostProcess(uint8_t *buf, size_t len) {
   if (len < 4) return 0;
   size_t count = len / 2;
@@ -4489,16 +4489,8 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
     int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
     if (v > peak) peak = v;
   }
-  if (peak < 30000) {
-    float gain = 30000.0f / (float)peak;
-    if (gain > 64.0f) gain = 64.0f;
-    for (size_t i = 0; i < count; i++) {
-      int32_t v = (int32_t)(pcm[i] * gain);
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      pcm[i] = (int16_t)v;
-    }
-  }
+  // 旧逻辑按整段 peak 归一化到 30000，安静房间没有语音时会把电子底噪放大几十倍。
+  // 这里不再自动增益，上传 WAV 保留真实采样电平，避免波形和 VAD 被软件制造的噪声误导。
   return peak;
 }
 
@@ -4962,8 +4954,8 @@ void kwsService() {
 // 40Hz 高通后算 RMS，与自适应噪声底比较，判断「在说话 / 说完了」。
 // 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
 static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
-static const float    AI_VAD_MIN_RMS    = 90.0f;  // 绝对下限：极安静房间/数字静音
-static const float    AI_VAD_NOISE_MULT = 3.0f;   // 高于噪声底 3 倍算说话
+static const float    AI_VAD_MIN_RMS    = 120.0f; // 绝对下限：避免电子底噪贴着门限被当作说话
+static const float    AI_VAD_NOISE_MULT = 4.0f;   // 高于噪声底 4 倍才算说话，降低安静房间误触发
 static const uint8_t  AI_VAD_SPEECH_WIN = 2;      // 连续 2 窗（80ms）才认开口
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
 // 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
