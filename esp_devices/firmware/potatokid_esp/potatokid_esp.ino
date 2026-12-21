@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.44";
+static const char *APP_VER             = "oled-9.45";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4434,12 +4434,13 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   }
   recCapMicOpen = false;
 
-  // 录音后处理：必须先去直流，再按峰值归一化。
+  // 录音后处理：先去直流，再使用普通留言专用的受限增益。
   // INMP441 + DMA 启动后残留一个缓慢衰减的直流偏置（实测开头均值 ~18500、
   // 5 秒后仍有 ~700、全程过零率为 0），它既在喇叭上形成低频「呜呜」，又
-  // 占满归一化峰值、把真正语音的增益压死。所以高通必须放在算 peak 之前。
-  // oled-9.38：双声道交错 PCM [L,R,L,R…]。左右各自独立高通去直流（两路 DC 偏置不同），
-  // 但峰值归一化用同一个 gain（左右都取最大峰），否则两路各自放大到满幅会破坏声像。
+  // 占满峰值、把真正语音的增益压死，所以高通必须放在算 peak 之前。
+  // oled-9.45：留言与 AI/训练分开增益。留言只做最多约 +8dB 的温和增益，
+  // 不再按整段峰值强行抬到满幅，避免静音和电视底噪被放大几十倍。
+  // 双声道交错 PCM [L,R,L,R…] 左右共用一个 gain，保持声像平衡。
   if (len >= 8) {
     size_t count = len / 2;               // 采样点总数（含左右）
     int16_t *pcm = (int16_t *)(buf + 44);
@@ -4466,21 +4467,14 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
       pcm[i] = (int16_t)v;
     }
 
-    // 峰值归一化：两路共用一个 gain（取左右最大峰），抬到约 -0.7dBFS。
-    int32_t peak = 1;
+    // 普通留言专用温和增益：约 +8dB，最多不超过 2.5 倍。
+    // 增益不依赖整段峰值，因此安静房间不会被放大到满幅；限幅只保护极少数峰值。
+    const float msgGain = 2.5f;
     for (size_t i = 0; i < count; i++) {
-      int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
-      if (v > peak) peak = v;
-    }
-    if (peak < 30000) {
-      float gain = 30000.0f / (float)peak;
-      if (gain > 64.0f) gain = 64.0f;
-      for (size_t i = 0; i < count; i++) {
-        int32_t v = (int32_t)(pcm[i] * gain);
-        if (v > 32767) v = 32767;
-        else if (v < -32768) v = -32768;
-        pcm[i] = (int16_t)v;
-      }
+      int32_t v = (int32_t)((float)pcm[i] * msgGain);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      pcm[i] = (int16_t)v;
     }
   }
 
@@ -4519,6 +4513,7 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 // 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
 // 录音后处理：先去直流，再保留真实电平；禁止按整段峰值放大安静房间的底噪。
+// AI 与训练默认共用高通，但 AI 上传会在此基础上使用独立的受限增益。
 // 返回高通后的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
 static int32_t recPostProcess(uint8_t *buf, size_t len) {
   if (len < 4) return 0;
@@ -4543,8 +4538,36 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
     if (v > peak) peak = v;
   }
   // 旧逻辑按整段 peak 归一化到 30000，安静房间没有语音时会把电子底噪放大几十倍。
-  // 这里不再自动增益，上传 WAV 保留真实采样电平，避免波形和 VAD 被软件制造的噪声误导。
+  // 这里不再自动增益，训练采集保持真实采样电平，避免改变训练数据分布。
   return peak;
+}
+
+// AI 提问专用后处理：在同样的去直流基础上增加约 +9.5dB，且固定上限 3.0 倍。
+// 不使用整段峰值归一化，避免静音/电视底噪决定整段增益；限幅防止少量峰值溢出。
+static int32_t recPostProcessGain(uint8_t *buf, size_t len, float gain) {
+  int32_t peak = recPostProcess(buf, len);
+  if (len < 4) return peak;
+  size_t count = len / 2;
+  int16_t *pcm = (int16_t *)(buf + 44);
+  peak = 1;
+  for (size_t i = 0; i < count; i++) {
+    int32_t v = (int32_t)((float)pcm[i] * gain);
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    pcm[i] = (int16_t)v;
+    int32_t av = v < 0 ? -v : v;
+    if (av > peak) peak = av;
+  }
+  return peak;
+}
+
+// AI 提问专用：约 +9.5dB；普通留言也使用独立调用点，便于后续分别微调。
+static int32_t aiPostProcessGain(uint8_t *buf, size_t len) {
+  return recPostProcessGain(buf, len, 3.0f);
+}
+
+static int32_t msgPostProcessGain(uint8_t *buf, size_t len) {
+  return recPostProcessGain(buf, len, 2.5f);
 }
 
 // 选词：delta = -1 上一个 / +1 下一个，循环。
@@ -5681,7 +5704,9 @@ void kwsFinishCapture() {
     drawMain();
     return;
   }
-  int32_t peak = recPostProcess(recCapBuf, recCapLen);
+  // 普通留言与训练采集分开：留言使用温和增益，训练保持真实电平。
+  int32_t peak = isKws ? recPostProcess(recCapBuf, recCapLen)
+                       : msgPostProcessGain(recCapBuf, recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
   espEvent("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld",
@@ -5896,7 +5921,7 @@ void aiUploadCapture() {
     oledToast("提问", "录音无效", "再按提问键重来");
     return;
   }
-  recPostProcess(recCapBuf, recCapLen);
+  aiPostProcessGain(recCapBuf, recCapLen);
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   bool ok = aiPostWav(recCapBuf, recCapLen + 44, audioMs);
