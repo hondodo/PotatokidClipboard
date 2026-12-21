@@ -96,6 +96,9 @@
     const textPanel = document.createElement('section'); textPanel.className = 'ai-test-text';
     [...textDetails.children].forEach((el) => { if (el.tagName !== 'SUMMARY') textPanel.append(el); });
     textDetails.remove(); test.append(textPanel, remote);
+    // oled-9.39：双声道留言录音测试与远程录音提问同在测试台，单独搬运整块。
+    const msgRecGroup = $('ai-msg-rec-group');
+    if (msgRecGroup) test.append(msgRecGroup);
     if (streamDetails) test.append(streamDetails);
     const testHint = textPanel.querySelector('p.hint');
     if (testHint) testHint.textContent = '使用所选测试主机已保存的授权；默认仅解析，不操作设备、不合成语音、不下发 ESP。真实执行需再次确认，测试结果 5 分钟有效且只能执行一次。';
