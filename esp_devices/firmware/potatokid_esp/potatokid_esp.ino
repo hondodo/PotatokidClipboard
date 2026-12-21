@@ -406,8 +406,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           1200ms。改成「连续 1.2 秒没被打断」判定：只有连续 2 窗超过 1.25 倍门限(112)才算
 //           还在说话、打断计时；零星电视残留刚过门限(90~110)不打断，收尾仍能触发。
 //           同时保护窗 40→120ms：开场瞬态(现场 rms=370)在第二/三窗仍会连超门限被判成已开口。
+// oled-9.33：修「说到 15 秒没说完就提交」（后台设的是 30 秒）。现场 wall=15442 by=vad-silence，
+//           该次语音窗大半只有 60~117，1.25 倍门限(112)几乎连不出两窗，句中被当成停顿走满
+//           1.2 秒。改用峰值跟随：峰值每窗衰减 1/4 门限，最近约 200ms 有过超门限能量就继续说话，
+//           真正的停顿要连续 1.2 秒没有任何超门限能量才收尾。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.32";
+static const char *APP_VER             = "oled-9.33";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5074,9 +5078,9 @@ static bool     aiVadSpeech = false;
 static uint8_t  aiVadHits = 0;
 static uint32_t aiVadSpeechMs = 0;       // 累计说话时长，太短（咳一声）不触发自动收尾
 static uint32_t aiVadSilentSince = 0;
-// oled-9.32：连续「明确在说话」的窗口数（rms > 1.25 倍门限）。达到 2 才打断静音计时，
-// 替代 9.28 的累计静音量 aiVadSilentAcc——累计量会把句中换气也加进去，长句提前收尾。
-static uint8_t  aiVadRunAbove = 0;
+// oled-9.33：语音峰值跟随值。每窗取 rms 峰值、按 1/4 门限衰减，用于容忍音节间 200ms 的起伏，
+// 替代 9.32 的 aiVadRunAbove（要求连续 2 窗超 1.25 倍门限，现场语音窗大半只有 60~117 达不到）。
+static float    aiVadKeepPeak = 0.0f;
 static uint32_t aiVadStatAt = 0;         // 上一次 [vad] stat 的墙钟（oled-7.99）
 static uint16_t aiVadAccN = 0;
 static float    aiVadAccSq = 0.0f;
@@ -5096,7 +5100,7 @@ static void aiVadArm(bool autoMode) {
   aiVadHits = 0;
   aiVadSpeechMs = 0;
   aiVadSilentSince = 0;
-  aiVadRunAbove = 0;    // oled-9.32：连续强窗计数清零
+  aiVadKeepPeak = 0.0f; // oled-9.33：峰值跟随清零
   aiVadStatAt = 0;
   aiVadAccN = 0;
   aiVadAccSq = 0.0f;
@@ -5160,30 +5164,28 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
         if (rms < thr * 0.6f) aiVadNoise = aiVadNoise * 0.92f + rms * 0.08f;
       }
-    } else if (rms > thr) { // oled-9.30：保持门限从 thr*0.75(67.5) 抬到 thr(90)。
-      // 9.29 无外界声现场：说完后残留 rms 45~88 约一半窗超 67.5 被判"还在说话"，
-      // 累计静音 acc 反复扣减，攒够 1200ms 要 9s。抬到 thr 后残留全落门限下，2~3s 收尾。
-      // 开口门限 thr 不动(识别已验证)；说话期间高能量窗仍 >90 判尖峰扣回 acc，不会误停。
-      if (aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，用于过滤咳嗽/关门声
-      // oled-9.32：只有「明确还在说话」才打断静音计时——连续 2 窗超过 1.25 倍门限(112)。
-      // 9.28 用累计静音量(silAcc)：句中每个 40ms 换气/断句都 +40，长句说到一半就攒满
-      // 1200ms 提前提交（现场 speech=2680ms、acc=1200ms、实际连续静音只有 480ms）。
-      // 现在改成连续计时：零星电视残留刚过门限(90~110)不重置，长时间没真说话就收尾。
-      if (rms > thr * 5.0f / 4.0f) { if (aiVadRunAbove < 255) aiVadRunAbove++; }
-      else if (aiVadRunAbove) aiVadRunAbove = 0;
-      if (aiVadRunAbove >= 2) aiVadSilentSince = 0;
     } else {
-      if (!aiVadSilentSince) aiVadSilentSince = millis();
-      aiVadRunAbove = 0;
+      // oled-9.33：说话保持改成「峰值跟随」——语音每 40ms 窗起伏极大（现场 60~313），
+      // 单个弱窗不能算停顿。峰值每窗衰减 1/4 门限（约 160ms 落到门限下），
+      // 只要最近 200ms 内有过超过门限的能量，就认为还在说话、静音计时清零。
+      // 9.32 用「连续 2 窗超过 1.25 倍门限」现场仍会在 15.4 秒收尾：那次的语音窗
+      // 大半落在 60~117，很难连出两个 112 以上的窗，计时就被当成停顿走满 1.2 秒。
+      if (rms > aiVadKeepPeak) aiVadKeepPeak = rms;
+      else {
+        aiVadKeepPeak -= thr * 0.25f;
+        if (aiVadKeepPeak < 0.0f) aiVadKeepPeak = 0.0f;
+      }
+      if (rms > thr && aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，过滤咳嗽/关门声
+      if (aiVadKeepPeak >= thr) aiVadSilentSince = 0;
+      else if (!aiVadSilentSince) aiVadSilentSince = millis();
     }
-    // oled-9.32：静音收尾统一用「连续 1.2 秒没被打断」判定，开口确认后的弱窗
-    // （thr 以上但不到 1.25 倍）也不清零，只延长计时的容忍度。
+    // oled-9.33：静音收尾 = 连续 1.2 秒没有任何超门限能量（峰值跟随已含 200ms 容忍）。
     if (aiVadSpeech && aiVadSilentSince
         && aiVadSpeechMs >= AI_VAD_MIN_SPEECH_MS
         && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS) {
       aiStopReason = 1;
-      espEvent("[vad] auto-stop silence=%ums acc=%ums speech=%ums wall=%ums rms=%d thr=%d",
-               (unsigned)(millis() - aiVadSilentSince), (unsigned)(millis() - aiVadSilentSince),
+      espEvent("[vad] auto-stop silence=%ums keep=%d speech=%ums wall=%ums rms=%d thr=%d",
+               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak,
                (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms, (int)thr);
       return true;
     }
@@ -5192,10 +5194,10 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       aiVadStatAt = wall;
       // oled-9.26：rmsR=右声道(仅诊断)。oled-9.27：rms=对消后判定值(喂 VAD 的就是 e)，
       // aecBefore/aecAfter=主麦对消前/后平均幅度。三者同报，现场可看对消压制了多少电视声。
-      espEvent("[vad] stat wall=%ums rms=%d rmsR=%u bef=%u aft=%u gain=%.2f noise=%d thr=%d speech=%d ms=%ums acc=%ums",
+      espEvent("[vad] stat wall=%ums rms=%d rmsR=%u bef=%u aft=%u gain=%.2f noise=%d thr=%d speech=%d ms=%ums keep=%d sil=%ums",
                (unsigned)wall, (int)rms, (unsigned)aiVadRmsR,
                (unsigned)aecBefore, (unsigned)aecAfter, aiVadMakeup, (int)aiVadNoise, (int)thr,
-               aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs,
+               aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs, (int)aiVadKeepPeak,
                (unsigned)(aiVadSilentSince ? millis() - aiVadSilentSince : 0));
     }
   }
