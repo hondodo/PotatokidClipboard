@@ -411,7 +411,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           1.2 秒。改用峰值跟随：峰值每窗衰减 1/4 门限，最近约 200ms 有过超门限能量就继续说话，
 //           真正的停顿要连续 1.2 秒没有任何超门限能量才收尾。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.36";
+static const char *APP_VER             = "oled-9.37";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -4980,7 +4980,7 @@ static const uint32_t AI_VAD_STAT_MS    = 1000;
 // 参考麦主要是电视声。NLMS 用参考自适应逼近主麦里的电视成分，误差 e=主麦-估计
 // 即「消掉电视后你的话」，写回上传 buffer 与 VAD 判定。
 // 设 AEC_ENABLE=false 可一键回退到 9.26（只读左声道）行为。
-static const bool     AEC_ENABLE        = false; // 安静环境先禁用双麦自适应，避免参考噪声污染主麦
+static const bool     AEC_ENABLE        = true;  // 仅在参考麦明显强于主麦时抑制背景，主麦占优时完整旁路
 static const int      AEC_LEN           = 48;    // 48 抽头 @16kHz = 3ms，覆盖电视直达+早期反射
 // oled-9.31：0.25 → 0.10。前后麦相距 10cm，人声在两路里只差约 5 个样本（反因果方向），
 // 步长过大时残留反射会被当成回声学进权重，表现为「人声被吃掉、离远点就听不见」。
@@ -5423,13 +5423,22 @@ void kwsStepCapture() {
     // oled-9.26：右声道只做诊断，不写进上传 buffer（WAV 仍是单声道）。
     uint32_t levelR = 0;
     // oled-9.27：仅 AI 提问静音提交路径启用双麦对消；普通留言/训练采集只读左声道。
+    // 只有参考麦明显强于主麦时才进入背景抑制；两路同量级通常是近场人声/混响，旁路以免吃掉人声。
     bool aecOn = AEC_ENABLE && aiVadAuto && recIsAi;
     uint32_t beforeSum = 0, afterSum = 0;
+    uint32_t mainAbs = 0, refAbs = 0;
     for (size_t f = 0; f < frames; f++) {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左，你身边）
       int16_t x = (int16_t)(raw[f * 2 + 1] >> 16);   // 参考麦（右，电视旁）
+      mainAbs += (uint32_t)abs((int)d);
+      refAbs += (uint32_t)abs((int)x);
       if (aecOn) {
-        dst[f] = aecProcess(d, x, aecAdapt);          // 对消后信号写回上传 buffer
+        // 本块先用两路平均幅度决定是否抑制：参考明显占优才消除；主麦占优或接近时旁路。
+        // 这样近场人声不会因为另一只麦也收到人声/混响而被 NLMS 吃掉。
+        float mainMean = (float)mainAbs / (float)(f + 1);
+        float refMean = (float)refAbs / (float)(f + 1);
+        bool refDominant = refMean > mainMean * 1.35f && refMean > AEC_REF_MIN;
+        dst[f] = refDominant ? aecProcess(d, x, aecAdapt) : d;
         beforeSum += (uint32_t)abs((int)d);
         afterSum  += (uint32_t)abs((int)dst[f]);
         // oled-9.31：开场 1 秒顺手做一次两路互相关，判断电视先到哪一路（只打日志）。
