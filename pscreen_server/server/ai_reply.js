@@ -4115,9 +4115,34 @@ mute_off｜取消静音
         if (remoteTests.size >= 100) return jsonFail(res, '测试队列已满');
         const now = Date.now();
         remoteTests.set(device, { token: require('crypto').randomBytes(24).toString('hex'),
-            state: 'queued', createdAt: now, expiresAt: now + 90000 });
+            state: 'queued', createdAt: now, expiresAt: now + 90000, mode: 'vad' });
         log('[ai-remote] device=' + device + ' queued mode=vad ttlMs=90000');
         return jsonOk(res, { device, mode: 'vad' }, '等待设备领取；90 秒未领取自动取消');
+    });
+    // oled-9.38：留言双声道录音远程测试。与 AI 提问测试共用 remoteTests 队列
+    // （同一设备同时只允许一个远程测试），但不需要智能应答/TTS 密钥——它是纯录音。
+    app.post('/api/admin/esp/record-test', requireAdmin, (req, res) => {
+        if (!req.body || req.body.confirmed !== true) return jsonFail(res, '请确认现场录音授权');
+        const device = safeDeviceId(String(req.body.deviceId || ''));
+        const machine = commandMachineOf(device);
+        if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
+            return jsonFail(res, '请选择有效的 ESP 主机');
+        // 固件需 oled-9.38+ 才认识 recordmsg|秒 指令；旧固件拿到会直接忽略。
+        const version = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
+        if (!version || Number(version[1]) < 9 || (Number(version[1]) === 9 && Number(version[2]) < 38))
+            return jsonFail(res, '请先等待设备升级至 oled-9.38 或更新版本');
+        if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
+            return jsonFail(res, '设备近期未上报，请确认在线后再测试');
+        const previous = remoteTests.get(device);
+        if (previous && Date.now() < previous.expiresAt) return jsonFail(res, '已有测试请求，请等待本次结束或过期');
+        for (const [id, job] of remoteTests) if (Date.now() - job.createdAt > 600000) remoteTests.delete(id);
+        if (remoteTests.size >= 100) return jsonFail(res, '测试队列已满');
+        const sec = 30;   // 用户要求的固定时长；固件 constrain 1..30
+        const now = Date.now();
+        remoteTests.set(device, { token: require('crypto').randomBytes(24).toString('hex'),
+            state: 'queued', createdAt: now, expiresAt: now + 90000, mode: 'msg', sec });
+        log('[ai-remote] device=' + device + ' queued mode=msg sec=' + sec + ' ttlMs=90000');
+        return jsonOk(res, { device, mode: 'msg', sec }, '等待设备领取；90 秒未领取自动取消');
     });
     app.get('/api/device/esp/ai-reply/remote-claim', (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
@@ -4125,12 +4150,15 @@ mute_off｜取消静音
         const id = safeDeviceId(String(req.query.deviceId || ''));
         const job = remoteTests.get(id);
         if (!job || job.token !== String(req.query.token || '') || job.state !== 'queued'
-            || Date.now() >= job.expiresAt || !readConfig().enabled) return res.end('');
+            || Date.now() >= job.expiresAt) return res.end('');
+        // AI 提问测试还要求智能应答开启；留言录音测试是纯录音，不受该开关影响。
+        if (job.mode !== 'msg' && !readConfig().enabled) return res.end('');
         job.state = 'claimed';
         job.claimedAt = Date.now();
         const floor = Number((readReplies()[id] || {}).sid) || 0;
-        log('[ai-remote] device=' + id + ' claimed queueMs=' + (job.claimedAt - job.createdAt));
-        return res.end('recordvad|' + floor);
+        log('[ai-remote] device=' + id + ' claimed mode=' + (job.mode || 'vad')
+            + ' queueMs=' + (job.claimedAt - job.createdAt));
+        return res.end(job.mode === 'msg' ? ('recordmsg|' + (Number(job.sec) || 30)) : ('recordvad|' + floor));
     });
     app.get('/api/admin/ai-reply/remote-status/:deviceId', requireAdmin, (req, res) => {
         const job = remoteTests.get(safeDeviceId(req.params.deviceId));

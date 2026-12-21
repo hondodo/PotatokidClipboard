@@ -199,6 +199,40 @@ test('远程录音要求确认、新固件、在线主机，领取一次即消�
     assert.equal(claim(expired), ''); assert.equal(ctx.remoteTestFor('esp1'), '');
 });
 
+test('远程留言录音测试：确认/新固件/主机/在线校验，claim 返回 recordmsg|30 且不受智能应答开关影响', () => {
+    const fs = require('node:fs'), vm = require('node:vm');
+    const source = fs.readFileSync(require.resolve('../server/ai_reply'), 'utf8');
+    const start = source.indexOf('    const remoteTests = new Map();');
+    const end = source.indexOf('\n    return { readConfig', start);
+    let now = 200000, aiEnabled = true;
+    const routes = {};
+    const machine = { role: 'master', appVersion: 'oled-9.38', lastSeen: now };
+    const ctx = { require, Date: { now: () => now }, Map, log: () => {},
+        safeDeviceId: (v) => v, commandMachineOf: () => machine,
+        readConfig: () => ({ enabled: aiEnabled }),
+        readReplies: () => ({ esp1: { sid: 123 } }), requireAdmin: () => {},
+        jsonFail: (_r, msg) => ({ error: msg }), jsonOk: (_r, value) => ({ value }),
+        app: { post: (p, ...f) => routes[p] = f.at(-1), get: (p, ...f) => routes[p] = f.at(-1) } };
+    vm.createContext(ctx); vm.runInContext(source.slice(start, end), ctx);
+    const create = (confirmed = true) => routes['/api/admin/esp/record-test']({ body: { deviceId: 'esp1', confirmed } }, {});
+    assert.match(create(false).error, /确认/);
+    machine.appVersion = 'oled-9.37'; assert.match(create().error, /升级/);
+    machine.appVersion = 'oled-9.38'; machine.role = 'slave'; assert.match(create().error, /主机/);
+    machine.role = 'master'; machine.lastSeen = 1; assert.match(create().error, /在线/);
+    machine.lastSeen = now;
+    const created = create();
+    assert.equal(created.value.mode, 'msg');
+    assert.equal(created.value.sec, 30);
+    assert.match(create().error, /已有/);
+    const token = ctx.remoteTestFor('esp1'); assert.equal(token.length, 48);
+    const claim = (t) => routes['/api/device/esp/ai-reply/remote-claim']({ query: { deviceId: 'esp1', token: t } },
+        { setHeader() {}, type() {}, end: (s) => s });
+    // 关掉智能应答，留言录音测试仍应可领取（纯录音，不依赖 TTS）
+    aiEnabled = false;
+    assert.equal(claim(token), 'recordmsg|30');
+    assert.equal(claim(token), '');
+});
+
 test('不支持操作、缺参数与非法数值不可授权', () => {
     for (const [op, param] of [['notify', 'hi'], ['set_temperature', ''], ['set_percentage', 'abc']]) {
         const copy = JSON.parse(JSON.stringify(types)); Object.assign(copy[0].wrappers[0], { op, param });
