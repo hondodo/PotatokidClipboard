@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.45";
+static const char *APP_VER             = "oled-9.46";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5036,7 +5036,10 @@ void kwsService() {
 // 40Hz 高通后算 RMS，与自适应噪声底比较，判断「在说话 / 说完了」。
 // 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
 static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
-static const float    AI_VAD_MIN_RMS    = 80.0f;  // 超远场人声可能低于110，先用连续性而非单窗能量确认
+// oled-9.46：实测远场主麦 RMS 峰值只有 74~94，卡在旧的 80 下限附近且断续，
+// 凑不满连续 8 窗 → 8 秒 no-speech 丢弃；安静环境噪声底仅 15~39，下限降到 55
+// 后远场人声能稳定越过，同时仍远高于噪声底，不会误把静音当说话。
+static const float    AI_VAD_MIN_RMS    = 55.0f;
 static const float    AI_VAD_NOISE_MULT = 2.4f;   // 降低电视背景下噪声底对远场人声的压制
 static const float    AI_VAD_MAX_RMS    = 190.0f; // 动态噪声底上限，避免右侧电视把阈值抬高
 static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 强人声连续 3 窗（120ms）才认开口
