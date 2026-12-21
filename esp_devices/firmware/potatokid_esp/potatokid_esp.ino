@@ -1005,6 +1005,7 @@ void aiPlayNext();
 bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
 // 常驻语音识别：录音/试听等要独占麦克风前，必须先关掉监听。
 void kwsCloseMic();
+bool kwsMicResident();   // 常驻麦克风是否可用（供前部的 recordAndUpload 复用判断）
 void kwsService();
 // 语音类按键的本地动作（录音/留言列表/训练采集），定义在文件后部。
 bool handleRecAction(const String &act);
@@ -4299,7 +4300,7 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
   // oled-9.39：与 AI 提问一样复用常驻唤醒词麦克风。常驻链路早就 begin 过并丢过
   // 启动瞬态，复用时没有 DMA 启动毛刺，也就不需要下面那段拍脑袋的 100ms 丢弃。
   // 只有常驻未打开时才走旧的 begin 路径，并保留瞬态保护。
-  const bool reuseMic = kwsInMicOpen && kwsInRing;
+  const bool reuseMic = kwsMicResident();
   recMicReused = reuseMic;
   if (!reuseMic) kwsCloseMic();
   uint32_t capSec = remote ? constrain(fixedSec, 1U, 30U) : (uint32_t)recMaxSec;
@@ -4756,6 +4757,12 @@ static bool kwsInPaused() {
       // 「句子没播完就跳回主界面」。后台可由 kwsquiet=0 关掉这个屏蔽。
       || (kwsQuietOnPlay && (aiPendingUntil || voiceListMode || recAmpOpen
                              || streamActive || ampBusy()));
+}
+
+// 常驻唤醒词麦克风是否处于可用状态。recordAndUpload 定义在前部，
+// 不能直接引用后面才声明的 kwsInMicOpen/kwsInRing，故经此函数查询。
+bool kwsMicResident() {
+  return kwsInMicOpen && kwsInRing != nullptr;
 }
 
 void kwsCloseMic() {
