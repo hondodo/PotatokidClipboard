@@ -5442,7 +5442,7 @@ void kwsStartCapture(bool isKws) {
   recMicReused = reuseMic;
   if (!reuseMic) kwsCloseMic();
   // 普通留言要保留左右两路；AI/训练仍走单声道采集和各自的 WAV 头。
-  const size_t bytesPerFrame = isKws ? 2U : 4U;
+  const size_t bytesPerFrame = (isKws || recIsAi) ? 2U : 4U;
   size_t dataCap = (size_t)REC_RATE * bytesPerFrame * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
