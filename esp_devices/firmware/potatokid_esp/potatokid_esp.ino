@@ -32,6 +32,14 @@
 #include <freertos/semphr.h>
 #include <new>          // placement new：PSRAM 上的对象要显式构造
 #include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
+// 乐鑫官方语音前端（esp-sr，随 esp32 core 3.3.12 预编译提供，无需额外装库）
+extern "C" {
+#include "esp_afe_sr_iface.h"
+#include "esp_afe_sr_models.h"
+#include "esp_afe_config.h"
+#include "esp_vadn_models.h"
+#include "model_path.h"
+}
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
 // Edge Impulse 关键词模型（本地 Arduino 库，离线推理）。
 // 注意：该头文件会 undef Arduino 的 min/max 宏，本文件后面仍在用 min()，这里补回。
@@ -415,7 +423,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.49";
+static const char *APP_VER             = "oled-9.50";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -495,6 +503,11 @@ static const uint32_t REC_SKIP_MS         = 100;   // 仅用于无法复用常�
 // 预录直接复用现有 kwsInRing，不新增 PSRAM 大缓冲；没有常驻麦克风时仍走旧路径。
 static const uint32_t REC_PREROLL_MS      = 240;
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
+// oled-9.50：官方 VAD 的两个现场参数，随服务端配置下发，避免为调参反复刷机。
+// srGain = 喂 VADNet 的固定数字增益（麦克风截到 16bit 后远场电平只有几十~几百）
+// srSilenceMs = 说完后连续静音多久自动提交
+float    srGain        = 6.0f;
+uint32_t srSilenceMs   = 1200;
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
@@ -3158,6 +3171,28 @@ void handleServerVars() {
     }
   }
 
+  // oled-9.50：官方 VAD 参数（免刷机调参）。
+  // srGain：喂模型的固定增益，1.0~16.0；太小收不到远场，太大近场削波。
+  // srSilenceMs：说完后连续静音多久自动提交，500~3000ms。
+  {
+    int gp = lastPostResp.indexOf("\"srGain\"");
+    if (gp >= 0) {
+      int gc = lastPostResp.indexOf(':', gp);
+      if (gc >= 0) {
+        float g = lastPostResp.substring(gc + 1).toFloat();
+        if (g >= 1.0f && g <= 16.0f) srGain = g;
+      }
+    }
+    int sp = lastPostResp.indexOf("\"srSilenceMs\"");
+    if (sp >= 0) {
+      int sc = lastPostResp.indexOf(':', sp);
+      if (sc >= 0) {
+        int ms = lastPostResp.substring(sc + 1).toInt();
+        if (ms >= 500 && ms <= 3000) srSilenceMs = (uint32_t)ms;
+      }
+    }
+  }
+
   // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
   {
     int wp = lastPostResp.indexOf("\"kwsVer\"");
@@ -4570,9 +4605,11 @@ static int32_t recPostProcessGain(uint8_t *buf, size_t len, float gain) {
   return peak;
 }
 
-// AI 提问专用：约 +9.5dB；普通留言也使用独立调用点，便于后续分别微调。
+// AI 提问专用：oled-9.50 由 +9.5dB 提到 +15.6dB（3.0→6.0）。
+// 现场实测 INMP441 截到 16bit 后远场人声峰值只有几千，3.0 倍仍偏小；仍不做整段
+// 峰值归一化（电视底噪会决定增益），只靠这里固定放大 + 限幅。
 static int32_t aiPostProcessGain(uint8_t *buf, size_t len) {
-  return recPostProcessGain(buf, len, 3.0f);
+  return recPostProcessGain(buf, len, 6.0f);
 }
 
 // 普通留言双声道后处理：左右独立去直流，但共用峰值增益，保持声像比例。
@@ -5267,6 +5304,145 @@ static uint8_t aiVadHitLive(uint32_t now) {
   return live;
 }
 
+// ============ 官方 esp-sr AFE：VADNet + WebRTC NS（oled-9.50） ============
+// 9.27~9.49 用 RMS + 自适应噪声底 + 双麦对消手调了二十多版，电视开着时仍判不准
+// （现场录音 3 条顶满 30 秒，说明自动收尾从未触发）。改为调用乐鑫官方模型：
+//   VADNet（vadnet1_medium）判语音/非语音，WebRTC NS 压稳态噪声。
+// 模型在独立 model 分区（0xC10000，分区方案 esp_sr_16），不进 app、不占 OTA 槽。
+// AFE 要求整块喂入（32ms），所以这里只累积 + feed；fetch 放独立任务，避免推理
+// 几毫秒卡住主循环的 I2S 采集。
+// 增益：麦克风截到 16bit 后远场电平只有几十~几百，模型会判不出语音，所以在喂模型
+// 前乘固定增益并限幅；上传音频不经过这里（响度交给服务端）。
+// 增益与静音时长由服务端配置下发（srGain / srSilenceMs，见文件顶部定义）
+static const uint16_t AI_SR_MIN_NOISE_MS = 300;   // AFE 内部去抖；真正的收尾时长用 AI_VAD_SILENCE_MS
+static const uint8_t  AI_SR_CORE         = 0;     // 推理任务固定 core 0（主循环在 core 1）
+static const float    AI_SR_ENERGY_DB    = -80.0f;// AFE 输入门限（dBFS），已放大故放到很低
+
+static srmodel_list_t *srModels = nullptr;
+static const esp_afe_sr_iface_t *srAfe = nullptr;
+static esp_afe_sr_data_t *srAfeData = nullptr;
+static int       srFeedChunk = 0;       // 每次 feed 需要的采样点数
+static int16_t  *srFeedBuf = nullptr;   // PSRAM 累积缓冲
+static int       srFeedN = 0;
+static bool      srReady = false;       // 模型就绪 -> aiVadFeed 走模型路径
+static volatile bool     srStopFlag = false;
+static volatile bool     srSpeechNow = false;
+static volatile uint32_t srSpeechMs = 0;
+static volatile uint32_t srSilentAt = 0;
+static volatile uint32_t srClipN = 0;   // 削波样本数（调 srGain 的依据）
+
+// 独立任务：拿 AFE 出帧结果，跑收尾状态机（判据换成模型，结构沿用 9.49）
+static void srVadTask(void *) {
+  for (;;) {
+    if (!srAfeData) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    afe_fetch_result_t *r = srAfe->fetch_with_delay(srAfeData, pdMS_TO_TICKS(100));
+    if (!r || r->ret_value == -1) continue;
+    uint32_t now = millis();
+    uint32_t wall = now - recCapStartAt;
+    if (wall < AI_VAD_GUARD_MS) { srSpeechNow = false; srSilentAt = 0; continue; }
+    bool sp = (r->vad_state == VAD_SPEECH);
+    if (sp) {
+      srSpeechNow = true;
+      srSilentAt = 0;
+      if (srSpeechMs < 0xFFFFFF00UL) srSpeechMs += 32;   // 32ms/帧
+    } else if (srSpeechNow) {
+      srSpeechNow = false;
+      srSilentAt = now ? now : 1;
+    }
+    if (srStopFlag) continue;
+    // 说完：说够 AI_VAD_MIN_SPEECH_MS，且连续静音够 AI_VAD_SILENCE_MS
+    if (srSpeechMs >= AI_VAD_MIN_SPEECH_MS && srSilentAt
+        && now - srSilentAt >= srSilenceMs) {
+      aiStopReason = 1;
+      srStopFlag = true;
+      espEvent("[vad] sr stop wall=%ums speech=%ums clip=%u gain=%.1f",
+               (unsigned)wall, (unsigned)srSpeechMs, (unsigned)srClipN, (double)srGain);
+      continue;
+    }
+    // 一直没说话：丢弃本次提问
+    if (wall >= AI_VAD_NO_SPEECH_MS && srSpeechMs < AI_VAD_MIN_SPEECH_MS && !srSpeechNow) {
+      aiStopReason = 2;
+      srStopFlag = true;
+      espEvent("[vad] sr no-speech wall=%ums speech=%ums clip=%u gain=%.1f",
+               (unsigned)wall, (unsigned)srSpeechMs, (unsigned)srClipN, (double)srGain);
+    }
+  }
+}
+
+// 惰性初始化：mount model 分区 -> 组 AFE 配置 -> 建任务。失败返回 false 并回退旧 RMS。
+static bool srVadInit() {
+  if (srReady) return true;
+  srModels = esp_srmodel_init("model");
+  if (!srModels) { espEvent("[vad] sr no model partition, fallback rms"); return false; }
+  afe_config_t *cfg = afe_config_init("M", srModels, AFE_TYPE_SR, AFE_MODE_LOW_COST);
+  if (!cfg) { espEvent("[vad] sr config fail"); return false; }
+  cfg->aec_init = false;                     // 电视不是我们的播放源，AEC 无参考可用
+  cfg->se_init = false;
+  cfg->ns_init = true;
+  cfg->ns_model_name = nullptr;              // srmodels.bin 未带 nsnet，用 WebRTC NS
+  cfg->afe_ns_mode = AFE_NS_MODE_WEBRTC;
+  cfg->vad_init = true;
+  cfg->vad_model_name = esp_srmodel_filter(srModels, ESP_VADN_PREFIX, nullptr);
+  cfg->vad_min_speech_ms = 96;
+  cfg->vad_min_noise_ms = AI_SR_MIN_NOISE_MS;
+  cfg->vad_delay_ms = 200;
+  cfg->vad_energy_threshold = AI_SR_ENERGY_DB;
+  cfg->afe_linear_gain = 1.0f;               // 增益在上游自己乘，避免二次放大
+  cfg->agc_init = false;                     // 连续音乐会把慢速 AGC 压下去
+  cfg->pcm_config.total_ch_num = 1;
+  cfg->pcm_config.mic_num = 1;
+  cfg->pcm_config.ref_num = 0;
+  cfg->pcm_config.sample_rate = REC_RATE;
+  cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+  cfg = afe_config_check(cfg);
+  srAfe = esp_afe_handle_from_config(cfg);
+  if (!srAfe) { espEvent("[vad] sr handle fail"); return false; }
+  srAfeData = srAfe->create_from_config(cfg);
+  if (!srAfeData) { espEvent("[vad] sr create fail"); return false; }
+  srFeedChunk = srAfe->get_feed_chunksize(srAfeData);
+  srFeedBuf = (int16_t *)ps_malloc(sizeof(int16_t) * (size_t)srFeedChunk);
+  if (!srFeedBuf) { espEvent("[vad] sr buf nomem"); srAfe->destroy(srAfeData); srAfeData = nullptr; return false; }
+  srFeedN = 0;
+  srReady = true;
+  xTaskCreatePinnedToCore(srVadTask, "sr_vad", 4096, nullptr, 3, nullptr, AI_SR_CORE);
+  espEvent("[vad] sr init chunk=%d vad=%s", srFeedChunk,
+           cfg->vad_model_name ? cfg->vad_model_name : "-");
+  return true;
+}
+
+// 每次采集开始复位（与旧 RMS 路径的 aiVadArm 配套）
+static void srVadArm() {
+  srStopFlag = false;
+  srSpeechNow = false;
+  srSpeechMs = 0;
+  srSilentAt = 0;
+  srClipN = 0;
+  srFeedN = 0;
+  if (srReady && srAfeData) srAfe->reset_buffer(srAfeData);
+}
+
+// 喂入一帧 PCM（左声道 16bit），返回 true = 该立即收尾
+static bool srVadFeed(const int16_t *pcm, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    size_t take = (size_t)(srFeedChunk - srFeedN);
+    if (take > n - i) take = n - i;
+    for (size_t k = 0; k < take; k++) {
+      int32_t v = (int32_t)((float)pcm[i + k] * srGain);
+      if (v > 32767) { v = 32767; srClipN++; }
+      else if (v < -32768) { v = -32768; srClipN++; }
+      srFeedBuf[srFeedN + k] = (int16_t)v;
+    }
+    srFeedN += (int)take;
+    i += take;
+    if (srFeedN >= srFeedChunk) {
+      srAfe->feed(srAfeData, srFeedBuf);
+      srFeedN = 0;
+    }
+  }
+  return srStopFlag;
+}
+
 // 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
 static void aiVadArm(bool autoMode) {
   aiVadAuto = autoMode;
@@ -5288,10 +5464,13 @@ static void aiVadArm(bool autoMode) {
   aiStopReason = 0;
   aecReset();   // oled-9.27：每次提问重置 NLMS 权重/环形缓冲
   aecBefore = 0; aecAfter = 0;
+  srVadArm();   // oled-9.50：官方模型路径复位
 }
 
 // 喂一段刚采到的 PCM（左声道 16bit），返回 true = 该立即收尾。
 static bool aiVadFeed(const int16_t *pcm, size_t n) {
+  // oled-9.50：模型可用时走 VADNet；模型分区缺失/初始化失败则回退旧 RMS 逻辑。
+  if (srReady || srVadInit()) return srVadFeed(pcm, n);
   const float hpA = 1.0f / (1.0f + 2.0f * PI * AI_VAD_HP_HZ / (float)REC_RATE);
   for (size_t i = 0; i < n; i++) {
     int32_t x = pcm[i];
@@ -5788,7 +5967,7 @@ void kwsFinishCapture() {
   const bool stereoMsg = !isKws && !recIsAi;
   int32_t peak = isKws ? recPostProcess(recCapBuf, recCapLen)
                        : (stereoMsg ? msgPostProcessStereoNormalize(recCapBuf, recCapLen)
-                                    : recPostProcessGain(recCapBuf, recCapLen, 3.0f));
+                                    : recPostProcessGain(recCapBuf, recCapLen, 6.0f));
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000)
                                 / (REC_RATE * (stereoMsg ? 4U : 2U)));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
