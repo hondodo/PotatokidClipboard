@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.47";
+static const char *APP_VER             = "oled-9.48";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
