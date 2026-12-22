@@ -4467,14 +4467,23 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
       pcm[i] = (int16_t)v;
     }
 
-    // 普通留言专用温和增益：约 +8dB，最多不超过 2.5 倍。
-    // 增益不依赖整段峰值，因此安静房间不会被放大到满幅；限幅只保护极少数峰值。
-    const float msgGain = 2.5f;
+    // 普通留言恢复峰值归一化：两路共用同一个增益，目标峰值约 30000。
+    // 先完成高通去直流，再按整段最大峰值计算增益；上限 64 倍（约 +36dB），
+    // 便于现场直接试听并与旧版效果对比。最终仍保留 16bit 限幅。
+    int32_t peak = 1;
     for (size_t i = 0; i < count; i++) {
-      int32_t v = (int32_t)((float)pcm[i] * msgGain);
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      pcm[i] = (int16_t)v;
+      int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
+      if (v > peak) peak = v;
+    }
+    if (peak < 30000) {
+      float gain = 30000.0f / (float)peak;
+      if (gain > 64.0f) gain = 64.0f;
+      for (size_t i = 0; i < count; i++) {
+        int32_t v = (int32_t)((float)pcm[i] * gain);
+        if (v > 32767) v = 32767;
+        else if (v < -32768) v = -32768;
+        pcm[i] = (int16_t)v;
+      }
     }
   }
 
