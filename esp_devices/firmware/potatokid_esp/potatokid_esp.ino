@@ -415,7 +415,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           可直接试听左右两路。只改留言路径，AI 提问（kwsStepCapture）仍单声道。
 //           新增心跳领取 recordmsg|秒 指令，触发一次固定时长留言录音并直传（远程测试用）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.48";
+static const char *APP_VER             = "oled-9.49";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -5059,11 +5059,12 @@ static const float    AI_VAD_HARD_MAX_RMS = 65.0f; // oled-9.47：判定 thr 硬
 static const float    AI_VAD_HOLD_RMS   = 80.0f; // oled-9.47：收尾/保持阈值，高于开口阈值
 static const float    AI_VAD_NOISE_MULT = 2.4f;   // 降低电视背景下噪声底对远场人声的压制
 static const float    AI_VAD_MAX_RMS    = 190.0f; // 动态噪声底上限，避免右侧电视把阈值抬高
-static const uint8_t  AI_VAD_SPEECH_WIN = 3;      // 强人声连续 3 窗（120ms）才认开口
-static const uint8_t  AI_VAD_WEAK_SPEECH_WIN = 5; // 低电平远场人声连续 5 窗（200ms），抑制电视单个波峰误触发
-static const uint8_t  AI_VAD_ULTRA_WEAK_WIN = 8;  // 超远场连续 8 窗（320ms），进一步抑制静音误触发
-static const float    AI_VAD_ULTRA_WEAK_RMS = 105.0f; // 低于此值使用超远场确认
-static const float    AI_VAD_WEAK_RMS = 170.0f;   // 低于此值按远场弱人声处理
+// oled-9.49：远场人声在 55~170 之间起伏，旧的三档计数器（强/弱/超弱）每逢跨档
+// 就把另外两个归零，导致任何一个计数都攒不满连续窗口 → 8 秒 no-speech，必须贴着说。
+// 改为「单一计数 + 1 秒滑动窗口累计」：只要 1 秒内累计命中足够窗口就认开口，
+// 容忍音节间隙；单个噪声尖峰在 1 秒内攒不够数，仍不会误触发。
+static const uint8_t  AI_VAD_OPEN_HITS   = 6;   // 1 秒窗口内累计 6 窗（240ms 有效语音）即认开口
+static const uint32_t AI_VAD_OPEN_WINDOW = 1000; // 累计窗口长度（ms），滑动；超时的命中不计
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
 // 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
 // 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
@@ -5180,9 +5181,13 @@ static const uint32_t AI_AUTOSTOP_GUARD_MS = 2000;
 static bool     aiAutoPending = false;   // 动作码设置的「本次开启静音检测」标记
 static bool     aiVadAuto = false;       // 本次采集是否处于静音检测模式
 static bool     aiVadSpeech = false;
-static uint8_t  aiVadHits = 0;
-static uint8_t  aiVadWeakHits = 0;
-static uint8_t  aiVadUltraWeakHits = 0;
+// oled-9.49：单一开口判定 = 1 秒滑动窗口内累计命中窗数。用环形时间戳记录每个
+// 命中窗的墙钟，统计时丢弃超过 AI_VAD_OPEN_WINDOW 的旧命中，容忍音节间隙。
+// 窗口容量 = 1 秒 / 40ms = 25 个槽，固定小数组，无堆分配、无新任务。
+static const uint8_t  AI_VAD_HIT_SLOTS = 25;
+static uint32_t aiVadHitAt[AI_VAD_HIT_SLOTS];
+static uint8_t  aiVadHitHead = 0;
+static uint8_t  aiVadHitCount = 0;
 static uint32_t aiVadSpeechMs = 0;       // 累计说话时长，太短（咳一声）不触发自动收尾
 static uint32_t aiVadSilentSince = 0;
 // oled-9.33：语音峰值跟随值。每窗取 rms 峰值、按 1/4 门限衰减，用于容忍音节间 200ms 的起伏，
@@ -5200,13 +5205,37 @@ static uint32_t aiVadRmsR = 0;
 // oled-9.27：对消前后主麦能量（诊断：判断对消是否生效/过度消除）。
 static uint32_t aecBefore = 0, aecAfter = 0;
 
+// oled-9.49：记录一次「超阈值命中」的墙钟（相对采集起点）。
+// 环形缓冲固定 25 槽（1 秒 / 40ms），写满后覆盖最旧的，无堆分配。
+static void aiVadHitMark(uint32_t now) {
+  aiVadHitAt[aiVadHitHead] = now + 1;  // +1 区分「未用过(0)」与「0ms 时刻命中」
+  aiVadHitHead = (aiVadHitHead + 1) % AI_VAD_HIT_SLOTS;
+  if (aiVadHitCount < AI_VAD_HIT_SLOTS) aiVadHitCount++;
+}
+// oled-9.49：统计最近 AI_VAD_OPEN_WINDOW 毫秒内的命中窗数。
+// 顺带清除过期槽，保证环形缓冲不会把很久以前的命中算进来。
+static uint8_t aiVadHitLive(uint32_t now) {
+  uint8_t live = 0;
+  for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) {
+    uint32_t t = aiVadHitAt[i];
+    if (t == 0) continue;
+    if (now >= t - 1 && (now - (t - 1)) > AI_VAD_OPEN_WINDOW) {
+      aiVadHitAt[i] = 0;              // 过期，回收槽位
+      if (aiVadHitCount > 0) aiVadHitCount--;
+    } else {
+      live++;
+    }
+  }
+  return live;
+}
+
 // 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
 static void aiVadArm(bool autoMode) {
   aiVadAuto = autoMode;
   aiVadSpeech = false;
-  aiVadHits = 0;
-  aiVadWeakHits = 0;
-  aiVadUltraWeakHits = 0;
+  aiVadHitHead = 0;
+  aiVadHitCount = 0;
+  for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) aiVadHitAt[i] = 0;
   aiVadSpeechMs = 0;
   aiVadSilentSince = 0;
   aiVadKeepPeak = 0.0f; // oled-9.33：峰值跟随清零
@@ -5248,7 +5277,7 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     // oled-9.47：硬上限 65。噪声底一升高 noise×2.4 就会冲到 80+ 把远场挡在门外
     // （9.46 实测 noise=28→thr=83 直接 no-speech），这里钳到 65，让 70~94 的
     // 远场人声仍能越过开口阈值。注意 AI_VAD_MAX_RMS 仍用于噪声底学习上限，
-    // AI_VAD_WEAK_RMS 仍用于分级确认，二者都不再充当 thr 上限。
+    // 不再充当 thr 上限；开口改为单一滑动窗口累计（见下方 AI_VAD_OPEN_HITS）。
     if (thr > AI_VAD_HARD_MAX_RMS) thr = AI_VAD_HARD_MAX_RMS;
     // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
     // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
@@ -5266,47 +5295,25 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     if (!aiVadSpeech) {
       if (wall < AI_VAD_GUARD_MS) {
         // 首窗不参与噪声学习，防止用户一按就说话污染背景估计。
-        aiVadHits = 0;
-        aiVadWeakHits = 0;
-        aiVadUltraWeakHits = 0;
+        aiVadHitHead = 0;
+        aiVadHitCount = 0;
+        for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) aiVadHitAt[i] = 0;
       } else if (rms > thr) {
-        const bool ultraWeakSpeech = rms < AI_VAD_ULTRA_WEAK_RMS;
-        const bool weakSpeech = rms < AI_VAD_WEAK_RMS;
-        if (ultraWeakSpeech) {
-          aiVadHits = 0;
-          aiVadWeakHits = 0;
-          if (++aiVadUltraWeakHits >= AI_VAD_ULTRA_WEAK_WIN) {
-            aiVadSpeech = true;
-            aiVadSpeechMs = (uint32_t)aiVadUltraWeakHits * 40;
-            aiVadSilentSince = 0;
-            espEvent("[vad] ultra-weak-speech rms=%d noise=%d thr=%d at=%ums",
-                     (int)rms, (int)aiVadNoise, (int)thr, (unsigned)wall);
-          }
-        } else if (weakSpeech) {
-          aiVadHits = 0;
-          aiVadUltraWeakHits = 0;
-          if (++aiVadWeakHits >= AI_VAD_WEAK_SPEECH_WIN) {
-            aiVadSpeech = true;
-            aiVadSpeechMs = (uint32_t)aiVadWeakHits * 40; // 低电平连续窗口确认远场开口
-            aiVadSilentSince = 0;
-            espEvent("[vad] weak-speech rms=%d noise=%d thr=%d at=%ums",
-                     (int)rms, (int)aiVadNoise, (int)thr, (unsigned)wall);
-          }
-        } else {
-          aiVadWeakHits = 0;
-          aiVadUltraWeakHits = 0;
-          if (++aiVadHits >= AI_VAD_SPEECH_WIN) {
-            aiVadSpeech = true;
-            aiVadSpeechMs = (uint32_t)aiVadHits * 40; // 补计确认开口的候选窗口
-            aiVadSilentSince = 0;
-            espEvent("[vad] speech rms=%d noise=%d thr=%d at=%ums",
-                     (int)rms, (int)aiVadNoise, (int)thr, (unsigned)wall);
-          }
+        // oled-9.49：不再分强/弱/超弱三档（旧逻辑每跨档就清零另外两个计数，
+        // 远场人声起伏时永远攒不满连续窗口）。统一：任何一个窗超阈值就记一次命中，
+        // 1 秒滑动窗口内累计够了就认开口。音节间的小间隙不再清零，远场可容忍起伏。
+        aiVadHitMark(wall);
+        uint8_t live = aiVadHitLive(wall);
+        if (live >= AI_VAD_OPEN_HITS) {
+          aiVadSpeech = true;
+          aiVadSpeechMs = (uint32_t)live * 40; // 补计确认开口的候选窗口
+          aiVadSilentSince = 0;
+          espEvent("[vad] speech rms=%d noise=%d thr=%d hits=%d at=%ums",
+                   (int)rms, (int)aiVadNoise, (int)thr, (int)live, (unsigned)wall);
         }
       } else {
-        aiVadHits = 0;
-        aiVadWeakHits = 0;
-        aiVadUltraWeakHits = 0;
+        // oled-9.49：低于阈值的窗不清零命中计数（由滑动窗口按时间自然淘汰），
+        // 这样远场语音在音节间隙掉到阈值下时不会被打回原点。
         // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
         // 只跟随低于当前判定阈值的窗口，且限制噪声底上升速度；电视声不能在几秒内
         // 把阈值推到人声之上。人声窗口不参与学习，避免开口后门限继续被抬高。
