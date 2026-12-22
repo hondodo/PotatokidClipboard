@@ -1743,6 +1743,8 @@ function attachAdmin(app, options = {}) {
             // 提问 VAD 调参（设备级）：喂 VADNet 的固定增益与「说完后静音多久自动提交」。
             espSrGain: normalizeEspSrGain(machine.espSrGain),
             espSrSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
+            // 上传增益（设备级）：只改智能提问上传音频的音量，1.0 = 原始。
+            espRecGain: normalizeEspRecGain(machine.espRecGain),
             // 语音家长：只允许这些家长给本机发留言 / 看本机录音（ESP 专属，不影响电视 parents）。
             espVoiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 433 遥控键（设备级，接收板串口模式下学习）：编码 + 显示名，
@@ -4756,6 +4758,9 @@ function attachAdmin(app, options = {}) {
                 // 改完下一次提问生效，不用刷机。
                 srGain: normalizeEspSrGain(machine.espSrGain),
                 srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
+                // 上传增益：只放大智能提问上传给后台的那段音频（后台试听/ASR 用），
+                // 1.0 = 保持原始采样；噪底太大就调回 1.0。
+                recGain: normalizeEspRecGain(machine.espRecGain),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
                 // oled-7.75：后台点「清除安全模式」→ 时间窗内每轮心跳都带 safeOff=1，
@@ -7874,6 +7879,16 @@ function attachAdmin(app, options = {}) {
         return Math.max(500, Math.min(3000, n));
     }
 
+    /**
+     * 上传增益：1.0~16.0，未配置时 1.0（原始，不放大）。
+     * 与 srGain 分开：srGain 只喂 VAD 模型，这个是乘进上传给后台的提问音频。
+     */
+    function normalizeEspRecGain(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return 1;
+        return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
+    }
+
     /** 语音家长账号（ESP 设备专属，与电视的 parents 解耦）：只做格式裁剪，存在性在校验路由里查。 */
     function normalizeEspVoiceParents(value) {
         return normalizeStringList(value, MAX_PARENT_ACCOUNTS);
@@ -7903,6 +7918,8 @@ function attachAdmin(app, options = {}) {
             // 提问 VAD 调参：输入增益 1.0~16.0 / 说完静音判定 500~3000ms。
             srGain: normalizeEspSrGain(machine.espSrGain),
             srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
+            // 上传增益：只改智能提问上传音频的音量，1.0 = 原始。
+            recGain: normalizeEspRecGain(machine.espRecGain),
             // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
             voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 智能应答「当地天气城市」：问题里没点名城市时按这台设备的当地城市答。
@@ -7955,6 +7972,9 @@ function attachAdmin(app, options = {}) {
         }
         if (body.srSilenceMs !== undefined) {
             machines[id].espSrSilenceMs = normalizeEspSrSilenceMs(body.srSilenceMs);
+        }
+        if (body.recGain !== undefined) {
+            machines[id].espRecGain = normalizeEspRecGain(body.recGain);
         }
         // 语音家长（设备级）：账号必须存在且为 parent/admin，避免绑定到普通用户。
         if (body.voiceParents !== undefined) {

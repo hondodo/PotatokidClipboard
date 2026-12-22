@@ -441,8 +441,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.55：摘掉第二颗麦与整套双麦 NLMS 对消（AEC_ENABLE/aecProcess/方向自检/aiVadMakeup）——
 //           现场证明电视声靠 VADNet 就能过滤，AEC 只会把人声一起消掉；采集恢复只取左声道
 //           单声道写上传 buffer，[vad] stat 去掉 rmsR/bef/aft/gain 四个已无意义的字段。
+// oled-9.56：新增「上传增益」recGain（1.0~16.0，默认 1.0 = 原始）——srGain 只喂模型、
+//           不改变后台试听的原音音量，这颗 INMP441 电平只有峰值 -25dBFS，所以单独加一档
+//           只作用于智能提问上传音频的增益（限幅防削波），噪底大时后台随时调回 1.0。
+//           [rec] finish 增打 up=（上传增益）与 upclip=（削波样本数）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.55";
+static const char *APP_VER             = "oled-9.56";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -527,6 +531,11 @@ int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
 // srSilenceMs = 说完后连续静音多久自动提交
 float    srGain        = 6.0f;
 uint32_t srSilenceMs   = 1200;
+// oled-9.56：上传增益——只作用于「智能提问」上传的那段音频（后台试听/ASR 用）。
+// 与 srGain 分开：srGain 是喂模型的，改了不影响原音；这个才改原音音量。
+// 噪底大就调小到 1.0（原始），麦太轻就调大（会连底噪一起放大）。
+float    recUpGain     = 1.0f;
+static uint32_t recUpClipN = 0;   // 本轮上传增益削波计数（[rec] finish 里打印）
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
@@ -3210,6 +3219,15 @@ void handleServerVars() {
         if (ms >= 500 && ms <= 3000) srSilenceMs = (uint32_t)ms;
       }
     }
+    // oled-9.56：上传增益（只改智能提问上传的音频，1.0 = 原始不放大）。
+    int ug = lastPostResp.indexOf("\"recGain\"");
+    if (ug >= 0) {
+      int uc = lastPostResp.indexOf(':', ug);
+      if (uc >= 0) {
+        float g = lastPostResp.substring(uc + 1).toFloat();
+        if (g >= 1.0f && g <= 16.0f) recUpGain = g;
+      }
+    }
   }
 
   // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
@@ -5667,6 +5685,7 @@ void kwsStartCapture(bool isKws) {
   }
   // 预录已占用这段时间轴，避免下一轮按 expected 误等 240ms、造成 DMA 溢出丢掉刚开始的话。
   recCapStartAt = millis() - (uint32_t)(prerollFrames * 1000 / REC_RATE);
+  recUpClipN = 0;   // oled-9.56：本轮上传增益削波计数
   recCapUiAt = 0;
   // oled-7.64：走到这里=采集真正开始且屏幕画了「采集中」；
   // 若用户仍看到闪回主屏，说明是主循环 drawMain 覆盖了覆盖层，不是启动失败。
@@ -5756,6 +5775,9 @@ void kwsStepCapture() {
     uint32_t level = 0;
     // oled-9.55：AI 提问/训练采集只取左声道（主麦）；右声道只在留言双声道
     // （stereoMsg）时原样写出。双麦对消已删除，这里不再读第二路做判定。
+    // oled-9.56：recUpGain 只作用于智能提问的上传音频（后台试听/ASR），
+    // 留言与训练采集保持原始，避免改一个提问音量把所有录音都改掉。
+    const bool upGainOn = recIsAi && recUpGain > 1.001f;
     for (size_t f = 0; f < frames; f++) {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左）
       if (stereoMsg) {
@@ -5764,7 +5786,14 @@ void kwsStepCapture() {
         level += abs((int)d);
         continue;
       }
-      dst[f] = d;
+      int16_t out = d;
+      if (upGainOn) {
+        int32_t v = (int32_t)((float)d * recUpGain);
+        if (v > 32767) { v = 32767; recUpClipN++; }
+        else if (v < -32768) { v = -32768; recUpClipN++; }
+        out = (int16_t)v;
+      }
+      dst[f] = out;
       level += abs((int)d);
     }
     if (recIsAi && frames) {
@@ -5822,8 +5851,9 @@ void kwsFinishCapture() {
                      : (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key";
   uint8_t stopReason = aiStopReason;
   aiStopReason = 0;
-  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s", isKws ? 1 : 0,
-           (unsigned)recordedMs, (unsigned)recCapLen, stopBy);
+  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s up=%.1f upclip=%u", isKws ? 1 : 0,
+           (unsigned)recordedMs, (unsigned)recCapLen, stopBy,
+           recIsAi ? recUpGain : 1.0f, (unsigned)recUpClipN);
   // 智能应答：跳过试听/倒计时，直接上传（purpose=ai），屏幕进「思考中」。
   if (recIsAi) {
     bool tooShort = recCapLen < REC_RATE / 4;
