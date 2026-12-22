@@ -1798,7 +1798,75 @@ function attachAdmin(app, options = {}) {
         };
     }
 
+    // 保存前滚动备份：后台误改/误清空（例如只传一个设备级参数把整份配置覆盖）
+    // 时能直接回滚。只按「有效内容」去重——心跳会不停刷新 lastSeen/mem 这些
+    // 易变字段，若按原文比较，20 个槽位几分钟就被心跳冲干净，等于没有历史。
+    const MACHINES_BACKUP_KEEP = 20;
+    const machinesBackupDir = path.join(adminDir, 'backups');
+    const MACHINES_BACKUP_RE = /^machines-\d{8}-\d{6}-[0-9a-f]{12}\.json$/;
+
+    // 心跳/遥测字段：内容变了不代表配置变了。递归剔除，否则设备每报一次
+    // PIR 电平或当前家庭就会顶掉一份真正有价值的备份。
+    const MACHINES_VOLATILE_KEYS = new Set([
+        'lastSeen', 'lastConnectedAt', 'firstSeen', 'lastWake',
+        'mem', 'espPresence', 'espVolNow', 'batteryMv',
+        'prevDeath', 'runMode', 'hangCount', 'safeOffAt', 'sleepSec', 'slpErr',
+        'pirLevel', 'pirWakes', 'diag', 'playDiag',
+        'ip', 'lanIp', 'rfBytes', 'haConnected',
+        'commAccount', 'commApp', 'commVersion', 'commBuild',
+        'cfgNow', 'cfgApplied', 'fwPushAt', 'fwTarget',
+        'currentHome', 'knownHomes',
+    ]);
+
+    function stripVolatile(value) {
+        if (Array.isArray(value)) return value.map(stripVolatile);
+        if (!value || typeof value !== 'object') return value;
+        const out = {};
+        for (const [key, item] of Object.entries(value)) {
+            if (MACHINES_VOLATILE_KEYS.has(key)) continue;
+            out[key] = stripVolatile(item);
+        }
+        return out;
+    }
+
+    /** 去掉心跳类易变字段后的签名：只有真正的配置变化才算「新版本」。 */
+    function machinesSignature(machines) {
+        return crypto.createHash('sha1')
+            .update(JSON.stringify(stripVolatile(machines || {})))
+            .digest('hex')
+            .slice(0, 12);
+    }
+
+    /** 写盘前把磁盘上的旧版本存一份，保留最近 MACHINES_BACKUP_KEEP 份。 */
+    function backupMachinesBeforeWrite() {
+        try {
+            if (!fs.existsSync(machinesFile)) return;
+            const text = fs.readFileSync(machinesFile, 'utf8');
+            let parsed = {};
+            try { parsed = JSON.parse(text) || {}; } catch (_) { return; }
+            const sig = machinesSignature(parsed);
+            fs.mkdirSync(machinesBackupDir, { recursive: true });
+            const names = fs.readdirSync(machinesBackupDir).filter((name) => MACHINES_BACKUP_RE.test(name)).sort();
+            // 同一份内容只留一份。
+            if (names.some((name) => name.endsWith(`-${sig}.json`))) return;
+            const d = new Date();
+            const p = (n) => String(n).padStart(2, '0');
+            const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`
+                + `-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+            const name = `machines-${stamp}-${sig}.json`;
+            fs.writeFileSync(path.join(machinesBackupDir, name), text);
+            names.push(name);
+            names.sort();
+            for (const old of names.slice(0, Math.max(0, names.length - MACHINES_BACKUP_KEEP))) {
+                fs.unlinkSync(path.join(machinesBackupDir, old));
+            }
+        } catch (err) {
+            console.error('[machines] 备份失败:', err.message);
+        }
+    }
+
     function saveMachines(machines) {
+        backupMachinesBeforeWrite();
         writeJson(machinesFile, machines);
     }
 
@@ -7942,8 +8010,11 @@ function attachAdmin(app, options = {}) {
             delete machines[id].espRf;
         }
         const rfIds = new Set((machines[id].espRfKeys || []).map((item) => item.id));
-        const pages = normalizeEspPages(body.pages, undefined, undefined, undefined, rfIds);
-        machines[id].espPages = pages;
+        // 只有真的带了 pages 才整表替换：只改单个设备级参数（音量/增益）时
+        // 前端不传 pages，若无条件归一化会把已有页面整段清空。
+        if (body.pages !== undefined) {
+            machines[id].espPages = normalizeEspPages(body.pages, undefined, undefined, undefined, rfIds);
+        }
         // 槽位显示名是设备级配置；老后台没传时保留原值。
         if (body.slotNames !== undefined) {
             machines[id].espSlotNames = normalizeEspSlotNames(body.slotNames);
@@ -8001,6 +8072,7 @@ function attachAdmin(app, options = {}) {
         delete machines[id].espActions;
         delete machines[id].espDisplay;
         saveMachines(machines);
+        const pages = machines[id].espPages || [];
         const buttonCount = pages.reduce((sum, page) => sum + page.buttons.length, 0);
         console.log(`[esp] ${id} 页面已更新：${pages.length} 页 / ${buttonCount} 个按键`);
         return jsonOk(res, { pages }, '已保存');
