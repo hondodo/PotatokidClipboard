@@ -4521,8 +4521,8 @@ void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
 // 与留言录音共用同一套采样/后处理，但由主循环分片驱动，物理键和 433 的停止信号
 // 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
-// 录音后处理：先去直流，再保留真实电平；禁止按整段峰值放大安静房间的底噪。
-// AI 与训练默认共用高通，但 AI 上传会在此基础上使用独立的受限增益。
+// 录音后处理：先去直流，再保留真实电平；训练采集禁止按整段峰值放大底噪。
+// 普通留言使用独立双声道峰值归一化，AI 上传使用独立的受限增益。
 // 返回高通后的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
 static int32_t recPostProcess(uint8_t *buf, size_t len) {
   if (len < 4) return 0;
@@ -4575,8 +4575,46 @@ static int32_t aiPostProcessGain(uint8_t *buf, size_t len) {
   return recPostProcessGain(buf, len, 3.0f);
 }
 
-static int32_t msgPostProcessGain(uint8_t *buf, size_t len) {
-  return recPostProcessGain(buf, len, 2.5f);
+// 普通留言双声道后处理：左右独立去直流，但共用峰值增益，保持声像比例。
+// 目标峰值约 30000，最大增益 64 倍；AI/训练路径不调用此函数。
+static int32_t msgPostProcessStereoNormalize(uint8_t *buf, size_t len) {
+  if (len < 8) return 0;
+  const size_t count = len / 2;  // 采样点总数（L,R 交错）
+  int16_t *pcm = (int16_t *)(buf + 44);
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  float yPrevL = 0.0f, yPrevR = 0.0f;
+  int32_t xPrevL = pcm[0], xPrevR = pcm[1];
+  for (size_t i = 0; i < count; i++) {
+    const int32_t x = pcm[i];
+    float y;
+    if ((i & 1U) == 0) {
+      y = hpA * (yPrevL + (float)x - (float)xPrevL);
+      xPrevL = x; yPrevL = y;
+    } else {
+      y = hpA * (yPrevR + (float)x - (float)xPrevR);
+      xPrevR = x; yPrevR = y;
+    }
+    int32_t v = (int32_t)y;
+    if (v > 32767) v = 32767;
+    else if (v < -32768) v = -32768;
+    pcm[i] = (int16_t)v;
+  }
+  int32_t peak = 1;
+  for (size_t i = 0; i < count; i++) {
+    const int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
+    if (v > peak) peak = v;
+  }
+  if (peak < 30000) {
+    float gain = 30000.0f / (float)peak;
+    if (gain > 64.0f) gain = 64.0f;
+    for (size_t i = 0; i < count; i++) {
+      int32_t v = (int32_t)((float)pcm[i] * gain);
+      if (v > 32767) v = 32767;
+      else if (v < -32768) v = -32768;
+      pcm[i] = (int16_t)v;
+    }
+  }
+  return peak;
 }
 
 // 选词：delta = -1 上一个 / +1 下一个，循环。
@@ -5403,7 +5441,9 @@ void kwsStartCapture(bool isKws) {
   const bool reuseMic = kwsInMicOpen && kwsInRing;
   recMicReused = reuseMic;
   if (!reuseMic) kwsCloseMic();
-  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
+  // 普通留言要保留左右两路；AI/训练仍走单声道采集和各自的 WAV 头。
+  const size_t bytesPerFrame = isKws ? 2U : 4U;
+  size_t dataCap = (size_t)REC_RATE * bytesPerFrame * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
     // oled-7.64：定位 pass 后闪退——PSRAM 分配失败会直接弹 toast 退回主屏。
@@ -5565,7 +5605,8 @@ void kwsStepCapture() {
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
-  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
+  const bool stereoMsg = !recIsKws && !recIsAi;
+  size_t dataCap = (size_t)REC_RATE * (stereoMsg ? 4U : 2U) * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
   // 好几秒，recCapLen 只攒到 1~2 秒，断点再被 64 倍归一化放大就是杂音。
@@ -5574,13 +5615,13 @@ void kwsStepCapture() {
   // oled-8.00：VAD 模式不再按 5 秒封顶，沿用 recMaxSec（30s）作硬上限，
   // 由 aiVadFeed 判静音自动收尾；只有旧 record5 分支还锁 5 秒。
   if (aiRemoteCapture && !aiRemoteVad) dataCap = (size_t)REC_RATE * 2 * 5;
-  size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
+  size_t expected = (size_t)elapsed * REC_RATE * (stereoMsg ? 4U : 2U) / 1000;
   if (expected > dataCap) expected = dataCap;
   // oled-9.25：32bit stereo，每帧 8 字节；取左声道 >>16。
   static int32_t raw[REC_READ_FRAMES * 2];
   size_t lenBefore = recCapLen;   // oled-7.97：只看本轮新样本喂静音检测
   for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
-    size_t framesWant = (dataCap - recCapLen) / 2;
+    size_t framesWant = (dataCap - recCapLen) / (stereoMsg ? 4U : 2U);
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
     if (!framesWant) break;
     size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
@@ -5599,6 +5640,13 @@ void kwsStepCapture() {
     for (size_t f = 0; f < frames; f++) {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左，你身边）
       int16_t x = (int16_t)(raw[f * 2 + 1] >> 16);   // 参考麦（右，电视旁）
+      if (stereoMsg) {
+        dst[f * 2] = d;
+        dst[f * 2 + 1] = x;
+        level += abs((int)d);
+        levelR += (uint32_t)abs((int)x);
+        continue;
+      }
       mainAbs += (uint32_t)abs((int)d);
       refAbs += (uint32_t)abs((int)x);
       if (aecOn) {
@@ -5641,7 +5689,7 @@ void kwsStepCapture() {
         aiVadMakeup = aiVadMakeup * 0.7f + g * 0.3f;
       }
     }
-    recCapLen += frames * 2;
+    recCapLen += frames * (stereoMsg ? 4U : 2U);
   }
   // 智能提问（自动检测静音提交）：说完就收尾。检测到一直没说话时直接丢弃，
   // 避免把几十秒静音当问题提交上去。
@@ -5736,14 +5784,18 @@ void kwsFinishCapture() {
     drawMain();
     return;
   }
-  // 普通留言与训练采集分开：留言使用温和增益，训练保持真实电平。
+  // 普通留言与训练采集分开：留言双声道归一化，训练保持真实电平。
+  const bool stereoMsg = !isKws && !recIsAi;
   int32_t peak = isKws ? recPostProcess(recCapBuf, recCapLen)
-                       : msgPostProcessGain(recCapBuf, recCapLen);
-  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
+                       : (stereoMsg ? msgPostProcessStereoNormalize(recCapBuf, recCapLen)
+                                    : recPostProcessGain(recCapBuf, recCapLen, 3.0f));
+  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000)
+                                / (REC_RATE * (stereoMsg ? 4U : 2U)));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
   espEvent("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld",
            (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
-  recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
+  if (stereoMsg) recWriteWavHeaderStereo(recCapBuf, (uint32_t)recCapLen);
+  else recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   // 复用留言试听会话：recBuf/recLen/recMs 赋值后走同一套试听→倒计时。
   recBuf = recCapBuf;
   recLen = recCapLen + 44;
