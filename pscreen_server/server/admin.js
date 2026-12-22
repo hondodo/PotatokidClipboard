@@ -1740,6 +1740,9 @@ function attachAdmin(app, options = {}) {
                 ? Math.max(0, Math.min(100, Math.round(Number(machine.espVolNow)))) : null,
             // 单条录音上限（秒）：10/20/30，随心跳 recSec= 下发。
             espRecSec: normalizeEspRecSec(machine.espRecSec),
+            // 提问 VAD 调参（设备级）：喂 VADNet 的固定增益与「说完后静音多久自动提交」。
+            espSrGain: normalizeEspSrGain(machine.espSrGain),
+            espSrSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
             // 语音家长：只允许这些家长给本机发留言 / 看本机录音（ESP 专属，不影响电视 parents）。
             espVoiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 433 遥控键（设备级，接收板串口模式下学习）：编码 + 显示名，
@@ -4748,6 +4751,11 @@ function attachAdmin(app, options = {}) {
                 volAt: Math.floor((Number(machine.espVolumeAt) || 0) / 1000),
                 // 单条录音上限（秒）：10/20/30。
                 recSec: normalizeEspRecSec(machine.espRecSec),
+                // 提问 VAD 调参：srGain 是喂 VADNet 的固定数字增益（远场电平太低时调大），
+                // srSilenceMs 是说完后连续静音多久自动提交。设备只在采集开始前读取，
+                // 改完下一次提问生效，不用刷机。
+                srGain: normalizeEspSrGain(machine.espSrGain),
+                srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
                 // oled-7.75：后台点「清除安全模式」→ 时间窗内每轮心跳都带 safeOff=1，
@@ -7848,6 +7856,24 @@ function attachAdmin(app, options = {}) {
         return (n === 10 || n === 20 || n === 30) ? n : 30;
     }
 
+    /**
+     * 提问 VAD 的输入增益：1.0~16.0，未配置时 6.0。
+     * 麦克风截成 16bit 后远场电平只有几十~几百，喂模型前要固定放大；
+     * 太小收不到远处说话，太大会在近场削波（设备日志 sr stop 里的 clip 计数）。
+     */
+    function normalizeEspSrGain(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return 6;
+        return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
+    }
+
+    /** 说完后连续静音多久自动提交：500~3000ms，未配置时 1200ms。 */
+    function normalizeEspSrSilenceMs(value) {
+        const n = Math.round(Number(value));
+        if (!Number.isFinite(n)) return 1200;
+        return Math.max(500, Math.min(3000, n));
+    }
+
     /** 语音家长账号（ESP 设备专属，与电视的 parents 解耦）：只做格式裁剪，存在性在校验路由里查。 */
     function normalizeEspVoiceParents(value) {
         return normalizeStringList(value, MAX_PARENT_ACCOUNTS);
@@ -7874,6 +7900,9 @@ function attachAdmin(app, options = {}) {
                 ? Math.max(0, Math.min(100, Math.round(Number(machine.espVolNow)))) : null,
             // 单条录音上限（秒）：10/20/30。
             recSec: normalizeEspRecSec(machine.espRecSec),
+            // 提问 VAD 调参：输入增益 1.0~16.0 / 说完静音判定 500~3000ms。
+            srGain: normalizeEspSrGain(machine.espSrGain),
+            srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
             // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
             voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 智能应答「当地天气城市」：问题里没点名城市时按这台设备的当地城市答。
@@ -7919,6 +7948,13 @@ function attachAdmin(app, options = {}) {
         // 单条录音上限（设备级）；没传时保留原值。
         if (body.recSec !== undefined) {
             machines[id].espRecSec = normalizeEspRecSec(body.recSec);
+        }
+        // 提问 VAD 调参（设备级）；没传时保留原值。
+        if (body.srGain !== undefined) {
+            machines[id].espSrGain = normalizeEspSrGain(body.srGain);
+        }
+        if (body.srSilenceMs !== undefined) {
+            machines[id].espSrSilenceMs = normalizeEspSrSilenceMs(body.srSilenceMs);
         }
         // 语音家长（设备级）：账号必须存在且为 parent/admin，避免绑定到普通用户。
         if (body.voiceParents !== undefined) {
@@ -8554,6 +8590,11 @@ function attachAdmin(app, options = {}) {
     // 另一个 OTA 槽。分区方案必须是双 app 槽（no_fs / min_spiffs）。
 
     const FW_VERSION_RE = /^[A-Za-z0-9._-]{1,32}$/;
+    // 各轨道的 app 槽大小（分区表 ota_0 的 Size）。超过它的 bin 设备端写不完就回滚，
+    // 与其发上去让设备反复失败，不如在上传时直接拒绝。
+    // - esp32s3：已线刷 esp_sr_16（app 槽 3MB + 3.9MB model 分区放 esp-sr 模型）；
+    // - esp32c6：仍是 no_fs（4MB flash，app 槽 0x1F0000）。
+    const FW_APP_SLOT = { esp32s3: 0x300000, esp32c6: 0x1F0000 };
     const firmwareUpload = multer({
         storage: multer.memoryStorage(),
         limits: { fileSize: 8 * 1024 * 1024 },
@@ -8708,6 +8749,11 @@ function attachAdmin(app, options = {}) {
             if (!FW_VERSION_RE.test(version)) return jsonFail(res, '版本号不合法（字母数字 . _ -，≤32 位）');
             if (!req.file || !req.file.buffer || !req.file.buffer.length) return jsonFail(res, '未收到固件文件');
             if (req.file.buffer.length < 64 * 1024) return jsonFail(res, '文件太小，不像是完整固件');
+            const slot = FW_APP_SLOT[target];
+            if (slot && req.file.buffer.length > slot) {
+                return jsonFail(res, `固件 ${(req.file.buffer.length / 1048576).toFixed(2)}MB`
+                    + ` 超过 ${target} 的 app 槽 ${(slot / 1048576).toFixed(2)}MB，设备刷到一半会回滚，已拒绝`);
+            }
             const notes = String((req.body && req.body.notes) || '').trim().slice(0, 200);
             fs.writeFileSync(paths.bin, req.file.buffer);
             const meta = {

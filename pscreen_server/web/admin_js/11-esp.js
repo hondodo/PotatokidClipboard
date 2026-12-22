@@ -1096,6 +1096,13 @@
     // 单条录音上限（设备级）：10/20/30 秒。
     const recSecVal = [10, 20, 30].includes(Number(espDevDraft && espDevDraft.recSec))
       ? Number(espDevDraft.recSec) : 30;
+    // 提问 VAD 调参（设备级）：输入增益 1.0~16.0，说完静音判定 500~3000ms。
+    const srGainNum = Number(espDevDraft && espDevDraft.srGain);
+    const srGainVal = Number.isFinite(srGainNum)
+      ? Math.max(1, Math.min(16, srGainNum)) : 6;
+    const srSilenceVal = [500, 800, 1000, 1200, 1500, 2000, 2500, 3000]
+      .includes(Number(espDevDraft && espDevDraft.srSilenceMs))
+      ? Number(espDevDraft.srSilenceMs) : 1200;
     // 智能应答「当地天气城市」下拉（来自天气城市表，与屏显模板解耦）。
     const weatherCityOptions = (espDevDraft.weatherCities || []).map((c) =>
       `<option value="${esc(c.id)}" ${c.id === espDevDraft.localWeatherCity ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
@@ -1455,12 +1462,30 @@
             <option value="30" ${recSecVal === 30 ? 'selected' : ''}>最长 30 秒</option>
           </select>
         </div>
+        <div class="esp-field-row"><label>提问增益</label>
+          <input type="range" id="esp-ai-gain" min="1" max="16" step="0.5" value="${srGainVal}" style="flex:1">
+          <span class="hint" id="esp-ai-gain-val">${srGainVal}×</span>
+        </div>
+        <div class="esp-field-row"><label>说完静音</label>
+          <select id="esp-ai-silence">
+            <option value="500" ${srSilenceVal === 500 ? 'selected' : ''}>0.5 秒自动提交</option>
+            <option value="800" ${srSilenceVal === 800 ? 'selected' : ''}>0.8 秒自动提交</option>
+            <option value="1000" ${srSilenceVal === 1000 ? 'selected' : ''}>1.0 秒自动提交</option>
+            <option value="1200" ${srSilenceVal === 1200 ? 'selected' : ''}>1.2 秒自动提交</option>
+            <option value="1500" ${srSilenceVal === 1500 ? 'selected' : ''}>1.5 秒自动提交</option>
+            <option value="2000" ${srSilenceVal === 2000 ? 'selected' : ''}>2.0 秒自动提交</option>
+            <option value="2500" ${srSilenceVal === 2500 ? 'selected' : ''}>2.5 秒自动提交</option>
+            <option value="3000" ${srSilenceVal === 3000 ? 'selected' : ''}>3.0 秒自动提交</option>
+          </select>
+        </div>
         <div class="esp-field-row"><label>语音家长</label>
           <div class="esp-voice-parents">${voiceParentFields}</div>
         </div>
         ${localCitySelect}
         <p class="hint">语音家长：勾选后，家长端「语音留言」会列出本设备，可按住说话发过来，也能试听本机录音。未勾选则互不可见。录音时长只影响新录音，已有录音不受影响。</p>
         <p class="hint">当地天气城市：智能应答时用户没点名城市（如「今天热不热」），就按这里的城市回答天气；点名了城市表里其它城市则以问题里的为准。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
+        <p class="hint">提问增益 / 说完静音：只影响「智能提问」的语音识别。电视声大、说话又远时增益调大到 8~12；
+        说完很快就自动提交说明把电视声当成人声了，就把静音时间调长一点。改完下一次提问生效，不用刷机（设备日志里 <code>sr stop … clip=0 gain=…</code> 可核对实际参数）。</p>
         <p class="hint">翻页不需要额外硬件：把任意槽位的行为设为「下一页」即可。<br>
         熄屏需要设备本机设置页填「人体感应 OUT GPIO」：有人时亮屏，人持续在就一直亮，人离开后按这里选的秒数熄屏；熄屏期间只保心跳、不拉页面，唤醒时立刻刷新。</p>
       </div>
@@ -1697,6 +1722,20 @@
     if (recSecInput) {
       recSecInput.addEventListener('change', (event) => {
         espDevDraft.recSec = Number(event.target.value) || 30;
+      });
+    }
+    const aiGainInput = $('esp-ai-gain');
+    if (aiGainInput) {
+      aiGainInput.addEventListener('input', (event) => {
+        espDevDraft.srGain = Number(event.target.value) || 6;
+        const label = $('esp-ai-gain-val');
+        if (label) label.textContent = `${espDevDraft.srGain}×`;
+      });
+    }
+    const aiSilenceInput = $('esp-ai-silence');
+    if (aiSilenceInput) {
+      aiSilenceInput.addEventListener('change', (event) => {
+        espDevDraft.srSilenceMs = Number(event.target.value) || 1200;
       });
     }
     const localCityInput = $('esp-local-weather-city');
@@ -2577,6 +2616,10 @@
       volNow: Number.isFinite(Number(cfg.volNow)) ? Number(cfg.volNow) : null,
       // 单条录音上限（设备级）：10/20/30 秒。
       recSec: [10, 20, 30].includes(Number(cfg.recSec)) ? Number(cfg.recSec) : 30,
+      // 提问 VAD 调参（设备级）：输入增益 / 说完静音判定。
+      srGain: Number.isFinite(Number(cfg.srGain)) ? Math.max(1, Math.min(16, Number(cfg.srGain))) : 6,
+      srSilenceMs: Number.isFinite(Number(cfg.srSilenceMs))
+        ? Math.max(500, Math.min(3000, Number(cfg.srSilenceMs))) : 1200,
       // 语音家长（设备级）：家长端语音留言的可见范围。
       voiceParents: Array.isArray(cfg.voiceParents) ? cfg.voiceParents.slice() : [],
       // 智能应答「当地天气城市」：问题里没点名城市时的默认城市。
@@ -2944,6 +2987,9 @@
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
       // 单条录音上限（设备级）：10/20/30 秒。
       recSec: [10, 20, 30].includes(Number(espDevDraft.recSec)) ? Number(espDevDraft.recSec) : 30,
+      // 提问 VAD 调参（设备级）：随心跳下发，下一次提问生效。
+      srGain: Number.isFinite(Number(espDevDraft.srGain)) ? Number(espDevDraft.srGain) : 6,
+      srSilenceMs: Number.isFinite(Number(espDevDraft.srSilenceMs)) ? Number(espDevDraft.srSilenceMs) : 1200,
       // 语音家长（设备级）：家长端「语音留言」只显示勾选了当前账号的设备。
       voiceParents: Array.isArray(espDevDraft.voiceParents) ? espDevDraft.voiceParents.slice() : [],
       // 智能应答当地天气城市（设备级）。
