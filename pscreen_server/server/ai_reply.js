@@ -2811,11 +2811,17 @@ mute_off｜取消静音
         // 「检索命中却 400ms 秒回查不到」。实测同一份资料：放在尾部时 3/3 答对，
         // 夹在长 prompt 中间时会复述模板。buildWebBlock 在 cmdMode 下已重申
         // 「仍只输出 JSON」，所以压到最后不会把格式带跑。
-        const systemContent = String(cfg.systemPrompt || '') + envCtx.text + SOURCE_PRIORITY_RULE + freshness
-            + langRule + formatRule + webBlock
-            + (cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
-                ? '\n连续问答：仅在同一个最终JSON对象的顶层补齐listenNext和endConversation，前文简写示例也遵循此要求。禁止先输出示例再输出补全版，禁止输出user/assistant角色标签或模拟下一轮。JSON必须同时包含布尔字段listenNext和endConversation，不得省略，不得用字符串代替布尔值。根据整句话的最终意图判断，不得仅凭“不用了”“谢谢”“停止”等词结束对话。拒绝上一项建议后又提出新需求，属于继续对话，例如“不用了，谢谢，帮我放广播吧”：若需选台，用chat简短追问，listenNext=true、endConversation=false。仅打招呼、明确追问或需要澄清时listenNext=true；完整答复、执行完控制、已确定目标开始播放时为false。只有明确结束整个对话且没有后续新需求时endConversation=true，同时listenNext=false；停止播放或取消某项操作不等于结束对话。两个字段不得同时为true。禁止为了续聊添加无意义追问。'
-                : '');
+        const followupRule = cfg.cmdEnabled && commandsOf(deviceId).followup.enabled
+            ? '\n连续问答：仅在同一个最终JSON对象的顶层补齐listenNext和endConversation，前文简写示例也遵循此要求。禁止先输出示例再输出补全版，禁止输出user/assistant角色标签或模拟下一轮。JSON必须同时包含布尔字段listenNext和endConversation，不得省略，不得用字符串代替布尔值。根据整句话的最终意图判断，不得仅凭“不用了”“谢谢”“停止”等词结束对话。拒绝上一项建议后又提出新需求，属于继续对话，例如“不用了，谢谢，帮我放广播吧”：若需选台，用chat简短追问，listenNext=true、endConversation=false。仅打招呼、明确追问或需要澄清时listenNext=true；完整答复、执行完控制、已确定目标开始播放时为false。只有明确结束整个对话且没有后续新需求时endConversation=true，同时listenNext=false；停止播放或取消某项操作不等于结束对话。两个字段不得同时为true。禁止为了续聊添加无意义追问。'
+            : '';
+        // 顺序即费用：DeepSeek/Qwen 的前缀缓存只认「从第一个 token 起完全一致的前缀」。
+        // 静态块（家长提示词、来源规则、指令目录、续聊规则、时效规则）必须排在前面，
+        // 易变块（当前环境含日期到分钟/天气/本机音量、联网资料）压到最后；
+        // 之前 envCtx 排在指令目录之前，日期一变后面近 3 万字全部缓存未命中，按全价计。
+        // 联网资料仍保持最末（位置效应见上一段注释），语言规则紧随其后便于模型遵守。
+        const systemContent = String(cfg.systemPrompt || '') + SOURCE_PRIORITY_RULE
+            + formatRule + followupRule + freshness
+            + envCtx.text + langRule + webBlock;
         // 有资料时剥掉上下文里的「查不到」回声：否则模型照着自己上一轮的结论继续拒答，
         // 检索白做（实测连问四次全拒答）。没资料时不剥，正常对话的上下文照旧保留。
         const historyForModel = webCtx.text ? stripRefusalEcho(history) : history;

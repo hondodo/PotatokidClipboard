@@ -13,9 +13,10 @@ const m = require('../server/ai_reply.js');
     assert(!/EXPLAIN_LENGTH_RULE/.test(src), '代码不应再固定注入讲解规则（避免与后台 systemPrompt 双重注入）');
     assert(!/讲解类可以展开/.test(src), '规则文本不应硬编码在服务端源码中');
 
-    // 2. systemContent 拼接恢复原状：formatRule 之后直接接 webBlock。
-    const joinLine = src.split('\n').find(l => l.includes('formatRule + webBlock'));
-    assert(joinLine, 'systemContent 应保持 formatRule + webBlock 拼接');
+    // 2. systemContent 顺序：静态块在前、易变块在后、webBlock 仍最末。
+    //    前缀缓存要求静态目录排在 envCtx（日期到分钟）之前，顺序倒退会按全价计费。
+    assert(src.includes('formatRule + followupRule + freshness'), 'systemContent 静态块应连续排在易变块之前');
+    assert(src.includes('envCtx.text + langRule + webBlock'), 'envCtx/langRule 应在静态块之后，webBlock 保持最末');
 
     // 3. 默认 systemPrompt（新部署兜底文本）不含该规则，保持家长可维护。
     assert(m.DEFAULT_CONFIG().systemPrompt.includes('简短'), '默认 systemPrompt 保持原样');
