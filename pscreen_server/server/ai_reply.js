@@ -2141,6 +2141,18 @@ mute_off｜取消静音
         if (res.status !== 200) throw new Error(providerName + ' HTTP ' + res.status + ' ' + res.body.toString('utf8').slice(0, 120));
         let data;
         try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('DeepSeek 响应异常'); }
+        // 用量落日志：前缀缓存命中情况一眼可见（hit 就是按缓存价计费的输入）。
+        // DeepSeek 用 prompt_cache_hit_tokens，Qwen 兼容模式在 prompt_tokens_details.cached_tokens。
+        const usage = data && data.usage;
+        if (usage) {
+            const hit = usage.prompt_cache_hit_tokens !== undefined
+                ? usage.prompt_cache_hit_tokens
+                : (usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens);
+            log('[ai-usage] ' + providerName + ' model=' + (llmModel || '-')
+                + ' prompt=' + (usage.prompt_tokens || 0)
+                + (hit === undefined || hit === null ? '' : ' hit=' + hit)
+                + ' out=' + (usage.completion_tokens || 0));
+        }
         const answer = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
         if (!answer) throw new Error('DeepSeek 空回答');
         return String(answer);
