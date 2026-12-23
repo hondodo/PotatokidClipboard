@@ -445,8 +445,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           不改变后台试听的原音音量，这颗 INMP441 电平只有峰值 -25dBFS，所以单独加一档
 //           只作用于智能提问上传音频的增益（限幅防削波），噪底大时后台随时调回 1.0。
 //           [rec] finish 增打 up=（上传增益）与 upclip=（削波样本数）。
+// oled-9.57：音量手动步进从每档 ±10 改为 ±5。物理按键、433 遥控、设备网页按钮、
+//           语音 vol_up/vol_down 都走 applySysActionLocal，一处改动全部生效；
+//           后台仍可用 vol_set 直接设 0~100，不受步进影响。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.56";
+static const char *APP_VER             = "oled-9.57";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -3746,7 +3749,7 @@ bool applySysActionLocal(const String &act) {
       if (ampVolume == 0) ampVolume = mutePrev > 0 ? mutePrev : 30;
       mutePrev = 0;
     } else {
-      ampVolume = constrain(ampVolume + (act == "vol_up" ? 10 : -10), 0, 100);
+      ampVolume = constrain(ampVolume + (act == "vol_up" ? 5 : -5), 0, 100);
       mutePrev = 0;
     }
     Serial.printf("[sys] %s: vol=%d\n", act.c_str(), ampVolume);
