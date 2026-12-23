@@ -3379,6 +3379,10 @@ mute_off｜取消静音
                 id: qid, ts: begunAt,
                 deviceId, sid, question, answer, sentences, continuous, fallback: false, error: '',
                 lang, voice, marked: mark.marked,
+                // 实际链路配置快照：历史不能按当前配置倒推，旧记录没有这些字段时前端明确标注未记录。
+                llmProvider: cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek',
+                llmModel: cfg.llmProvider === 'qwen' ? (cfg.qwenModel || 'qwen-plus') : (cfg.deepseekModel || 'deepseek-chat'),
+                ttsEngine: cfg.ttsEngine === 'bailian' ? 'bailian' : 'azure',
                 // 语种判定的证据链：STT 声学结果 / 日志里的 source / 识别引擎
                 sttLang: sttRes.lang || '', langSource: decided.source, sttEngine: sttRes.engine || '',
                 // both 模式：另一路 STT 的识别结果，后台用来直接对照两个引擎的识别率
@@ -3424,6 +3428,9 @@ mute_off｜取消静音
                 id: qid, ts: begunAt,
                 deviceId, sid, question, answer: fb.sentences[0].t,
                 sentences: fb.sentences, fallback: true, error: e.message, timing,
+                llmProvider: cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek',
+                llmModel: cfg.llmProvider === 'qwen' ? (cfg.qwenModel || 'qwen-plus') : (cfg.deepseekModel || 'deepseek-chat'),
+                ttsEngine: cfg.ttsEngine === 'bailian' ? 'bailian' : 'azure',
                 diagnostic: failedDiagnostic,
             }, qMedia, qTrim));
         }
@@ -3667,7 +3674,9 @@ mute_off｜取消静音
                 source: '后台文字测试', token, raw, parsed, plan, ...(repair ? { repair } : {}),
                 lang: hintLang, langSource: requestedLang ? 'manual' : decided.source,
                 env: ctx.debug.env, systemTail: ctx.debug.systemTail, ctx: ctx.debug.ctx,
-                elapsedMs: Date.now() - start, model: (cfg.llmProvider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel), expiresInSec: 300,
+                elapsedMs: Date.now() - start,
+                provider: cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek',
+                model: (cfg.llmProvider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel), expiresInSec: 300,
             });
         } catch (e) { return jsonFail(res, e.message); }
         finally { textTestBusy.delete(id); }

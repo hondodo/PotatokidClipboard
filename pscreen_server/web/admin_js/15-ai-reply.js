@@ -193,6 +193,12 @@
     for (const id of ['history', 'test', 'host', 'config']) $('ai-work-' + id).hidden = id !== aiWorkspaceTab;
   }
 
+  function llmLabel(provider, model) {
+    const name = provider === 'qwen' ? 'Qwen' : provider === 'deepseek' ? 'DeepSeek' : (provider || '未知模型');
+    return name + (model ? '（' + model + '）' : '');
+  }
+
+  let aiLoadedProvider = 'deepseek', aiLoadedModel = 'deepseek-chat';
   let aiOverviewPending = null;
   async function ensureAiOverview() {
     if (aiOverview) return aiOverview;
@@ -218,6 +224,7 @@
         if (refresh && aiConfigDirty && !confirm('放弃未保存的全局配置并重新加载？')) return;
         if (!aiConfigLoaded || refresh) await loadAiConfig();
       } else {
+        if (tab === 'test' && !aiConfigLoaded) await loadAiConfig();
         const overview = await ensureAiOverview();
         if (tab === 'history' && (!aiHistoryLoaded || refresh)) await loadAiHistory(overview);
         if (tab === 'host') {
@@ -284,6 +291,9 @@
         ? ' · 音色 ' + (cfg.bailianVoice || '-') + '/' + (cfg.bailianVoiceYue || '-')
           + ' · 模型 ' + (cfg.bailianModel || '-') + (cfg.bailianWorkspaceId ? ' · 空间已填' : ' · 空间未填')
         : ' · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-');
+      aiLoadedProvider = cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek';
+      aiLoadedModel = aiLoadedProvider === 'qwen' ? (cfg.qwenModel || 'qwen-plus') : (cfg.deepseekModel || 'deepseek-chat');
+      const llmDetail = ' · 文本模型 ' + llmLabel(aiLoadedProvider, aiLoadedModel);
       const webModeLabel = { off: '关', auto: '自动搜', always: '总是搜' }[cfg.webSearchMode] || '关';
       if (status) status.textContent = cfg.enabled
         ? '已启用 · STT ' + sttEngineLabel + ' · TTS ' + ttsEngineLabel + ttsDetail
@@ -292,6 +302,7 @@
           + ' · 联网资料 ' + webModeLabel + (cfg.webSearchMode !== 'off'
             ? '（超时 ' + cfg.webSearchTimeoutMs + 'ms · ' + cfg.webSearchMaxResults + ' 条 · 缓存 '
               + cfg.webSearchCacheMin + ' 分钟）' : '')
+          + llmDetail
           + ' · 模型上限 ' + cfg.llmTimeoutMs + 'ms'
         : '未启用（设备提问会播放兜底语音）';
       aiConfigLoaded = true;
@@ -729,6 +740,10 @@
       const qSaved = Number(h.trimSavedMs) || 0;
       const qPct = (h.trimBeforeMs && qSaved) ? Math.round(qSaved / h.trimBeforeMs * 100) : 0;
       const qLabel = `${when} ${nameOf(h.deviceId)}`;
+      const modelTag = h.llmProvider
+        ? `<span class="hint"> · 文本模型 ${esc(llmLabel(h.llmProvider, h.llmModel))}</span>`
+        : '<span class="hint"> · 文本模型未记录（旧历史）</span>';
+      const engineTag = `<span class="hint"> · STT ${esc(engineLabel(h.sttEngine))} · TTS ${esc(h.ttsEngine ? (h.ttsEngine === 'bailian' ? '百炼' : 'Azure') : '未记录')}</span>`;
       const qMediaRow = (!h.qAudio && !h.qWave && !h.qTrimAudio)
         ? ''
         : `<div style="display:flex;gap:8px;align-items:center;margin:8px 0 4px;flex-wrap:wrap">
@@ -754,6 +769,8 @@
           ${warnTag}
           ${cmdTag}
           ${webTag}
+          ${modelTag}
+          ${engineTag}
         </summary>
         ${h.sttAltText ? `<div style="margin:6px 0;display:flex;gap:14px;flex-wrap:wrap;align-items:baseline">
           <span class="hint">STT 对照：</span>
@@ -953,13 +970,16 @@
       if (!id || !text) { toast('请选择测试主机并输入测试文字', 'err'); return; }
       invalidateTextTest();
       const button = $('ai-text-test-parse'); button.disabled = true;
-      $('ai-text-test-status').textContent = '正在调用 DeepSeek，仅解析，不操作设备…';
+      const providerField = $('ai-llm-provider');
+      const provider = providerField?.value === 'qwen' ? 'qwen' : 'deepseek';
+      const modelField = provider === 'qwen' ? $('ai-qwen-model') : $('ai-ds-model');
+      $('ai-text-test-status').textContent = '正在调用 ' + llmLabel(provider, modelField?.value.trim() || (provider === 'qwen' ? 'qwen-plus' : 'deepseek-chat')) + '，仅解析，不操作设备…';
       $('ai-text-test-result').textContent = '';
       try {
         const result = await api('/api/admin/ai-reply/text-test', { method: 'POST', body: JSON.stringify({ deviceId: id, text }) });
         if ($('ai-test-dev').value !== id || $('ai-text-test-input').value.trim() !== text || aiCmdDirty || aiConfigDirty || musicGrantsDirty) throw new Error('输入或授权已变化，请重新测试');
         textTest = { ...result, deviceId: id };
-        $('ai-text-test-status').textContent = `${result.plan.message} · ${result.lang || 'zh-CN'} · ${result.elapsedMs}ms`;
+        $('ai-text-test-status').textContent = `${result.plan.message} · ${llmLabel(result.provider, result.model)} · ${result.lang || 'zh-CN'} · ${result.elapsedMs}ms`;
         $('ai-text-test-result').innerHTML = testSection('当前环境（日期/天气，与真实语音一致）', result.env || null)
           + testSection('实际 system 尾部', result.systemTail || '')
           + testSection('模型原始返回', result.raw)
