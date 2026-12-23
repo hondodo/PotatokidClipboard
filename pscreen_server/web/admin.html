@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>薯仔管理页</title>
   <link rel="stylesheet" href="shared.css">
-  <link rel="stylesheet" href="admin.css?v=20261218scroll">
+  <link rel="stylesheet" href="admin.css?v=20261223qwen2">
 </head>
 <body>
 <div class="app">
@@ -948,7 +948,7 @@
       <div class="panel-head">
         <div>
           <h2>智能应答</h2>
-          <p>ESP 提问 → 语音识别（Azure / 本地 SenseVoice）→ DeepSeek 回答 → 语音合成（Azure / 阿里云百炼）→ 逐句下发播放。密钥只存服务端，前端打码显示。</p>
+          <p>ESP 提问 → 语音识别（Azure / 本地 SenseVoice / 百炼）→ 文本模型（DeepSeek / Qwen）→ 语音合成（Azure / 阿里云百炼）→ 逐句下发播放。密钥只存服务端，前端打码显示。</p>
           <p class="hint">按键配置在「ESP 设备分类」里，动作组「智能应答」下有「提问 / 中断 / 重播」三个动作。设备提问录音走 16kHz WAV，最长时长同「单条录音上限」。回答按标点分句，边播边显示；超长句自动滚动。</p>
           <p class="hint" id="ai-status">—</p>
         </div>
@@ -1033,15 +1033,14 @@
               <option value="deepseek">DeepSeek（默认）</option>
               <option value="qwen">阿里云百炼 Qwen</option>
             </select></label>
-            <div class="hint" style="margin:8px 0 4px">保留两套独立配置，切换只影响文本问答；百炼 TTS 配置和 DeepSeek 联网搜索不受影响。</div>
+            <div class="hint" style="margin:8px 0 4px">切换只影响文本问答；Qwen 复用百炼卡片中的 API Key、WorkspaceId 和地域，DeepSeek 联网搜索保持原配置。</div>
             <h4 style="margin:10px 0 4px;font-size:12px">DeepSeek</h4>
             <label>API Key<input id="ai-ds-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
             <label>接口地址<input id="ai-ds-url" type="text" placeholder="https://api.deepseek.com/chat/completions" style="margin-top:6px"></label>
             <label>模型<input id="ai-ds-model" type="text" placeholder="deepseek-chat" style="margin-top:6px"></label>
             <h4 style="margin:10px 0 4px;font-size:12px">Qwen</h4>
-            <label>API Key<input id="ai-qwen-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
-            <label>接口地址<input id="ai-qwen-url" type="text" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" style="margin-top:6px"></label>
-            <label>模型<input id="ai-qwen-model" type="text" placeholder="qwen-plus" style="margin-top:6px"></label>
+            <label>模型<input id="ai-qwen-model" type="text" placeholder="qwen-plus" style="margin-top:3px"></label>
+            <div class="hint" style="margin-top:4px">Qwen 文本模型复用上方百炼 API Key、WorkspaceId 和地域，不重复填写。</div>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">回答与会话</h3>
@@ -1292,7 +1291,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261217kwsclear"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261223qwen1"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261223qwen2"></script>
   <script src="admin_js/16-music.js?v=20261217unifyplay"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>

@@ -41,7 +41,7 @@
     'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-tts-engine', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region',
     'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint',
-    'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-key', 'ai-qwen-url', 'ai-qwen-model', 'ai-max-chars', 'ai-max-sent',
+    'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
     'ai-llm-timeout', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
   ];
@@ -139,7 +139,7 @@
       ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout']],
       ['语音识别', ['ai-stt-engine', 'ai-stt-lang', 'ai-sv-url']],
       ['语音合成', ['ai-tts-engine', 'ai-tts-voice', 'ai-tts-voice-yue', 'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint']],
-      ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-key', 'ai-qwen-url', 'ai-qwen-model']],
+      ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model']],
       ['联网与提示词', ['ai-web-mode', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache', 'ai-web-rewrite', 'ai-web-url', 'ai-system', 'ai-query-style']],
       ['失败兜底', ['ai-fallback-text', 'ai-fallback-file']],
     ];
@@ -147,13 +147,29 @@
     groups.forEach(([title, ids], index) => {
       const panel = document.createElement('section'); panel.hidden = index !== 0; panel.className = 'ai-config-group';
       const heading = document.createElement('h3'); heading.textContent = title; panel.append(heading);
-      ids.forEach((id) => {
+      const appendField = (target, id) => {
         const field = $(id); let label = field.closest('label');
         if (!label) { label = document.createElement('label'); label.textContent = '联网资料策略'; label.append(field); }
         const hint = label.nextElementSibling;
-        panel.append(label);
-        if (hint?.classList.contains('hint') && !hint.querySelector('input,select,textarea')) panel.append(hint);
-      });
+        target.append(label);
+        if (hint?.classList.contains('hint') && !hint.querySelector('input,select,textarea')) target.append(hint);
+      };
+      if (index === 3) {
+        const providerCards = [
+          ['文本模型选择', ['ai-llm-provider']],
+          ['Azure 语音服务', ['ai-azure-key', 'ai-azure-region']],
+          ['阿里云百炼（Qwen 文本 / ASR / TTS 共用）', ['ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-qwen-model']],
+          ['DeepSeek 文本模型', ['ai-ds-key', 'ai-ds-url', 'ai-ds-model']],
+        ];
+        providerCards.forEach(([name, fields]) => {
+          const card = document.createElement('div'); card.className = 'ai-provider-card';
+          const titleEl = document.createElement('h4'); titleEl.textContent = name; card.append(titleEl);
+          fields.forEach((id) => appendField(card, id));
+          panel.append(card);
+        });
+      } else {
+        ids.forEach((id) => appendField(panel, id));
+      }
       if (index === 4) { const privacy = oldWebBox.querySelector('p.hint'); if (privacy) panel.append(privacy); }
       if (index === 5) panel.append($('ai-fallback-name'), $('ai-fallback-upload'));
       configContent.append(panel);
@@ -245,7 +261,7 @@
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = {
         'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey,
-        'ai-qwen-key': cfg.qwenKey, 'ai-bailian-key': cfg.bailianKey,
+        'ai-bailian-key': cfg.bailianKey,
       };
       AI_FIELD_IDS.forEach((id) => {
         const el = $(id);
@@ -292,7 +308,7 @@
   function aiCfgKey(id) {
     const map = {
       'ai-azure-key': 'azureKey', 'ai-ds-key': 'deepseekKey',
-      'ai-llm-provider': 'llmProvider', 'ai-qwen-key': 'qwenKey',
+      'ai-llm-provider': 'llmProvider',
       'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage',
       'ai-stt-engine': 'sttEngine', 'ai-sv-url': 'sensevoiceUrl',
       'ai-tts-voice': 'ttsVoice', 'ai-tts-voice-yue': 'ttsVoiceYue',
@@ -301,7 +317,7 @@
       'ai-bailian-voice': 'bailianVoice', 'ai-bailian-voice-yue': 'bailianVoiceYue',
       'ai-bailian-yue-hint': 'bailianYueHint',
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel',
-      'ai-qwen-url': 'qwenUrl', 'ai-qwen-model': 'qwenModel', 'ai-max-chars': 'maxChars',
+      'ai-qwen-model': 'qwenModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxPages', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
       'ai-query-style': 'queryStylePrompt',
@@ -798,8 +814,6 @@
       deepseekKey: aiVal('ai-ds-key'),
       deepseekUrl: aiVal('ai-ds-url'),
       deepseekModel: aiVal('ai-ds-model'),
-      qwenKey: aiVal('ai-qwen-key'),
-      qwenUrl: aiVal('ai-qwen-url'),
       qwenModel: aiVal('ai-qwen-model'),
       maxChars: Number(aiVal('ai-max-chars')) || 200,
       maxPages: Number(aiVal('ai-max-sent')) || 10,

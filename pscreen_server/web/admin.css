@@ -30,6 +30,8 @@
     .ai-config-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-3); align-content: start; }
     .ai-config-group > h3, .ai-config-group > .hint { grid-column: 1 / -1; }
     .ai-config-group > label { display: block; min-width: 0; }
+    .ai-provider-card { grid-column: 1 / -1; padding: var(--space-3); border: 1px solid rgba(56, 189, 248, .45); border-radius: 12px; background: rgba(56, 189, 248, .08); }
+    .ai-provider-card h4 { color: var(--accent); }
     .ai-config-group input:not([type="checkbox"]), .ai-config-group select, .ai-config-group textarea { width: 100%; }
     .ai-work-save { position: sticky; bottom: 0; background: var(--bg-2); padding: var(--space-3); display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); }
     .ai-history-split { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); gap: var(--space-4); }

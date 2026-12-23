@@ -82,8 +82,6 @@ const DEFAULT_CONFIG = () => ({
     deepseekKey: '',
     deepseekUrl: 'https://api.deepseek.com/chat/completions',
     deepseekModel: 'deepseek-chat',
-    qwenKey: '',
-    qwenUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
     qwenModel: 'qwen-plus',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
     ttsVoiceYue: 'zh-HK-HiuMaanNeural',   // 粤语音色：模型开头标 zh-HK 时用它合成
@@ -1212,7 +1210,7 @@ function attachAiReply(app, opts) {
         const input = (raw && typeof raw === 'object') ? raw : {};
         const prev = readConfig();
         const next = Object.assign({}, prev);
-        const SECRET_KEYS = ['azureKey', 'deepseekKey', 'qwenKey', 'bailianKey'];
+        const SECRET_KEYS = ['azureKey', 'deepseekKey', 'bailianKey'];
         for (const k of CFG_KEYS) {
             if (k === 'enabled' || k === 'cmdEnabled') { next[k] = !!input[k]; continue; }
             if (k === 'fallbackAudio') continue; // 保留由上传接口维护的兜底语音
@@ -1907,7 +1905,6 @@ mute_off｜取消静音
         out.azureKey = mask(c.azureKey);
         out.bailianKey = mask(c.bailianKey);
         out.deepseekKey = mask(c.deepseekKey);
-        out.qwenKey = mask(c.qwenKey);
         out.hasFallbackAudio = fs.existsSync(fallbackFile);
         return out;
     }
@@ -2098,11 +2095,15 @@ mute_off｜取消静音
 
     async function llm(messages, cfg) {
         const provider = cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek';
-        const llmKey = provider === 'qwen' ? cfg.qwenKey : cfg.deepseekKey;
-        const llmUrl = provider === 'qwen' ? cfg.qwenUrl : cfg.deepseekUrl;
+        // Qwen 与百炼 TTS 共用同一套凭据，不在后台重复维护 Key/WorkspaceId。
+        const llmKey = provider === 'qwen' ? cfg.bailianKey : cfg.deepseekKey;
+        const llmUrl = provider === 'qwen'
+            ? `https://${cfg.bailianWorkspaceId}.${cfg.bailianRegion || 'cn-beijing'}.maas.aliyuncs.com/compatible-mode/v1/chat/completions`
+            : cfg.deepseekUrl;
         const llmModel = provider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel;
         const providerName = provider === 'qwen' ? 'Qwen' : 'DeepSeek';
-        if (!llmKey) throw new Error('未配置 ' + providerName + ' 密钥');
+        if (!llmKey) throw new Error(provider === 'qwen' ? '未配置百炼 API Key' : '未配置 DeepSeek 密钥');
+        if (provider === 'qwen' && !cfg.bailianWorkspaceId) throw new Error('未配置百炼 WorkspaceId');
         // 总预算从进入 llm() 开始算，**包含那次 400/422 重试**。
         // 之前只有 socket 空闲超时（40s），等于没有上限；现在默认 12s 硬截止，
         // 检索把输入撑长时也不会让用户干等。
