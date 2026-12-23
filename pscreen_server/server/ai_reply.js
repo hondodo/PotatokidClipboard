@@ -1169,13 +1169,13 @@ function attachAiReply(app, opts) {
     const wrapperAuth = require('./voice_wrappers');
     const commandWrapperList = typeof listWrapperActions === 'function' ? listWrapperActions : async () => [];
     const wrapperNames = new Map();
-    const callKind = (id) => String(id).startsWith('wa_') ? 'wrapper' : 'scene';
+    const callKind = (id) => String(id).toLowerCase().startsWith('wa_') ? 'wrapper' : 'scene';
     // 语音目录给模型的 wa_ 短编码，只是完整 wa_ id 的唯一前缀（6 位起，冲突就加长）。
     // 完整 id 是 35 位哈希，抄写既费 token 又容易错；执行前统一用当前设备的授权表还原。
     // 兼容模型直接返回完整 id；找不到或多义（前缀同时命中多条）一律返回空，按未授权拒绝。
     function resolveWrapperRef(ref, deviceId) {
         const raw = String(ref || '').trim();
-        if (!raw || !raw.startsWith('wa_')) return '';
+        if (!/^wa_/i.test(raw)) return '';
         const grants = commandsOf(deviceId).wrapperActions;
         if (grants.some((g) => g.id === raw)) return raw;
         const code = raw.slice(3).toLowerCase();
@@ -1378,12 +1378,14 @@ function attachAiReply(app, opts) {
         // 家名只出现一次，避免不同账号的家名不同导致裁剪出错。
         const wrapperCodes = new Map();
         {
-            const taken = new Set();
+            // 唯一性要对着「全部授权项」判断，而不只是当前可用项：失效授权也留在表里，
+            // 若短编码同时命中一条失效项，还原时会变成多义而被拒绝执行。
+            const grantCodes = commandsOf(deviceId).wrapperActions
+                .map((g) => String(g.id || '').slice(3).toLowerCase());
             for (const w of wrappers) {
                 const base = String(w.id || '').slice(3).toLowerCase();
                 let n = 6;
-                while (n < base.length && taken.has(base.slice(0, n))) n++;
-                taken.add(base.slice(0, n));
+                while (n < base.length && grantCodes.some((id) => id !== base && id.startsWith(base.slice(0, n)))) n++;
                 wrapperCodes.set(w.id, 'wa_' + base.slice(0, n));
             }
         }
@@ -1627,7 +1629,7 @@ mute_off｜取消静音
             const ref = sceneIdOfCall(raw);
             // 模型按新目录会返回 wa_ 短编码，这里先还原成授权表里的完整 id 再校验；
             // 场景 id 原样保留。还原失败（编码不存在或多义）等同于未授权。
-            const id = ref.startsWith('wa_') ? resolveWrapperRef(ref, deviceId) : ref;
+            const id = /^wa_/i.test(ref) ? resolveWrapperRef(ref, deviceId) : ref;
             if (!id || !allow.has(id) || seen.has(id)) continue;
             seen.add(id);
             out.push({ id, value: (typeof raw === 'object' && raw) ? callValueOf(raw) : null });
