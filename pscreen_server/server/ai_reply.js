@@ -1170,6 +1170,21 @@ function attachAiReply(app, opts) {
     const commandWrapperList = typeof listWrapperActions === 'function' ? listWrapperActions : async () => [];
     const wrapperNames = new Map();
     const callKind = (id) => String(id).startsWith('wa_') ? 'wrapper' : 'scene';
+    // 语音目录给模型的 wa_ 短编码，只是完整 wa_ id 的唯一前缀（6 位起，冲突就加长）。
+    // 完整 id 是 35 位哈希，抄写既费 token 又容易错；执行前统一用当前设备的授权表还原。
+    // 兼容模型直接返回完整 id；找不到或多义（前缀同时命中多条）一律返回空，按未授权拒绝。
+    function resolveWrapperRef(ref, deviceId) {
+        const raw = String(ref || '').trim();
+        if (!raw || !raw.startsWith('wa_')) return '';
+        const grants = commandsOf(deviceId).wrapperActions;
+        if (grants.some((g) => g.id === raw)) return raw;
+        const code = raw.slice(3).toLowerCase();
+        if (!/^[0-9a-f]{6,32}$/.test(code)) return '';
+        const hits = grants
+            .filter((g) => String(g.id).slice(3).toLowerCase().startsWith(code))
+            .map((g) => g.id);
+        return hits.length === 1 ? hits[0] : '';
+    }
     const commandSceneList = typeof listManualScenes === 'function' ? listManualScenes : () => [];
     const commandSceneRun = typeof runManualScene === 'function' ? runManualScene : null;
     const reminderList = typeof listReminders === 'function' ? listReminders : () => [];
@@ -1358,17 +1373,54 @@ function attachAiReply(app, opts) {
         try { wrapperCatalog = await commandWrapperList(); } catch (e) { log('[ai] 动作封装目录不可用: ' + e.message); }
         const wrappers = wrapperAuth.authorized(commandsOf(deviceId).wrapperActions, wrapperCatalog);
         for (const w of wrappers) wrapperNames.set(w.id, [w.home, w.room, w.deviceName, w.name].filter(Boolean).join(' / '));
-        const wrapperReadLines = wrappers.filter((w) => w.class !== 'action').map((w) => {
+        // 目录里的 id 用 6 位起的短编码（wa_xxxxxx），同一设备内保证唯一；完整 id 仍保留在
+        // 授权表里，模型返回短编码后由 resolveWrapperRef 还原。行按「家 / 房间」分组，
+        // 家名只出现一次，避免不同账号的家名不同导致裁剪出错。
+        const wrapperCodes = new Map();
+        {
+            const taken = new Set();
+            for (const w of wrappers) {
+                const base = String(w.id || '').slice(3).toLowerCase();
+                let n = 6;
+                while (n < base.length && taken.has(base.slice(0, n))) n++;
+                taken.add(base.slice(0, n));
+                wrapperCodes.set(w.id, 'wa_' + base.slice(0, n));
+            }
+        }
+        const wrapperLabel = (w) => {
+            const parts = [];
+            for (const s of [w.deviceName, w.name]) {
+                const v = String(s || '');
+                if (v && !parts.includes(v)) parts.push(v);
+            }
+            return parts.join(' · ') || String(w.id || '');
+        };
+        const wrapperGroups = (list, lineOf) => {
+            const groups = new Map();
+            for (const w of list) {
+                const head = [w.home, w.room].filter(Boolean).join(' / ') || '未分组';
+                if (!groups.has(head)) groups.set(head, []);
+                groups.get(head).push(w);
+            }
+            const out = [];
+            for (const [head, items] of groups) {
+                out.push('【' + head + '】');
+                for (const w of items) out.push('  ' + lineOf(w));
+            }
+            return out.join('\n');
+        };
+        const wrapperReadLines = wrapperGroups(wrappers.filter((w) => w.class !== 'action'), (w) => {
             const read = w.class === 'state' ? '状态'
-                : w.class === 'appname' ? '应用名（根据应用列表把当前包名翻成中文，列表里没有就照实报包名，不许猜）'
+                : w.class === 'appname' ? '应用名(按应用列表翻中文，没有就照实报包名)'
                     : '属性 ' + w.attr;
-            return `id=${w.id}｜名称=${wrapperNames.get(w.id)}｜读取=${read}`;
-        }).join('\n') || '（无）';
-        const wrapperLines = wrappers.filter((w) => w.class === 'action').map((w) => {
+            return `${wrapperLabel(w)} · ${read} ${wrapperCodes.get(w.id)}`;
+        }) || '（无）';
+        const wrapperLines = wrapperGroups(wrappers.filter((w) => w.class === 'action'), (w) => {
             const dyn = String(w.param).includes('{N}');
-            const paramText = dyn ? '动态数值(由你说的数字决定，call 里带 value)' : (w.param || '无');
-            return `id=${w.id}｜名称=${wrapperNames.get(w.id)}｜固定操作=${w.op}｜${dyn ? '参数' : '固定参数'}=${paramText}`;
-        }).join('\n') || '（无已授权且可用的设备动作）';
+            const code = wrapperCodes.get(w.id);
+            if (dyn) return `${wrapperLabel(w)} · 动态数值(用户给数字时 call 带 value) ${code}`;
+            return `${wrapperLabel(w)}${w.param ? ' · 参数 ' + w.param : ''} ${code}`;
+        }) || '（无已授权且可用的设备动作）';
         const machine = commandMachineOf(deviceId);
         const machineName = machine && machine.name ? machine.name : deviceId;
         const catalog = commandCatalog(deviceId);
@@ -1414,15 +1466,15 @@ ${ringLines}
 可执行的手动控制（只能选这些，id 必须原样使用，不得编造）：
 ${sceneLines}
 
-可执行的设备动作封装（kind 必须为 wrapper，只能执行下列具体设备的动作）：
+可执行的设备动作封装（kind 必须为 wrapper，只能执行下列具体设备的动作；每行行尾的 wa_ 短编码就是调用 id）：
 ${wrapperLines}
-设备动作格式：{"intent":"action","say":"准备执行","calls":[{"kind":"wrapper","id":"上面列出的 wa_ 开头 id"}]}
-动态数值封装（仅当上面某动作的参数显示为「动态数值」）：用户给出具体数字（如「调到50%」「设到30」）时，在该 call 里额外带 value，值取用户说的那个数字（如 50、30），id 仍用原样 wa_ id。例：{"intent":"action","say":"准备调到50%","calls":[{"kind":"wrapper","id":"wa_xxx","value":50}]}。这类动作用户没给数字时必须用 chat 追问，不得自己编数字；value 必须是纯数字，不带 % 号；没显示「动态数值」的动作一律不得带 value。
+设备动作格式：{"intent":"action","say":"准备执行","calls":[{"kind":"wrapper","id":"行尾的 wa_ 短编码"}]}
+动态数值封装（仅当行尾标注「动态数值」）：用户给出具体数字（如「调到50%」「设到30」）时，在该 call 里额外带 value，值取用户说的那个数字（如 50、30），id 仍用行尾的 wa_ 短编码。例：{"intent":"action","say":"准备调到50%","calls":[{"kind":"wrapper","id":"wa_3f8a9c","value":50}]}。这类动作用户没给数字时必须用 chat 追问，不得自己编数字；value 必须是纯数字，不带 % 号；没标注「动态数值」的动作一律不得带 value。
 同名设备或目标不明确时必须用 chat 追问；手动控制与设备动作实现同一件事时只选一种，不得重复执行。
 
-可读取的设备能力（只读，禁止放进 action/calls；查询时 reads 使用下面的 wa_ id，不得自行指定实体或属性）：
+可读取的设备能力（只读，禁止放进 action/calls；查询时 reads 使用行尾的 wa_ 短编码，不得自行指定实体或属性；短编码只在本次目录有效，不得补全或猜测）：
 ${wrapperReadLines}
-查询格式：{"intent":"query","say":"我看看","reads":["上面列出的 wa_ id"]}
+查询格式：{"intent":"query","say":"我看看","reads":["行尾的 wa_ 短编码"]}
 
 高级读取兜底（只能选这些；同一实体的多个属性会一起返回）：
 ${readLines}
@@ -1572,7 +1624,10 @@ mute_off｜取消静音
         const out = [];
         const seen = new Set();
         for (const raw of (Array.isArray(obj.calls) ? obj.calls : [])) {
-            const id = sceneIdOfCall(raw);
+            const ref = sceneIdOfCall(raw);
+            // 模型按新目录会返回 wa_ 短编码，这里先还原成授权表里的完整 id 再校验；
+            // 场景 id 原样保留。还原失败（编码不存在或多义）等同于未授权。
+            const id = ref.startsWith('wa_') ? resolveWrapperRef(ref, deviceId) : ref;
             if (!id || !allow.has(id) || seen.has(id)) continue;
             seen.add(id);
             out.push({ id, value: (typeof raw === 'object' && raw) ? callValueOf(raw) : null });
@@ -1653,7 +1708,9 @@ mute_off｜取消静音
         const out = [];
         const seen = new Set();
         for (const raw of (Array.isArray(obj.reads) ? obj.reads : [])) {
-            const id = String(raw && typeof raw === 'object' ? raw.entityId : raw || '').trim();
+            const ref = String(raw && typeof raw === 'object' ? raw.entityId : raw || '').trim();
+            // 目录给的是 wa_ 短编码；高级读取兜底仍是实体 id，两种都要认。
+            const id = byId.has(ref) ? ref : resolveWrapperRef(ref, deviceId);
             if (seen.has(id) || !byId.has(id)) continue;
             seen.add(id);
             for (const item of byId.get(id)) {
@@ -3641,8 +3698,18 @@ mute_off｜取消静音
         }).filter(Boolean);
         const reads = obj.intent === 'query' ? await pickReads(obj, id) : [];
         const requested = obj.intent === 'action' ? (Array.isArray(obj.calls) ? obj.calls.length : 0) : obj.intent === 'query' ? (Array.isArray(obj.reads) ? obj.reads.length : 0) : 0;
+        // 查询的 reads 可能是 wa_ 短编码，也可能是高级读取兜底的实体 id；先还原再比对，
+        // 否则后台文字测试会把有效的短编码误判成校验失败。
+        const readRefs = obj.intent === 'query'
+            ? (obj.reads || []).map((r) => String(typeof r === 'object' ? (r.entityId || r.id || '') : r).trim())
+            : [];
+        const readSet = new Set(reads.map((x) => x.capabilityId || x.entityId));
+        const readsValid = readRefs.length > 0 && readRefs.every((ref) => {
+            const real = readSet.has(ref) ? ref : resolveWrapperRef(ref, id);
+            return !!real && readSet.has(real);
+        });
         const valid = obj.intent === 'action' ? requested > 0 && targets.length === requested
-            : obj.intent === 'query' ? requested > 0 && (obj.reads || []).every((r) => reads.some((x) => (x.capabilityId || x.entityId) === String(typeof r === 'object' ? r.entityId : r)))
+            : obj.intent === 'query' ? readsValid
                 : obj.intent === 'chat';
         return { intent: obj.intent, valid, targets, reads, message: valid ? '解析及授权校验通过；尚未执行或读取' : '格式、授权或能力校验未通过，禁止执行' };
     }
