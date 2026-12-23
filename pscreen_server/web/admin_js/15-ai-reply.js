@@ -41,7 +41,7 @@
     'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-tts-engine', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region',
     'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint',
-    'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-max-chars', 'ai-max-sent',
+    'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-key', 'ai-qwen-url', 'ai-qwen-model', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
     'ai-llm-timeout', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
   ];
@@ -139,7 +139,7 @@
       ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout']],
       ['语音识别', ['ai-stt-engine', 'ai-stt-lang', 'ai-sv-url']],
       ['语音合成', ['ai-tts-engine', 'ai-tts-voice', 'ai-tts-voice-yue', 'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint']],
-      ['服务连接', ['ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model']],
+      ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-key', 'ai-qwen-url', 'ai-qwen-model']],
       ['联网与提示词', ['ai-web-mode', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache', 'ai-web-rewrite', 'ai-web-url', 'ai-system', 'ai-query-style']],
       ['失败兜底', ['ai-fallback-text', 'ai-fallback-file']],
     ];
@@ -245,7 +245,7 @@
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = {
         'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey,
-        'ai-bailian-key': cfg.bailianKey,
+        'ai-qwen-key': cfg.qwenKey, 'ai-bailian-key': cfg.bailianKey,
       };
       AI_FIELD_IDS.forEach((id) => {
         const el = $(id);
@@ -292,6 +292,7 @@
   function aiCfgKey(id) {
     const map = {
       'ai-azure-key': 'azureKey', 'ai-ds-key': 'deepseekKey',
+      'ai-llm-provider': 'llmProvider', 'ai-qwen-key': 'qwenKey',
       'ai-azure-region': 'azureRegion', 'ai-stt-lang': 'sttLanguage',
       'ai-stt-engine': 'sttEngine', 'ai-sv-url': 'sensevoiceUrl',
       'ai-tts-voice': 'ttsVoice', 'ai-tts-voice-yue': 'ttsVoiceYue',
@@ -299,7 +300,8 @@
       'ai-bailian-region': 'bailianRegion', 'ai-bailian-model': 'bailianModel',
       'ai-bailian-voice': 'bailianVoice', 'ai-bailian-voice-yue': 'bailianVoiceYue',
       'ai-bailian-yue-hint': 'bailianYueHint',
-      'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel', 'ai-max-chars': 'maxChars',
+      'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel',
+      'ai-qwen-url': 'qwenUrl', 'ai-qwen-model': 'qwenModel', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxPages', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
       'ai-query-style': 'queryStylePrompt',
@@ -792,9 +794,13 @@
       bailianVoice: aiVal('ai-bailian-voice') || 'longanhuan_v3.1',
       bailianVoiceYue: aiVal('ai-bailian-voice-yue') || 'longanhuan_v3.1',
       bailianYueHint: aiVal('ai-bailian-yue-hint') || 'zh-yue',
+      llmProvider: aiVal('ai-llm-provider') || 'deepseek',
       deepseekKey: aiVal('ai-ds-key'),
       deepseekUrl: aiVal('ai-ds-url'),
       deepseekModel: aiVal('ai-ds-model'),
+      qwenKey: aiVal('ai-qwen-key'),
+      qwenUrl: aiVal('ai-qwen-url'),
+      qwenModel: aiVal('ai-qwen-model'),
       maxChars: Number(aiVal('ai-max-chars')) || 200,
       maxPages: Number(aiVal('ai-max-sent')) || 10,
       ctxRounds: Number(aiVal('ai-ctx')) || 0,

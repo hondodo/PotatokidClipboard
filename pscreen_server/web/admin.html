@@ -1028,10 +1028,20 @@
             <div class="hint" style="margin:-2px 0 4px">广东话=zh-yue；只有粤语提问才传此参数，普通话不传</div>
           </div>
           <div>
-            <h3 style="margin:0 0 8px;font-size:13px">DeepSeek</h3>
+            <h3 style="margin:0 0 8px;font-size:13px">文本模型</h3>
+            <label>当前模型<select id="ai-llm-provider" style="margin-top:3px">
+              <option value="deepseek">DeepSeek（默认）</option>
+              <option value="qwen">阿里云百炼 Qwen</option>
+            </select></label>
+            <div class="hint" style="margin:8px 0 4px">保留两套独立配置，切换只影响文本问答；百炼 TTS 配置和 DeepSeek 联网搜索不受影响。</div>
+            <h4 style="margin:10px 0 4px;font-size:12px">DeepSeek</h4>
             <label>API Key<input id="ai-ds-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
             <label>接口地址<input id="ai-ds-url" type="text" placeholder="https://api.deepseek.com/chat/completions" style="margin-top:6px"></label>
             <label>模型<input id="ai-ds-model" type="text" placeholder="deepseek-chat" style="margin-top:6px"></label>
+            <h4 style="margin:10px 0 4px;font-size:12px">Qwen</h4>
+            <label>API Key<input id="ai-qwen-key" type="text" placeholder="留空表示不修改" style="margin-top:3px"></label>
+            <label>接口地址<input id="ai-qwen-url" type="text" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions" style="margin-top:6px"></label>
+            <label>模型<input id="ai-qwen-model" type="text" placeholder="qwen-plus" style="margin-top:6px"></label>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">回答与会话</h3>
@@ -1282,7 +1292,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261217kwsclear"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261221fixed10"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261223qwen1"></script>
   <script src="admin_js/16-music.js?v=20261217unifyplay"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>

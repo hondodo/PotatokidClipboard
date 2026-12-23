@@ -77,9 +77,14 @@ const DEFAULT_CONFIG = () => ({
     enabled: false,
     azureKey: '',
     azureRegion: 'eastasia',
+    // 文本大模型：默认保持 DeepSeek，Qwen 作为独立可选配置，不覆盖旧配置。
+    llmProvider: 'deepseek',
     deepseekKey: '',
     deepseekUrl: 'https://api.deepseek.com/chat/completions',
     deepseekModel: 'deepseek-chat',
+    qwenKey: '',
+    qwenUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions',
+    qwenModel: 'qwen-plus',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
     ttsVoiceYue: 'zh-HK-HiuMaanNeural',   // 粤语音色：模型开头标 zh-HK 时用它合成
     // TTS 引擎：azure(默认，官方 SDK/REST) / bailian(阿里云百炼 Qwen-Audio TTS)。
@@ -1207,7 +1212,7 @@ function attachAiReply(app, opts) {
         const input = (raw && typeof raw === 'object') ? raw : {};
         const prev = readConfig();
         const next = Object.assign({}, prev);
-        const SECRET_KEYS = ['azureKey', 'deepseekKey', 'bailianKey'];
+        const SECRET_KEYS = ['azureKey', 'deepseekKey', 'qwenKey', 'bailianKey'];
         for (const k of CFG_KEYS) {
             if (k === 'enabled' || k === 'cmdEnabled') { next[k] = !!input[k]; continue; }
             if (k === 'fallbackAudio') continue; // 保留由上传接口维护的兜底语音
@@ -1811,7 +1816,8 @@ mute_off｜取消静音
                 || JSON.stringify(parsed.evidence) !== JSON.stringify(evidence)
                 || typeof parsed.say !== 'string' || !parsed.say.trim() || parsed.say.length > cfg.maxChars) throw new Error('查询表达格式或证据不一致');
             const text = lang === 'zh-HK' ? parsed.say.trim() : mandarinize(parsed.say.trim());
-            return { text, raw, fallback: false, elapsedMs: Date.now() - start, model: cfg.deepseekModel };
+            return { text, raw, fallback: false, elapsedMs: Date.now() - start,
+                model: cfg.llmProvider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel };
         } catch (e) {
             log('[ai] 查询表达回退: ' + e.message);
             return { text: fallback, raw, fallback: true, reason: String(e.message).slice(0, 120), elapsedMs: Date.now() - start };
@@ -1901,6 +1907,7 @@ mute_off｜取消静音
         out.azureKey = mask(c.azureKey);
         out.bailianKey = mask(c.bailianKey);
         out.deepseekKey = mask(c.deepseekKey);
+        out.qwenKey = mask(c.qwenKey);
         out.hasFallbackAudio = fs.existsSync(fallbackFile);
         return out;
     }
@@ -2090,7 +2097,12 @@ mute_off｜取消静音
     }
 
     async function llm(messages, cfg) {
-        if (!cfg.deepseekKey) throw new Error('未配置 DeepSeek 密钥');
+        const provider = cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek';
+        const llmKey = provider === 'qwen' ? cfg.qwenKey : cfg.deepseekKey;
+        const llmUrl = provider === 'qwen' ? cfg.qwenUrl : cfg.deepseekUrl;
+        const llmModel = provider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel;
+        const providerName = provider === 'qwen' ? 'Qwen' : 'DeepSeek';
+        if (!llmKey) throw new Error('未配置 ' + providerName + ' 密钥');
         // 总预算从进入 llm() 开始算，**包含那次 400/422 重试**。
         // 之前只有 socket 空闲超时（40s），等于没有上限；现在默认 12s 硬截止，
         // 检索把输入撑长时也不会让用户干等。
@@ -2098,7 +2110,7 @@ mute_off｜取消静音
         const deadlineAt = Date.now() + budgetMs;
         const call = async (withJsonMode) => {
             const payload = {
-                model: cfg.deepseekModel || 'deepseek-chat',
+                model: llmModel || (provider === 'qwen' ? 'qwen-plus' : 'deepseek-chat'),
                 messages,
                 max_tokens: Math.max(64, Math.round(cfg.maxChars * 2 + 80)),
                 // 指令模式要稳定抽取 JSON，温度压低；普通聊天保持原来的活泼语气。
@@ -2107,8 +2119,8 @@ mute_off｜取消静音
             };
             if (withJsonMode && cfg.cmdEnabled) payload.response_format = { type: 'json_object' };
             const body = JSON.stringify(payload);
-            const res = await httpsPost(cfg.deepseekUrl, {
-                'Authorization': 'Bearer ' + cfg.deepseekKey,
+            const res = await httpsPost(llmUrl, {
+                'Authorization': 'Bearer ' + llmKey,
                 'Content-Type': 'application/json',
                 'Content-Length': Buffer.byteLength(body),
             }, Buffer.from(body, 'utf8'), LLM_TIMEOUT_MS, deadlineAt);
@@ -2125,7 +2137,7 @@ mute_off｜取消静音
             log('[ai] 接口不支持 response_format，已改为提示词约束 JSON');
             res = await call(false);
         }
-        if (res.status !== 200) throw new Error('DeepSeek HTTP ' + res.status + ' ' + res.body.toString('utf8').slice(0, 120));
+        if (res.status !== 200) throw new Error(providerName + ' HTTP ' + res.status + ' ' + res.body.toString('utf8').slice(0, 120));
         let data;
         try { data = JSON.parse(res.body.toString('utf8')); } catch (e) { throw new Error('DeepSeek 响应异常'); }
         const answer = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
@@ -3654,7 +3666,7 @@ mute_off｜取消静音
                 source: '后台文字测试', token, raw, parsed, plan, ...(repair ? { repair } : {}),
                 lang: hintLang, langSource: requestedLang ? 'manual' : decided.source,
                 env: ctx.debug.env, systemTail: ctx.debug.systemTail, ctx: ctx.debug.ctx,
-                elapsedMs: Date.now() - start, model: cfg.deepseekModel, expiresInSec: 300,
+                elapsedMs: Date.now() - start, model: (cfg.llmProvider === 'qwen' ? cfg.qwenModel : cfg.deepseekModel), expiresInSec: 300,
             });
         } catch (e) { return jsonFail(res, e.message); }
         finally { textTestBusy.delete(id); }
