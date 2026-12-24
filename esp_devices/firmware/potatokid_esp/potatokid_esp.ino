@@ -449,7 +449,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           语音 vol_up/vol_down 都走 applySysActionLocal，一处改动全部生效；
 //           后台仍可用 vol_set 直接设 0~100，不受步进影响。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.57";
+static const char *APP_VER             = "oled-9.58";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -529,16 +529,22 @@ static const uint32_t REC_SKIP_MS         = 100;   // 仅用于无法复用常�
 // 预录直接复用现有 kwsInRing，不新增 PSRAM 大缓冲；没有常驻麦克风时仍走旧路径。
 static const uint32_t REC_PREROLL_MS      = 240;
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
-// oled-9.50：官方 VAD 的两个现场参数，随服务端配置下发，避免为调参反复刷机。
-// srGain = 喂 VADNet 的固定数字增益（麦克风截到 16bit 后远场电平只有几十~几百）
-// srSilenceMs = 说完后连续静音多久自动提交
+// 统一麦克风增益：后台只配置这一项，应用于唤醒、AI 提问和留言录音。
+// 远场人声在 INMP441 截到 16bit 后电平很低，现场通常需要 8~16 倍。
+float    audioGain     = 6.0f;
+// 兼容旧后台字段；运行时与 audioGain 同步，不再作为独立音量参数。
 float    srGain        = 6.0f;
 uint32_t srSilenceMs   = 1200;
-// oled-9.56：上传增益——只作用于「智能提问」上传的那段音频（后台试听/ASR 用）。
-// 与 srGain 分开：srGain 是喂模型的，改了不影响原音；这个才改原音音量。
-// 噪底大就调小到 1.0（原始），麦太轻就调大（会连底噪一起放大）。
-float    recUpGain     = 1.0f;
+// 旧变量名保留，实际与 audioGain 同步；不再单独控制 AI 上传音量。
+float    recUpGain     = 6.0f;
 static uint32_t recUpClipN = 0;   // 本轮上传增益削波计数（[rec] finish 里打印）
+// 统一实时 AGC 状态：audioGain 是后台允许的最大增益，实际增益按短时包络自动调整。
+static float audioAgcEnvelope = 120.0f;
+static float audioAgcRuntimeGain = 1.0f;
+static const float AUDIO_AGC_TARGET = 3600.0f;
+
+// 只在这里保留声明；实现必须放在所有结构体声明之后，避免 Arduino 自动原型插入过早。
+static int16_t audioProcessSample(int16_t sample);
 bool recBusy = false;         // 采集/试听/上传期间阻止重复触发
 I2SClass i2sMic;
 
@@ -1380,7 +1386,24 @@ static bool ampReqPush(const AmpJob &j) {
   taskEXIT_CRITICAL(&ampReqMux);
   return ok;
 }
-static bool ampReqPop(AmpJob *out) {
+
+static int16_t audioProcessSample(int16_t sample) {
+  if (audioAgcRuntimeGain > audioGain) audioAgcRuntimeGain = audioGain;
+  const float a = (float)(sample < 0 ? -(int32_t)sample : sample);
+  audioAgcEnvelope = audioAgcEnvelope * 0.9995f + a * 0.0005f;
+  float desired = AUDIO_AGC_TARGET / (audioAgcEnvelope > 1.0f ? audioAgcEnvelope : 1.0f);
+  if (desired < 1.0f) desired = 1.0f;
+  if (desired > audioGain) desired = audioGain;
+  // 增益上升慢一点，避免把瞬时噪声立刻抬起来；下降更快，避免大声削波。
+  const float step = desired > audioAgcRuntimeGain ? 0.0015f : 0.01f;
+  audioAgcRuntimeGain += (desired - audioAgcRuntimeGain) * step;
+  int32_t v = (int32_t)((float)sample * audioAgcRuntimeGain);
+  if (v > 32767) v = 32767;
+  else if (v < -32768) v = -32768;
+  return (int16_t)v;
+}
+
+static bool popAmpRequest(AmpJob *out) {
   bool ok = false;
   taskENTER_CRITICAL(&ampReqMux);
   if (ampReqHead != ampReqTail) {
@@ -2952,7 +2975,7 @@ String pressAction(const String &body) {
 // 查服务端发布版本：version|size|sha256|notes，与 APP_VER 不同即可升级。
 // 只写快照；自动更新的排队放到主循环（applyNetSnapshot）里做，避免跨任务写
 // autoOtaAt。返回 true 表示本次成功查到服务端（空内容也算）。
-bool checkFirmwareInto(NetSnapshot &snap) {
+bool readFirmwareInto(NetSnapshot &snap) {
   snap.fwAvailable = false;
   snap.fwVersion = "";
   snap.fwNotes = "";
@@ -3202,18 +3225,23 @@ void handleServerVars() {
     }
   }
 
-  // oled-9.50：官方 VAD 参数（免刷机调参）。
-  // srGain：喂模型的固定增益，1.0~16.0；太小收不到远场，太大近场削波。
+  // 统一音频增益（免刷机调参）。新后台使用 audioGain；旧后台的 srGain/recGain
+  // 仍可读取，并同步到同一个运行时增益，保证升级兼容。
   // srSilenceMs：说完后连续静音多久自动提交，500~3000ms。
   {
-    int gp = lastPostResp.indexOf("\"srGain\"");
-    if (gp >= 0) {
-      int gc = lastPostResp.indexOf(':', gp);
-      if (gc >= 0) {
-        float g = lastPostResp.substring(gc + 1).toFloat();
-        if (g >= 1.0f && g <= 16.0f) srGain = g;
+    bool gainSet = false;
+    int ag = lastPostResp.indexOf("\"audioGain\"");
+    if (ag >= 0) {
+      int ac = lastPostResp.indexOf(':', ag);
+      if (ac >= 0) {
+        float g = lastPostResp.substring(ac + 1).toFloat();
+        if (g >= 1.0f && g <= 16.0f) {
+          audioGain = g;
+          gainSet = true;
+        }
       }
     }
+    int gp = lastPostResp.indexOf("\"srGain\"");
     int sp = lastPostResp.indexOf("\"srSilenceMs\"");
     if (sp >= 0) {
       int sc = lastPostResp.indexOf(':', sp);
@@ -3222,15 +3250,24 @@ void handleServerVars() {
         if (ms >= 500 && ms <= 3000) srSilenceMs = (uint32_t)ms;
       }
     }
-    // oled-9.56：上传增益（只改智能提问上传的音频，1.0 = 原始不放大）。
+    // 旧字段 recGain 仅作为 audioGain 的兼容回退，不再单独控制 AI 提问。
     int ug = lastPostResp.indexOf("\"recGain\"");
-    if (ug >= 0) {
+    if (!gainSet && ug >= 0) {
       int uc = lastPostResp.indexOf(':', ug);
       if (uc >= 0) {
         float g = lastPostResp.substring(uc + 1).toFloat();
-        if (g >= 1.0f && g <= 16.0f) recUpGain = g;
+        if (g >= 1.0f && g <= 16.0f) audioGain = g;
       }
     }
+    if (!gainSet && ug < 0 && gp >= 0) {
+      int gc = lastPostResp.indexOf(':', gp);
+      if (gc >= 0) {
+        float g = lastPostResp.substring(gc + 1).toFloat();
+        if (g >= 1.0f && g <= 16.0f) audioGain = g;
+      }
+    }
+    srGain = audioGain;
+    recUpGain = audioGain;
   }
 
   // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
@@ -4626,32 +4663,6 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
   return peak;
 }
 
-// AI 提问专用后处理：在同样的去直流基础上增加约 +9.5dB，且固定上限 3.0 倍。
-// 不使用整段峰值归一化，避免静音/电视底噪决定整段增益；限幅防止少量峰值溢出。
-static int32_t recPostProcessGain(uint8_t *buf, size_t len, float gain) {
-  int32_t peak = recPostProcess(buf, len);
-  if (len < 4) return peak;
-  size_t count = len / 2;
-  int16_t *pcm = (int16_t *)(buf + 44);
-  peak = 1;
-  for (size_t i = 0; i < count; i++) {
-    int32_t v = (int32_t)((float)pcm[i] * gain);
-    if (v > 32767) v = 32767;
-    else if (v < -32768) v = -32768;
-    pcm[i] = (int16_t)v;
-    int32_t av = v < 0 ? -v : v;
-    if (av > peak) peak = av;
-  }
-  return peak;
-}
-
-// AI 提问专用：oled-9.50 由 +9.5dB 提到 +15.6dB（3.0→6.0）。
-// 现场实测 INMP441 截到 16bit 后远场人声峰值只有几千，3.0 倍仍偏小；仍不做整段
-// 峰值归一化（电视底噪会决定增益），只靠这里固定放大 + 限幅。
-static int32_t aiPostProcessGain(uint8_t *buf, size_t len) {
-  return recPostProcessGain(buf, len, 6.0f);
-}
-
 // 普通留言双声道后处理：左右独立去直流，但共用峰值增益，保持声像比例。
 // 目标峰值约 30000，最大增益 64 倍；AI/训练路径不调用此函数。
 static int32_t msgPostProcessStereoNormalize(uint8_t *buf, size_t len) {
@@ -5139,10 +5150,9 @@ void kwsService() {
       float y = hpA * (kwsInHpY + (float)x - (float)kwsInHpX);
       kwsInHpX = x;
       kwsInHpY = y;
-      int32_t v = (int32_t)y;
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      kwsInRing[kwsInPos] = (int16_t)v;
+      // 环形缓冲与正式录音共享同一增益；kwsInRun() 后续的峰值归一化
+      // 只作用于模型副本，不会改变录音/上传音频。
+      kwsInRing[kwsInPos] = audioProcessSample((int16_t)y);
       kwsInPos = (kwsInPos + 1) % KWS_INFER_SAMPLES;
       kwsInSinceHop++;
     }
@@ -5360,11 +5370,10 @@ static bool srVadFeed(const int16_t *pcm, size_t n) {
   while (i < n) {
     size_t take = (size_t)(srFeedChunk - srFeedN);
     if (take > n - i) take = n - i;
+    // 采集缓冲已经经过统一 audioGain；这里仅复制到模型缓冲，避免重复放大。
+    // 模型需要的数值缩放只作用于 srFeedBuf，不回写录音/上传 PCM。
     for (size_t k = 0; k < take; k++) {
-      int32_t v = (int32_t)((float)pcm[i + k] * srGain);
-      if (v > 32767) { v = 32767; srClipN++; }
-      else if (v < -32768) { v = -32768; srClipN++; }
-      srFeedBuf[srFeedN + k] = (int16_t)v;
+      srFeedBuf[srFeedN + k] = pcm[i + k];
     }
     srFeedN += (int)take;
     i += take;
@@ -5751,7 +5760,8 @@ void kwsStepCapture() {
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
-  const bool stereoMsg = !recIsKws && !recIsAi;
+  // 所有录音统一保存左声道单声道，保证留言、AI 提问和唤醒采集听感一致。
+  const bool stereoMsg = false;
   size_t dataCap = (size_t)REC_RATE * (stereoMsg ? 4U : 2U) * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
@@ -5776,11 +5786,7 @@ void kwsStepCapture() {
     if (!frames) break;   // 底层读错：立刻退出，别在这里空转卡住按键
     int16_t *dst = (int16_t *)(recCapBuf + 44 + recCapLen);
     uint32_t level = 0;
-    // oled-9.55：AI 提问/训练采集只取左声道（主麦）；右声道只在留言双声道
-    // （stereoMsg）时原样写出。双麦对消已删除，这里不再读第二路做判定。
-    // oled-9.56：recUpGain 只作用于智能提问的上传音频（后台试听/ASR），
-    // 留言与训练采集保持原始，避免改一个提问音量把所有录音都改掉。
-    const bool upGainOn = recIsAi && recUpGain > 1.001f;
+    // 所有消费者共享同一份左声道 PCM，并使用后台的统一增益。
     for (size_t f = 0; f < frames; f++) {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左）
       if (stereoMsg) {
@@ -5789,13 +5795,8 @@ void kwsStepCapture() {
         level += abs((int)d);
         continue;
       }
-      int16_t out = d;
-      if (upGainOn) {
-        int32_t v = (int32_t)((float)d * recUpGain);
-        if (v > 32767) { v = 32767; recUpClipN++; }
-        else if (v < -32768) { v = -32768; recUpClipN++; }
-        out = (int16_t)v;
-      }
+      const int16_t out = audioProcessSample(d);
+      if (out == 32767 || out == -32768) recUpClipN++;
       dst[f] = out;
       level += abs((int)d);
     }
@@ -5854,9 +5855,9 @@ void kwsFinishCapture() {
                      : (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key";
   uint8_t stopReason = aiStopReason;
   aiStopReason = 0;
-  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s up=%.1f upclip=%u", isKws ? 1 : 0,
+  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s gain=%.1f clip=%u", isKws ? 1 : 0,
            (unsigned)recordedMs, (unsigned)recCapLen, stopBy,
-           recIsAi ? recUpGain : 1.0f, (unsigned)recUpClipN);
+           (double)audioGain, (unsigned)recUpClipN);
   // 智能应答：跳过试听/倒计时，直接上传（purpose=ai），屏幕进「思考中」。
   if (recIsAi) {
     bool tooShort = recCapLen < REC_RATE / 4;
@@ -5900,17 +5901,14 @@ void kwsFinishCapture() {
     return;
   }
   // 普通留言与训练采集分开：留言双声道归一化，训练保持真实电平。
-  const bool stereoMsg = !isKws && !recIsAi;
-  int32_t peak = isKws ? recPostProcess(recCapBuf, recCapLen)
-                       : (stereoMsg ? msgPostProcessStereoNormalize(recCapBuf, recCapLen)
-                                    : recPostProcessGain(recCapBuf, recCapLen, 6.0f));
+  const bool stereoMsg = false;
+  int32_t peak = recPostProcess(recCapBuf, recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000)
                                 / (REC_RATE * (stereoMsg ? 4U : 2U)));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
   espEvent("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld",
            (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
-  if (stereoMsg) recWriteWavHeaderStereo(recCapBuf, (uint32_t)recCapLen);
-  else recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
+  recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   // 复用留言试听会话：recBuf/recLen/recMs 赋值后走同一套试听→倒计时。
   recBuf = recCapBuf;
   recLen = recCapLen + 44;
@@ -6123,7 +6121,7 @@ void aiUploadCapture() {
   // oled-9.51：上传前把 AFE 实例、推理任务栈、累积缓冲全还回去。
   // 9.50 现场 upload 时 heap=3108，HTTPClient 发 900KB 直接 SEND_PAYLOAD_FAILED。
   srVadRelease();
-  aiPostProcessGain(recCapBuf, recCapLen);
+  // 音量已经在采集阶段按统一 audioGain 处理；这里直接送 STT，避免二次固定放大。
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   bool ok = aiPostWav(recCapBuf, recCapLen + 44, audioMs);
@@ -8014,7 +8012,7 @@ static void postSpeechState(const String &jobId, const char *state) {
 // netTask：处理主循环投递的下载/回报请求。只做 HTTP，绝不碰 I2S。
 static void serviceAmpRequests() {
   AmpJob req;
-  while (ampReqPop(&req)) {
+  while (popAmpRequest(&req)) {
     if (req.type == AMPREQ_REPORT || req.type == AMPREQ_INBOX_INTERRUPT) {
       // 播放结束回报：失败任务若不回报，服务端会每 5 秒重播一次。
       String body = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + String(req.id)
@@ -9623,7 +9621,7 @@ void netTask(void *) {
       if (!screenOff && (refresh || heartbeatDue)) snap.valid = fetchActionsInto(page, snap);
       // 固件版本检查不影响显示，按 5 分钟自己走，不搭每次刷新的便车。
       if (millis() - lastFwCheck >= FW_CHECK_MS) {
-        snap.fwKnown = checkFirmwareInto(snap);
+        snap.fwKnown = readFirmwareInto(snap);
         lastFwCheck = millis();
       }
       if (snap.valid || snap.fwKnown) publishSnapshot(snap);
