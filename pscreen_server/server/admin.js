@@ -1741,9 +1741,9 @@ function attachAdmin(app, options = {}) {
             // 单条录音上限（秒）：10/20/30，随心跳 recSec= 下发。
             espRecSec: normalizeEspRecSec(machine.espRecSec),
             // 提问 VAD 调参（设备级）：喂 VADNet 的固定增益与「说完后静音多久自动提交」。
-            espSrGain: normalizeEspSrGain(machine.espSrGain),
+            espAudioGain: normalizeEspAudioGain(machine.espAudioGain ?? machine.espRecGain ?? machine.espSrGain),
             espSrSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
-            // 上传增益（设备级）：只改智能提问上传音频的音量，1.0 = 原始。
+            // 旧字段保留给老固件/旧页面读取；新页面只使用统一 audioGain。
             espRecGain: normalizeEspRecGain(machine.espRecGain),
             // 语音家长：只允许这些家长给本机发留言 / 看本机录音（ESP 专属，不影响电视 parents）。
             espVoiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
@@ -4821,14 +4821,9 @@ function attachAdmin(app, options = {}) {
                 volAt: Math.floor((Number(machine.espVolumeAt) || 0) / 1000),
                 // 单条录音上限（秒）：10/20/30。
                 recSec: normalizeEspRecSec(machine.espRecSec),
-                // 提问 VAD 调参：srGain 是喂 VADNet 的固定数字增益（远场电平太低时调大），
-                // srSilenceMs 是说完后连续静音多久自动提交。设备只在采集开始前读取，
-                // 改完下一次提问生效，不用刷机。
-                srGain: normalizeEspSrGain(machine.espSrGain),
+                // 统一麦克风自动增益上限：同时作用于唤醒、提问和留言录音。
+                audioGain: normalizeEspAudioGain(machine.espAudioGain ?? machine.espRecGain ?? machine.espSrGain),
                 srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
-                // 上传增益：只放大智能提问上传给后台的那段音频（后台试听/ASR 用），
-                // 1.0 = 保持原始采样；噪底太大就调回 1.0。
-                recGain: normalizeEspRecGain(machine.espRecGain),
                 // 未读语音留言条数：设备收到后播放提示音 + 屏幕角标，不阻塞播放。
                 inbox: espInboxUnreadCount(machine.id),
                 // oled-7.75：后台点「清除安全模式」→ 时间窗内每轮心跳都带 safeOff=1，
@@ -7940,6 +7935,13 @@ function attachAdmin(app, options = {}) {
         return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
     }
 
+    /** 统一麦克风自动增益上限：1.0~16.0，未配置时 6.0。 */
+    function normalizeEspAudioGain(value) {
+        const n = Number(value);
+        if (!Number.isFinite(n)) return 6;
+        return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
+    }
+
     /** 说完后连续静音多久自动提交：500~3000ms，未配置时 1200ms。 */
     function normalizeEspSrSilenceMs(value) {
         const n = Math.round(Number(value));
@@ -7983,11 +7985,9 @@ function attachAdmin(app, options = {}) {
                 ? Math.max(0, Math.min(100, Math.round(Number(machine.espVolNow)))) : null,
             // 单条录音上限（秒）：10/20/30。
             recSec: normalizeEspRecSec(machine.espRecSec),
-            // 提问 VAD 调参：输入增益 1.0~16.0 / 说完静音判定 500~3000ms。
-            srGain: normalizeEspSrGain(machine.espSrGain),
+            // 统一麦克风自动增益上限 / 说完静音判定。
+            audioGain: normalizeEspAudioGain(machine.espAudioGain ?? machine.espRecGain ?? machine.espSrGain),
             srSilenceMs: normalizeEspSrSilenceMs(machine.espSrSilenceMs),
-            // 上传增益：只改智能提问上传音频的音量，1.0 = 原始。
-            recGain: normalizeEspRecGain(machine.espRecGain),
             // 语音家长账号：家长端「语音留言」只列出这里勾选的账号所属设备。
             voiceParents: normalizeEspVoiceParents(machine.espVoiceParents),
             // 智能应答「当地天气城市」：问题里没点名城市时按这台设备的当地城市答。
@@ -8037,15 +8037,18 @@ function attachAdmin(app, options = {}) {
         if (body.recSec !== undefined) {
             machines[id].espRecSec = normalizeEspRecSec(body.recSec);
         }
-        // 提问 VAD 调参（设备级）；没传时保留原值。
-        if (body.srGain !== undefined) {
-            machines[id].espSrGain = normalizeEspSrGain(body.srGain);
+        // 统一麦克风自动增益上限（设备级）；没传时保留原值。
+        if (body.audioGain !== undefined) {
+            machines[id].espAudioGain = normalizeEspAudioGain(body.audioGain);
+        }
+        // 兼容旧后台字段：保存旧字段时同步到统一增益。
+        if (body.audioGain === undefined && body.recGain !== undefined) {
+            machines[id].espAudioGain = normalizeEspAudioGain(body.recGain);
+        } else if (body.audioGain === undefined && body.srGain !== undefined) {
+            machines[id].espAudioGain = normalizeEspAudioGain(body.srGain);
         }
         if (body.srSilenceMs !== undefined) {
             machines[id].espSrSilenceMs = normalizeEspSrSilenceMs(body.srSilenceMs);
-        }
-        if (body.recGain !== undefined) {
-            machines[id].espRecGain = normalizeEspRecGain(body.recGain);
         }
         // 语音家长（设备级）：账号必须存在且为 parent/admin，避免绑定到普通用户。
         if (body.voiceParents !== undefined) {
