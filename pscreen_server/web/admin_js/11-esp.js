@@ -2033,12 +2033,33 @@
         return `<div class="esp-audio-item">
           <div class="esp-audio-meta"><b>${esc(when)}</b><span>${esc(slotText)}${durText ? ` · ${durText}` : ''} · ${kb} KB</span></div>
           <audio controls preload="none" src="${esc(file.url)}"></audio>
+          <button class="btn small" type="button" data-kws-audio="${esc(file.name)}">归类到 EI</button>
           <button class="btn small" type="button" data-speech="${esc(file.name)}">设备播放</button>
           <button class="btn small danger" type="button" data-delaudio="${esc(file.name)}">删除</button>
         </div>`;
       }).join('');
       box.querySelectorAll('[data-speech]').forEach((btn) => {
         btn.onclick = () => queueEspSpeech(id, btn.getAttribute('data-speech'), btn);
+      });
+      box.querySelectorAll('[data-kws-audio]').forEach((btn) => {
+        btn.onclick = async () => {
+          const words = (state.kwsWords || []).map((w) => w.id).filter(Boolean);
+          const fallback = ['wake', 'c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'noise', 'unknown'];
+          const options = words.length ? words : fallback;
+          const label = window.prompt(`输入 EI 标签：${options.join(' / ')}`, options[0]);
+          if (!label) return;
+          btn.disabled = true;
+          try {
+            await api(`/api/admin/machines/${encodeURIComponent(id)}/esp/audio-to-kws`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: btn.getAttribute('data-kws-audio'), label: label.trim().toLowerCase() }),
+            });
+            toast(`已归类到 EI：${label.trim().toLowerCase()}`, 'success');
+          } catch (error) {
+            toast('归类失败：' + error.message, 'error');
+          } finally { btn.disabled = false; }
+        };
       });
       box.querySelectorAll('[data-delaudio]').forEach((btn) => {
         btn.onclick = () => deleteEspAudio(id, btn.getAttribute('data-delaudio'));

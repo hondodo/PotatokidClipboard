@@ -545,6 +545,31 @@ function attachKwsDataset(app, opts) {
         }
     });
 
+    // 后台录音试听后转入 EI：复用原始 WAV，标签由管理员在录音列表中选择。
+    function addSampleBuffer(label, buf, speaker) {
+        label = String(label || '').trim().toLowerCase();
+        if (!WORDS_STATE.words.some((w) => w.id === label)) throw new Error('训练标签不在词表中');
+        if (!Buffer.isBuffer(buf) || buf.length < 44 || buf.length > KWS_MAX_FILE_BYTES) throw new Error('录音文件无效或过大');
+        const info = wavInfo(buf);
+        if (!info || !isPcm16k16bitMono(info)) throw new Error('该录音不是 16kHz/16bit/单声道 WAV');
+        const manifest = readManifest();
+        if (Object.keys(manifest).length >= KWS_MAX_TOTAL) throw new Error('样本库已满');
+        const safeSpeaker = String(speaker || 'admin').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32) || 'admin';
+        let name = `${label}_${safeSpeaker}_${Date.now()}.wav`;
+        while (manifest[name] || fs.existsSync(wavPath(name))) name = `${label}_${safeSpeaker}_${Date.now()}_${Math.floor(Math.random() * 1000)}.wav`;
+        const meta = parseMeta(name, label, buf.length);
+        meta.speaker = safeSpeaker;
+        meta.standard = true;
+        meta.sampleRate = info.sampleRate;
+        meta.channels = info.channels;
+        meta.bits = info.bits;
+        meta.fromAdminRecording = true;
+        fs.writeFileSync(wavPath(name), buf);
+        manifest[name] = meta;
+        saveManifest(manifest);
+        return { name, label, size: buf.length, stats: statsFrom(manifest) };
+    }
+
     app.delete('/api/admin/kws/file/:name', requireAdmin, (req, res) => {
         try {
             const name = safeName(req.params.name);
@@ -917,7 +942,7 @@ function attachKwsDataset(app, opts) {
 
     // oled-哑巴显示：供 ESP 普通页模板取各词实时条数（只读，不改数据）。
     const readStats = () => statsFrom(readManifest());
-    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords, readStats, analyzeKwsHits };
+    return { statsFrom, buildZip, KWS_LABELS, datasetDir, readWords, readStats, analyzeKwsHits, addSampleBuffer };
 }
 
 module.exports = { attachKwsDataset, KWS_LABELS, buildZip, analyzeKwsHits };

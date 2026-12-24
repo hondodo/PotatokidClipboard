@@ -7235,6 +7235,35 @@ function attachAdmin(app, options = {}) {
         return jsonOk(res, { deviceId: id, files: files.slice(0, ESP_AUDIO_KEEP) });
     });
 
+    // 后台试听后的录音可直接归类到 EI 训练集，避免重新按设备采集。
+    app.post('/api/admin/machines/:id/esp/audio-to-kws', requireAdmin, async (req, res) => {
+        const id = safeDeviceId(req.params.id);
+        const machine = id ? readMachines()[id] : null;
+        if (!machine || !isEspMachine(machine)) return jsonFail(res, '设备不存在');
+        const name = String((req.body && req.body.name) || '');
+        const label = String((req.body && req.body.label) || '').toLowerCase();
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        if (!ESP_AUDIO_FILE_RE.test(name) || !name.startsWith(`${safeId}_`)) return jsonFail(res, '录音文件名无效');
+        let buf = null;
+        const local = path.join(espAudioDir, name);
+        if (fs.existsSync(local)) buf = fs.readFileSync(local);
+        if (!buf) {
+            const fileId = await findRecordingId(safeId, name);
+            const url = yuntuAudioUrl(fileId);
+            if (url) {
+                const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+                if (resp.ok) buf = Buffer.from(await resp.arrayBuffer());
+            }
+        }
+        if (!buf) return jsonFail(res, '录音文件已不在本地或云端');
+        try {
+            const item = kwsDataset.addSampleBuffer(label, buf, safeId);
+            return jsonOk(res, item, '已归类到 EI 训练集');
+        } catch (error) {
+            return jsonFail(res, error.message);
+        }
+    });
+
     /**
      * 家长端：录一段语音发给 ESP 设备。
      * 支持两种请求体：原始 WAV（Content-Type: audio/wav），或 JSON `{ data: base64 }`
