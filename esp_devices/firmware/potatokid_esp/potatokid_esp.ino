@@ -448,8 +448,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.57：音量手动步进从每档 ±10 改为 ±5。物理按键、433 遥控、设备网页按钮、
 //           语音 vol_up/vol_down 都走 applySysActionLocal，一处改动全部生效；
 //           后台仍可用 vol_set 直接设 0~100，不受步进影响。
+// oled-9.59：录音链路彻底统一——唤醒常驻监听、AI 提问、留言、训练采集、唤醒诊断共用
+//           同一条「左声道 → 40Hz 高通 → 后台固定倍数增益」PCM；删除阻塞式双声道
+//           recordAndUpload 与全部 stereo 分支（远程 recordmsg 改走同一条通道）；
+//           增益从 AGC 改为固定倍数（1.0~32.0），唤醒推理不再做每窗峰值归一化，
+//           AI 提问的 VAD 绝对阈值随倍数等比折算。录音文件裁剪后即为模型输入电平，
+//           可直接上传 EI 重训。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.58";
+static const char *APP_VER             = "oled-9.59";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -529,19 +535,17 @@ static const uint32_t REC_SKIP_MS         = 100;   // 仅用于无法复用常�
 // 预录直接复用现有 kwsInRing，不新增 PSRAM 大缓冲；没有常驻麦克风时仍走旧路径。
 static const uint32_t REC_PREROLL_MS      = 240;
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
-// 统一麦克风增益：后台只配置这一项，应用于唤醒、AI 提问和留言录音。
-// 远场人声在 INMP441 截到 16bit 后电平很低，现场通常需要 8~16 倍。
+// 统一麦克风增益：后台只配置这一项，以固定倍数作用于唤醒、AI 提问、留言和训练采集。
+// 远场人声在 INMP441 截到 16bit 后电平很低，现场通常需要 8~32 倍。
+// 固定倍数（不再是 AGC）保证录音文件与模型输入完全同源：录下来的 PCM 就是喂给
+// 唤醒词模型的 PCM，裁剪后可直接送 EI 重训。
+static const float AUDIO_GAIN_MIN = 1.0f;
+static const float AUDIO_GAIN_MAX = 32.0f;
 float    audioGain     = 6.0f;
 // 兼容旧后台字段；运行时与 audioGain 同步，不再作为独立音量参数。
 float    srGain        = 6.0f;
 uint32_t srSilenceMs   = 1200;
-// 旧变量名保留，实际与 audioGain 同步；不再单独控制 AI 上传音量。
-float    recUpGain     = 6.0f;
-static uint32_t recUpClipN = 0;   // 本轮上传增益削波计数（[rec] finish 里打印）
-// 统一实时 AGC 状态：audioGain 是后台允许的最大增益，实际增益按短时包络自动调整。
-static float audioAgcEnvelope = 120.0f;
-static float audioAgcRuntimeGain = 1.0f;
-static const float AUDIO_AGC_TARGET = 3600.0f;
+static uint32_t recUpClipN = 0;   // 本轮固定增益削波计数（[rec] finish 里打印）
 
 // 只在这里保留声明；实现必须放在所有结构体声明之后，避免 Arduino 自动原型插入过早。
 static int16_t audioProcessSample(int16_t sample);
@@ -557,6 +561,7 @@ uint8_t *recBuf = nullptr;    // 完整 WAV（含 44 字节头）
 size_t   recLen = 0;
 uint32_t recMs = 0;           // 实际录音时长
 int      recSlot = 0;
+bool     recRemoteSend = false;   // 远程现场录音：收尾后不试听，直接上传
 size_t   recPlayPos = 0;      // 试听已写出的 PCM 字节数（不含头）
 bool     recAmpOpen = false;  // 试听期间保持 I2S 打开，跨 loop 分块写入
 // 远程录音测试已移除（oled-7.46）：该令牌持久化在 machines.json，设备重启后
@@ -1037,8 +1042,8 @@ static bool ampStartStream(const AmpJob &j);
 void ampStreamTask(void *);
 static int aiFetchChunk(uint8_t idx, String &urlOut);  // oled-9.1 分块续播：领取第 idx 块 URL
 void ampI2sTask(void *);   // oled-7.51：专职流式 I2S 写入的高优先级任务
-// 录音入口：fixedSec>0 为远程固定时长录音（无按键、录完直传），0 为本地按键交互。
-void recordAndUpload(int slot, bool quick, uint32_t fixedSec);
+// 录音入口只剩一条：所有录音（留言/提问/训练/远程测试）都走非阻塞采集。
+void recSendNow();   // 结束试听/倒计时并立即上传当前录音
 // 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
 void kwsStartCapture(bool isKws);
 static void drawRecCapture();   // oled-7.58：采集覆盖屏（闪烁/丢采样修复）
@@ -1056,7 +1061,7 @@ void aiPlayNext();
 bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
 // 常驻语音识别：录音/试听等要独占麦克风前，必须先关掉监听。
 void kwsCloseMic();
-bool kwsMicResident();   // 常驻麦克风是否可用（供前部的 recordAndUpload 复用判断）
+bool kwsMicResident();   // 常驻麦克风是否可用（录音复用常驻 I2S 前先查询）
 void kwsService();
 // 语音类按键的本地动作（录音/留言列表/训练采集），定义在文件后部。
 bool handleRecAction(const String &act);
@@ -1387,17 +1392,11 @@ static bool ampReqPush(const AmpJob &j) {
   return ok;
 }
 
+// 全链路唯一的增益级：固定倍数（后台 audioGain，1.0~32.0）。
+// 唤醒环形缓冲、AI 提问、留言、训练采集、唤醒诊断都调用这里，因此
+// 「录下来的文件」与「喂给唤醒模型的样本」逐样本相同，没有第二套归一化。
 static int16_t audioProcessSample(int16_t sample) {
-  if (audioAgcRuntimeGain > audioGain) audioAgcRuntimeGain = audioGain;
-  const float a = (float)(sample < 0 ? -(int32_t)sample : sample);
-  audioAgcEnvelope = audioAgcEnvelope * 0.9995f + a * 0.0005f;
-  float desired = AUDIO_AGC_TARGET / (audioAgcEnvelope > 1.0f ? audioAgcEnvelope : 1.0f);
-  if (desired < 1.0f) desired = 1.0f;
-  if (desired > audioGain) desired = audioGain;
-  // 增益上升慢一点，避免把瞬时噪声立刻抬起来；下降更快，避免大声削波。
-  const float step = desired > audioAgcRuntimeGain ? 0.0015f : 0.01f;
-  audioAgcRuntimeGain += (desired - audioAgcRuntimeGain) * step;
-  int32_t v = (int32_t)((float)sample * audioAgcRuntimeGain);
+  int32_t v = (int32_t)((float)sample * audioGain);
   if (v > 32767) v = 32767;
   else if (v < -32768) v = -32768;
   return (int16_t)v;
@@ -3235,7 +3234,7 @@ void handleServerVars() {
       int ac = lastPostResp.indexOf(':', ag);
       if (ac >= 0) {
         float g = lastPostResp.substring(ac + 1).toFloat();
-        if (g >= 1.0f && g <= 16.0f) {
+        if (g >= AUDIO_GAIN_MIN && g <= AUDIO_GAIN_MAX) {
           audioGain = g;
           gainSet = true;
         }
@@ -3267,7 +3266,6 @@ void handleServerVars() {
       }
     }
     srGain = audioGain;
-    recUpGain = audioGain;
   }
 
   // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
@@ -4362,22 +4360,6 @@ static void recWriteWavHeader(uint8_t *p, uint32_t dataLen) {
   recWriteLe32(p + 40, dataLen);
 }
 
-// oled-9.38：留言录音专用双声包头。只给 recordAndUpload 用；
-// AI 提问/训练采集/诊断/提示音仍走 recWriteWavHeader（单声道），互不影响。
-static void recWriteWavHeaderStereo(uint8_t *p, uint32_t dataLen) {
-  memcpy(p, "RIFF", 4);
-  recWriteLe32(p + 4, 36 + dataLen);
-  memcpy(p + 8, "WAVEfmt ", 8);
-  recWriteLe32(p + 16, 16);
-  recWriteLe16(p + 20, 1);              // PCM
-  recWriteLe16(p + 22, 2);              // 双声道
-  recWriteLe32(p + 24, REC_RATE);
-  recWriteLe32(p + 28, REC_RATE * 4);   // byte rate = 16000 * 2ch * 2B
-  recWriteLe16(p + 32, 4);              // block align = 2ch * 2B
-  recWriteLe16(p + 34, 16);             // bits per sample
-  memcpy(p + 36, "data", 4);
-  recWriteLe32(p + 40, dataLen);
-}
 
 static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
   if (WiFi.status() != WL_CONNECTED) return false;
@@ -4396,245 +4378,13 @@ static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
   return code == 200;
 }
 
-// fixedSec > 0 时按固定时长采集（远程录音测试），不依赖按键松开；录完直接上传，
-// 不走试听 / 倒计时。fixedSec == 0 保持原交互：按住说话、松开上传、先试听。
-void recordAndUpload(int slot, bool quick, uint32_t fixedSec) {
-  bool remote = fixedSec > 0;
-  // 远程录音没有物理槽位：slot 传 0 跳过按键校验，用固定时长替代松手判定。
-  if (!remote && (slot < 1 || slot > btnCount || btnPins[slot - 1] < 0)) return;
-  if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
-    oledToast("录音", "本机没有麦克风", "请用 S3 板");
-    return;
-  }
-  if (deviceRole == "slave") {
-    oledToast("录音", "从机暂不支持", "请在主机上录音");
-    return;
-  }
-  // oled-9.39：与 AI 提问一样复用常驻唤醒词麦克风。常驻链路早就 begin 过并丢过
-  // 启动瞬态，复用时没有 DMA 启动毛刺，也就不需要下面那段拍脑袋的 100ms 丢弃。
-  // 只有常驻未打开时才走旧的 begin 路径，并保留瞬态保护。
-  const bool reuseMic = kwsMicResident();
-  recMicReused = reuseMic;
-  if (!reuseMic) kwsCloseMic();
-  uint32_t capSec = remote ? constrain(fixedSec, 1U, 30U) : (uint32_t)recMaxSec;
-  // oled-9.38：双声道 16bit = 每帧 4 字节（左 2 + 右 2），容量比单声道翻倍。
-  const size_t dataCap = (size_t)REC_RATE * 4 * capSec;
-  uint8_t *buf = (uint8_t *)ps_malloc(dataCap + 44);
-  if (!buf) {
-    recMicReused = false;
-    oledToast("录音", "内存不足", "PSRAM 分配失败");
-    return;
-  }
-  // 录音优先：先把留言/录音回放、批量连播和预取全部停掉。采集是阻塞的，
-  // 期间主循环不再喂功放，留着旧回放会让 I2S 欠载；录完试听又和残留的
-  // 回放状态共用同一路 I2S，听感就是两条声音叠在一起。
-  ampStopPlay();
-  cancelInboxBatch();
-  recBusy = true;
-  wakeScreen();
-  lastPresenceAt = millis();
-  lastActivityAt = lastPresenceAt;
-  oledShow(remote ? "远程录音" : "录音中",
-           remote ? String("采样 ") + capSec + " 秒" : String("槽位 ") + slot,
-           remote ? "录完自动上传" : String("按住说话，最长 ") + recMaxSec + " 秒");
-
-  i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
-  // INMP441 是 24bit 器件，必须给满 32bit 时隙（每帧 64 个 SCK）。用 16bit 时隙时
-  // 它实际按半速采样、每个样本重复两次，听感发闷发硬。这里按 32bit 立体声读，
-  // 只取左声道（L/R 接 GND = 左），再把 24bit 数据截成 16bit。
-  // oled-7.71：与采集路径同样的问题——I2S 通道泄漏后 begin 永久失败。
-  // 递增退避 + 每轮彻底 end/重设端口，避免单点 NO_MEM 直接判失败。
-  bool recMicOk = false;
-  int recMicErr = 0;
-  static const uint16_t recMicDelay[3] = { 40, 400, 1200 };
-  if (reuseMic) {
-    // 常驻监听已经是 32bit stereo，且早就丢过启动瞬态——直接复用，不再 begin。
-    recMicOk = true;
-    espEvent("[rec] reuse resident mic port=%d heap=%u", (int)i2sMic.getPort(),
-             (unsigned)ESP.getFreeHeap());
-  } else for (int attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) {
-      i2sMic.end();
-      delay(recMicDelay[attempt]);
-      i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
-    }
-    // oled-9.25：从 16bit stereo 改回 32bit stereo。INMP441 是 24bit 器件，16bit slot
-    // 下右 slot（L/R=VDD）时序错乱读出杂音；32bit 时两个 slot 都正确出数。
-    // I2S MSB 优先，32bit slot 的高 16 位即有效样本，取左声道时 >>16。
-    // DMA 连续块需求 ~5.7KB → ~11.5KB，需实测空闲堆是否够（NO_MEM 会打日志）。
-    recMicOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
-                            I2S_SLOT_MODE_STEREO);
-    recMicErr = i2sMic.lastError();
-    espEvent("[rec] mic-begin try%d %s err=%d(%s) port=%d heap=%u",
-             attempt + 1, recMicOk ? "ok" : "FAIL", recMicErr,
-             esp_err_to_name((esp_err_t)recMicErr), (int)i2sMic.getPort(),
-             (unsigned)ESP.getFreeHeap());
-    if (recMicOk) break;
-  }
-  if (!recMicOk) {
-    if (!recMicReused) i2sMic.end();   // 复用路径没 begin，不需要 end
-    recMicReused = false;
-    recCapMicOpen = false;
-    free(buf);
-    recBusy = false;
-    oledToast("录音", "麦克风初始化失败", "检查 14/15/16 接线");
-    return;
-  }
-  // oled-9.39：复用常驻 I2S 时也要置位，否则 kwsService() 会抢读/关掉麦克风。
-  recCapMicOpen = true;
-
-  // 只有旧 begin 路径才丢 DMA 启动毛刺；常驻路径没重启 I2S，不再人为丢 100ms。
-  if (!reuseMic) {
-    static uint8_t dump[REC_READ_FRAMES * 8];   // 32bit stereo：每帧 8 字节
-    size_t drop = (size_t)REC_RATE * REC_SKIP_MS / 1000 * 8;
-    while (drop) {
-      size_t want = drop > sizeof(dump) ? sizeof(dump) : drop;
-      size_t got = i2sMic.readBytes((char *)dump, want);
-      if (!got) { delay(1); continue; }
-      drop -= got;
-    }
-  }
-
-  // 远程录音没有按键可判松手：pin = -1，循环里跳过按键去抖。
-  int pin = remote ? -1 : btnPins[slot - 1];
-  size_t len = 0;                 // 输出的 16bit PCM 字节数
-  uint32_t startedAt = millis();
-  uint32_t releasedAt = 0;
-  uint32_t lastUiAt = startedAt;
-  // oled-9.38：32bit stereo，每帧 8 字节（左 32bit + 右 32bit），MSB 优先。
-  // 左右两路各取 >>16（原 24bit 高 16 位有效样本），交错写进 WAV：
-  // dst[0]=左 dst[1]=右 dst[2]=左 …。以前只写左声道，右路读了又丢。
-  static int32_t recRaw[REC_READ_FRAMES * 2];   // 左/右声道各 32bit slot
-  while (len < dataCap) {
-    size_t framesWant = (dataCap - len) / 4;    // 双声道每帧输出 4 字节
-    if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
-    size_t got = i2sMic.readBytes((char *)recRaw, framesWant * 8);
-    got -= got % 8;               // 只处理完整帧
-    size_t frames = got / 8;
-    int16_t *dst = (int16_t *)(buf + 44 + len);
-    for (size_t f = 0; f < frames; f++) {
-      dst[f * 2]     = (int16_t)(recRaw[f * 2]     >> 16);  // 左声道
-      dst[f * 2 + 1] = (int16_t)(recRaw[f * 2 + 1] >> 16);  // 右声道
-    }
-    len += frames * 4;
-    uint32_t now = millis();
-    if (now - lastUiAt >= 500) {
-      lastUiAt = now;
-      oledShow("录音中", String("槽位 ") + slot,
-               String((now - startedAt) / 1000.0f, 1) + "s / " + recMaxSec + "s");
-    }
-    if (remote) {
-      // 远程：按固定时长结束，不看按键（手机上没人按）。
-      if (now - startedAt >= capSec * 1000) break;
-    } else {
-      // 80ms 去抖：按住期间偶尔的毛刺不提前结束录音。
-      if (digitalRead(pin) != LOW) {
-        if (!releasedAt) releasedAt = now;
-        else if (now - releasedAt >= 80) break;
-      } else {
-        releasedAt = 0;
-      }
-      if (now - startedAt >= (uint32_t)recMaxSec * 1000) break;
-    }
-    if (!frames) delay(1);
-  }
-  // oled-9.39：复用常驻 I2S 时只结束录音消费者，不能 end()；否则破坏唤醒词常驻链路。
-  if (recMicReused) {
-    recMicReused = false;
-  } else {
-    i2sMic.end();
-  }
-  recCapMicOpen = false;
-
-  // 录音后处理：先去直流，再使用普通留言专用的受限增益。
-  // INMP441 + DMA 启动后残留一个缓慢衰减的直流偏置（实测开头均值 ~18500、
-  // 5 秒后仍有 ~700、全程过零率为 0），它既在喇叭上形成低频「呜呜」，又
-  // 占满峰值、把真正语音的增益压死，所以高通必须放在算 peak 之前。
-  // oled-9.45：留言与 AI/训练分开增益。留言只做最多约 +8dB 的温和增益，
-  // 不再按整段峰值强行抬到满幅，避免静音和电视底噪被放大几十倍。
-  // 双声道交错 PCM [L,R,L,R…] 左右共用一个 gain，保持声像平衡。
-  if (len >= 8) {
-    size_t count = len / 2;               // 采样点总数（含左右）
-    int16_t *pcm = (int16_t *)(buf + 44);
-
-    // 一阶高通（截止 40Hz）：y[n] = a*(y[n-1] + x[n] - x[n-1])
-    // a = 1/(1 + 2πfc/fs)，fc=40Hz、fs=16000 → a≈0.9845。
-    // 左右各维护一份状态，xPrev 用各路首样本初始化，避免首帧阶跃冲击。
-    const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
-    float   yPrevL = 0.0f, yPrevR = 0.0f;
-    int32_t xPrevL = pcm[0], xPrevR = pcm[1];
-    for (size_t i = 0; i < count; i++) {
-      int32_t x = pcm[i];
-      float y;
-      if (i % 2 == 0) {                   // 左
-        y = hpA * (yPrevL + (float)x - (float)xPrevL);
-        xPrevL = x; yPrevL = y;
-      } else {                            // 右
-        y = hpA * (yPrevR + (float)x - (float)xPrevR);
-        xPrevR = x; yPrevR = y;
-      }
-      int32_t v = (int32_t)y;
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      pcm[i] = (int16_t)v;
-    }
-
-    // 普通留言恢复峰值归一化：两路共用同一个增益，目标峰值约 30000。
-    // 先完成高通去直流，再按整段最大峰值计算增益；上限 64 倍（约 +36dB），
-    // 便于现场直接试听并与旧版效果对比。最终仍保留 16bit 限幅。
-    int32_t peak = 1;
-    for (size_t i = 0; i < count; i++) {
-      int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
-      if (v > peak) peak = v;
-    }
-    if (peak < 30000) {
-      float gain = 30000.0f / (float)peak;
-      if (gain > 64.0f) gain = 64.0f;
-      for (size_t i = 0; i < count; i++) {
-        int32_t v = (int32_t)((float)pcm[i] * gain);
-        if (v > 32767) v = 32767;
-        else if (v < -32768) v = -32768;
-        pcm[i] = (int16_t)v;
-      }
-    }
-  }
-
-  uint32_t recordedMs = millis() - startedAt;
-  if (len < REC_RATE) {   // < 250ms 视为误触：双声道 16000*4 B/s，250ms = 16000 B
-    free(buf);
-    recBusy = false;
-    oledToast("录音", "太短未上传", "按住再说话");
-    return;
-  }
-  recWriteWavHeaderStereo(buf, (uint32_t)len);   // oled-9.38：留言双声道
-  if (quick) {
-    // 「录音立即发送」变体：不试听、不等待，直接上传。
-    oledShow("上传录音", String((unsigned)(len / 1024)) + " KB", "请稍候…");
-    bool ok = recUpload(buf, len + 44, slot, recordedMs);
-    free(buf);
-    recBusy = false;
-    lastActivityAt = millis();
-    oledToast("录音", ok ? "已上传" : "上传失败",
-              ok ? "后台可试听" : "检查 WiFi / 主机地址");
-    if (ok) netRefreshAt = millis() + 300;
-    return;
-  }
-  // 普通录音：先留在内存里试听，5 秒倒计时结束自动发送。
-  recBuf = buf;
-  recLen = len + 44;
-  recMs = recordedMs;
-  recSlot = slot;
-  recIsKws = false;
-  recCountdownMs = 5000;
-  startRecPreview();
-}
 
 // ------------------------------------------------------------ 训练采集（非阻塞）
 // 与留言录音共用同一套采样/后处理，但由主循环分片驱动，物理键和 433 的停止信号
 // 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
-// 录音后处理：先去直流，再保留真实电平；训练采集禁止按整段峰值放大底噪。
-// 普通留言使用独立双声道峰值归一化，AI 上传使用独立的受限增益。
+// 全链路唯一的录音后处理：先去直流，再保留固定增益后的真实电平，禁止整段峰值归一化。
+// 留言、AI 提问、训练采集、唤醒诊断都走这里，保证录音文件与模型输入同源。
 // 返回高通后的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
 static int32_t recPostProcess(uint8_t *buf, size_t len) {
   if (len < 4) return 0;
@@ -4663,47 +4413,6 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
   return peak;
 }
 
-// 普通留言双声道后处理：左右独立去直流，但共用峰值增益，保持声像比例。
-// 目标峰值约 30000，最大增益 64 倍；AI/训练路径不调用此函数。
-static int32_t msgPostProcessStereoNormalize(uint8_t *buf, size_t len) {
-  if (len < 8) return 0;
-  const size_t count = len / 2;  // 采样点总数（L,R 交错）
-  int16_t *pcm = (int16_t *)(buf + 44);
-  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
-  float yPrevL = 0.0f, yPrevR = 0.0f;
-  int32_t xPrevL = pcm[0], xPrevR = pcm[1];
-  for (size_t i = 0; i < count; i++) {
-    const int32_t x = pcm[i];
-    float y;
-    if ((i & 1U) == 0) {
-      y = hpA * (yPrevL + (float)x - (float)xPrevL);
-      xPrevL = x; yPrevL = y;
-    } else {
-      y = hpA * (yPrevR + (float)x - (float)xPrevR);
-      xPrevR = x; yPrevR = y;
-    }
-    int32_t v = (int32_t)y;
-    if (v > 32767) v = 32767;
-    else if (v < -32768) v = -32768;
-    pcm[i] = (int16_t)v;
-  }
-  int32_t peak = 1;
-  for (size_t i = 0; i < count; i++) {
-    const int32_t v = pcm[i] < 0 ? -(int32_t)pcm[i] : pcm[i];
-    if (v > peak) peak = v;
-  }
-  if (peak < 30000) {
-    float gain = 30000.0f / (float)peak;
-    if (gain > 64.0f) gain = 64.0f;
-    for (size_t i = 0; i < count; i++) {
-      int32_t v = (int32_t)((float)pcm[i] * gain);
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      pcm[i] = (int16_t)v;
-    }
-  }
-  return peak;
-}
 
 // 选词：delta = -1 上一个 / +1 下一个，循环。
 void kwsSelectWord(int delta) {
@@ -4918,7 +4627,7 @@ static bool kwsInPaused() {
                              || streamActive || ampBusy()));
 }
 
-// 常驻唤醒词麦克风是否处于可用状态。recordAndUpload 定义在前部，
+// 常驻唤醒词麦克风是否处于可用状态。所有者声明在前部，
 // 不能直接引用后面才声明的 kwsInMicOpen/kwsInRing，故经此函数查询。
 bool kwsMicResident() {
   return kwsInMicOpen && kwsInRing != nullptr;
@@ -4978,7 +4687,8 @@ static int kwsInGetData(size_t offset, size_t length, float *out_ptr) {
   return 0;
 }
 
-// 取最近 1 秒 → 峰值归一化（与采集后处理同参），再跑一次离线推理。
+// 取最近 1 秒直接推理：与录音/训练采集同一份固定增益 PCM，不再做峰值归一化，
+// 保证「录音文件裁剪后」与「模型实际输入」电平完全一致（供 EI 重训对齐）。
 static void kwsInRun() {
   for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
     kwsInWin[i] = kwsInRing[(kwsInPos + i) % KWS_INFER_SAMPLES];
@@ -4987,18 +4697,6 @@ static void kwsInRun() {
   for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
     int32_t v = kwsInWin[i] < 0 ? -(int32_t)kwsInWin[i] : kwsInWin[i];
     if (v > peak) peak = v;
-  }
-  float diagnosticGain = 1.0f;
-  if (peak < 30000) {
-    float gain = 30000.0f / (float)peak;
-    if (gain > 64.0f) gain = 64.0f;
-    diagnosticGain = gain;
-    for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
-      int32_t v = (int32_t)(kwsInWin[i] * gain);
-      if (v > 32767) v = 32767;
-      else if (v < -32768) v = -32768;
-      kwsInWin[i] = (int16_t)v;
-    }
   }
 
   signal_t sig;
@@ -5064,7 +4762,7 @@ static void kwsInRun() {
   if (!hit) return;
   if (millis() - kwsInLastHit < KWS_HIT_GAP_MS) return;
   kwsInLastHit = millis();
-  kwsDiagCapture(lab, bestV, peak, diagnosticGain);
+  kwsDiagCapture(lab, bestV, peak, audioGain);
   lastActivityAt = millis();   // 有语音交互就重置休眠计时
 
   // 词表里配置的中文名（服务端下发），没有就显示 id。
@@ -5437,7 +5135,8 @@ static void aiVadArm(bool autoMode) {
   aiVadStatAt = 0;
   aiVadAccN = 0;
   aiVadAccSq = 0.0f;
-  aiVadNoise = 25.0f; // 保守初值；只在低能量背景窗口更新，开场人声不抬高门限
+  // 保守初值，随固定增益等比缩放；只在低能量背景窗口更新，开场人声不抬高门限。
+  aiVadNoise = 25.0f * (audioGain > 1.0f ? audioGain : 1.0f);
   aiVadHpY = 0.0f;
   aiVadHpX = 0;
   aiVadHpInit = false;
@@ -5450,6 +5149,8 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
   // oled-9.50：模型可用时走 VADNet；9.51 起实例在 aiVadArm 里建好，
   // 这里不再中途初始化（那样会把主循环卡住、DMA 溢出丢开头的话）。
   if (srReady) return srVadFeed(pcm, n);
+  // 固定倍数增益下，VAD 的绝对阈值随增益等比放大，换倍数后判定手感保持一致。
+  const float gs = audioGain > 1.0f ? audioGain : 1.0f;
   const float hpA = 1.0f / (1.0f + 2.0f * PI * AI_VAD_HP_HZ / (float)REC_RATE);
   for (size_t i = 0; i < n; i++) {
     int32_t x = pcm[i];
@@ -5466,13 +5167,13 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
     uint32_t wall = millis() - recCapStartAt;
     // 电视持续播放时，动态噪声底可能被抬到 100 以上；既不能让倍数过高
     // 把人声挡掉，也不能让背景声无限抬高阈值。上限只约束 VAD 判定，不改上传音频。
+    // 固定倍数增益下，阈值随倍数等比折算（基准是 1 倍时的现场实测 55/65/80）。
     float thr = aiVadNoise * AI_VAD_NOISE_MULT;
-    if (thr < AI_VAD_MIN_RMS) thr = AI_VAD_MIN_RMS;
-    // oled-9.47：硬上限 65。噪声底一升高 noise×2.4 就会冲到 80+ 把远场挡在门外
-    // （9.46 实测 noise=28→thr=83 直接 no-speech），这里钳到 65，让 70~94 的
-    // 远场人声仍能越过开口阈值。注意 AI_VAD_MAX_RMS 仍用于噪声底学习上限，
-    // 不再充当 thr 上限；开口改为单一滑动窗口累计（见下方 AI_VAD_OPEN_HITS）。
-    if (thr > AI_VAD_HARD_MAX_RMS) thr = AI_VAD_HARD_MAX_RMS;
+    if (thr < AI_VAD_MIN_RMS * gs) thr = AI_VAD_MIN_RMS * gs;
+    // oled-9.47：硬上限（1 倍时 65）。噪声底一升高 noise×2.4 就会冲到 80+ 把远场
+    // 挡在门外；钳住后 70~94 的远场人声仍能越过开口阈值。注意 AI_VAD_MAX_RMS
+    // 仍用于噪声底学习上限，不再充当 thr 上限。
+    if (thr > AI_VAD_HARD_MAX_RMS * gs) thr = AI_VAD_HARD_MAX_RMS * gs;
     // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
     // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
     // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
@@ -5513,9 +5214,9 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
         // 把阈值推到人声之上。人声窗口不参与学习，避免开口后门限继续被抬高。
         if (rms < thr * 0.6f) {
           float nextNoise = aiVadNoise * 0.92f + rms * 0.08f;
-          if (nextNoise > aiVadNoise + 8.0f) nextNoise = aiVadNoise + 8.0f;
-          if (nextNoise > AI_VAD_MAX_RMS / AI_VAD_NOISE_MULT) {
-            nextNoise = AI_VAD_MAX_RMS / AI_VAD_NOISE_MULT;
+          if (nextNoise > aiVadNoise + 8.0f * gs) nextNoise = aiVadNoise + 8.0f * gs;
+          if (nextNoise > AI_VAD_MAX_RMS * gs / AI_VAD_NOISE_MULT) {
+            nextNoise = AI_VAD_MAX_RMS * gs / AI_VAD_NOISE_MULT;
           }
           aiVadNoise = nextNoise;
         }
@@ -5532,11 +5233,11 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
       // 注意：累计说话时长仍用 thr（低阈值），保留真实的远场说话时长统计。
       if (rms > aiVadKeepPeak) aiVadKeepPeak = rms;
       else {
-        aiVadKeepPeak -= AI_VAD_HOLD_RMS * 0.25f;
+        aiVadKeepPeak -= AI_VAD_HOLD_RMS * gs * 0.25f;
         if (aiVadKeepPeak < 0.0f) aiVadKeepPeak = 0.0f;
       }
       if (rms > thr && aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，过滤咳嗽/关门声
-      if (aiVadKeepPeak >= AI_VAD_HOLD_RMS) aiVadSilentSince = 0;
+      if (aiVadKeepPeak >= AI_VAD_HOLD_RMS * gs) aiVadSilentSince = 0;
       else if (!aiVadSilentSince) aiVadSilentSince = millis();
     }
     // oled-9.33：静音收尾 = 连续 1.2 秒没有任何超门限能量（峰值跟随已含 200ms 容忍）。
@@ -5545,7 +5246,7 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
         && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS) {
       aiStopReason = 1;
       espEvent("[vad] auto-stop silence=%ums keep=%d hold=%d speech=%ums wall=%ums rms=%d thr=%d",
-               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak, (int)AI_VAD_HOLD_RMS,
+               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak, (int)(AI_VAD_HOLD_RMS * gs),
                (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms, (int)thr);
       return true;
     }
@@ -5595,8 +5296,8 @@ void kwsStartCapture(bool isKws) {
   const bool reuseMic = kwsInMicOpen && kwsInRing;
   recMicReused = reuseMic;
   if (!reuseMic) kwsCloseMic();
-  // 普通留言要保留左右两路；AI/训练仍走单声道采集和各自的 WAV 头。
-  const size_t bytesPerFrame = (isKws || recIsAi) ? 2U : 4U;
+  // 所有通道统一单声道：16kHz/16bit，每帧 2 字节。
+  const size_t bytesPerFrame = 2U;
   size_t dataCap = (size_t)REC_RATE * bytesPerFrame * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   recCapBuf = (uint8_t *)ps_malloc(dataCap + 44);
   if (!recCapBuf) {
@@ -5647,7 +5348,7 @@ void kwsStartCapture(bool isKws) {
       delay(micRetryDelay[attempt]);
       i2sMic.setPins(PIN_I2S_MIC_BCLK, PIN_I2S_MIC_WS, -1, PIN_I2S_MIC_SD);
     }
-    // oled-9.25：同 recordAndUpload，改回 32bit stereo（16bit slot 右声道是杂音）。
+    // oled-9.25：与唤醒常驻链路一致，改回 32bit stereo（16bit slot 右声道是杂音）。
     micOk = i2sMic.begin(I2S_MODE_STD, REC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO);
     micErr = i2sMic.lastError();
     micAttempt = attempt;
@@ -5760,9 +5461,8 @@ void kwsStepCapture() {
   // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
-  // 所有录音统一保存左声道单声道，保证留言、AI 提问和唤醒采集听感一致。
-  const bool stereoMsg = false;
-  size_t dataCap = (size_t)REC_RATE * (stereoMsg ? 4U : 2U) * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
+  // 所有录音统一保存左声道单声道：留言、AI 提问、训练采集和唤醒诊断共用同一条 PCM。
+  size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
   // 好几秒，recCapLen 只攒到 1~2 秒，断点再被 64 倍归一化放大就是杂音。
@@ -5770,14 +5470,13 @@ void kwsStepCapture() {
   uint32_t elapsed = millis() - recCapStartAt;
   // oled-8.00：VAD 模式不再按 5 秒封顶，沿用 recMaxSec（30s）作硬上限，
   // 由 aiVadFeed 判静音自动收尾；只有旧 record5 分支还锁 5 秒。
-  if (aiRemoteCapture && !aiRemoteVad) dataCap = (size_t)REC_RATE * 2 * 5;
-  size_t expected = (size_t)elapsed * REC_RATE * (stereoMsg ? 4U : 2U) / 1000;
+  size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
   // oled-9.25：32bit stereo，每帧 8 字节；取左声道 >>16。
   static int32_t raw[REC_READ_FRAMES * 2];
   size_t lenBefore = recCapLen;   // oled-7.97：只看本轮新样本喂静音检测
   for (int guard = 0; guard < 8 && recCapLen < expected; guard++) {
-    size_t framesWant = (dataCap - recCapLen) / (stereoMsg ? 4U : 2U);
+    size_t framesWant = (dataCap - recCapLen) / 2;
     if (framesWant > REC_READ_FRAMES) framesWant = REC_READ_FRAMES;
     if (!framesWant) break;
     size_t got = i2sMic.readBytes((char *)raw, framesWant * 8);
@@ -5789,12 +5488,6 @@ void kwsStepCapture() {
     // 所有消费者共享同一份左声道 PCM，并使用后台的统一增益。
     for (size_t f = 0; f < frames; f++) {
       int16_t d = (int16_t)(raw[f * 2] >> 16);       // 主麦（左）
-      if (stereoMsg) {
-        dst[f * 2] = d;
-        dst[f * 2 + 1] = (int16_t)(raw[f * 2 + 1] >> 16);
-        level += abs((int)d);
-        continue;
-      }
       const int16_t out = audioProcessSample(d);
       if (out == 32767 || out == -32768) recUpClipN++;
       dst[f] = out;
@@ -5803,7 +5496,7 @@ void kwsStepCapture() {
     if (recIsAi && frames) {
       aiMicLevel = (uint16_t)min((uint32_t)120, level / frames / 20);
     }
-    recCapLen += frames * (stereoMsg ? 4U : 2U);
+    recCapLen += frames * 2;
   }
   // 智能提问（自动检测静音提交）：说完就收尾。检测到一直没说话时直接丢弃，
   // 避免把几十秒静音当问题提交上去。
@@ -5900,11 +5593,9 @@ void kwsFinishCapture() {
     drawMain();
     return;
   }
-  // 普通留言与训练采集分开：留言双声道归一化，训练保持真实电平。
-  const bool stereoMsg = false;
+  // 全链路统一后处理：40Hz 高通去直流，保留固定增益后的真实电平，不做归一化。
   int32_t peak = recPostProcess(recCapBuf, recCapLen);
-  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000)
-                                / (REC_RATE * (stereoMsg ? 4U : 2U)));
+  uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
   // 总账日志：wall 远大于 audio 就是采样被主循环拖丢；peak 太小才是音量问题。
   espEvent("[rec] capture wall=%ums audio=%ums bytes=%u peak=%ld",
            (unsigned)recordedMs, (unsigned)audioMs, (unsigned)recCapLen, (long)peak);
@@ -5919,6 +5610,12 @@ void kwsFinishCapture() {
   // 通道标记保留给 recSendNow；留言与采集统一等 5 秒。
   recIsKws = isKws;
   recCountdownMs = 5000;
+  // 远程现场录音：与本地录音同一条采集/后处理，只是跳过试听与倒计时直接上传。
+  if (recRemoteSend) {
+    recRemoteSend = false;
+    recSendNow();
+    return;
+  }
   startRecPreview();
 }
 
@@ -11055,7 +10752,7 @@ void loop() {
     bool claimed = getText("/api/device/esp/ai-reply/remote-claim?deviceId=" + deviceId
                            + "&token=" + aiRemoteSeen, claim);
     // oled-8.00：新服务端下发 recordvad|sid（VAD 自动收尾），仍兼容旧 record5|sid。
-    // oled-9.38：recordmsg|秒 → 留言双声道录音，固定时长直传（后台远程点测试用）。
+    // oled-9.59：recordmsg|秒 → 统一采集通道的单声道录音，固定时长直传（后台远程点测试用）。
     bool vadClaim = claim.startsWith("recordvad|");
     bool fixedClaim = claim.startsWith("record5|");
     bool fixedAiClaim = claim.startsWith("recordfixed|");
@@ -11066,11 +10763,20 @@ void loop() {
           || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
         espEvent("[ai-remote] rejected busy-or-no-mic sid=%u msg=%d", (unsigned)aiSid, msgClaim ? 1 : 0);
       } else if (msgClaim) {
-        // 留言录音是阻塞式采集（本地按键同一路径），sec 1..30；录完直传，不试听不倒计时。
-        // 阻塞期间 recBusy=true，软看门狗豁免；netTask 独立跑心跳，远程可观察到上传。
+        // 远程现场录音：与本地录音同一条非阻塞采集（单声道 + 后台固定增益），
+        // 只是固定时长收尾并跳过试听/倒计时直接上传，录音文件与训练集完全同源。
         uint32_t msgSec = constrain((uint32_t)strtoul(claim.substring(10).c_str(), nullptr, 10), 1U, 30U);
         espEvent("[rec-remote] start sec=%u", (unsigned)msgSec);
-        recordAndUpload(0, true, msgSec);   // slot=0 远程无槽位，quick=true 录完直传
+        recRemoteSend = true;
+        aiRemoteCapture = true;    // 复用远程采集的界面文案与固定时长收尾
+        aiRemoteVad = false;
+        aiRemoteFixedSec = msgSec;
+        kwsStartCapture(false);
+        if (!recBusy) {            // 启动被守卫拒绝：清掉远程标记，避免污染下一次录音
+          recRemoteSend = false;
+          aiRemoteCapture = false;
+          aiRemoteFixedSec = 0;
+        }
       } else if (fixedAiClaim) {
         // 固定时长 AI 提问：复用真实提问采集链路（常驻 I2S、240ms 预录、单声道、
         // recPostProcess、/audio?purpose=ai、原始提问历史），只是关闭 VAD 并在指定秒数收尾。

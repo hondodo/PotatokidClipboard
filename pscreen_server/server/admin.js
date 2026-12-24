@@ -7964,11 +7964,11 @@ function attachAdmin(app, options = {}) {
         return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
     }
 
-    /** 统一麦克风自动增益上限：1.0~16.0，未配置时 6.0。 */
+    /** 统一麦克风固定增益倍数：1.0~32.0，未配置时 6.0。 */
     function normalizeEspAudioGain(value) {
         const n = Number(value);
         if (!Number.isFinite(n)) return 6;
-        return Math.round(Math.max(1, Math.min(16, n)) * 10) / 10;
+        return Math.round(Math.max(1, Math.min(32, n)) * 10) / 10;
     }
 
     /** 说完后连续静音多久自动提交：500~3000ms，未配置时 1200ms。 */

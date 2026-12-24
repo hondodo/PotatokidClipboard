@@ -4259,7 +4259,7 @@ mute_off｜取消静音
         return jsonOk(res, { device, mode: 'fixed-ai', sec: 10 }, '等待设备领取；90 秒未领取自动取消');
     });
 
-    // oled-9.38：留言双声道录音远程测试。与 AI 提问测试共用 remoteTests 队列
+    // oled-9.59：留言录音远程测试改走统一单声道采集（与训练集同一档固定增益）。
     // （同一设备同时只允许一个远程测试），但不需要智能应答/TTS 密钥——它是纯录音。
     app.post('/api/admin/esp/record-test', requireAdmin, (req, res) => {
         if (!req.body || req.body.confirmed !== true) return jsonFail(res, '请确认现场录音授权');

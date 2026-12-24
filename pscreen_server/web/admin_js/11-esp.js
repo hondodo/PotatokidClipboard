@@ -1096,12 +1096,12 @@
     // 单条录音上限（设备级）：10/20/30 秒。
     const recSecVal = [10, 20, 30].includes(Number(espDevDraft && espDevDraft.recSec))
       ? Number(espDevDraft.recSec) : 30;
-    // 统一麦克风自动增益上限（兼容旧版 srGain/recGain）。
+    // 统一麦克风固定增益倍数（兼容旧版 srGain/recGain）。
     const audioGainNum = Number(espDevDraft && espDevDraft.audioGain);
     const legacyGainNum = Number(espDevDraft && (espDevDraft.recGain ?? espDevDraft.srGain));
     const audioGainVal = Number.isFinite(audioGainNum)
-      ? Math.max(1, Math.min(16, audioGainNum))
-      : (Number.isFinite(legacyGainNum) ? Math.max(1, Math.min(16, legacyGainNum)) : 6);
+      ? Math.max(1, Math.min(32, audioGainNum))
+      : (Number.isFinite(legacyGainNum) ? Math.max(1, Math.min(32, legacyGainNum)) : 6);
     const srSilenceVal = [500, 800, 1000, 1200, 1500, 2000, 2500, 3000]
       .includes(Number(espDevDraft && espDevDraft.srSilenceMs))
       ? Number(espDevDraft.srSilenceMs) : 1200;
@@ -1464,8 +1464,8 @@
             <option value="30" ${recSecVal === 30 ? 'selected' : ''}>最长 30 秒</option>
           </select>
         </div>
-        <div class="esp-field-row"><label>麦克风自动增益上限</label>
-          <input type="range" id="esp-audio-gain" min="1" max="16" step="0.5" value="${audioGainVal}" style="flex:1">
+        <div class="esp-field-row"><label>麦克风固定增益倍数</label>
+          <input type="range" id="esp-audio-gain" min="1" max="32" step="0.5" value="${audioGainVal}" style="flex:1">
           <span class="hint" id="esp-audio-gain-val">${audioGainVal}×</span>
         </div>
         <div class="esp-field-row"><label>说完静音</label>
@@ -1486,8 +1486,9 @@
         ${localCitySelect}
         <p class="hint">语音家长：勾选后，家长端「语音留言」会列出本设备，可按住说话发过来，也能试听本机录音。未勾选则互不可见。录音时长只影响新录音，已有录音不受影响。</p>
         <p class="hint">当地天气城市：智能应答时用户没点名城市（如「今天热不热」），就按这里的城市回答天气；点名了城市表里其它城市则以问题里的为准。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
-        <p class="hint">麦克风自动增益上限：同时作用于唤醒识别、智能提问和录音留言。设备会在录制时自动调节，弱声最多放大到这里；
-        电视声大、说话又远时可调大到 8~16，近距离说话出现削波时应调小。
+        <p class="hint">麦克风固定增益倍数：唤醒识别、智能提问、录音留言、训练采集共用这一档固定倍数（不再自动调节）。
+        录下来的 wav 就是喂给唤醒模型的音频，可直接裁剪后上传 Edge Impulse 训练；
+        电视声大、说话又远时可调到 8~32，近距离说话出现削波时应调小。
         说完静音：只影响「智能提问」的自动提交时间，调大可避免句中停顿被截断。</p>
         <p class="hint">说完很快就自动提交说明把电视声当成人声了，就把静音时间调长一点。改完下一次提问生效，不用刷机（设备日志里 <code>sr stop … clip=0 gain=…</code> 可核对实际参数）。</p>
         <p class="hint">翻页不需要额外硬件：把任意槽位的行为设为「下一页」即可。<br>
@@ -2642,15 +2643,15 @@
       // 单条录音上限（设备级）：10/20/30 秒。
       recSec: [10, 20, 30].includes(Number(cfg.recSec)) ? Number(cfg.recSec) : 30,
       // 提问 VAD 调参（设备级）：输入增益 / 说完静音判定。
-      srGain: Number.isFinite(Number(cfg.srGain)) ? Math.max(1, Math.min(16, Number(cfg.srGain))) : 6,
+      srGain: Number.isFinite(Number(cfg.srGain)) ? Math.max(1, Math.min(32, Number(cfg.srGain))) : 6,
       srSilenceMs: Number.isFinite(Number(cfg.srSilenceMs))
         ? Math.max(500, Math.min(3000, Number(cfg.srSilenceMs))) : 1200,
-      // 统一麦克风自动增益上限；兼容旧配置 recGain/srGain。
+      // 统一麦克风固定增益倍数；兼容旧配置 recGain/srGain。
       audioGain: Number.isFinite(Number(cfg.audioGain))
-        ? Math.max(1, Math.min(16, Number(cfg.audioGain)))
+        ? Math.max(1, Math.min(32, Number(cfg.audioGain)))
         : (Number.isFinite(Number(cfg.recGain))
-          ? Math.max(1, Math.min(16, Number(cfg.recGain)))
-          : (Number.isFinite(Number(cfg.srGain)) ? Math.max(1, Math.min(16, Number(cfg.srGain))) : 6)),
+          ? Math.max(1, Math.min(32, Number(cfg.recGain)))
+          : (Number.isFinite(Number(cfg.srGain)) ? Math.max(1, Math.min(32, Number(cfg.srGain))) : 6)),
       // 语音家长（设备级）：家长端语音留言的可见范围。
       voiceParents: Array.isArray(cfg.voiceParents) ? cfg.voiceParents.slice() : [],
       // 智能应答「当地天气城市」：问题里没点名城市时的默认城市。
@@ -3018,7 +3019,7 @@
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
       // 单条录音上限（设备级）：10/20/30 秒。
       recSec: [10, 20, 30].includes(Number(espDevDraft.recSec)) ? Number(espDevDraft.recSec) : 30,
-      // 统一麦克风自动增益上限：随心跳下发，下一次采集生效。
+      // 统一麦克风固定增益倍数：随心跳下发，下一次采集生效。
       audioGain: Number.isFinite(Number(espDevDraft.audioGain)) ? Number(espDevDraft.audioGain) : 6,
       srSilenceMs: Number.isFinite(Number(espDevDraft.srSilenceMs)) ? Number(espDevDraft.srSilenceMs) : 1200,
       // 语音家长（设备级）：家长端「语音留言」只显示勾选了当前账号的设备。

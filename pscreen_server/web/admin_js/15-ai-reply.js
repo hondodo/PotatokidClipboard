@@ -96,7 +96,7 @@
     const textPanel = document.createElement('section'); textPanel.className = 'ai-test-text';
     [...textDetails.children].forEach((el) => { if (el.tagName !== 'SUMMARY') textPanel.append(el); });
     textDetails.remove(); test.append(textPanel, remote);
-    // oled-9.39：双声道留言录音测试与远程录音提问同在测试台，单独搬运整块。
+    // oled-9.39：留言录音测试与远程录音提问同在测试台，单独搬运整块。
     const msgRecGroup = $('ai-msg-rec-group');
     if (msgRecGroup) test.append(msgRecGroup);
     if (streamDetails) test.append(streamDetails);
@@ -1135,13 +1135,13 @@
     });
 
     // oled-9.38：远程留言录音测试——走 /api/admin/esp/record-test，不依赖智能应答配置/TTS。
-    // 复用 ai-test-dev 主机下拉；录完在「ESP 设备 → 最近录音」试听双声道 WAV。
+    // 复用 ai-test-dev 主机下拉；录完在「ESP 设备 → 最近录音」试听单声道 WAV。
     $('esp-rec-test-btn')?.addEventListener('click', async () => {
       const sel = $('ai-test-dev');
       const device = sel ? sel.value : '';
       const status = $('esp-rec-test-status');
       if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
-      if (!confirm('将让所选 ESP 主机开麦录满 30 秒（双声道），录完直接上传，可在「ESP 设备 → 最近录音」试听。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。需 oled-9.38 或更新固件。是否继续？')) return;
+      if (!confirm('将让所选 ESP 主机开麦录满 30 秒（单声道），录完直接上传，可在「ESP 设备 → 最近录音」试听。请确认你有权录制现场声音，并已告知在场人员。设备忙碌会拒绝；90 秒未领取自动取消。需 oled-9.59 或更新固件。是否继续？')) return;
       const btn = $('esp-rec-test-btn');
       if (btn) btn.disabled = true;
       if (status) status.textContent = '提交中…';
