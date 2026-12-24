@@ -448,14 +448,17 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.57：音量手动步进从每档 ±10 改为 ±5。物理按键、433 遥控、设备网页按钮、
 //           语音 vol_up/vol_down 都走 applySysActionLocal，一处改动全部生效；
 //           后台仍可用 vol_set 直接设 0~100，不受步进影响。
-// oled-9.59：录音链路彻底统一——唤醒常驻监听、AI 提问、留言、训练采集、唤醒诊断共用
+// oled-9.59：录音链路彻底统一——唤醒常驻监听、AI 提问、留言、远程现场录音、唤醒诊断共用
 //           同一条「左声道 → 40Hz 高通 → 后台固定倍数增益」PCM；删除阻塞式双声道
 //           recordAndUpload 与全部 stereo 分支（远程 recordmsg 改走同一条通道）；
 //           增益从 AGC 改为固定倍数（1.0~32.0），唤醒推理不再做每窗峰值归一化，
 //           AI 提问的 VAD 绝对阈值随倍数等比折算。录音文件裁剪后即为模型输入电平，
 //           可直接上传 EI 重训。
+// oled-9.60：删除「训练采集」——设备端不再录训练样本（词表选词、采集开始/停止/发送/丢弃
+//           整套按键动作与上传通道一并移除），训练数据改为后台录音列表里「归类到 EI」。
+//           保留语音词表本身（语音控制词 → 动作、EI 标签集都用它）。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.59";
+static const char *APP_VER             = "oled-9.60";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -535,7 +538,7 @@ static const uint32_t REC_SKIP_MS         = 100;   // 仅用于无法复用常�
 // 预录直接复用现有 kwsInRing，不新增 PSRAM 大缓冲；没有常驻麦克风时仍走旧路径。
 static const uint32_t REC_PREROLL_MS      = 240;
 int recMaxSec = 30;           // 后台可配：10 / 20 / 30 秒
-// 统一麦克风增益：后台只配置这一项，以固定倍数作用于唤醒、AI 提问、留言和训练采集。
+// 统一麦克风增益：后台只配置这一项，以固定倍数作用于唤醒、AI 提问和留言。
 // 远场人声在 INMP441 截到 16bit 后电平很低，现场通常需要 8~32 倍。
 // 固定倍数（不再是 AGC）保证录音文件与模型输入完全同源：录下来的 PCM 就是喂给
 // 唤醒词模型的 PCM，裁剪后可直接送 EI 重训。
@@ -571,8 +574,8 @@ uint32_t recCountdownEnd = 0;
 uint32_t recCountdownMs = 5000;    // 试听后等待时长：留言与采集统一 5 秒（oled-7.44）
 int      recCountdownShown = -1;   // 倒计时屏上次显示的秒数，秒数不变不刷屏
 
-// ---- 训练采集（oled-7.44）----
-// 采集词表从后台配置下发（kwsv/kws/kwsname），存 NVS；id 用于上传标签，name 仅用于屏幕显示。
+// ---- 语音词表（后台下发，识别词 → 动作）----
+// 词表从后台配置下发（kwsv/kws/kwsname），存 NVS；id 用于识别词，name 仅用于屏幕显示。
 #define KWS_WORD_MAX 32
 #define KWS_WORD_ID_MAX 24
 #define KWS_WORD_NAME_MAX 32        // 中文显示名的 UTF-8 字节上限
@@ -588,23 +591,15 @@ static char (*kwsNames)[KWS_WORD_NAME_MAX + 1] = nullptr;
 static char (*kwsActs)[KWS_ACT_MAX + 1] = nullptr;
 uint8_t  kwsWordCount = 0;
 uint32_t kwsWordsVer = 0;
-uint8_t  kwsSel = 0;              // 当前选中的采集词索引
 // oled-7.68：词表已解析出 id 但一个中文名都没有（服务端已下发 kwsname、本机还没同步）。
 // 7.67 踩过：服务端 kwsv 截低32位与本地恰好相等，版本号守卫永远不成立。
 // 在 loadCreds / 同步解析后更新此标志，同步守卫据此强制拉一次配置。
 // 不放函数定义——Arduino 自动原型生成会把后续类型定义全搞乱（实测编译失败）。
 bool     kwsNamesMissing = false;
-// oled-7.70：采集屏「哑巴显示」——要点文案 + 各词实时条数全部服务端下发，固件零内置。
-// oled-7.71：内部 SRAM 碎片是 mic-begin NO_MEM 的根因，凡是非常驻必需的缓冲一律移 PSRAM。
-#define KWS_TIPS_MAX 256
-static char *kwsTips = nullptr;          // UTF-8 要点文案，PSRAM
-static uint16_t *kwsCt = nullptr;        // 与 kwsWords/kwsname 索引严格对齐，PSRAM（7.71）
-static bool kwsCtValid = false;
 // oled-7.71：I2S 通道泄漏只能靠重启清理；一次启动只自动重启一次，避免死循环。
 // 非阻塞分块采集：主循环每轮 step 一次，物理键/433 的停止信号能被及时处理。
 bool     recStopReq = false;      // 收到「停止采集」请求（按键/433/超时共用）
-bool     kwsDiscardPending = false; // 采集中按了丢弃：收尾时直接丢弃
-bool     recIsKws = false;        // 本次采集是否训练样本（true=上传 kws 通道）
+bool     recDiscardOnFinish = false; // 采集中要求丢弃：收尾时直接丢弃，不进试听
 uint8_t *recCapBuf = nullptr;     // 采集中的 WAV 缓冲（44 头 + PCM）
 size_t   recCapLen = 0;           // 已写入的 PCM 字节数
 uint32_t recCapStartAt = 0;
@@ -1042,14 +1037,13 @@ static bool ampStartStream(const AmpJob &j);
 void ampStreamTask(void *);
 static int aiFetchChunk(uint8_t idx, String &urlOut);  // oled-9.1 分块续播：领取第 idx 块 URL
 void ampI2sTask(void *);   // oled-7.51：专职流式 I2S 写入的高优先级任务
-// 录音入口只剩一条：所有录音（留言/提问/训练/远程测试）都走非阻塞采集。
+// 录音入口只剩一条：所有录音（留言/提问/远程现场）都走非阻塞采集。
 void recSendNow();   // 结束试听/倒计时并立即上传当前录音
-// 训练采集（非阻塞）：本地点按开始/停止，主循环分片喂 I2S。
-void kwsStartCapture(bool isKws);
+// 非阻塞采集：本地点按开始/停止，主循环分片喂 I2S。
+void kwsStartCapture();
 static void drawRecCapture();   // oled-7.58：采集覆盖屏（闪烁/丢采样修复）
 void kwsStepCapture();
 void kwsFinishCapture();
-void kwsSelectWord(int delta);
 // 智能应答：提问切换 / 中断 / 重播 / 上传 / 解析清单。
 // autoSilence=true 时本次提问走「本地静音检测」：说完全自动提交（oled-7.97 实验）。
 void aiTalkToggle(bool autoSilence = false);
@@ -1058,12 +1052,11 @@ void aiReplay();
 void aiUploadCapture();
 void aiParseReply(const String &raw);
 void aiPlayNext();
-bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label);
 // 常驻语音识别：录音/试听等要独占麦克风前，必须先关掉监听。
 void kwsCloseMic();
 bool kwsMicResident();   // 常驻麦克风是否可用（录音复用常驻 I2S 前先查询）
 void kwsService();
-// 语音类按键的本地动作（录音/留言列表/训练采集），定义在文件后部。
+// 语音类按键的本地动作（录音/留言列表/智能应答），定义在文件后部。
 bool handleRecAction(const String &act);
 // 识别命中后让服务端执行 HA/场景/遥控动作，返回 `ok|原因` / `fail|原因`。
 static String kwsRemoteAction(const char *word, float conf);
@@ -1393,7 +1386,7 @@ static bool ampReqPush(const AmpJob &j) {
 }
 
 // 全链路唯一的增益级：固定倍数（后台 audioGain，1.0~32.0）。
-// 唤醒环形缓冲、AI 提问、留言、训练采集、唤醒诊断都调用这里，因此
+// 唤醒环形缓冲、AI 提问、留言、唤醒诊断都调用这里，因此
 // 「录下来的文件」与「喂给唤醒模型的样本」逐样本相同，没有第二套归一化。
 static int16_t audioProcessSample(int16_t sample) {
   int32_t v = (int32_t)((float)sample * audioGain);
@@ -2052,7 +2045,7 @@ void initOled() {
 /* ---------------- WiFi ---------------- */
 
 void loadCreds() {
-  // oled-7.67：显示名数组在 PSRAM 分配；失败就全程回落显示 id，不影响采集。
+  // oled-7.67：显示名数组在 PSRAM 分配；失败就全程回落显示 id，不影响识别。
   if (!kwsNames) {
     kwsNames = (char (*)[KWS_WORD_NAME_MAX + 1])ps_malloc(
         (size_t)KWS_WORD_MAX * (KWS_WORD_NAME_MAX + 1));
@@ -2061,8 +2054,6 @@ void loadCreds() {
     kwsActs = (char (*)[KWS_ACT_MAX + 1])ps_malloc(
         (size_t)KWS_WORD_MAX * (KWS_ACT_MAX + 1));
   }
-  // oled-7.71：条数缓冲从静态内部 SRAM 移到 PSRAM，给 mic 的 32bit DMA 让路。
-  if (!kwsCt) kwsCt = (uint16_t *)ps_calloc(KWS_WORD_MAX, sizeof(uint16_t));
   prefs.begin("wifi", true);
   ssid = prefs.getString("ssid", DEFAULT_SSID);
   pass = prefs.getString("pass", DEFAULT_PASS);
@@ -2112,7 +2103,6 @@ void loadCreds() {
       }
     }
   }
-  kwsSel = 0;
   autoUpdate = prefs.getBool("auto", true);
   // oled-7.87：播放/思考期间暂停唤醒识别（默认开，后台可关）。
   kwsQuietOnPlay = prefs.getBool("kwsquiet", true);
@@ -3162,7 +3152,7 @@ static void kwsApplyActList(const String &v) {
  */
 void handleServerVars() {
   if (lastPostResp.length() == 0) return;
-  SCENE(P_HB_PARSE);   // 7.70 新增的 kwsTips/kwsCt 解析就在这里，本次故障最可疑的一段
+  SCENE(P_HB_PARSE);   // 心跳响应解析（含入站留言/安全模式等标记）
 
   int p = lastPostResp.indexOf("\"fwPush\"");
   if (p >= 0) {
@@ -3268,7 +3258,7 @@ void handleServerVars() {
     srGain = audioGain;
   }
 
-  // 采集词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
+  // 语音词表版本：与本机不同就拉一次配置，只更新词表、不重启（oled-7.44）。
   {
     int wp = lastPostResp.indexOf("\"kwsVer\"");
     if (wp >= 0) {
@@ -3335,7 +3325,6 @@ void handleServerVars() {
               }
             }
             kwsWordCount = n;
-            if (kwsSel >= kwsWordCount) kwsSel = 0;
             kwsWordsVer = wver;
             kwsApplyActList(wacts);
             // oled-7.68：同步完成，重算「缺中文名」标志（同步到了就清掉）。
@@ -3382,44 +3371,6 @@ void handleServerVars() {
       }
       inboxUnread = n;
       inboxSeenOnce = true;
-    }
-  }
-
-  // oled-7.70：采集屏哑巴显示——要点文案 + 各词实时条数跟心跳下发。
-  // 服务端不下发就不动本地值（老服务端兼容）；下发空串表示清空。
-  {
-    int tp = lastPostResp.indexOf("\"kwsTips\"");
-    if (tp >= 0) {
-      int tc = lastPostResp.indexOf(':', tp);
-      int ts = tc >= 0 ? lastPostResp.indexOf('"', tc + 1) : -1;
-      int te = ts >= 0 ? lastPostResp.indexOf('"', ts + 1) : -1;
-      if (ts >= 0 && te > ts) {
-        String v = lastPostResp.substring(ts + 1, te);
-        if (v.length() >= KWS_TIPS_MAX) v = v.substring(0, KWS_TIPS_MAX - 1);
-        if (!kwsTips) kwsTips = (char *)ps_malloc(KWS_TIPS_MAX);
-        if (kwsTips) {
-          strncpy(kwsTips, v.c_str(), KWS_TIPS_MAX - 1);
-          kwsTips[KWS_TIPS_MAX - 1] = '\0';
-        }
-      }
-    }
-    int cp = lastPostResp.indexOf("\"kwsCt\"");
-    if (cp >= 0 && kwsCt) {
-      int cc = lastPostResp.indexOf(':', cp);
-      int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
-      int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
-      if (cs >= 0 && ce >= cs) {
-        String v = lastPostResp.substring(cs + 1, ce);
-        uint8_t n = 0;
-        int pos = 0;
-        while (pos < (int)v.length() && n < KWS_WORD_MAX) {
-          int bar = v.indexOf('|', pos);
-          if (bar < 0) bar = v.length();
-          kwsCt[n++] = (uint16_t)constrain(v.substring(pos, bar).toInt(), 0, 65535);
-          pos = bar + 1;
-        }
-        kwsCtValid = (n > 0);
-      }
     }
   }
 
@@ -3640,7 +3591,7 @@ bool applyDeviceConfig(const String &text) {
         }
       }
     } else if (k == "kws") {
-      // 采集词表：id1|id2|...；显示名走 kwsname=，上传仍用这里的 id。
+      // 语音词表：id1|id2|...；显示名走 kwsname=，动作用 kwsact=。
       uint8_t n = 0;
       int pos = 0;
       while (pos < (int)v.length() && n < KWS_WORD_MAX) {
@@ -3656,7 +3607,6 @@ bool applyDeviceConfig(const String &text) {
         pos = bar + 1;
       }
       kwsWordCount = n;
-      if (kwsSel >= kwsWordCount) kwsSel = 0;
     } else if (k.length() >= 2 && k[0] == 'p' && isdigit((unsigned char)k[1])) {
       int idx = k.substring(1).toInt() - 1;
       if (idx >= 0 && idx < MAX_BTN) {
@@ -4172,11 +4122,9 @@ static void rfSettleTap(uint32_t code, uint32_t segFirst, uint32_t segEnd,
   // oled-7.67：只有单击动作确实是「停止」的键，采集中才跳过双击挂起立即放行。
   // 配了双击的键原本要把第一下挂起 500ms 等第二下，期间一帧抖动就被判成
   // 双击（=发送），停止请求永远到不了 recStopReq，只能跑到 30s 上限。
-  // 但不能对双击=切词的键也这么干，否则双击停止会被拆成两次单击。
   int stopActIdx = -1;
   for (uint8_t i = 0; i < rfActCount; i++) {
-    if (rfActCode[i] == code &&
-        (!strcmp(rfActSingle[i], "rec_kws_toggle") || !strcmp(rfActSingle[i], "record"))) {
+    if (rfActCode[i] == code && !strcmp(rfActSingle[i], "record")) {
       stopActIdx = (int)i;
       break;
     }
@@ -4379,12 +4327,12 @@ static bool recUpload(const uint8_t *data, size_t len, int slot, uint32_t ms) {
 }
 
 
-// ------------------------------------------------------------ 训练采集（非阻塞）
-// 与留言录音共用同一套采样/后处理，但由主循环分片驱动，物理键和 433 的停止信号
-// 能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
+// ------------------------------------------------------------ 非阻塞录音采集
+// 留言 / 智能提问 / 远程现场录音共用同一套采样与后处理，由主循环分片驱动，
+// 物理键和 433 的停止信号能及时处理（阻塞式采集里主循环卡住，遥控第二下根本收不到）。
 //
 // 全链路唯一的录音后处理：先去直流，再保留固定增益后的真实电平，禁止整段峰值归一化。
-// 留言、AI 提问、训练采集、唤醒诊断都走这里，保证录音文件与模型输入同源。
+// 留言、AI 提问、唤醒诊断都走这里，保证录音文件与模型输入同源。
 // 返回高通后的峰值，供 [rec] 总账日志判断是「说话声太小」还是「采样丢了」。
 static int32_t recPostProcess(uint8_t *buf, size_t len) {
   if (len < 4) return 0;
@@ -4409,30 +4357,10 @@ static int32_t recPostProcess(uint8_t *buf, size_t len) {
     if (v > peak) peak = v;
   }
   // 旧逻辑按整段 peak 归一化到 30000，安静房间没有语音时会把电子底噪放大几十倍。
-  // 这里不再自动增益，训练采集保持真实采样电平，避免改变训练数据分布。
+  // 这里不再自动增益，保持真实采样电平，避免把底噪一起放大。
   return peak;
 }
 
-
-// 选词：delta = -1 上一个 / +1 下一个，循环。
-void kwsSelectWord(int delta) {
-  // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地词表状态。
-  espEvent("[kws] select delta=%d n=%u ver=%lu sel=%u",
-           delta, (unsigned)kwsWordCount, (unsigned long)kwsWordsVer, (unsigned)kwsSel);
-  if (kwsWordCount == 0) {
-    espEvent("[kws] select guard wordlist-empty");
-    oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
-    return;
-  }
-  int next = (int)kwsSel + delta;
-  if (next < 0) next = kwsWordCount - 1;
-  if (next >= kwsWordCount) next = 0;
-  kwsSel = (uint8_t)next;
-  // oled-7.67：选词反馈必须占屏。原用 oledShow 只画一次，主循环下一轮
-  // drawMain 立刻把常规页盖回来，用户看到的只是「闪一下」。
-  oledToast("采集词", String(kwsSel + 1) + "/" + String(kwsWordCount),
-            String(KWS_NAME(kwsSel)), 2500);
-}
 
 // ================= 常驻语音识别（Edge Impulse 离线模型） =================
 // 训练侧：16kHz、1 秒窗、MFCC 13×50，三分类标签 noise/unknown/wake（oled-9.19）。
@@ -4687,7 +4615,7 @@ static int kwsInGetData(size_t offset, size_t length, float *out_ptr) {
   return 0;
 }
 
-// 取最近 1 秒直接推理：与录音/训练采集同一份固定增益 PCM，不再做峰值归一化，
+// 取最近 1 秒直接推理：与录音同一份固定增益 PCM，不再做峰值归一化，
 // 保证「录音文件裁剪后」与「模型实际输入」电平完全一致（供 EI 重训对齐）。
 static void kwsInRun() {
   for (uint32_t i = 0; i < KWS_INFER_SAMPLES; i++) {
@@ -5263,31 +5191,25 @@ static bool aiVadFeed(const int16_t *pcm, size_t n) {
   return false;
 }
 
-// 开始一次非阻塞采集（点按第一下）：isKws=true 上传训练集，false 上传留言通道。
-void kwsStartCapture(bool isKws) {
+// 开始一次非阻塞采集（点按第一下）：留言 / 智能提问 / 远程现场录音共用。
+void kwsStartCapture() {
   // oled-7.63：诊断「进不去采集」——记录按键到齐 + 本地状态，哪个守卫拒绝一目了然。
-  espEvent("[kws] start isKws=%d role=%s n=%u ver=%lu recBusy=%d phase=%d mic=%d",
-           isKws ? 1 : 0, deviceRole.c_str(), (unsigned)kwsWordCount,
-           (unsigned long)kwsWordsVer, recBusy ? 1 : 0, (int)recPhase,
+  espEvent("[kws] start role=%s recBusy=%d phase=%d mic=%d",
+           deviceRole.c_str(), recBusy ? 1 : 0, (int)recPhase,
            (PIN_I2S_MIC_BCLK >= 0 && PIN_I2S_MIC_SD >= 0) ? 1 : 0);
   if (deviceRole == "slave") {
     espEvent("[kws] guard slave");
-    oledToast(isKws ? "采集" : "录音", "从机不支持", "请在主机上操作");
+    oledToast("录音", "从机不支持", "请在主机上操作");
     return;
   }
   if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
     espEvent("[kws] guard no-mic");
-    oledToast(isKws ? "采集" : "录音", "本机没有麦克风", "请用 S3 板");
-    return;
-  }
-  if (isKws && kwsWordCount == 0) {
-    espEvent("[kws] guard wordlist-empty");
-    oledToast("采集词表", "词表为空", "在 admin 语音训练集里配置");
+    oledToast("录音", "本机没有麦克风", "请用 S3 板");
     return;
   }
   if (recBusy || recPhase != REC_IDLE) {
     espEvent("[kws] guard rec-busy recBusy=%d phase=%d", recBusy ? 1 : 0, (int)recPhase);
-    oledToast(isKws ? "采集" : "录音", "请先处理当前录音", "发送或丢弃后再操作");
+    oledToast("录音", "请先处理当前录音", "发送或丢弃后再操作");
     return;
   }
   espEvent("[kws] pass start-mic");
@@ -5313,11 +5235,10 @@ void kwsStartCapture(bool isKws) {
   voiceListMode = 0;
   recCapLen = 0;
   recStopReq = false;
-  kwsDiscardPending = false;
+  recDiscardOnFinish = false;
   // 智能提问是否走静音自动提交：动作码预先置 aiAutoPending，这里一次性消费。
   aiVadArm(recIsAi && aiAutoPending);
   aiAutoPending = false;
-  recIsKws = isKws;
   recCapStartAt = millis();
   recBusy = true;
   wakeScreen();
@@ -5417,24 +5338,13 @@ static void drawRecCapture() {
   // 改用静态 buffer + snprintf，彻底去掉采集屏路径的临时堆分配。
   static char mainBuf[96];
   static char subBuf[32];
-  if (recIsKws) {
-    // oled-7.70：当前词已采条数，服务端下发（kwsCt 与词表索引对齐）。
-    if (kwsCtValid && kwsCt && kwsSel < KWS_WORD_MAX)
-      snprintf(mainBuf, sizeof(mainBuf), "%s 已采%u条", KWS_NAME(kwsSel), (unsigned)kwsCt[kwsSel]);
-    else
-      snprintf(mainBuf, sizeof(mainBuf), "%s", KWS_NAME(kwsSel));
-  } else {
-    snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
-  }
+  snprintf(mainBuf, sizeof(mainBuf), "最长 %ds", recMaxSec);
   if (aiRemoteCapture && aiRemoteVad) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
   else if (aiRemoteCapture) snprintf(subBuf, sizeof(subBuf), "%.1fs / %lus 自动提交", elapsed / 1000.0f,
                                      (unsigned long)(aiRemoteFixedSec ? aiRemoteFixedSec : 5));
   else if (recIsAi && aiVadAuto) snprintf(subBuf, sizeof(subBuf), "%.1fs · 说完自动提交", elapsed / 1000.0f);
   else if (recIsAi) snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按提交", elapsed / 1000.0f);
   else         snprintf(subBuf, sizeof(subBuf), "%.1fs · 再按停止", elapsed / 1000.0f);
-  // 采集屏要点跑马灯：tickMarquee 只看普通页缓存（scrRows），覆盖层不会推进相位，
-  // 这里按采集墙钟直接算第 4 行相位（1.6 倍速，与 MARQUEE_SPEED[3] 一致）。
-  if (recIsKws && kwsTips) phaseKeys = (uint32_t)((float)elapsed * 15.0f * 1.6f / 1000.0f);
   if (recIsAi && !aiRemoteCapture) {
     if (!oledOk || screenOff) return;
     u8g2.clearBuffer(); drawStatusBar();
@@ -5449,19 +5359,15 @@ static void drawRecCapture() {
     return;
   }
   oledShow(aiRemoteCapture ? "远程现场录音"
-             : (recIsAi ? (aiVadAuto ? "聆听中…" : "提问中…") : (recIsKws ? "采集中" : "录音中")),
-           String(mainBuf), String(subBuf),
-           recIsKws && kwsTips ? String(kwsTips) : String(""));
+             : (recIsAi ? (aiVadAuto ? "聆听中…" : "提问中…") : "录音中"),
+           String(mainBuf), String(subBuf), "");
 }
 
 // 主循环每轮调用：按墙钟补齐 PCM；收到停止请求或超时则收尾。
 void kwsStepCapture() {
-  // oled-7.57：去掉 !recIsKws 守卫。短按「录音」走 kwsStartCapture(false)，
-  // 旧守卫把 recIsKws=false 的普通录音直接 return，导致 recBusy 卡住、一帧不采。
-  // 留言录音与训练采集共用同一套非阻塞采集，只有上传通道不同。
   if (!recBusy || !recCapBuf || !recCapMicOpen) return;
   SCENE(P_KWS_CAP);   // 采集读 I2S：7.71/7.72 修的就是这块，出问题会当场停住
-  // 所有录音统一保存左声道单声道：留言、AI 提问、训练采集和唤醒诊断共用同一条 PCM。
+  // 所有录音统一保存左声道单声道：留言、AI 提问和唤醒诊断共用同一条 PCM。
   size_t dataCap = (size_t)REC_RATE * 2 * (size_t)(recMaxSec < 5 ? 5 : recMaxSec);
   // oled-7.58：旧代码每轮只读 256 帧（16ms）就返回，中间的 I2C 全屏刷新/
   // drawMain 把主循环拖到几十 ms 一轮，I2S DMA 满后新样本直接丢：墙钟录了
@@ -5504,7 +5410,7 @@ void kwsStepCapture() {
     size_t added = recCapLen - lenBefore;
     if (aiVadFeed((const int16_t *)(recCapBuf + 44 + lenBefore), added / 2)) {
       recStopReq = true;
-      if (aiStopReason == 2) kwsDiscardPending = true;
+      if (aiStopReason == 2) recDiscardOnFinish = true;
     }
   }
   if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
@@ -5517,7 +5423,7 @@ void kwsStepCapture() {
   if (recStopReq) kwsFinishCapture();
 }
 
-// 停止采集：关 I2S → 后处理 → 进试听（复用留言试听/倒计时/上传流程，但上传走 kws 通道）。
+// 停止采集：关 I2S → 后处理 → 进试听（音频留在 recBuf，走统一的试听/倒计时/上传流程）。
 void kwsFinishCapture() {
   if (!recCapMicOpen) return;
   recCapMicOpen = false;
@@ -5527,7 +5433,6 @@ void kwsFinishCapture() {
   } else {
     i2sMic.end();
   }
-  bool isKws = recIsKws;   // 保留启动时的通道选择
   if (recIsAi) espEvent("[ai-trace] sid=%u record-end wallMs=%u audioMs=%u remote=%d",
       (unsigned)aiSid, (unsigned)(millis() - recCapStartAt),
       (unsigned)(recCapLen * 1000ULL / (REC_RATE * 2)),
@@ -5536,8 +5441,8 @@ void kwsFinishCapture() {
   aiRemoteVad = false;
   aiRemoteFixedSec = 0;
   recStopReq = false;
-  bool discard = kwsDiscardPending;
-  kwsDiscardPending = false;
+  bool discard = recDiscardOnFinish;
+  recDiscardOnFinish = false;
   uint32_t recordedMs = millis() - recCapStartAt;
   // oled-7.67：收尾原因（按键停止 / 30s 超时）也进日志，直接回答
   // 「按停止为什么没生效」——不再靠猜手势。
@@ -5548,7 +5453,7 @@ void kwsFinishCapture() {
                      : (recordedMs >= (uint32_t)recMaxSec * 1000) ? "timeout" : "key";
   uint8_t stopReason = aiStopReason;
   aiStopReason = 0;
-  espEvent("[rec] finish isKws=%d wall=%ums bytes=%u by=%s gain=%.1f clip=%u", isKws ? 1 : 0,
+  espEvent("[rec] finish wall=%ums bytes=%u by=%s gain=%.1f clip=%u",
            (unsigned)recordedMs, (unsigned)recCapLen, stopBy,
            (double)audioGain, (unsigned)recUpClipN);
   // 智能应答：跳过试听/倒计时，直接上传（purpose=ai），屏幕进「思考中」。
@@ -5577,8 +5482,7 @@ void kwsFinishCapture() {
     recCapBuf = nullptr;
     recCapLen = 0;
     recBusy = false;
-    recIsKws = false;
-    oledToast(isKws ? "采集" : "录音", "已丢弃", "可以重新录制");
+    oledToast("录音", "已丢弃", "可以重新录制");
     drawMain();
     return;
   }
@@ -5588,8 +5492,7 @@ void kwsFinishCapture() {
     recCapBuf = nullptr;
     recCapLen = 0;
     recBusy = false;
-    recIsKws = false;
-    oledToast(isKws ? "采集" : "录音", "太短未保存", "按开始后再说");
+    oledToast("录音", "太短未保存", "按开始后再说");
     drawMain();
     return;
   }
@@ -5607,8 +5510,6 @@ void kwsFinishCapture() {
   recSlot = 0;
   recCapBuf = nullptr;
   recCapLen = 0;
-  // 通道标记保留给 recSendNow；留言与采集统一等 5 秒。
-  recIsKws = isKws;
   recCountdownMs = 5000;
   // 远程现场录音：与本地录音同一条采集/后处理，只是跳过试听与倒计时直接上传。
   if (recRemoteSend) {
@@ -5662,7 +5563,7 @@ void aiTalkToggle(bool autoSilence) {
   aiTraceReplyAt = 0;
   recIsAi = true;
   aiAutoPending = autoSilence;   // 由 kwsStartCapture 消费，决定本次是否开静音检测
-  kwsStartCapture(false);   // 复用留言采集通道；kwsFinishCapture 见 recIsAi 分支
+  kwsStartCapture();   // 复用留言采集通道；kwsFinishCapture 见 recIsAi 分支
   aiAutoPending = false;    // 启动失败（守卫/分配失败）时不留残标记污染下一次提问
   // 采集屏文案改为「提问中」系（drawRecCapture 内按 recIsAi 选择，见该函数）。
 }
@@ -5685,7 +5586,7 @@ void aiAbort() {
   aiPollHit = false;           // 丢掉在途的快速轮询结果，别让已中断的应答又弹出来
   if (aiPollRaw.length()) aiPollRaw = "";
   if (recBusy && recIsAi && recCapMicOpen) {
-    kwsDiscardPending = true;
+    recDiscardOnFinish = true;
     recStopReq = true;
   }
   if (voiceListMode == 3) {
@@ -6251,49 +6152,6 @@ void aiTick() {
   }
 }
 
-// 采集上传：POST /api/device/kws/sample?deviceId=&label=&ms=  （裸 WAV）。
-bool kwsUpload(const uint8_t *data, size_t len, uint32_t ms, const char *label) {
-  if (deviceId.isEmpty()) buildDeviceId();
-  String path = "/api/device/kws/sample?deviceId=" + deviceId
-              + "&label=" + label + "&ms=" + String(ms);
-  oledShow("上传采集", String((unsigned)(len / 1024)) + " KB", "请稍候…");
-  if (WiFi.status() != WL_CONNECTED) return false;
-  String url = serverBase + path;
-  WiFiClient client;
-  HTTPClient http;
-  http.setTimeout(20000);
-  if (!http.begin(client, url)) return false;
-  http.addHeader("Content-Type", "audio/wav");
-  int code = http.POST((uint8_t *)data, len);
-  String body = code > 0 ? http.getString() : String();
-  http.end();
-  espEvent("[kws] upload label=%s bytes=%u HTTP=%d %s", label, (unsigned)len, code,
-           body.length() ? body.substring(0, 60).c_str() : "-");
-  // oled-7.70：服务端回传按词表顺序的实时条数串，上传成功即刷新采集屏，
-  // 不用等下一次 60s 心跳。与 kwsWords 索引严格对齐。
-  if (code == 200) {
-    int cp = body.indexOf("\"kwsCt\"");
-    if (cp >= 0 && kwsCt) {
-      int cc = body.indexOf(':', cp);
-      int cs = cc >= 0 ? body.indexOf('"', cc + 1) : -1;
-      int ce = cs >= 0 ? body.indexOf('"', cs + 1) : -1;
-      if (cs >= 0 && ce >= cs) {
-        String v = body.substring(cs + 1, ce);
-        uint8_t n = 0;
-        int pos = 0;
-        while (pos < (int)v.length() && n < KWS_WORD_MAX) {
-          int bar = v.indexOf('|', pos);
-          if (bar < 0) bar = v.length();
-          kwsCt[n++] = (uint16_t)constrain(v.substring(pos, bar).toInt(), 0, 65535);
-          pos = bar + 1;
-        }
-        kwsCtValid = (n > 0);
-      }
-    }
-  }
-  return code == 200;
-}
-
 // ------------------------------------------------------------ 录音试听与倒计时
 //
 // 录完不立刻上传：先把 WAV 留在 PSRAM，用功放试听一遍；试听结束后进入
@@ -6321,9 +6179,8 @@ void startRecPreview() {
     recAmpOpen = true;
     ampI2sNeedEnd = true;
   }
-  espEvent("[rec] preview begin isKws=%d bytes=%u ms=%u",
-           recIsKws ? 1 : 0, (unsigned)recLen, (unsigned)recMs);
-  oledShow(recIsKws ? "试听采集" : "试听录音", "重播 · 丢弃键可放弃",
+  espEvent("[rec] preview begin bytes=%u ms=%u", (unsigned)recLen, (unsigned)recMs);
+  oledShow("试听录音", "重播 · 丢弃键可放弃",
            String(recCountdownMs / 1000) + " 秒后自动上传");
 }
 
@@ -6334,7 +6191,7 @@ void finishRecPreview() {
   recCountdownEnd = millis() + recCountdownMs;
   recPhaseUiAt = millis();
   recCountdownShown = -1;
-  oledShow(recIsKws ? "待上传采集" : "待发送",
+  oledShow("待发送",
            String(recCountdownMs / 1000) + " 秒后自动上传", "丢弃键可放弃");
 }
 
@@ -6345,10 +6202,8 @@ void recDiscard(bool quiet) {
   recMs = 0;
   recPhase = REC_IDLE;
   recBusy = false;
-  bool wasKws = recIsKws;
-  recIsKws = false;
-  espEvent("[rec] discard quiet=%d wasKws=%d", quiet ? 1 : 0, wasKws ? 1 : 0);
-  if (!quiet) oledToast(wasKws ? "采集" : "录音", "已丢弃", "可以重新录制");
+  espEvent("[rec] discard quiet=%d", quiet ? 1 : 0);
+  if (!quiet) oledToast("录音", "已丢弃", "可以重新录制");
   else drawMain();
 }
 
@@ -6365,26 +6220,18 @@ void recSendNow() {
   size_t len = recLen;
   int slot = recSlot;
   uint32_t ms = recMs;
-  bool isKws = recIsKws;
-  recIsKws = false;   // 一次性标记，取值后立即清除
-  espEvent("[rec] send isKws=%d bytes=%u ms=%u slot=%d", isKws ? 1 : 0,
-           (unsigned)len, (unsigned)ms, slot);
-  bool ok;
-  if (isKws) {
-    ok = kwsUpload(recBuf, len, ms, kwsWords[kwsSel]);
-  } else {
-    oledShow("上传录音", String((unsigned)((len - 44) / 1024)) + " KB", "请稍候…");
-    ok = recUpload(recBuf, len, slot, ms);
-  }
+  espEvent("[rec] send bytes=%u ms=%u slot=%d", (unsigned)len, (unsigned)ms, slot);
+  oledShow("上传录音", String((unsigned)((len - 44) / 1024)) + " KB", "请稍候…");
+  bool ok = recUpload(recBuf, len, slot, ms);
   free(recBuf);
   recBuf = nullptr;
   recLen = 0;
   recMs = 0;
   recBusy = false;
   lastActivityAt = millis();
-  espEvent("[rec] send result isKws=%d ok=%d", isKws ? 1 : 0, ok ? 1 : 0);
-  oledToast(isKws ? "采集" : "录音", ok ? "已上传" : "上传失败",
-            ok ? (isKws ? "后台训练集可查" : "后台可试听") : "检查 WiFi / 主机地址");
+  espEvent("[rec] send result ok=%d", ok ? 1 : 0);
+  oledToast("录音", ok ? "已上传" : "上传失败",
+            ok ? "后台可试听" : "检查 WiFi / 主机地址");
   if (ok) netRefreshAt = millis() + 300;
 }
 
@@ -8242,14 +8089,13 @@ bool handleRecAction(const String &act) {
   // 已播完的已标记已读，没轮到的保持未读，下次按「新留言」继续播。
   if (act != "rec_inbox") cancelInboxBatch();
   // 「录音」点按切换（oled-7.44）：空闲→开始非阻塞录音；录音中→停止进试听。
-  // 采集中也响应停止（留言通道与采集通道互斥，同一时刻只有一个会话）。
   if (act == "record") {
     if (recBusy && recCapMicOpen) { recStopReq = true; return true; }
     if (recBusy || recPhase != REC_IDLE) {
       oledToast("录音", "请先处理当前录音", "发送或丢弃后再录");
       return true;
     }
-    kwsStartCapture(false);
+    kwsStartCapture();
     return true;
   }
   // 「立即发送」：回放或 5 秒倒计时中也能中断并发送（recSendNow 内部会先 end I2S）。
@@ -8301,33 +8147,6 @@ bool handleRecAction(const String &act) {
   if (act == "rec_prev") { moveVoiceList(-1); return true; }
   if (act == "rec_next") { moveVoiceList(1); return true; }
   if (act == "rec_play") { playVoiceListCurrent(); return true; }
-  // ---- 训练采集（oled-7.44）----
-  if (act == "rec_kws_prev") { kwsSelectWord(-1); return true; }
-  if (act == "rec_kws_next") { kwsSelectWord(1); return true; }
-  if (act == "rec_kws_toggle") {
-    // 采集中 → 请求停止；空闲 → 开始新采集。
-    if (recBusy && recIsKws && recCapMicOpen) { recStopReq = true; return true; }
-    if (recPhase != REC_IDLE || recBusy) {
-      oledToast("采集", "请先处理当前录音", "发送或丢弃后再采");
-      return true;
-    }
-    kwsStartCapture(true);
-    return true;
-  }
-  if (act == "rec_kws_send") {
-    if (recBuf && recIsKws) recSendNow();
-    else oledToast("发送采集", "没有待发送的采集", "先按开始/停止采集");
-    return true;
-  }
-  if (act == "rec_kws_delete") {
-    if (recBuf && recIsKws) recDiscard(false);
-    else if (recBusy && recIsKws && recCapMicOpen) {  // 采集进行中也能丢弃
-      recStopReq = true;
-      // 丢弃标记：让 finishCapture 直接丢弃而非进试听。
-      kwsDiscardPending = true;
-    } else oledToast("丢弃采集", "没有可丢弃的采集", "先按开始/停止采集");
-    return true;
-  }
   // ---- 智能应答（提问 / 中断 / 重播）----
   if (act == "rec_ai_talk") { aiTalkToggle(); return true; }
   // oled-7.97 实验：提问后本地检测静音，说完自动提交。
@@ -8451,9 +8270,8 @@ void pollButtons() {
 // 录音会话（试听 / 5 秒倒计时）是覆盖屏：定时刷新和跑马灯都必须画这一屏，
 // 否则会和常规页来回切换，看起来像屏幕在闪。
 void drawRecSession() {
-  const char *title = recIsKws ? "试听采集" : "试听录音";
   if (recPhase == REC_PREVIEW) {
-    oledShow(title, "丢弃键可放弃", String(recCountdownMs / 1000) + " 秒后自动上传");
+    oledShow("试听录音", "丢弃键可放弃", String(recCountdownMs / 1000) + " 秒后自动上传");
     return;
   }
   if (recPhase == REC_COUNTDOWN) {
@@ -8461,8 +8279,7 @@ void drawRecSession() {
     if (left < 0) left = 0;
     if ((int)left == recCountdownShown) return;   // 秒数没变，不重复刷屏
     recCountdownShown = (int)left;
-    oledShow(recIsKws ? "待上传采集" : "待发送",
-             String(left) + " 秒后自动上传", "丢弃键可放弃");
+    oledShow("待发送", String(left) + " 秒后自动上传", "丢弃键可放弃");
   }
 }
 
@@ -10532,7 +10349,7 @@ void loop() {
   }
   pollButtons();
   pollRf();
-  kwsStepCapture();     // 训练采集 / 点按录音：非阻塞分块读 I2S
+  kwsStepCapture();     // 点按录音：非阻塞分块读 I2S
   serviceRecSession();
   aiTick();               // 智能应答：纯文字句停留到点自动推进下一句
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
@@ -10771,7 +10588,7 @@ void loop() {
         aiRemoteCapture = true;    // 复用远程采集的界面文案与固定时长收尾
         aiRemoteVad = false;
         aiRemoteFixedSec = msgSec;
-        kwsStartCapture(false);
+        kwsStartCapture();
         if (!recBusy) {            // 启动被守卫拒绝：清掉远程标记，避免污染下一次录音
           recRemoteSend = false;
           aiRemoteCapture = false;

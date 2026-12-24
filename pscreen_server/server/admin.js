@@ -130,12 +130,6 @@ const ESP_REC_MODES = new Map([
     ['prev', 'rec_prev'],
     ['next', 'rec_next'],
     ['play', 'rec_play'],
-    // 训练采集：切换词表 + 点按开始/停止采集 + 立即发送/丢弃当前采集。
-    ['kws_prev', 'rec_kws_prev'],
-    ['kws_next', 'rec_kws_next'],
-    ['kws_toggle', 'rec_kws_toggle'],
-    ['kws_send', 'rec_kws_send'],
-    ['kws_delete', 'rec_kws_delete'],
     // 智能应答：提问/提交切换 + 中断 + 重播（动作码下发到固件 handleRecAction）。
     ['ai_talk', 'rec_ai_talk'],
     // oled-7.97 实验：提问后本地检测静音，说完自动提交（不用再按一次）。
@@ -161,11 +155,6 @@ const ESP_REC_NAME = {
     prev: '上一条',
     next: '下一条',
     play: '重播',
-    kws_prev: '上个采集词',
-    kws_next: '下个采集词',
-    kws_toggle: '开始/停采集',
-    kws_send: '发送采集',
-    kws_delete: '丢弃采集',
     ai_talk: '智能提问',
     ai_talk_silence: '静音提问',
     ai_abort: '中断应答',
@@ -2345,8 +2334,8 @@ function attachAdmin(app, options = {}) {
         jsonFail,
         safeDeviceId,
         espMachineOrFail,
-        // 词动作与按键动作共用同一套白名单；训练采集动作（rec_kws_*）不允许绑到识别词，
-        // 否则说一句话就切换采集词/开始采集，会与常驻识别互相打架。
+        // 词动作与按键动作共用同一套白名单；白名单里没有的动作（例如已下线的
+        // 训练采集 rec_kws_*）在归一化时直接判空，存量配置读回即失效。
         normalizeWordAction: (raw) => {
             const spec = normalizeEspActionPart(raw);
             if (!spec) {
@@ -2362,7 +2351,6 @@ function attachAdmin(app, options = {}) {
                 }
                 return null;
             }
-            if (spec.kind === 'rec' && spec.action.startsWith('rec_kws_')) return null;
             return spec;
         },
         log: (msg) => console.log(msg),
@@ -4832,13 +4820,9 @@ function attachAdmin(app, options = {}) {
                 safeOff: machine.safeOffAt &&
                     (Date.now() - Number(machine.safeOffAt)) < (10 * 60 * 1000 + (Number(machine.sleepSec) || 0) * 1000)
                     ? 1 : 0,
-                // KWS 采集词表：全局一份，admin 页可编辑；固件按 id 翻页选词。
+                // 语音词表：全局一份，admin 页可编辑；识别词 → 动作，同时是 EI 标签集。
                 kwsVer: kwsDataset.readWords().ver,
                 kwsWords: kwsDataset.readWords().words,
-                // oled-7.70 采集屏「哑巴显示」：要点文案 + 按词表顺序的实时条数串。
-                // 固件不内置任何文案，拿到什么显示什么；改文案只需改服务端。
-                kwsTips: ESP_KWS_TIPS,
-                kwsCt: espKwsCountSeries(),
                 // AI 智能应答：设备听到 seq 变化就取新清单逐句播放（字符串 "sid|seq|text^url~..."）。
                 // 只有开启智能应答且该设备有应答时才有值，否则空串。
                 aiReply: aiReply.replyFor(machine.id),
@@ -5110,39 +5094,6 @@ function attachAdmin(app, options = {}) {
         'sys.online', 'sys.wifi', 'sys.rssi', 'sys.present', 'sys.occupied',
         'sys.ip', 'sys.page', 'sys.total', 'sys.pageof', 'sys.batt', 'sys.volt',
     ]);
-
-    // oled-哑巴显示：KWS 采集要点（固定文案，改这里即可，固件不用动）。
-    // 独立普通页用跑马灯滚动显示；文案里的 | 和 -- 会被 renderEspTemplate 处理，避免使用。
-    const ESP_KWS_TIPS = '采集要点 每词录60条最少30条 覆盖0.5米1米2米3米四种距离 安静电视空调厨房四种环境 每条约1秒 正常说一遍';
-    function espKwsCountText() {
-        try {
-            const stats = kwsDataset.readStats();
-            const counts = stats.counts || {};
-            const order = stats.labelOrder || [];
-            // 用服务端词表的中文名，按词表顺序拼「名称 条数」，空格分隔由固件跑马灯滚动。
-            const words = kwsDataset.readWords().words || [];
-            const parts = order.map((id) => {
-                const w = words.find((x) => x.id === id);
-                const name = (w && w.name) || (stats.labels && stats.labels[id]) || id;
-                return `${name}(${Number(counts[id]) || 0})`;
-            });
-            return `已采 ${parts.join(' ')}`;
-        } catch (error) {
-            return '采集条数读取失败';
-        }
-    }
-    // oled-7.70 采集屏用：按词表顺序拼纯数字条数「4|0|2|...」，固件按 kwsSel 索引取。
-    // 与 kws=|kwsname= 同一套顺序，索引严格对齐；固件不解析中文，条数实时更新。
-    function espKwsCountSeries() {
-        try {
-            const stats = kwsDataset.readStats();
-            const counts = stats.counts || {};
-            const words = kwsDataset.readWords().words || [];
-            return words.map((w) => Number(counts[w.id]) || 0).join('|');
-        } catch (error) {
-            return '';
-        }
-    }
 
     /**
      * 抽出模板里的实体令牌（含可选第三段属性），供取状态与渲染共用。
@@ -5445,9 +5396,6 @@ function attachAdmin(app, options = {}) {
                         console.warn(`[esp] ${id} 天气取数降级:`, error.message);
                     }
                 }
-                // oled-哑巴显示：KWS 采集要点 + 各词实时条数（普通页模板按需引用）。
-                if (sysTokens.has('sys.kwstips')) ctx.sys['sys.kwstips'] = ESP_KWS_TIPS;
-                if (sysTokens.has('sys.kwscount')) ctx.sys['sys.kwscount'] = espKwsCountText();
                 // 图片不进文本 ctx：点阵走独立 IMG 行下发，{image} 在正文里恒为空串。
             }
 
