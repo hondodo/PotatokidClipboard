@@ -28,11 +28,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// - 拖拽排序后把卡片顺序上传（带时间戳，服务端按新旧合并）；
 /// - 服务端不可达时静默降级，不影响 HA 连接与主页使用。
 class DeviceReporter {
-  DeviceReporter({
-    required SettingsStore store,
-    required LogService log,
-  }) : _store = store,
-       _log = log;
+  DeviceReporter({required SettingsStore store, required LogService log}) : _store = store, _log = log;
 
   /// WS 上报间隔（与原 HTTP 心跳一致）。
   static const Duration _reportInterval = Duration(seconds: 60);
@@ -127,10 +123,7 @@ class DeviceReporter {
     _reportTimer = null;
     if (ready) {
       _stopFallback();
-      _reportTimer = Timer.periodic(
-        _reportInterval,
-        (_) => unawaited(_reportViaWs()),
-      );
+      _reportTimer = Timer.periodic(_reportInterval, (_) => unawaited(_reportViaWs()));
       unawaited(_reportViaWs());
     } else {
       _startFallback();
@@ -141,10 +134,7 @@ class DeviceReporter {
     _fallbackTimer?.cancel();
     // 不立即发：启动注册已完成一次配置同步，首个兜底心跳等一个周期即可，
     // 避免 WS 正常时也产生一次 HTTP 心跳。
-    _fallbackTimer = Timer.periodic(
-      _fallbackInterval,
-      (_) => unawaited(_heartbeat()),
-    );
+    _fallbackTimer = Timer.periodic(_fallbackInterval, (_) => unawaited(_heartbeat()));
   }
 
   void _stopFallback() {
@@ -230,9 +220,7 @@ class DeviceReporter {
   void _applyServerConfig(Map<String, dynamic> json) {
     final ServerDeviceConfig config = ServerDeviceConfig.fromJson(json);
     _applyConfig(config, dispatch: true);
-    if (config.layoutKey != _layoutKey ||
-        (config.layoutUpdatedAt > 0 &&
-            config.layoutUpdatedAt != _layoutUpdatedAt)) {
+    if (config.layoutKey != _layoutKey || (config.layoutUpdatedAt > 0 && config.layoutUpdatedAt != _layoutUpdatedAt)) {
       _layoutKey = config.layoutKey;
       _layoutUpdatedAt = config.layoutUpdatedAt;
       unawaited(_syncLayout());
@@ -253,9 +241,7 @@ class DeviceReporter {
     if (!dispatch || before == after) return;
     _log.info('[服务端] 家庭白名单已更新: [$after]');
     if (Injection.isRegistered<HomeBloc>()) {
-      Injection.get<HomeBloc>().add(
-        ApplyHomeVisibility(HaConfig.visibleHomes),
-      );
+      Injection.get<HomeBloc>().add(ApplyHomeVisibility(HaConfig.visibleHomes));
     }
   }
 
@@ -283,18 +269,21 @@ class DeviceReporter {
   }
 
   /// 设备类型/布局字典版本（admin「保存并生效」后递增，经 config 帧下发）。
-  /// 只带版本号、不带字典本体；比本地记录新就重拉一次 deviceTypes 并触发 UI 重建，
-  /// 这样改布局不用重启 App。重拉是只读 GET，失败静默保留旧字典，绝不动作设备。
+  /// 只带版本号、不带字典本体；比本地记录新、或本地字典尚未成功加载时重拉一次
+  /// deviceTypes 并触发 UI 重建，这样改布局不用重启 App、启动失败也能自动补拉。
+  /// 重拉是只读 GET，失败静默保留缓存/fallback，绝不动作设备。
   static const String _deviceTypesVersionKey = 'device_types_updated_at_v1';
 
   Future<void> _applyDeviceTypesUpdate(int updatedAt) async {
     if (updatedAt <= 0) return;
     try {
+      if (!Injection.isRegistered<DeviceTypeStore>()) return;
+      final DeviceTypeStore store = Injection.get<DeviceTypeStore>();
       final SharedPreferences prefs = await SharedPreferences.getInstance();
       final int applied = prefs.getInt(_deviceTypesVersionKey) ?? 0;
-      if (updatedAt <= applied) return;
-      if (!Injection.isRegistered<DeviceTypeStore>()) return;
-      final bool ok = await Injection.get<DeviceTypeStore>().refresh();
+      // 版本号已对齐但字典未真正加载（启动拉取失败）时也要补拉，避免永久停在默认卡。
+      if (updatedAt <= applied && store.isLoaded) return;
+      final bool ok = await store.refresh();
       if (ok) {
         await prefs.setInt(_deviceTypesVersionKey, updatedAt);
         if (Injection.isRegistered<HomeBloc>()) {
@@ -340,24 +329,13 @@ class DeviceReporter {
       final bool hasLocal = localAll.isNotEmpty || localByHome.isNotEmpty;
 
       if (remote.updatedAt > localUpdatedAt) {
-        await _store.saveCardOrders(
-          all: remote.all,
-          byHome: remote.byHome,
-          updatedAt: remote.updatedAt,
-        );
+        await _store.saveCardOrders(all: remote.all, byHome: remote.byHome, updatedAt: remote.updatedAt);
         if (Injection.isRegistered<HomeBloc>()) {
-          Injection.get<HomeBloc>().add(
-            ApplyCardOrder(all: remote.all, byHome: remote.byHome),
-          );
+          Injection.get<HomeBloc>().add(ApplyCardOrder(all: remote.all, byHome: remote.byHome));
         }
         _log.info('[布局] 已从服务端恢复 ${remote.all.length} 张卡片顺序');
       } else if (localUpdatedAt > remote.updatedAt && hasLocal) {
-        await client.putLayout(
-          deviceId: _deviceId,
-          all: localAll,
-          byHome: localByHome,
-          updatedAt: localUpdatedAt,
-        );
+        await client.putLayout(deviceId: _deviceId, all: localAll, byHome: localByHome, updatedAt: localUpdatedAt);
         _log.info('[布局] 本地顺序已上传');
       }
     } catch (error) {
@@ -366,25 +344,15 @@ class DeviceReporter {
   }
 
   /// 拖拽后调用：合并 700ms 内的连续修改，避免每动一下都发请求。
-  void pushLayout({
-    required List<String> all,
-    required Map<String, List<String>> byHome,
-    required int updatedAt,
-  }) {
+  void pushLayout({required List<String> all, required Map<String, List<String>> byHome, required int updatedAt}) {
     if (_client == null) return;
     _pending = _PendingLayout(
       all: List<String>.of(all),
-      byHome: <String, List<String>>{
-        for (final entry in byHome.entries)
-          entry.key: List<String>.of(entry.value),
-      },
+      byHome: <String, List<String>>{for (final entry in byHome.entries) entry.key: List<String>.of(entry.value)},
       updatedAt: updatedAt,
     );
     _pushTimer?.cancel();
-    _pushTimer = Timer(
-      const Duration(milliseconds: 700),
-      () => unawaited(_flushPush()),
-    );
+    _pushTimer = Timer(const Duration(milliseconds: 700), () => unawaited(_flushPush()));
   }
 
   Future<void> _flushPush() async {
@@ -406,12 +374,7 @@ class DeviceReporter {
           updatedAt: result.layout.updatedAt,
         );
         if (Injection.isRegistered<HomeBloc>()) {
-          Injection.get<HomeBloc>().add(
-            ApplyCardOrder(
-              all: result.layout.all,
-              byHome: result.layout.byHome,
-            ),
-          );
+          Injection.get<HomeBloc>().add(ApplyCardOrder(all: result.layout.all, byHome: result.layout.byHome));
         }
         _log.warn('[布局] 服务端已有更新版本，已覆盖本地顺序');
       }
@@ -419,10 +382,7 @@ class DeviceReporter {
       _log.warn('[布局] 上传失败，稍后重试: $error');
       _pending ??= pending;
       _pushTimer?.cancel();
-      _pushTimer = Timer(
-        const Duration(seconds: 15),
-        () => unawaited(_flushPush()),
-      );
+      _pushTimer = Timer(const Duration(seconds: 15), () => unawaited(_flushPush()));
     }
   }
 
@@ -437,11 +397,7 @@ class DeviceReporter {
 }
 
 class _PendingLayout {
-  const _PendingLayout({
-    required this.all,
-    required this.byHome,
-    required this.updatedAt,
-  });
+  const _PendingLayout({required this.all, required this.byHome, required this.updatedAt});
 
   final List<String> all;
   final Map<String, List<String>> byHome;

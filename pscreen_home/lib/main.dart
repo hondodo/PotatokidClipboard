@@ -128,11 +128,15 @@ void main() {
       await Injection.get<AppRouter>().initialize();
       await serverSync;
 
-      // 4.2 设备类型字典：home 与 ESP 共用规则的运行时刷新（fail-open，
-      //     服务端不可达时保留内置 fallback，不阻塞启动/不降级实时性）。
+      // 4.2 设备类型字典：先恢复上次成功拉取的本地缓存，再向服务端刷新（fail-open，
+      //     服务端不可达时保留缓存/fallback，且后续心跳会自动补拉，不阻塞启动）。
       try {
-        await Injection.get<DeviceTypeStore>().refresh().timeout(const Duration(seconds: 6));
-      } catch (_) { /* 字典刷新失败静默降级到 fallback */ }
+        final DeviceTypeStore store = Injection.get<DeviceTypeStore>();
+        await store.restoreCache();
+        await store.refresh();
+      } catch (_) {
+        /* 字典刷新失败静默降级到缓存/fallback，后续心跳自动补拉 */
+      }
 
       // 4.5 实时通道自动连接（DI 单例；不阻塞启动，失败仅记日志）。
       //     ws 恒用**设备派生号**（channelAccount + 默认口令）——它是设备身份证，
@@ -150,12 +154,8 @@ void main() {
           await AccountSession.loginWithSaved();
           final ClientInfo info = await ClientInfo.current();
           // 家长号身份：仅 parent flavor、且已设置家长号时才随握手上报。
-          final String principal = AppFlavorConfig.isParentOnly
-              ? (await DeviceCredentials.account()).trim()
-              : '';
-          final String principalToken = principal.isNotEmpty
-              ? DeviceCredentials.passwordMd5()
-              : '';
+          final String principal = AppFlavorConfig.isParentOnly ? (await DeviceCredentials.account()).trim() : '';
+          final String principalToken = principal.isNotEmpty ? DeviceCredentials.passwordMd5() : '';
           await Injection.get<RealtimeChannel>().connect(
             account: channel,
             token: DeviceCredentials.channelPasswordMd5(),
