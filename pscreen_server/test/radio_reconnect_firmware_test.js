@@ -7,9 +7,9 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.63（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.63"/, 'APP_VER 必须是 oled-9.63');
-    assert(!/APP_VER\s*=\s*"oled-9\.6[12]"/.test(fw), '不得残留 9.61/9.62');
+test('版本号为 oled-9.64（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.64"/, 'APP_VER 必须是 oled-9.64');
+    assert(!/APP_VER\s*=\s*"oled-9\.6[123]"/.test(fw), '不得残留 9.61/9.62/9.63');
 });
 
 test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {
@@ -50,6 +50,7 @@ test('普通音乐重连逻辑原样保留（回归）', () => {
 
 test('字幕显示期间加入熄屏白名单（坐着不动 PIR 误判也不熄屏）', () => {
     has(/&& !radioSubActive\s*\n\s*&& millis\(\) - lastPresenceAt/, '字幕在显示时不得自动熄屏');
+    has(/if \(screenOff\) wakeScreen\(\);/, '屏已熄时新字幕要自动点亮');
 });
 
 test('RAM 零增长：未新增全局缓冲/Task（oled-9.62 字幕状态除外）', () => {
