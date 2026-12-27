@@ -43,6 +43,8 @@ test('电台字幕只对新固件（sub=1）搭车下发，且严格限长', () 
     has(r, /function subtitleFor\(stationId\)/, '按电台 id 取当前会话字幕页');
     has(r, /function stopSubtitles\(\)/, '关闭开关可立即停识别');
     has(r, /stationUrls\.set/, '打开过的电台才登记字幕映射');
+    // admin.js 只持有 service（radio.service），开关判断必须从 service 上能读到，否则永远 false。
+    has(r, /closeAll, subtitleFor, stopSubtitles, subtitleEnabled \}/, 'service 必须暴露 subtitleEnabled');
 });
 
 test('ffmpeg 用 /opt/pk-audio-tools 显式路径 + LD_LIBRARY_PATH（不依赖 PATH）', () => {

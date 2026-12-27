@@ -223,7 +223,8 @@ function createRadioStreamService({
     // 后台关掉字幕开关时立即停掉所有识别进程；重新打开后等下一次轮询自动重启。
     function stopSubtitles() { for (const s of sessions.values()) s.stopSubtitle(); }
     function closeAll() { for (const s of Array.from(sessions.values())) s.destroy(); sessions.clear(); }
-    return { open, station, validateSource, safeRedirect, stats, closeAll, subtitleFor, stopSubtitles };
+    // subtitleEnabled 也挂到 service 上：admin.js 只持有 service，开关判断必须能从这里读到。
+    return { open, station, validateSource, safeRedirect, stats, closeAll, subtitleFor, stopSubtitles, subtitleEnabled };
 }
 
 // 按原始地址精确关联，不以频道名、顺序或 URL 归一化结果猜测替代源。
