@@ -30,6 +30,21 @@ test('music.js 电台走 pending 通道且 resume 不带 posMs', () => {
     has(s, /source: s\.cmd\.source/, 'current 暴露 source 供 pending 区分');
 });
 
+test('电台字幕只对新固件（sub=1）搭车下发，且严格限长', () => {
+    const s = read('music.js');
+    has(s, /req\.query\.sub === '1'/, '只有带 sub=1 的新固件才追加字幕');
+    has(s, /!s\.paused && !s\.resumePending/, '暂停/续播中不下发旧字幕页');
+    has(s, /'sub\|' \+ s\.job \+ '\|'/, '协议第二行 sub|job|seq|text');
+    has(s, /replace\(\/\\r\?\\n\/g, '~'\)/, '换行在协议里用 ~ 表示');
+    has(s, /Buffer\.byteLength\(body\) \+ 1 \+ Buffer\.byteLength\(line\) <= 500/, '总响应不超 500 字节（固件 mailbox 512）');
+    // 客户端没请求/开关关闭时必须原样返回，不改变老固件行为
+    has(s, /opts\.radioSubtitleEnabled && opts\.radioSubtitleEnabled\(\)/, '全局开关关闭不拼字幕');
+    const r = read('radio.js');
+    has(r, /function subtitleFor\(stationId\)/, '按电台 id 取当前会话字幕页');
+    has(r, /function stopSubtitles\(\)/, '关闭开关可立即停识别');
+    has(r, /stationUrls\.set/, '打开过的电台才登记字幕映射');
+});
+
 test('ffmpeg 用 /opt/pk-audio-tools 显式路径 + LD_LIBRARY_PATH（不依赖 PATH）', () => {
     const s = read('radio.js');
     has(s, /\/opt\/pk-audio-tools/, '显式工具根路径');
