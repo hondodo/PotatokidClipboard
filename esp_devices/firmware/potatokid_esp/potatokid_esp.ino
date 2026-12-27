@@ -471,8 +471,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.67：修「字幕只显示一会儿就永久消失」——radioSubtitleClear() 之前会把
 //           musicIsRadio 一起清掉，15 秒无新页超时后同一条电台就再也不认字幕了。
 //           「服务端有字幕、设备不显示」；不改变显示逻辑。
+// oled-9.68：直接显示繁体——字库 wqy12 只有 GB2312，粤语字（嘅/咗/冇/喺/嗰/啲/噉/攰…）
+//           基本都在 Big5-HKSCS 里，之前靠服务端转简体，粤语区照样转错。
+//           固件随附 11027 个 12×12 繁体点阵（trad_font.h，约 280KB），
+//           绘制时按字回退（drawTextCN），字宽仍按 12px，跑马灯与换行逻辑不变。
+//           配套：两台 S3 已改用 4MB 双 OTA 槽分区，装得下而且留有余量。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.67";
+#include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
+static const char *APP_VER             = "oled-9.68";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -1763,6 +1769,67 @@ int utf8Width(const String &s) {
   return px;
 }
 
+// oled-9.68：繁体字回退。wqy12 只覆盖 GB2312，繁体/粤语字（嘅 咗 冇 喺 嗰 啲 噉 攰…）
+// 一个都画不出来，u8g2 还会把缺字当 0 宽吞掉，整行文字跟着左移。这里用随附的
+// 12×12 点阵按字补画，字宽仍按 12px（与 utf8Width 的算法一致），换行与跑马灯不变。
+static const uint8_t *tradGlyph(uint16_t cp) {
+  int lo = 0, hi = TRAD_CNT - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint16_t v = TRAD_CP[mid];
+    if (v == cp) return &TRAD_BMP[mid * 24];
+    if (v < cp) lo = mid + 1; else hi = mid - 1;
+  }
+  return nullptr;   // 不在回退表里：交给 wqy12 自己画
+}
+
+// 逐字绘制 UTF-8 文本：回退字用随附点阵，其余照旧交给 u8g2（wqy12 已由调用方 setFont）。
+// 点阵行 11 = 基线行，所以上沿取 baseline-11。
+// 注意必须用 drawXBMP（XBM：宽度按像素、每行 2 字节），drawBitmap 的 cnt 是字节数，
+// 会把 12 位一行当成 96 位一行拉开，字形全散。
+void drawTextCN(int x, int y, const char *s) {
+  int px = x;
+  u8g2.setBitmapMode(1);   // 透明：只画点亮的像素，不覆盖底下的图/反白块
+  while (*s) {
+    uint8_t c = (uint8_t)*s;
+    int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+    if (n == 3) {
+      uint16_t cp = (uint16_t)(((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
+      const uint8_t *g = tradGlyph(cp);
+      if (g) {
+        u8g2.drawXBMP(px, y - 11, 12, 12, g);
+        px += 12;
+        s += 3;
+        continue;
+      }
+    }
+    char one[5] = {0};
+    for (int i = 0; i < n; i++) one[i] = s[i];
+    u8g2.drawUTF8(px, y, one);
+    px += u8g2.getUTF8Width(one);
+    s += n;
+  }
+  u8g2.setBitmapMode(0);
+}
+
+// 与 drawTextCN 一致的累计字宽（字库字取字库宽度，回退字按 12），用于折行判断。
+static int cnWidth(const char *s) {
+  int px = 0;
+  while (*s) {
+    uint8_t c = (uint8_t)*s;
+    int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+    if (n == 3) {
+      uint16_t cp = (uint16_t)(((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
+      if (tradGlyph(cp)) { px += 12; s += 3; continue; }
+    }
+    char one[5] = {0};
+    for (int i = 0; i < n; i++) one[i] = s[i];
+    px += u8g2.getUTF8Width(one);
+    s += n;
+  }
+  return px;
+}
+
 // 跑马灯（E3/E4）：文字放得下就静止；放不下才在行带内无缝循环左滚。
 // 每行独立相位 + 独立速度（标题最慢、按键提示最快），各行不同步。
 // 用 u8g2 的 clip 把文字限制在本行显示带，避免滚出界压到相邻行。
@@ -1786,10 +1853,11 @@ float rowSpeed(int i) {
 
 void marqueeLine(const String &txt, int x, int baseline, int maxPx,
                  float phase, bool useCn) {
-  u8g2.setClipWindow(x, baseline - 10, min((int)(x + maxPx), 128), min(baseline + 3, 64));
+  // oled-9.68：上沿从 baseline-10 放到 -12，给繁体回退字（12 行高）留出头顶一行。
+  u8g2.setClipWindow(x, baseline - 12, min((int)(x + maxPx), 128), min(baseline + 3, 64));
   int w = useCn ? utf8Width(txt) : (int)txt.length() * 6;
   if (w <= maxPx) {
-    if (useCn) u8g2.drawUTF8(x, baseline, txt.c_str());
+    if (useCn) drawTextCN(x, baseline, txt.c_str());
     else u8g2.drawStr(x, baseline, txt.c_str());
   } else {
     int gap = 18;
@@ -1797,8 +1865,8 @@ void marqueeLine(const String &txt, int x, int baseline, int maxPx,
     int shift = (int)fmodf(phase, (float)cycle);   // 浮点相位取模，慢速行不再被截断成 0
     if (shift < 0) shift += cycle;
     if (useCn) {
-      u8g2.drawUTF8(x - shift, baseline, txt.c_str());
-      u8g2.drawUTF8(x - shift + cycle, baseline, txt.c_str());
+      drawTextCN(x - shift, baseline, txt.c_str());
+      drawTextCN(x - shift + cycle, baseline, txt.c_str());
     } else {
       u8g2.drawStr(x - shift, baseline, txt.c_str());
       u8g2.drawStr(x - shift + cycle, baseline, txt.c_str());
@@ -7928,7 +7996,7 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
   if (!oledOk || screenOff) return;
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-  u8g2.drawUTF8(3, 11, left);
+  drawTextCN(3, 11, left);
   u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, right);
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
   char line[64] = {0}; size_t used = 0; int row = 0;
@@ -7937,17 +8005,18 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
     uint8_t c = (uint8_t)*s;
     int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
     if (*s == '\n') {
-      u8g2.drawUTF8(3, 24 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
+      drawTextCN(3, 24 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
     }
     if (used + n >= sizeof(line)) break;
     memcpy(line + used, s, n); line[used + n] = 0;
-    if (used && u8g2.getUTF8Width(line) > 122) {
-      line[used] = 0; u8g2.drawUTF8(3, 24 + row++ * 13, line);
+    // oled-9.68：折行按 cnWidth 量（繁体回退字算 12px），否则缺字按 0 宽会导致溢出屏宽。
+    if (used && cnWidth(line) > 122) {
+      line[used] = 0; drawTextCN(3, 24 + row++ * 13, line);
       used = 0; line[0] = 0; continue;
     }
     used += n; s += n;
   }
-  if (used && row < 4) u8g2.drawUTF8(3, 24 + row * 13, line);
+  if (used && row < 4) drawTextCN(3, 24 + row * 13, line);
   scrScrollRows = 0; u8g2.sendBuffer();
 }
 

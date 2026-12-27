@@ -7,9 +7,9 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.67（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.67"/, 'APP_VER 必须是 oled-9.67');
-    assert(!/APP_VER\s*=\s*"oled-9\.6[12345]"/.test(fw), '不得残留 9.61~9.66');
+test('版本号为 oled-9.68（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.68"/, 'APP_VER 必须是 oled-9.68');
+    assert(!/APP_VER\s*=\s*"oled-9\.6[1234567]"/.test(fw), '不得残留 9.61~9.67');
 });
 
 test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {

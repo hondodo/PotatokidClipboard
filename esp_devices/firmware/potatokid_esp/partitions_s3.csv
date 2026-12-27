@@ -1,0 +1,12 @@
+# ESP32-S3（16MB Flash）分区表：给繁体字库/后续功能留空间的 4MB 双 OTA 槽。
+# 用法：编译 S3 前把它复制成同目录的 partitions.csv（Arduino 核心会自动采用），
+# 编 C6 前务必删掉 partitions.csv（C6 只有 4MB Flash，用不了这张表）。
+# nvs 位置与原来一致（0x9000/0x5000），刷这张表不会丢 WiFi 与设备配置。
+#
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x400000,
+app1,     app,  ota_1,   0x410000, 0x400000,
+coredump, data, coredump,0x810000, 0x10000,
+storage,  data, spiffs,  0x820000, 0x7E0000,

@@ -992,23 +992,14 @@ function splitSentences(text, maxSentences) {
     return out.slice(0, maxSentences);
 }
 
-// ---------- 屏显文字（GB2312 安全） ----------
-// ESP 屏幕字体是 u8g2_font_wqy12_t_gb2312，只覆盖 GB2312（6763 汉字）。
-// 粤语回答里的 嘅/咗/喺/冇/佢/哋/係/咁/嘢/嚟/啲/㗎 全都不在里面，
-// 繁体字（會/時/個/為/圓/轉…）也不在，直接下发就是方块或空白。
-// 处理原则：音频照用原文合成（粤语发音不变），只有「下发给设备显示的文字」
-// 转成 GB2312 安全的简体书面语；后台历史保留原文与转换结果以便核对。
-let gbCharSet = null;
-function getGbCharSet() {
-    if (gbCharSet) return gbCharSet;
-    try {
-        const raw = fs.readFileSync(path.join(__dirname, 'ai_reply_gb2312.txt'), 'utf8');
-        gbCharSet = new Set(raw.replace(/\s/g, '').split(''));
-    } catch (e) {
-        // 字表缺失时不做过滤：宁可显示不全，也不要整条应答失败
-        gbCharSet = new Set();
-    }
-    return gbCharSet;
+// ---------- 屏显文字 ----------
+// 历史：ESP 屏幕字体是 u8g2_font_wqy12_t_gb2312，只覆盖 GB2312，粤语字
+//（嘅/咗/喺/冇/佢/哋/係/咁/嘢/嚟/啲）和繁体（會/時/個/為/圓）都画不出来，
+// 所以这里曾经做「粤语→书面语 + 繁→简 + GB2312 过滤」。但那套转换在粤语区
+// 会转错（嘅/咗/冇/喺 没有对应书面形式），已由固件 oled-9.68 的繁体点阵解决。
+// 现在屏显就是原文，只清理空白；语音合成也一直用原文（见 TTS 路径）。
+function screenSafe(rawText) {
+    return String(rawText || '').replace(/[ \t]+/g, ' ').trim();
 }
 
 let openccConv = null;
@@ -1090,32 +1081,9 @@ function mandarinize(rawText) {
     return toSimplified(mapped);
 }
 
-// 原文 → 屏显文本：粤语口语替换 + 简繁转换 → GB2312 过滤（缺字删除）。
+// 原文 → 屏显文本：只清理空白（繁体/粤语字由固件自带点阵显示，不再转换）。
 function screenSafe(rawText) {
-    let s = mandarinize(rawText);
-    // opencc 不可用时（未安装/加载失败）**不做字库过滤**：此时繁体还是繁体，
-    // 而 GB2312 里没有繁体，过滤会把「會時個為」这类字成片删掉，比显示方块更糟。
-    // 降级为「只做口语替换、原样下发」，最坏情况与不转换时一致。
-    if (!openccConv) {
-        return s.replace(/[ \t]+/g, ' ').trim() || String(rawText || '').trim();
-    }
-    const gb = getGbCharSet();
-    let out = '';
-    for (const ch of s) {
-        if (ch.charCodeAt(0) < 128) { out += ch; continue; }
-        if (Object.prototype.hasOwnProperty.call(YUE_CHARS, ch)) {
-            out += YUE_CHARS[ch];
-            continue;
-        }
-        if (!gb.size || gb.has(ch)) { out += ch; continue; }
-        // 字库没有这个字：跳过（不留方块）
-    }
-    out = out
-        .replace(/[ \t]+/g, ' ')
-        .replace(/([，。！？、；：,.!?])\1+/g, '$1')
-        .replace(/^[，。！？、；：\s]+/, '')
-        .trim();
-    return out || toSimplified(rawText).trim();
+    return String(rawText || '').replace(/[ \t]+/g, ' ').trim();
 }
 
 function attachAiReply(app, opts) {
