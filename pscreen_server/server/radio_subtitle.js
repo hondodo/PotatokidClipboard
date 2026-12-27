@@ -153,6 +153,10 @@ function createSubtitleEngine({
                 c = spawnFn(ffmpegBin, args, { env: ffmpegEnv, stdio: ['pipe', 'pipe', 'pipe'] });
             } catch (e) { lastFail = Date.now(); log('[radio-sub] spawn failed: ' + e.message); return; }
             child = c; stopping = false; resetPcm();
+            // 保留一小段 stderr：旁路 ffmpeg 异常退出时能直接看到原因，避免静默重试。
+            let errTail = '';
+            if (c.stderr) c.stderr.on('data', d => { errTail = (errTail + d).slice(-300); });
+            log('[radio-sub] tap start pid=' + (c.pid || '?'));
             c.stdout.on('data', chunk => {
                 pcm = pcm.length ? Buffer.concat([pcm, chunk]) : chunk;
                 while (pcm.length >= SEGMENT_BYTES) {
@@ -165,11 +169,13 @@ function createSubtitleEngine({
                 if (child !== c) return;
                 child = null;
                 resetPcm();
-                if (!stopping) lastFail = Date.now();
+                if (!stopping) {
+                    lastFail = Date.now();
+                    log('[radio-sub] tap exit' + (c.exitCode != null ? ' code=' + c.exitCode : '') + (errTail.trim() ? ' stderr=' + errTail.trim() : ''));
+                }
             };
             c.on('error', () => { lastFail = Date.now(); done(); });
             c.on('close', done);
-            if (c.stderr) c.stderr.on('data', () => {});
         }
         function stop() {
             stopping = true;
