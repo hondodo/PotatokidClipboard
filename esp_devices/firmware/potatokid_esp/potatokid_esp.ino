@@ -463,8 +463,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           下发（老服务端无第二行，行为不变）；设备 4 行整页显示，15 秒没有新页
 //           自动退回音乐屏/主屏；停止/暂停/切台/被语音抢占立即清屏。
 //           本版不做按键退出字幕等交互，留到下一版。
+// oled-9.63：字幕在显示期间加入熄屏白名单——坐着不动时 PIR 容易误判无人，
+//           之前会连字幕一起熄屏；现在只要还有字幕页就保持亮屏，字幕消失后恢复原规则。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.62";
+static const char *APP_VER             = "oled-9.63";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -10414,6 +10416,8 @@ void loop() {
   pollPir();
   if (pirPin >= 0 && screenOnSec > 0 && !screenOff && !otaInProgress
       && recPhase == REC_IDLE && !voiceListMode && !aiPendingUntil
+      // oled-9.63：字幕在显示时进白名单——坐到不动 PIR 也常误判无人，不能让字幕跟着熄屏。
+      && !radioSubActive
       && millis() - lastPresenceAt > (uint32_t)screenOnSec * 1000UL) {
     sleepScreen();
   }
