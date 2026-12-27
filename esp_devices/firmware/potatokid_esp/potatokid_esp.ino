@@ -467,9 +467,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           之前会连字幕一起熄屏；现在只要还有字幕页就保持亮屏，字幕消失后恢复原规则。
 // oled-9.64：屏已熄时，新字幕到达自动点亮并显示，不用等 PIR/按键唤醒。
 // oled-9.65：字幕链路诊断日志（[pend] 有无字幕行 / [sub] 是否显示），便于远程定位
+// oled-9.66：诊断细化——[pend] 带 paused/toast/oled 标志，[sub] branch 确认真的画到了。
 //           「服务端有字幕、设备不显示」；不改变显示逻辑。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.65";
+static const char *APP_VER             = "oled-9.66";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -8393,6 +8394,14 @@ void drawMain() {
       && musicIsRadio && (musicOwnsAmp || streamActive)
       && !(musicFlags & MF_PAUSED_UI)
       && !(toastUntil && (int32_t)(toastUntil - millis()) > 0)) {
+    // oled-9.66 诊断：字幕分支确实被画到（10 秒最多一条，避免刷日志）。
+    {
+      static uint32_t lastSubBranchLog = 0;
+      if (millis() - lastSubBranchLog > 10000) {
+        lastSubBranchLog = millis();
+        espEvent("[sub] branch seq=%u", (unsigned)radioSubSeq);
+      }
+    }
     drawTextPage("电台字幕", "LIVE", radioSubText);
     return;
   }
@@ -10482,7 +10491,10 @@ void loop() {
       static uint32_t lastPendLog = 0;
       if (millis() - lastPendLog > 10000) {
         lastPendLog = millis();
-        espEvent("[pend] len=%u sub=%d radio=%d", (unsigned)raw.length(), subLine.length() ? 1 : 0, musicIsRadio ? 1 : 0);
+        espEvent("[pend] len=%u sub=%d radio=%d own=%d st=%d pause=%d toast=%d oled=%d",
+                 (unsigned)raw.length(), subLine.length() ? 1 : 0, musicIsRadio ? 1 : 0,
+                 musicOwnsAmp ? 1 : 0, streamActive ? 1 : 0, (musicFlags & MF_PAUSED_UI) ? 1 : 0,
+                 (toastUntil && (int32_t)(toastUntil - millis()) > 0) ? 1 : 0, oledOk ? 1 : 0);
       }
     }
     int p = raw.indexOf('|');
@@ -10646,6 +10658,9 @@ void loop() {
             musicScreenUntil = 0;   // 字幕优先，别让音乐屏的 5s 提示盖回来
             espEvent("[sub] show seq=%u own=%d st=%d off=%d", (unsigned)seq,
                      musicOwnsAmp ? 1 : 0, streamActive ? 1 : 0, screenOff ? 1 : 0);
+            // oled-9.66 诊断：进入这里的下一步就是 drawMain 的字幕分支，用来区分
+            // 「分支没进」和「画了但被覆盖/面板没亮」。
+            espEvent("[sub] draw seq=%u", (unsigned)seq);
             // oled-9.64：屏已熄时，新字幕自动点亮（长时间无人时 PIR 可能已把屏关掉）。
             if (screenOff) wakeScreen();
             else drawMain();
