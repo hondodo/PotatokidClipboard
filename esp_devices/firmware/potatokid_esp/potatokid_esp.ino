@@ -468,9 +468,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.64：屏已熄时，新字幕到达自动点亮并显示，不用等 PIR/按键唤醒。
 // oled-9.65：字幕链路诊断日志（[pend] 有无字幕行 / [sub] 是否显示），便于远程定位
 // oled-9.66：诊断细化——[pend] 带 paused/toast/oled 标志，[sub] branch 确认真的画到了。
+// oled-9.67：修「字幕只显示一会儿就永久消失」——radioSubtitleClear() 之前会把
+//           musicIsRadio 一起清掉，15 秒无新页超时后同一条电台就再也不认字幕了。
 //           「服务端有字幕、设备不显示」；不改变显示逻辑。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.66";
+static const char *APP_VER             = "oled-9.67";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7950,7 +7952,9 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
 }
 
 static void radioSubtitleClear() {
-  musicIsRadio = false;
+  // oled-9.67：这里**不能**清 musicIsRadio。它标记的是「当前这一轨是不是电台」，
+  // 由 play/resume 时按 URL 赋值；15 秒无新页/暂停/停播都会走到这里，
+  // 之前顺手清掉会让同一条电台在首次超时后永久不再认字幕（用户实测）。
   radioSubActive = false;
   radioSubUntil = 0;
   radioSubSeq = 0;

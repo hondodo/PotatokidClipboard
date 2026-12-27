@@ -7,9 +7,9 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.66（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.66"/, 'APP_VER 必须是 oled-9.66');
-    assert(!/APP_VER\s*=\s*"oled-9\.6[12345]"/.test(fw), '不得残留 9.61~9.65');
+test('版本号为 oled-9.67（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.67"/, 'APP_VER 必须是 oled-9.67');
+    assert(!/APP_VER\s*=\s*"oled-9\.6[12345]"/.test(fw), '不得残留 9.61~9.66');
 });
 
 test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {
@@ -46,6 +46,10 @@ test('普通音乐重连逻辑原样保留（回归）', () => {
     has(/if \(streamRing\) streamTail = streamHead;/, '普通音乐重试仍丢弃残缺数据');
     has(/vTaskDelay\(pdMS_TO_TICKS\(250\)\)/, '普通音乐重试保留 250ms 退避');
     has(/attempt\+\+;\s*\/\/ while 循环/, '普通音乐仍 attempt++');
+});
+
+test('清字幕不得清掉 musicIsRadio（否则超时一次就永久不出字幕）', () => {
+    assert(!/static void radioSubtitleClear\(\) \{[\s\S]{0,300}?musicIsRadio = false/.test(fw), 'radioSubtitleClear 不得重置 musicIsRadio');
 });
 
 test('字幕显示期间加入熄屏白名单（坐着不动 PIR 误判也不熄屏）', () => {
