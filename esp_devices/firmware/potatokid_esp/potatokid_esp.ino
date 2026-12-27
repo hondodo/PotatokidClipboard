@@ -457,8 +457,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.60：删除「训练采集」——设备端不再录训练样本（词表选词、采集开始/停止/发送/丢弃
 //           整套按键动作与上传通道一并移除），训练数据改为后台录音列表里「归类到 EI」。
 //           保留语音词表本身（语音控制词 → 动作、EI 标签集都用它）。
+// oled-9.61：电台取流失败（HTTP 非 200/206，含服务端首字节看门狗回的 503、-11 读超时）
+//           按 STREAM_MAX_RETRY 再重连一次，不再一次失败就整段放弃。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.60";
+static const char *APP_VER             = "oled-9.61";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7148,7 +7150,14 @@ void ampStreamTask(void *) {
       if (code != 200 && code != 206) {   // 206=Range 续传（sendFile 支持）
         espEvent("[stream] HTTP %d id=%s", code, streamId);
         http.end();
-        if (myEpoch == streamEpoch && attempt >= STREAM_MAX_RETRY) streamFail = true;
+        // 电台：服务端首字节看门狗/上游抖动会回 503 或超时(-11)，这里重连一次再判失败；
+        // attempt 有上限，源站长期不可用时不至于无限重连。
+        if (radioLive && myEpoch == streamEpoch && !streamAbort && attempt < STREAM_MAX_RETRY) {
+          attempt++;
+          retryWanted = true;
+          break;
+        }
+        if (myEpoch == streamEpoch) streamFail = true;
         break;
       }
       espEvent("[stream] GET %d len=%d id=%s", code, (int)http.getSize(), streamId);   // oled-7.80 诊断

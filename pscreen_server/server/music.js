@@ -7,6 +7,53 @@ const uid = () => crypto.randomBytes(12).toString('hex');
 // 与 esp_audio_transcode.js 的 OUTPUT_BITRATE='96k' 对应：96kbps = 12000 字节/秒 = 12 字节/毫秒
 const MP3_BYTES_PER_MS = 12;
 
+// MP3 断点续播的帧对齐。只判 0xFF + 0xE0 掩码会把帧内数据里的 FF FF 当成同步字
+// （现场：pos=184616ms 命中 ffffff5c，设备侧 minimp3 从非帧边界起解，0 帧输出 → 续播无声），
+// 所以这里严格校验 Layer III 帧头，并用帧长验证下一帧也是同步字。
+const MP3_BITRATES = {
+    1: [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320], // MPEG1 Layer3
+    2: [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]       // MPEG2/2.5 Layer3
+};
+const MP3_SAMPLE_RATES = { 3: [44100, 48000, 32000], 2: [22050, 24000, 16000], 0: [11025, 12000, 8000] };
+
+/** 返回 buf[i] 处 MP3 帧的字节长度；不是合法 Layer III 帧头返回 0。 */
+function mp3FrameLen(buf, i, end) {
+    if (i + 4 > end || buf[i] !== 0xFF) return 0;
+    const b1 = buf[i + 1], b2 = buf[i + 2];
+    if ((b1 & 0xE0) !== 0xE0) return 0;
+    const version = (b1 >> 3) & 3;            // 0=MPEG2.5 1=保留 2=MPEG2 3=MPEG1
+    if (version === 1) return 0;
+    if (((b1 >> 1) & 3) !== 1) return 0;      // 只接受 Layer III
+    const bitrateIdx = b2 >> 4, rateIdx = (b2 >> 2) & 3;
+    if (bitrateIdx === 0 || bitrateIdx === 15 || rateIdx === 3) return 0;
+    if ((buf[i + 3] & 3) === 2) return 0;     // emphasis 保留值
+    const mpeg1 = version === 3;
+    const kbps = MP3_BITRATES[mpeg1 ? 1 : 2][bitrateIdx];
+    const rate = MP3_SAMPLE_RATES[version][rateIdx];
+    const len = Math.floor((mpeg1 ? 144000 : 72000) * kbps / rate) + ((b2 >> 1) & 1);
+    return len > 4 ? len : 0;
+}
+
+/** 从 start 起向后找第一个「真实的」MP3 帧边界（校验帧头 + 下一帧同步）。 */
+function alignToMp3Frame(filePath, start, size) {
+    const PROBE = 65536;
+    const fd = fs.openSync(filePath, 'r');
+    try {
+        const probe = Buffer.alloc(PROBE + 4);
+        const n = fs.readSync(fd, probe, 0, probe.length, start);
+        let loose = -1;
+        for (let i = 0; i + 4 <= n; i++) {
+            const len = mp3FrameLen(probe, i, n);
+            if (!len) continue;
+            if (loose < 0) loose = i;
+            const next = i + len;
+            if (next + 4 > n) { if (start + next >= size) return start + i; continue; }
+            if (mp3FrameLen(probe, next, n)) return start + i;
+        }
+        return loose > 0 ? start + loose : start;
+    } finally { fs.closeSync(fd); }
+}
+
 // music 载荷的白名单字段（必须与 normalize 的校验一致）。
 const MUSIC_KEYS = ['op', 'source', 'id', 'order', 'repeat', 'limit', 'excludeTracks', 'excludePlaylists'];
 // 定时语义字段混进 music，说明用户要的是「定时/限时播放」，绝不能静默丢弃后变成立即播放。
@@ -574,19 +621,10 @@ function attachMusic(app, opts) {
         res.setHeader('Cache-Control', 'no-store');
         if (!(posMs > 0)) return res.sendFile(filePath);
         // 曲库统一转码为 96kbps CBR 单声道（esp_audio_transcode OUTPUT_BITRATE='96k'）：
-        // 字节位置 ≈ 12 字节/毫秒，再向后对齐到最近的 MP3 帧同步字。
+        // 字节位置 ≈ 12 字节/毫秒，再向后对齐到最近的合法 MP3 帧边界。
         const size = fs.statSync(filePath).size;
         let start = Math.min(size, Math.floor(posMs * MP3_BYTES_PER_MS));
-        if (start > 0 && start < size) {
-            const fd = fs.openSync(filePath, 'r');
-            try {
-                const probe = Buffer.alloc(4096);
-                const n = fs.readSync(fd, probe, 0, probe.length, start);
-                for (let i = 0; i + 1 < n; i++) {
-                    if (probe[i] === 0xFF && (probe[i + 1] & 0xE0) === 0xE0) { start += i; break; }
-                }
-            } finally { fs.closeSync(fd); }
-        }
+        if (start > 0 && start < size) start = alignToMp3Frame(filePath, start, size);
         if (start >= size) return res.status(404).end();
         res.status(206);
         res.setHeader('Content-Type', 'audio/mpeg');

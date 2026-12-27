@@ -72,13 +72,19 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
     function makeSession(key, sourceUrl) {
         const subscribers = new Set();
         let child = null, recycle = null, ended = false, stderrTail = '';
+        let firstByteTimer = null;
         const sessionId = crypto.randomBytes(6).toString('hex');
         const born = performance.now();
         let firstOutputMs = null;
         const diagnostics = new Set();
         const report = (event, fields = {}) => { for (const fn of diagnostics) fn(event, { sessionId, sessionMs: Math.round(performance.now() - born), ...fields }); };
-        const args = ['-nostdin', '-loglevel', 'error', '-i', sourceUrl,
+        // rw_timeout 让上游卡住时 ffmpeg 自己在 6s 内失败退出，而不是无限等数据；
+        // 现场：源站 15s 不给字节，设备只看到 HTTP 读超时(-11)，既没有错误也拿不到响应头。
+        const args = ['-nostdin', '-loglevel', 'error', '-rw_timeout', '6000000', '-i', sourceUrl,
             '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '1', '-f', 'mp3', 'pipe:1'];
+        // 首字节看门狗：响应头要等第一块音频才发出，超过这个时间还没有输出就直接失败，
+        // 让设备立刻拿到 503（而不是干等 15s 读超时），日志里也能区分“源站没数据”和“服务器不可达”。
+        const FIRST_BYTE_MS = 9000;
         function clearRecycle() { if (recycle) { clearTimeout(recycle); recycle = null; } }
         function scheduleRecycle() {
             clearRecycle();
@@ -87,31 +93,53 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
                 if (recycle.unref) recycle.unref();
             }
         }
+        // 还没有任何音频输出时，用 503 收尾（此时响应头未发，设备可据此判定源站失败）。
+        function endSubscribers() {
+            for (const res of subscribers) {
+                try {
+                    if (firstOutputMs === null && !res.headersSent) res.status(503).end();
+                    else res.end();
+                } catch (_) {}
+            }
+            subscribers.clear();
+        }
         function destroy() {
             if (ended) return;
             ended = true; clearRecycle();
+            if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             try { if (child && !child.killed) child.kill('SIGTERM'); } catch (_) {}
-            for (const res of subscribers) { try { res.end(); } catch (_) {} }
-            subscribers.clear();
+            endSubscribers();
             sessions.delete(key);
         }
         // 探测阶段：只请求源站头部确认可达（含一次重定向的安全校验），失败则不创建会话。
         // 真正的取流交给 ffmpeg；这里避免给所有设备下发一个必然 404/403 的 URL。
         try { log('[radio] spawn ' + key.slice(0, 80)); child = spawnFn(ffmpegBin, args, { env: ffmpegEnv, stdio: ['ignore', 'pipe', 'pipe'] }); }
         catch (e) { throw new Error('电台转码进程启动失败'); }
-        child.on('error', () => { for (const res of subscribers) { try { res.end(); } catch (_) {} } subscribers.clear(); sessions.delete(key); ended = true; });
+        child.on('error', () => { endSubscribers(); sessions.delete(key); ended = true; });
         child.stderr.on('data', d => { stderrTail = (stderrTail + d.toString()).slice(-2000); });
         child.on('error', e => report('spawn_error', { code: e.code || 'unknown' }));
         child.on('close', (code, signal) => report('process_exit', { code, signal, stderr: stderrTail.replace(/https?:\/\/\S+/g, '[url]').slice(-800) }));
         child.on('close', () => {
             ended = true; clearRecycle();
+            if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             if (stderrTail) log('[radio] ffmpeg exit ' + key.slice(0, 60) + ' :: ' + stderrTail.split('\n').pop());
-            for (const res of subscribers) { try { res.end(); } catch (_) {} }
-            subscribers.clear();
+            if (firstOutputMs === null) log('[radio] no-first-byte ' + key.slice(0, 60));
+            endSubscribers();
             sessions.delete(key);
         });
+        firstByteTimer = setTimeout(() => {
+            if (ended || firstOutputMs !== null) return;
+            log('[radio] first-byte watchdog ' + key.slice(0, 60));
+            destroy();
+        }, FIRST_BYTE_MS);
+        if (firstByteTimer.unref) firstByteTimer.unref();
         child.stdout.on('data', buf => {
-            if (firstOutputMs === null) { firstOutputMs = Math.round(performance.now() - born); report('transcode_first_output', { bytes: buf.length }); }
+            if (firstOutputMs === null) {
+                firstOutputMs = Math.round(performance.now() - born);
+                if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
+                log('[radio] first-byte ' + key.slice(0, 60) + ' ' + firstOutputMs + 'ms');
+                report('transcode_first_output', { bytes: buf.length });
+            }
             for (const res of Array.from(subscribers)) {
                 if (res.destroyed || res.writableEnded) { subscribers.delete(res); continue; }
                 if (!res.write(buf)) {
