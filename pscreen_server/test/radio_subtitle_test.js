@@ -20,6 +20,19 @@ test('sanitize：丢弃纯标点/语气词/英文幻觉，保留实义文本', (
     assert.equal(sub.sanitize('今日|天气\t晴'), '今日 天气 晴');
 });
 
+test('sanitize：5 秒硬切补的段尾句号/逗号收敛掉，问号感叹号保留', () => {
+    assert.equal(sub.sanitize('今日天气好好。'), '今日天气好好');
+    assert.equal(sub.sanitize('我哋去饮茶，'), '我哋去饮茶');
+    assert.equal(sub.sanitize('下一段接着讲，。'), '下一段接着讲');
+    // 句中句号是真实断句，只收敛最后一个
+    assert.equal(sub.sanitize('第一句。第二句。'), '第一句。第二句');
+    // 问号/感叹号有实义，不清洗
+    assert.equal(sub.sanitize('你食咗饭未？'), '你食咗饭未？');
+    assert.equal(sub.sanitize('真係好正！'), '真係好正！');
+    // 去掉段尾标点后只剩一个字，仍按噪声丢弃
+    assert.equal(sub.sanitize('好。'), '');
+});
+
 test('paginate：每页最多 4 行，中文 12px/ASCII 6px 不超 116px', () => {
     const text = '国务院新闻办公室今天举行新闻发布会，介绍当前经济运行情况并回答记者提问。';
     const pages = sub.paginate(text);

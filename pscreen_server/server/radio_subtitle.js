@@ -25,6 +25,11 @@ function sanitize(text) {
     if (!/[\u4e00-\u9fa5a-zA-Z0-9]/.test(s)) return '';
     if (s.length < 2) return '';
     if (/^(?:yeah|yep|thank you|thanks|okay|ok|oh|you|bye)[.!?]*$/i.test(s)) return '';
+    // SenseVoice 是每 5 秒硬切一段识别的，段尾常被补一个句号/逗号，但下一段往往接着
+    // 同一句往下说，屏上就成了「每页都挂一个句号」。收敛掉段尾的续句标点；
+    // 问号/感叹号是实义，保留。
+    s = s.replace(/[。．.，,、；;：:\s]+$/u, '');
+    if (s.length < 2) return '';
     return s.slice(0, MAX_TEXT);
 }
 
