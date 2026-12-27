@@ -2375,6 +2375,9 @@ function attachAdmin(app, options = {}) {
         },
     });
     let playbackScheduler;
+    // 电台字幕：music 先挂载，radio 后挂载，用惰性引用避免循环依赖。
+    let radioService = null;
+    const aiReplyConfigFile = path.join(adminDir, 'ai_reply', 'config.json');
     const music = require('./music').attachMusic(app, {
         onManualStop: id => playbackScheduler?.cancelCountdown(id),
         scheduleRun: (id, runId) => playbackScheduler?.history(id).find(r => r.id === runId),
@@ -2383,6 +2386,8 @@ function attachAdmin(app, options = {}) {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
+        radioSubtitleEnabled: () => !!(radioService && radioService.subtitleEnabled && radioService.subtitleEnabled()),
+        radioSubtitle: id => (radioService ? radioService.subtitleFor(id) : null),
     });
     const scheduleFile = path.join(adminDir, 'playback-schedule.json');
     const scheduleModule = require('./playback_schedule');
@@ -2405,8 +2410,13 @@ function attachAdmin(app, options = {}) {
     scheduleModule.attachPlaybackSchedule(app, { scheduler: playbackScheduler, requireAdmin, jsonOk, jsonFail, machineOf: id => readMachines()[id] });
     const playbackTimer = setInterval(() => playbackScheduler.tick().catch(error => console.error('[playback-schedule]', error.message)), 1000);
     playbackTimer.unref();
-    require('./radio').attachRadio(app, {
+    const radio = require('./radio').attachRadio(app, {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail, screenDir: radioScreenDir,
+        // 复用语音回答同一个本地 SenseVoice；配置缺失时用备份机默认地址。
+        subtitleSttUrl: () => {
+            const cfg = readJson(aiReplyConfigFile, null);
+            return (cfg && cfg.sensevoiceUrl) || 'http://100.83.142.107:8765/transcribe';
+        },
         hostsOf: () => Object.entries(readMachines()).map(([id, m]) => ({ id, ...m })),
         stationOf: id => radioCatalog.stationOf(id),
         jobAuth: (deviceId, job, stationId) => {
@@ -2417,6 +2427,7 @@ function attachAdmin(app, options = {}) {
         },
         log: msg => console.log(msg),
     });
+    radioService = radio.service;
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
         playbackScheduler,

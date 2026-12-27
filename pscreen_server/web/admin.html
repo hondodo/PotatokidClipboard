@@ -935,6 +935,10 @@
         <div class="panel-actions"><button class="btn primary" id="radio-add" type="button">从已有列表添加</button><button class="btn" id="radio-manual" type="button">手动添加</button><button class="btn" id="radio-refresh" type="button">刷新</button></div>
       </div>
       <div class="card">
+        <label class="hint" style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
+          <input type="checkbox" id="radio-subtitle">
+          播放时生成字幕（实验；默认关，开启后几秒内生效）
+        </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
           <input type="search" id="radio-search" placeholder="搜索电台名称 / 别名 / 源站 / 授权主机" style="flex:1;min-width:240px">
           <select id="radio-filter"><option value="">全部来源</option><option value="linked">关联源</option><option value="manual">手动填写</option><option value="abnormal">关联异常</option></select>

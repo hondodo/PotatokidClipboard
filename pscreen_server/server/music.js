@@ -602,6 +602,19 @@ function attachMusic(app, opts) {
             if (req.query.schedule !== '1' || !run || !['dispatching', 'sent'].includes(run.status) || Date.now() > run.expiresAt) body = '';
             else body = body.replace('|play|', '|schedule_play|').replace('|stop', '|schedule_stop');
         }
+        // 电台字幕搭车：只有新固件带 sub=1 才追加，旧固件拿到的仍是原样四段命令。
+        // 第二行格式 sub|<job>|<seq>|<text>，text 里的换行用 ~ 表示。
+        if (body && isRadio && req.query.sub === '1' && !s.paused && !s.resumePending
+            && opts.radioSubtitleEnabled && opts.radioSubtitleEnabled() && opts.radioSubtitle) {
+            try {
+                const page = opts.radioSubtitle(s.trackId);
+                if (page && page.text) {
+                    const text = String(page.text).replace(/\|/g, ' ').replace(/\r?\n/g, '~');
+                    const line = 'sub|' + s.job + '|' + (Number(page.seq) || 0) + '|' + text;
+                    if (Buffer.byteLength(body) + 1 + Buffer.byteLength(line) <= 500) body += '\n' + line;
+                }
+            } catch (_) { /* 字幕失败不能影响音乐/电台命令本身 */ }
+        }
         res.type('text/plain').send(body);
     }));
     app.post('/api/device/esp/music/schedule-ack', wrap((req, res) => {

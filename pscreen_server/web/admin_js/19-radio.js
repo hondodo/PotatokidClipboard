@@ -405,10 +405,23 @@ async function previewRadio(id) {
   start();
 }
 
+async function loadRadioSettings() {
+  const box = document.getElementById('radio-subtitle');
+  if (!box) return;
+  const data = await api('/api/admin/radio/settings');
+  box.checked = !!(data && data.subtitle);
+}
+
 function bindRadioOnce() {
   if (window.__radioBound) return;
   window.__radioBound = true;
   document.getElementById('radio-refresh')?.addEventListener('click', () => loadRadioStations().catch(e => toast(e.message, 'err')));
+  document.getElementById('radio-subtitle')?.addEventListener('change', e => {
+    const on = !!e.target.checked;
+    api('/api/admin/radio/settings', { method: 'POST', body: JSON.stringify({ subtitle: on }) })
+      .then(() => toast(on ? '已开启电台字幕' : '已关闭电台字幕'))
+      .catch(err => { e.target.checked = !on; toast(err.message, 'err'); });
+  });
   document.getElementById('radio-add')?.addEventListener('click', () => pickRadioSources().catch(e => toast(e.message, 'err')));
   document.getElementById('radio-manual')?.addEventListener('click', () => editRadioStation(null).catch(e => toast(e.message, 'err')));
   document.getElementById('radio-filter')?.addEventListener('change', renderRadioList);
@@ -444,5 +457,5 @@ function bindRadioOnce() {
 
 window.loadRadio = function () {
   bindRadioOnce();
-  return Promise.all([loadRadioStations(), loadRadioHosts()]).catch(e => toast(e.message, 'err'));
+  return Promise.all([loadRadioStations(), loadRadioHosts(), loadRadioSettings()]).catch(e => toast(e.message, 'err'));
 };

@@ -459,8 +459,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           保留语音词表本身（语音控制词 → 动作、EI 标签集都用它）。
 // oled-9.61：电台取流失败（HTTP 非 200/206，含服务端首字节看门狗回的 503、-11 读超时）
 //           按 STREAM_MAX_RETRY 再重连一次，不再一次失败就整段放弃。
+// oled-9.62：电台播放字幕——服务端旁路转写后，把字幕页搭在 music/pending 第二行
+//           下发（老服务端无第二行，行为不变）；设备 4 行整页显示，15 秒没有新页
+//           自动退回音乐屏/主屏；停止/暂停/切台/被语音抢占立即清屏。
+//           本版不做按键退出字幕等交互，留到下一版。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.61";
+static const char *APP_VER             = "oled-9.62";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -694,6 +698,14 @@ bool musicKeepScreen = false;
 volatile bool musicPendingHit = false;
 portMUX_TYPE musicMailboxMux = portMUX_INITIALIZER_UNLOCKED;
 char musicMailbox[512] = {0};
+// oled-9.62：电台播放中的字幕页（服务端旁路识别，随 music pending 第二行下发）。
+// 只有电台流真正在放时才占屏；15s 没有新页自动退回音乐屏/主屏，按键退出留到下一版。
+bool musicIsRadio = false;
+bool radioSubActive = false;
+uint32_t radioSubUntil = 0;
+uint32_t radioSubSeq = 0;
+char radioSubText[200] = {0};
+static void radioSubtitleClear();
 uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，防重启重播）
 uint32_t aiBatchPos = 0;      // 逐句连播位置
 uint32_t aiBatchCount = 0;    // 本次应答句数（>0 表示连播进行中）
@@ -6652,6 +6664,8 @@ static void ampStopPlay() {
     musicPausedReport = true;
   }
   musicFlags &= (uint8_t)~MF_OWNS;
+  // oled-9.62：停播/暂停/切台/被语音抢占都清掉电台字幕，避免残页挂在下一段声音上。
+  radioSubtitleClear();
   musicBaseMs = musicPausedReport ? pausedMusicPos : 0;   // 记住断点，供再次暂停上报
   speechJobQueued = false;
   char stoppedAlarmId[sizeof(alarmJobId)] = {0};
@@ -7901,6 +7915,42 @@ static void addVoiceLine(const String &line, int mode) {
   voiceListCount++;
 }
 
+// oled-9.62：4 行整页文字。智能应答分页和电台字幕共用，text 里的 '\n' 是服务端切好的页内换行。
+static void drawTextPage(const char *left, const char *right, const char *text) {
+  if (!oledOk || screenOff) return;
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  u8g2.drawUTF8(3, 11, left);
+  u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, right);
+  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  char line[64] = {0}; size_t used = 0; int row = 0;
+  const char *s = text;
+  while (*s && row < 4) {
+    uint8_t c = (uint8_t)*s;
+    int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+    if (*s == '\n') {
+      u8g2.drawUTF8(3, 24 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
+    }
+    if (used + n >= sizeof(line)) break;
+    memcpy(line + used, s, n); line[used + n] = 0;
+    if (used && u8g2.getUTF8Width(line) > 122) {
+      line[used] = 0; u8g2.drawUTF8(3, 24 + row++ * 13, line);
+      used = 0; line[0] = 0; continue;
+    }
+    used += n; s += n;
+  }
+  if (used && row < 4) u8g2.drawUTF8(3, 24 + row * 13, line);
+  scrScrollRows = 0; u8g2.sendBuffer();
+}
+
+static void radioSubtitleClear() {
+  musicIsRadio = false;
+  radioSubActive = false;
+  radioSubUntil = 0;
+  radioSubSeq = 0;
+  radioSubText[0] = 0;
+}
+
 static void showVoiceList() {
   // 智能应答：句子文字是主角，放第 2 行走跑马灯；序号放第 3 行。
   if (voiceListMode == 3) {
@@ -7908,31 +7958,10 @@ static void showVoiceList() {
     if (!oledOk || screenOff) return;
     if (aiShownPage < 0) { oledShow("稍等", "回答正在准备…", ""); return; }
     const VoiceItem &it = voiceList[aiShownPage];
-    u8g2.clearBuffer();
-    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-    u8g2.drawUTF8(3, 11, aiContinuousFailed ? "播放中断" : ((!aiContinuous && it.url.length() == 0) ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中"))));
+    const char *head = aiContinuousFailed ? "播放中断" : ((!aiContinuous && it.url.length() == 0) ? "语音暂不可用" : (aiAnswerHoldUntil ? "回答完毕" : (ampUiState == 2 ? "回答" : "加载中")));
     char page[20]; snprintf(page, sizeof(page), "%d/%d", aiShownPage + 1 + (aiPaged ? aiPageBase : 0), aiPaged ? aiPageTotal : voiceListCount);
-    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, page);
-    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
     // 服务端分页；旧服务端文本也按真实像素宽度安全换行，不再横向滚动。
-    char line[64] = {0}; size_t used = 0; int row = 0;
-    const char *s = it.name.c_str();
-    while (*s && row < 4) {
-      uint8_t c = (uint8_t)*s;
-      int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
-      if (*s == '\n') {
-        u8g2.drawUTF8(3, 24 + row++ * 13, line); used = 0; line[0] = 0; s++; continue;
-      }
-      if (used + n >= sizeof(line)) break;
-      memcpy(line + used, s, n); line[used + n] = 0;
-      if (used && u8g2.getUTF8Width(line) > 122) {
-        line[used] = 0; u8g2.drawUTF8(3, 24 + row++ * 13, line);
-        used = 0; line[0] = 0; continue;
-      }
-      used += n; s += n;
-    }
-    if (used && row < 4) u8g2.drawUTF8(3, 24 + row * 13, line);
-    scrScrollRows = 0; u8g2.sendBuffer();
+    drawTextPage(head, page, it.name.c_str());
     return;
   }
   const char *title = (voiceListMode == 1) ? "本机录音" : "新留言";
@@ -8351,6 +8380,15 @@ void drawMain() {
   // 中断/超时（aiPendingUntil 清零）。放在页面与固件提示之前，避免 OTA 提示等抢占。
   if (aiPendingUntil && (int32_t)(aiPendingUntil - millis()) > 0) {
     drawThinking();
+    return;
+  }
+  // oled-9.62：电台字幕页优先于音乐屏。闹钟/语音/思考屏在上面已经抢占；
+  // 15s 没有新页、暂停/停止、切到音乐时都会自动退回，不在这里做按键退出。
+  if (radioSubActive && radioSubUntil && (int32_t)(radioSubUntil - millis()) > 0
+      && musicIsRadio && (musicOwnsAmp || streamActive)
+      && !(musicFlags & MF_PAUSED_UI)
+      && !(toastUntil && (int32_t)(toastUntil - millis()) > 0)) {
+    drawTextPage("电台字幕", "LIVE", radioSubText);
     return;
   }
   // oled-9.10：音乐屏默认只在状态变化时短暂提示（musicScreenUntil），不长期占屏；
@@ -9077,7 +9115,7 @@ void netTask(void *) {
         && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
       lastMusicPoll = millis();
       String musicBody;
-      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&deviceId=" + deviceId, musicBody)) {
+      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&deviceId=" + deviceId, musicBody)) {
         // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
         // 只置标志交给主循环处理（netTask 不碰 NVS/绘制）；不写音乐邮箱，不当音乐命令。
         if (musicBody.startsWith("wake|")) {
@@ -10426,6 +10464,11 @@ void loop() {
     musicPendingHit = false;
     portEXIT_CRITICAL(&musicMailboxMux);
     String raw(musicRaw);
+    // oled-9.62：新服务端会在音乐命令后追加第二行 sub|<job>|<seq>|<text>。
+    // 命令解析只看第一行，避免字幕文本被当成曲名；老服务端没有换行，行为不变。
+    String subLine;
+    int nl = raw.indexOf('\n');
+    if (nl >= 0) { subLine = raw.substring(nl + 1); raw = raw.substring(0, nl); }
     int p = raw.indexOf('|');
     String job = p == 24 ? raw.substring(0, p) : String();
     if (job.length()) {
@@ -10497,6 +10540,7 @@ void loop() {
             musicQueuePausedReport(mid.c_str(), musicBaseMs);
           }
           musicFlags |= MF_PAUSED_UI;
+          radioSubtitleClear();   // oled-9.62：暂停即退出字幕，续播等新页再显示
           musicScreenUntil = millis() + 5000;
           espEvent("[music] pause cmd job=%s", job.c_str());
         }
@@ -10553,6 +10597,8 @@ void loop() {
                 musicSeenJob = job;
                 musicFlags &= (uint8_t)~MF_PAUSE_DONE;
                 musicFlags |= MF_OWNS;
+                // oled-9.62：只有电台流才会有字幕页；换台/换曲后旧字幕已在上面的停播里清干净。
+                musicIsRadio = url.indexOf("/radio/stream") >= 0;
                 if (scheduledCmd) { AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK; strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1); ampReqPush(ack); }
                 if (resumeCmd) {
                   AmpJob rr;
@@ -10566,9 +10612,28 @@ void loop() {
           }
         }
       }
+      // oled-9.62：第二行是电台字幕页。必须和当前 job 对齐，切台/换曲后旧页直接丢弃。
+      if (musicIsRadio && subLine.startsWith("sub|")) {
+        int a = 4;
+        int b = subLine.indexOf('|', a);
+        int c = b > 0 ? subLine.indexOf('|', b + 1) : -1;
+        if (b > a && c > b) {
+          String sJob = subLine.substring(a, b);
+          uint32_t seq = (uint32_t)strtoul(subLine.substring(b + 1, c).c_str(), nullptr, 10);
+          if (sJob == job && seq != radioSubSeq) {
+            String txt = subLine.substring(c + 1);
+            txt.replace("~", "\n");
+            txt.toCharArray(radioSubText, sizeof(radioSubText));
+            radioSubSeq = seq;
+            radioSubActive = true;
+            radioSubUntil = millis() + 15000;
+            musicScreenUntil = 0;   // 字幕优先，别让音乐屏的 5s 提示盖回来
+            drawMain();
+          }
+        }
+      }
     }
   }
-  // 应用后台任务刚拉到的配置（非阻塞；没有新数据时立刻返回）。
   applyNetSnapshot();
   if (aiRemoteToken.length() && aiRemoteToken != aiRemoteSeen) {
     aiRemoteSeen = aiRemoteToken;
@@ -10727,6 +10792,11 @@ void loop() {
   }
   if (musicScreenUntil && (int32_t)(millis() - musicScreenUntil) >= 0) {
     musicScreenUntil = 0; drawMain();
+  }
+  // oled-9.62：电台字幕 15 秒没有新页就自动清屏并退回音乐屏/主屏（断流、停播兜底）。
+  if (radioSubActive && (int32_t)(millis() - radioSubUntil) >= 0) {
+    radioSubtitleClear();
+    drawMain();
   }
   static uint32_t lastDraw = 0;
   // 「思考中」等待期：保持占屏，超时自动退出（心跳 20s，留 75s 兜底）。

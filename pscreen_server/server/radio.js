@@ -13,6 +13,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
+const { createPageQueue, createSubtitleEngine } = require('./radio_subtitle');
 const ID = /^[a-f0-9]{24}$/;
 // 与 esp_audio_transcode.js 一致：aliyun 系统源无 ffmpeg，工具打包在 /opt/pk-audio-tools，
 // 需带 LD_LIBRARY_PATH 才能跑。绝不能依赖 PATH 里的 'ffmpeg'（实测 NO_PATH_FFMPEG）。
@@ -57,9 +58,19 @@ function safeRedirect(location, currentUrl) {
     return isPublicHostname(next.hostname);
 }
 
-function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_FFMPEG, ffmpegEnv = DEFAULT_ENV, idleMs = 30000, log = () => {}, spawnFn = spawn }) {
+function createRadioStreamService({
+    stationOf = () => null, ffmpegBin = DEFAULT_FFMPEG, ffmpegEnv = DEFAULT_ENV, idleMs = 30000,
+    log = () => {}, spawnFn = spawn,
+    subtitleEnabled = () => false, subtitleSttUrl = () => '',
+}) {
     // key = 源站 URL。同台（同 URL）复用一路 ffmpeg；每台设备只是这条流的一个 subscriber。
     const sessions = new Map();
+    // 电台 id → 源 URL：字幕查询不能每次重算节目快照（linked 台要读一堆文件），只记打开过的台。
+    const stationUrls = new Map();
+    const subtitleEngine = createSubtitleEngine({
+        ffmpegBin, ffmpegEnv, spawnFn, log,
+        enabled: subtitleEnabled, sttUrl: subtitleSttUrl,
+    });
     function station(id) {
         if (!ID.test(String(id || ''))) throw new Error('电台编号无效');
         const s = stationOf(String(id));
@@ -78,6 +89,16 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         let firstOutputMs = null;
         const diagnostics = new Set();
         const report = (event, fields = {}) => { for (const fn of diagnostics) fn(event, { sessionId, sessionMs: Math.round(performance.now() - born), ...fields }); };
+        // 字幕只在这条会话第一次被 /music/pending 查询时才启动识别（见 subtitlePage），
+        // 没人要字幕就不额外解一路 PCM，也不调 SenseVoice。
+        const subPages = createPageQueue();
+        let subtitleTap = null;
+        function ensureSubtitleTap() {
+            if (!subtitleEnabled()) return null;
+            if (!subtitleTap) subtitleTap = subtitleEngine.createTap(text => subPages.push(text));
+            if (!subtitleTap.running) subtitleTap.start();
+            return subtitleTap;
+        }
         // rw_timeout 让上游卡住时 ffmpeg 自己在 6s 内失败退出，而不是无限等数据；
         // 现场：源站 15s 不给字节，设备只看到 HTTP 读超时(-11)，既没有错误也拿不到响应头。
         const args = ['-nostdin', '-loglevel', 'error', '-rw_timeout', '6000000', '-i', sourceUrl,
@@ -106,6 +127,8 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         function destroy() {
             if (ended) return;
             ended = true; clearRecycle();
+            if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
+            subPages.clear();
             if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             try { if (child && !child.killed) child.kill('SIGTERM'); } catch (_) {}
             endSubscribers();
@@ -121,6 +144,8 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         child.on('close', (code, signal) => report('process_exit', { code, signal, stderr: stderrTail.replace(/https?:\/\/\S+/g, '[url]').slice(-800) }));
         child.on('close', () => {
             ended = true; clearRecycle();
+            if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
+            subPages.clear();
             if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             if (stderrTail) log('[radio] ffmpeg exit ' + key.slice(0, 60) + ' :: ' + stderrTail.split('\n').pop());
             if (firstOutputMs === null) log('[radio] no-first-byte ' + key.slice(0, 60));
@@ -134,6 +159,7 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
         }, FIRST_BYTE_MS);
         if (firstByteTimer.unref) firstByteTimer.unref();
         child.stdout.on('data', buf => {
+            if (subtitleTap) subtitleTap.feed(buf);
             if (firstOutputMs === null) {
                 firstOutputMs = Math.round(performance.now() - born);
                 if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
@@ -165,12 +191,19 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
             destroy,
             get ended() { return ended; },
             get size() { return subscribers.size; },
+            // 只有设备带 sub=1 轮询时才会走到这里；返回值给 /music/pending 拼第二行。
+            subtitlePage() { ensureSubtitleTap(); return subPages.latest(); },
+            stopSubtitle() {
+                if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
+                subPages.clear();
+            },
         };
     }
     // 返回一台设备专属的只读流接口（HTTP 路由把 response 交给它）。
     function open(deviceId, job, stationId) {
         if (!ID.test(String(job || ''))) throw new Error('播放任务编号无效');
         const st = station(stationId);
+        stationUrls.set(String(stationId), st.url);
         let session = sessions.get(st.url);
         const reused = !!(session && !session.ended);
         if (!session || session.ended) { session = makeSession(st.url, st.url); sessions.set(st.url, session); }
@@ -179,8 +212,18 @@ function createRadioStreamService({ stationOf = () => null, ffmpegBin = DEFAULT_
     function stats() {
         return Array.from(sessions.entries()).map(([url, s]) => ({ source: url.slice(0, 120), subscribers: s.size }));
     }
+    // 给 /music/pending 用：按电台 id 找当前会话的最新一页字幕；没有会话/没开启就返回 null。
+    function subtitleFor(stationId) {
+        if (!subtitleEnabled()) return null;
+        const url = stationUrls.get(String(stationId || ''));
+        const session = url ? sessions.get(url) : null;
+        if (!session || session.ended) return null;
+        try { return session.subtitlePage(); } catch (_) { return null; }
+    }
+    // 后台关掉字幕开关时立即停掉所有识别进程；重新打开后等下一次轮询自动重启。
+    function stopSubtitles() { for (const s of sessions.values()) s.stopSubtitle(); }
     function closeAll() { for (const s of Array.from(sessions.values())) s.destroy(); sessions.clear(); }
-    return { open, station, validateSource, safeRedirect, stats, closeAll };
+    return { open, station, validateSource, safeRedirect, stats, closeAll, subtitleFor, stopSubtitles };
 }
 
 // 按原始地址精确关联，不以频道名、顺序或 URL 归一化结果猜测替代源。
@@ -255,13 +298,23 @@ function createRadioCatalog({ adminDir, readJson, writeJson, screenDir }) {
         return { id, name, url, sourceType, aliases: String(b.aliases || '').trim().slice(0, 200),
             enabled: b.enabled !== false, grants };
     }
-    return { file, read, write, list, snapshot, stationOf, normalizeStation };
+    // 电台字幕是全局开关（默认关）：所有台共用，不做单台配置。
+    function settings() { return { subtitle: read().subtitle === true }; }
+    function setSubtitle(on) { const d = read(); d.subtitle = on === true; write(d); return settings(); }
+    return { file, read, write, list, snapshot, stationOf, normalizeStation, settings, setSubtitle };
 }
 
 function attachRadio(app, opts) {
     const { requireAdmin, readJson, writeJson, jsonOk, jsonFail, log = () => {} } = opts;
     const catalog = createRadioCatalog({ adminDir: opts.adminDir, readJson, writeJson, screenDir: opts.screenDir });
-    const service = createRadioStreamService({ log, stationOf: id => (opts.stationOf || catalog.stationOf)(id) });
+    // 启动时读一次；后台改开关时同步更新（避免每个 pending 请求都读磁盘）。
+    let subtitleOn = catalog.settings().subtitle;
+    const service = createRadioStreamService({
+        log,
+        stationOf: id => (opts.stationOf || catalog.stationOf)(id),
+        subtitleEnabled: () => subtitleOn,
+        subtitleSttUrl: opts.subtitleSttUrl,
+    });
     const traces = new Map();
     const traceFile = path.join(opts.adminDir, 'radio', 'preview-diagnostics.jsonl');
     function recordTrace(id, side, event, fields = {}) {
@@ -399,8 +452,17 @@ function attachRadio(app, opts) {
             } catch (e) { if (!res.headersSent) res.status(400).end(); else res.end(); }
         });
         app.get('/api/admin/radio/stats', requireAdmin, (req, res) => jsonOk(res, { sessions: service.stats() }));
+        // 全局字幕开关：开启后设备轮询 /music/pending?sub=1 才会触发旁路识别。
+        app.get('/api/admin/radio/settings', requireAdmin, (req, res) => jsonOk(res, { subtitle: subtitleOn }));
+        app.post('/api/admin/radio/settings', requireAdmin, wrap((req, res) => {
+            const on = !!(req.body && req.body.subtitle === true);
+            catalog.setSubtitle(on);
+            subtitleOn = on;
+            if (!on) service.stopSubtitles();
+            jsonOk(res, { subtitle: subtitleOn });
+        }));
     }
-    return { service, catalog };
+    return { service, catalog, subtitleEnabled: () => subtitleOn };
 }
 
 module.exports = { createRadioStreamService, createRadioCatalog, attachRadio, validateSource, isPublicHostname, safeRedirect };
