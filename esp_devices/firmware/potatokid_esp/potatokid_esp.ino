@@ -466,8 +466,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.63：字幕在显示期间加入熄屏白名单——坐着不动时 PIR 容易误判无人，
 //           之前会连字幕一起熄屏；现在只要还有字幕页就保持亮屏，字幕消失后恢复原规则。
 // oled-9.64：屏已熄时，新字幕到达自动点亮并显示，不用等 PIR/按键唤醒。
+// oled-9.65：字幕链路诊断日志（[pend] 有无字幕行 / [sub] 是否显示），便于远程定位
+//           「服务端有字幕、设备不显示」；不改变显示逻辑。
 #include "http_audio_body.h"
-static const char *APP_VER             = "oled-9.64";
+static const char *APP_VER             = "oled-9.65";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -10474,6 +10476,15 @@ void loop() {
     String subLine;
     int nl = raw.indexOf('\n');
     if (nl >= 0) { subLine = raw.substring(nl + 1); raw = raw.substring(0, nl); }
+    // oled-9.65：诊断——每 10 秒记录一次「有没有收到字幕行 / 当前是否电台」。
+    // 排查「服务端有字幕但屏上不显示」时看设备日志里的 [pend]/[sub] 两行即可。
+    {
+      static uint32_t lastPendLog = 0;
+      if (millis() - lastPendLog > 10000) {
+        lastPendLog = millis();
+        espEvent("[pend] len=%u sub=%d radio=%d", (unsigned)raw.length(), subLine.length() ? 1 : 0, musicIsRadio ? 1 : 0);
+      }
+    }
     int p = raw.indexOf('|');
     String job = p == 24 ? raw.substring(0, p) : String();
     if (job.length()) {
@@ -10633,6 +10644,8 @@ void loop() {
             radioSubActive = true;
             radioSubUntil = millis() + 15000;
             musicScreenUntil = 0;   // 字幕优先，别让音乐屏的 5s 提示盖回来
+            espEvent("[sub] show seq=%u own=%d st=%d off=%d", (unsigned)seq,
+                     musicOwnsAmp ? 1 : 0, streamActive ? 1 : 0, screenOff ? 1 : 0);
             // oled-9.64：屏已熄时，新字幕自动点亮（长时间无人时 PIR 可能已把屏关掉）。
             if (screenOff) wakeScreen();
             else drawMain();
