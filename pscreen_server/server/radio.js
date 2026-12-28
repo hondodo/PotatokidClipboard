@@ -102,7 +102,7 @@ function createRadioStreamService({
                     log,
                 });
             }
-            if (!subtitleTap) subtitleTap = subtitleEngine.createTap(chunk => pseudoStream.feed(chunk));
+            if (!subtitleTap) subtitleTap = subtitleEngine.createTap(chunk => { if (pseudoStream) pseudoStream.feed(chunk); });
             if (!subtitleTap.running) subtitleTap.start();
             return subtitleTap;
         }
@@ -467,6 +467,16 @@ function attachRadio(app, opts) {
             } catch (e) { if (!res.headersSent) res.status(400).end(); else res.end(); }
         });
         app.get('/api/admin/radio/stats', requireAdmin, (req, res) => jsonOk(res, { sessions: service.stats() }));
+        // 后台试听弹窗的实时字幕：复用试听会话的伪流式字幕页（不经过设备轮询），
+        // 轮询时顺带 ensureSubtitleTap()，所以开启字幕后试听也能直接看到识别效果。
+        app.get('/api/admin/radio/preview-subtitle', requireAdmin, (req, res) => {
+            const id = String(req.query.station || '');
+            const page = subtitleOn ? service.subtitleFor(id) : null;
+            jsonOk(res, {
+                enabled: subtitleOn, debounce: subtitleDebounceOn,
+                text: page && page.text ? page.text : '', seq: page ? page.seq : 0,
+            });
+        });
         // 全局字幕开关：开启后设备轮询 /music/pending?sub=1 才会触发旁路识别。
         app.get('/api/admin/radio/settings', requireAdmin, (req, res) => jsonOk(res, { subtitle: subtitleOn, subtitleDebounce: subtitleDebounceOn }));
         app.post('/api/admin/radio/settings', requireAdmin, wrap((req, res) => {

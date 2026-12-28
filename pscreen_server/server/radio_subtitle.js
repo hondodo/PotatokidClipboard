@@ -330,7 +330,7 @@ function createSubtitleEngine({
             let errTail = '';
             if (c.stderr) c.stderr.on('data', d => { errTail = (errTail + d).slice(-300); });
             log('[radio-sub] tap start pid=' + (c.pid || '?'));
-            c.stdout.on('data', chunk => { if (chunk && chunk.length) onChunk(chunk); });
+            c.stdout.on('data', chunk => { if (child === c && !stopping && chunk && chunk.length) onChunk(chunk); });
             const done = () => {
                 if (child !== c) return;
                 child = null;

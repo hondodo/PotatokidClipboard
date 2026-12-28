@@ -380,13 +380,31 @@ async function previewRadio(id) {
   const root = document.createElement('div'); root.id = 'radio-list-preview';
   root.innerHTML = `<div class="overlay"><div class="card dialog" role="dialog" aria-modal="true" aria-labelledby="radio-list-preview-title">
     <div class="dialog-head"><h3 id="radio-list-preview-title">试听 · ${esc(st?.name || '电台')}</h3><button type="button" class="icon-btn" data-close aria-label="关闭">×</button></div>
-    <div class="dialog-body"><p data-status role="status">正在连接…</p><audio controls preload="none" style="width:100%"></audio><p class="hint">这是本机浏览器试听，不是设备播放。停止或关闭将断开试听请求。</p></div>
+    <div class="dialog-body"><p data-status role="status">正在连接…</p><audio controls preload="none" style="width:100%"></audio>
+      <div class="radio-preview-sub" data-subtitle-wrap><div class="hint" data-subtitle-hint>正在获取字幕…</div><div data-subtitle-text class="radio-preview-subtext" aria-live="polite"></div></div>
+      <p class="hint">这是本机浏览器试听，不是设备播放。停止或关闭将断开试听请求。</p></div>
     <div class="dialog-foot"><button type="button" class="btn" data-stop>停止试听</button><button type="button" class="btn" data-retry>重新试听</button><button type="button" class="btn" data-close>关闭</button></div>
   </div></div>`;
   document.body.appendChild(root);
   const audio = root.querySelector('audio'), status = root.querySelector('[data-status]');
-  let active = false;
-  const stop = () => { active = false; if (radioPreviewAudio === audio) stopRadioPreview(); status.textContent = '试听已停止'; };
+  const subHint = root.querySelector('[data-subtitle-hint]'), subText = root.querySelector('[data-subtitle-text]');
+  let active = false, subTimer = null, subSeq = 0, subInFlight = false;
+  const stopSubtitlePoll = () => { if (subTimer) { clearInterval(subTimer); subTimer = null; } };
+  const pollSubtitle = async () => {
+    if (!active || subInFlight) return;
+    subInFlight = true;
+    try {
+      const data = await api('/api/admin/radio/preview-subtitle?station=' + encodeURIComponent(id));
+      if (!active) return;
+      if (!data.enabled) { subHint.textContent = '字幕未开启（上方「播放时生成字幕」打开后这里会自动出现字幕）'; subText.textContent = ''; subSeq = 0; return; }
+      const text = data.text || '';
+      subHint.textContent = text ? ('实时字幕（' + (data.debounce ? '防抖开' : '防抖关') + ' · 第 ' + (data.seq || 0) + ' 版）') : '正在识别，稍候…';
+      if ((data.seq || 0) !== subSeq || text !== subText.textContent) { subSeq = data.seq || 0; subText.textContent = text; }
+    } catch (_) {
+      if (active) subHint.textContent = '字幕获取失败（不影响试听声音）';
+    } finally { subInFlight = false; }
+  };
+  const stop = () => { active = false; stopSubtitlePoll(); if (radioPreviewAudio === audio) stopRadioPreview(); status.textContent = '试听已停止'; };
   const close = () => { stop(); root.remove(); };
   root.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', close));
   root.querySelector('[data-stop]').addEventListener('click', stop);
@@ -397,10 +415,13 @@ async function previewRadio(id) {
   }
   audio.addEventListener('error', () => { if (active) status.textContent = `试听失败：代码 ${audio.error?.code || '未知'} ${audio.error?.message || ''}`; });
   function start() {
-    stopRadioPreview(); active = true; radioPreviewAudio = audio;
+    stopRadioPreview(); stopSubtitlePoll(); active = true; radioPreviewAudio = audio;
+    subSeq = 0; subText.textContent = ''; subHint.textContent = '正在获取字幕…';
     status.textContent = '正在连接…';
     audio.src = '/api/admin/radio/preview?station=' + encodeURIComponent(id);
     audio.play().catch(e => { if (active && e.name !== 'AbortError') status.textContent = `未能开始播放：${e.name} ${e.message}`; });
+    pollSubtitle();
+    subTimer = setInterval(pollSubtitle, 1200);
   }
   start();
 }

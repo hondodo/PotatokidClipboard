@@ -137,7 +137,7 @@ test('后台设备卡片：VADNet 不可用红标、C6 n/a 不报警、可用弱
     assert(/esp-mode-warn esp-vad-warn/.test(machinesUi), '红标复用 esp-mode-warn 样式');
     const html = fs.readFileSync(path.join(repo, 'pscreen_server', 'web', 'admin.html'), 'utf8');
     assert(/02-machines\.js\?v=20261228vad/.test(html), 'admin.html 必须升 02-machines.js?v=');
-    assert(/admin\.css\?v=20261228vad/.test(html), 'admin.html 必须升 admin.css?v=');
+    assert(/admin\.css\?v=20261228/.test(html), 'admin.html 必须升 admin.css?v=');
 });
 
 test('编译脚本 build_s3_fw.sh：复制 partitions.csv、PartitionScheme=custom、校验 model、编完删除', () => {

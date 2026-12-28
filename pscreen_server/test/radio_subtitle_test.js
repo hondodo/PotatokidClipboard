@@ -241,6 +241,9 @@ test('旁路 ffmpeg：关闭时不 spawn；开启后 PCM 交给 onChunk；stop �
     assert.equal(child.stdin.ended, true);
     assert.equal(child.killed, true);
     assert.equal(tap.running, false);
+    // 停掉后旧进程残留的 stdout 不能再喂给状态机（曾导致 pseudoStream 已置 null 时 .feed 抛 TypeError）。
+    child.stdout.emit('data', Buffer.alloc(6400, 2));
+    assert.equal(chunks.length, 1, 'stop 之后不再回调 onChunk');
 });
 
 test('STT 请求：16k WAV 上传并回调结果；并发上限生效', async () => {

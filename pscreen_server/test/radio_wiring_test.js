@@ -62,6 +62,18 @@ test('电台字幕防抖开关：后台页面/脚本/服务端设置三处接线
     assert(!/createPageQueue/.test(sub), '旧 5s 分页队列已移除');
 });
 
+test('试听弹窗实时字幕：管理员接口 + 弹窗轮询接线齐全', () => {
+    const r = read('radio.js');
+    const js = fs.readFileSync(path.join(__dirname, '..', 'web', 'admin_js', '19-radio.js'), 'utf8');
+    const css = fs.readFileSync(path.join(__dirname, '..', 'web', 'admin.css'), 'utf8');
+    has(r, /app\.get\('\/api\/admin\/radio\/preview-subtitle', requireAdmin/, '试听字幕轮询接口');
+    has(r, /service\.subtitleFor\(id\)/, '接口复用会话字幕页（会触发 ensureSubtitleTap）');
+    has(js, /preview-subtitle\?station=/, '弹窗轮询试听字幕');
+    has(js, /data-subtitle-text/, '弹窗有字幕显示区');
+    has(js, /setInterval\(pollSubtitle, 1200\)/, '按固件同样 1.2s 节奏轮询');
+    has(css, /\.radio-preview-subtext/, '字幕文本样式');
+});
+
 test('ffmpeg 用 /opt/pk-audio-tools 显式路径 + LD_LIBRARY_PATH（不依赖 PATH）', () => {
     const s = read('radio.js');
     has(s, /\/opt\/pk-audio-tools/, '显式工具根路径');
