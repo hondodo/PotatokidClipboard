@@ -7,9 +7,19 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.68（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.68"/, 'APP_VER 必须是 oled-9.68');
-    assert(!/APP_VER\s*=\s*"oled-9\.6[1234567]"/.test(fw), '不得残留 9.61~9.67');
+test('版本号为 oled-9.70（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.70"/, 'APP_VER 必须是 oled-9.70');
+    assert(!/APP_VER\s*=\s*"oled-9\.6[1-9]"/.test(fw), '不得残留 9.61~9.69');
+});
+
+test('电台字幕页标题行：电台名 + 时间 + 直播中，超宽走跑马灯', () => {
+    has(/subHead \+= " 直播中"/, '标题行要带「直播中」');
+    has(/String subHead = musicScreenName\[0\] \? String\(musicScreenName\)/, '标题行取当前电台名');
+    has(/if \(barTime\.length\(\)\) \{ subHead \+= " "; subHead \+= barTime; \}/, '时间取服务端下发的 HH:MM');
+    has(/drawTextPage\(subHead\.c_str\(\), "", radioSubText\)/, '字幕页改用组合标题，去掉 LIVE 右标');
+    // 标题超宽要交给现有滚动 tick（scrScrollRows 位 0 + phaseTitle）
+    has(/marqueeLine\(String\(left\), 3, 11, titlePx, phaseTitle, true\)/, '标题行用跑马灯绘制');
+    has(/scrScrollRows = \(utf8Width\(String\(left\)\) > titlePx\) \? 1u : 0u;/, '超宽时置滚动位');
 });
 
 test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {

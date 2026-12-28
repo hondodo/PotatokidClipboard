@@ -489,9 +489,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //              后台设备卡片红标。
 //           3) 分区契约写入 docs/esp32s3-host-partitions.md、rules.md、esp_devices/README.md：
 //              不得自行删改分区（尤其 model 分区），线刷禁用 merged.bin 整片写。
+// oled-9.70：电台字幕页标题行改版——原来是固定「电台字幕  LIVE」，现在显示
+//           「电台名 时间 直播中」（时间取服务端 TIME 下发的 HH:MM，没有就省略），
+//           标题超宽时按 12px 行高跑马灯滚动；下面 4 行正文的滚动/翻页逻辑不变。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.69";
+static const char *APP_VER             = "oled-9.70";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7860,9 +7863,16 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
   if (!oledOk || screenOff) return;
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-  drawTextCN(3, 11, left);
-  u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, right);
-  u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  // oled-9.70：标题行改成「电台名 时间 直播中」，超宽走跑马灯（相位由 drawScreen 的滚动 tick 推进）。
+  // 右侧标签存在时给它留出 96px 起的 32px，只在左侧 90px 内滚。
+  const int titlePx = (right && *right) ? 90 : 122;
+  static String titleCache;
+  if (titleCache != left) { titleCache = left; phaseTitle = 0; rowPhaseAt[0] = millis(); }
+  marqueeLine(String(left), 3, 11, titlePx, phaseTitle, true);
+  if (right && *right) {
+    u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, right);
+    u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+  }
   char line[64] = {0}; size_t used = 0; int row = 0;
   const char *s = text;
   while (*s && row < 4) {
@@ -7881,7 +7891,8 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
     used += n; s += n;
   }
   if (used && row < 4) drawTextCN(3, 24 + row * 13, line);
-  scrScrollRows = 0; u8g2.sendBuffer();
+  scrScrollRows = (utf8Width(String(left)) > titlePx) ? 1u : 0u;
+  u8g2.sendBuffer();
 }
 
 static void radioSubtitleClear() {
@@ -8339,7 +8350,11 @@ void drawMain() {
         espEvent("[sub] branch seq=%u", (unsigned)radioSubSeq);
       }
     }
-    drawTextPage("电台字幕", "LIVE", radioSubText);
+    // oled-9.70：标题行 = 电台名 + 时间 + 直播中（超宽由 drawTextPage 跑马灯显示）。
+    String subHead = musicScreenName[0] ? String(musicScreenName) : String("电台");
+    if (barTime.length()) { subHead += " "; subHead += barTime; }
+    subHead += " 直播中";
+    drawTextPage(subHead.c_str(), "", radioSubText);
     return;
   }
   // oled-9.10：音乐屏默认只在状态变化时短暂提示（musicScreenUntil），不长期占屏；
