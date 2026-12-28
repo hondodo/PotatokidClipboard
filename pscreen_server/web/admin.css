@@ -1418,3 +1418,6 @@
     /* oled-7.76 内存水位：正常用弱化色，堆/栈吃紧时标红提醒。 */
     .esp-mem { font-size: 12px; color: var(--muted-2); font-variant-numeric: tabular-nums; }
     .esp-mem.esp-mem-warn { color: var(--danger); }
+    /* oled-9.69 VADNet 状态：正常弱化显示模型名，不可用时复用 esp-mode-warn 红标。 */
+    .esp-vad { font-size: 12px; color: var(--muted-2); }
+    .esp-vad-warn { font-size: 12px; }

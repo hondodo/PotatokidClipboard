@@ -170,13 +170,28 @@ tar -xzf /tmp/arduino-cli.tgz -C ~/.local/bin arduino-cli
 
 ## 4. 编译与烧录
 
+**S3 主机（16MB Flash，oled-9.69 起）必须先让 sketch 目录有 `partitions.csv` 并用 `PartitionScheme=custom`**：
+分区表源文件是 `firmware/potatokid_esp/partitions_s3.csv`，完整契约（各分区用途、`model` 分区与 `srmodels.bin` 线刷、禁用 `merged.bin`）见
+[`docs/esp32s3-host-partitions.md`](../docs/esp32s3-host-partitions.md)，改分区前必读。最简单是直接跑脚本（自动复制/编译/校验/删除）：
+
 ```bash
-~/.local/bin/arduino-cli compile --upload -p /dev/ttyACM0 \
-  --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs \
-  /home/honghao/codes/PotatokidClipboard/esp_devices/firmware/potatokid_esp
+# 编译机 100.83.142.107 上：
+bash esp_devices/tools/build_s3_fw.sh          # 产物在 ~/firmware-artifacts/oled-<版本>/
 ```
 
-板卡选项说明：
+手动编译等价写法（**编完必须删掉临时 `partitions.csv`**）：
+
+```bash
+cp esp_devices/firmware/potatokid_esp/partitions_s3.csv esp_devices/firmware/potatokid_esp/partitions.csv
+~/.local/bin/arduino-cli compile \
+  --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=custom \
+  --build-path ~/build-s3-custom \
+  --output-dir ~/firmware-artifacts/oled-<版本> \
+  /home/honghao/codes/PotatokidClipboard/esp_devices/firmware/potatokid_esp
+rm -f esp_devices/firmware/potatokid_esp/partitions.csv
+```
+
+板卡选项说明（S3 主机）：
 
 | 选项 | 值 | 原因 |
 |---|---|---|
@@ -184,10 +199,14 @@ tar -xzf /tmp/arduino-cli.tgz -C ~/.local/bin arduino-cli
 | `PSRAM` | `opi` | WROOM-2 系列 8MB PSRAM |
 | `CDCOnBoot` | `default`（关闭） | 走 CH343 串口，Serial 输出到 UART0 |
 | `UploadSpeed` | `921600` | CH343 稳定档位 |
-| `PartitionScheme` | `no_fs` | app0/app1 各 2MB（双 OTA 槽）。默认分区只有 1.25MB，装不下中文字库；`huge_app` 有 3MB 但没有 OTA 槽 |
+| `PartitionScheme` | `custom` | 用 sketch 目录的 `partitions.csv`（来自 `partitions_s3.csv`）：4MB `app0`/`app1` + `model` 0x810000/0x3E0000 + `coredump` + `storage`；`upload.maximum_size=16777216` 不再按内置方案卡大小 |
 
-`no_fs` 没有文件系统分区，本项目不用；NVS 起始地址不变，换分区后 WiFi / 控制端地址等配置都保留。
-**首次从其它分区方案切换时仍需 USB 烧录一次**，之后即可远程 OTA。
+> 旧写法 `PartitionScheme=no_fs`（app 各 2MB）在 9.68 繁体字库加入后只剩约 70KB 余量，**S3 主机不再使用**；它没有 `model` 分区，会让 VADNet 失效。
+
+`nvs`（0x9000/0x5000）在所有方案里位置相同，换分区后 WiFi / 控制端地址等配置都保留。
+**换分区表后需要 USB 线刷一次**（`0x8000 partitions.bin` + `0x810000 srmodels.bin` + app），之后即可远程 OTA；线刷命令见分区文档，**严禁用 `merged.bin` 整片刷写**。
+
+**C6 从机（4MB Flash）完全不同，不动**：内置 `no_fs`，FQBN `esp32:esp32:esp32c6:FlashSize=4M,PartitionScheme=no_fs`（app 各 `0x1F0000`），编译时 sketch 目录**不能**有 `partitions.csv`；C6 库里没有 esp-sr，固件里 VADNet 走 `#if !defined(CONFIG_IDF_TARGET_ESP32C6)` 空实现，不参与录音/提问。
 
 串口日志：
 
@@ -325,11 +344,15 @@ GPIO 只有 3.3V / 几 mA，只能给信号，不能直接带负载。常规做�
 2. 编译导出 bin（OTA 只需要 app 镜像，不要 `merged.bin`）：
 
    ```bash
+   # S3 主机：先复制 partitions.csv 并用 PartitionScheme=custom（或直接 bash esp_devices/tools/build_s3_fw.sh）
+   cp esp_devices/firmware/potatokid_esp/partitions_s3.csv esp_devices/firmware/potatokid_esp/partitions.csv
    ~/.local/bin/arduino-cli compile \
-     --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs \
-     --output-dir /tmp/fw_out \
+     --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=custom \
+     --build-path ~/build-s3-custom \
+     --output-dir ~/firmware-artifacts/oled-<版本> \
      /home/honghao/codes/PotatokidClipboard/esp_devices/firmware/potatokid_esp
-   # 产物：/tmp/fw_out/potatokid_esp.ino.bin
+   rm -f /home/honghao/codes/PotatokidClipboard/esp_devices/firmware/potatokid_esp/partitions.csv
+   # 产物：~/firmware-artifacts/oled-<版本>/potatokid_esp.ino.bin（OTA 只需要 app 镜像，不要 merged.bin）
    ```
 
 3. 管理页 `/admin` → **设备状态** → 「固件升级」→ 选 `potatokid_esp.ino.bin`，
@@ -347,7 +370,7 @@ GPIO 只有 3.3V / 几 mA，只能给信号，不能直接带负载。常规做�
 注意：
 
 - 版本号必须与固件内 `APP_VER` 一致，否则升级后仍会提示（设备只做字符串比对）；
-- OTA 依赖双 app 槽，`no_fs`/`min_spiffs` 可用，`huge_app` 不行；
+- OTA 依赖双 app 槽：S3 主机用 `partitions_s3.csv`（`PartitionScheme=custom`，app 各 4MB，含 `model` 分区，**不得删 model**），C6 用 `no_fs`；`huge_app` 不行；
 - 升级中途断电不会变砖：旧固件仍在另一个槽，重新上电会回滚；
 - 设备侧接口：`GET /api/device/firmware/latest?format=text` → `version|size|sha256|notes`，
   `GET /api/device/firmware/download` 下载 bin。
@@ -361,7 +384,8 @@ GPIO 只有 3.3V / 几 mA，只能给信号，不能直接带负载。常规做�
 | 亮屏后正文空白、只剩顶栏页码和 IP | ≤`oled-3.2` 的 bug：`NetSnapshot` 标量未初始化，感应心跳那条不拉页面的路径会发布「状态沿用上一轮、文本全空」的假快照，把正文刷成空白。`oled-3.3` 已修（补默认值 + 感应上报不再顺延 60 秒心跳） |
 | 按键名称显示乱码 | 控制项名是中文，必须用 UTF-8 中文字库 + `drawUTF8`（当前固件用 `u8g2_font_wqy12_t_gb2312`）；生僻字不在 GB2312 内可换 `u8g2_font_wqy12_t_chinese2/3` |
 | 设置页没有「立即升级」 | 服务端还没发布固件（admin →「固件升级」上传），或已发布版本与设备 `APP_VER` 相同 |
-| 升级失败 | 看串口 `[ota] failed code=...`；常见是分区不是 `no_fs`/`min_spiffs`（无双槽）、服务端 bin 被撤回、设备访问不到控制端地址 |
+| 升级失败 | 看串口 `[ota] failed code=...`；常见是分区不是双 app 槽（S3 主机应为 `partitions_s3.csv` + `custom`、C6 为 `no_fs`）、服务端 bin 被撤回、设备访问不到控制端地址 |
+| 提问时屏幕提示「VADNet 不可用 / 模型分区缺失」/ 日志 `[vad] sr FAIL err=no-model` | 分区表没有 `model` 分区（0x810000/0x3E0000）或未烧 `srmodels.bin`；按 [`docs/esp32s3-host-partitions.md`](../docs/esp32s3-host-partitions.md) 线刷分区表 + `srmodels.bin`（**禁用 `merged.bin`**）；固件已删除本地 RMS VAD，不会静默降级 |
 | 串口无输出 | 确认板卡选项 `CDCOnBoot=default`，端口为 `/dev/ttyACM0` |
 | 连不上 WiFi | 只支持 2.4GHz；确认热点名称密码；等 15 秒自动进配网热点 |
 | 局域网设置页打不开 | 需要 Basic Auth（`secrets.h` 的口令）；确认设备和电脑在同一网段 |

@@ -1,12 +1,32 @@
-# ESP32-S3（16MB Flash）分区表：给繁体字库/后续功能留空间的 4MB 双 OTA 槽。
-# 用法：编译 S3 前把它复制成同目录的 partitions.csv（Arduino 核心会自动采用），
-# 编 C6 前务必删掉 partitions.csv（C6 只有 4MB Flash，用不了这张表）。
+# ESP32-S3 主机（16MB Flash）分区表：4MB 双 OTA 槽 + 3.9MB VADNet 模型分区。
+#
+# 【铁律】分区表是固件 / 模型 / OTA 的硬件契约：
+#   1) 严禁自行删除 model 分区（VADNet 模型，删了 VADNet 立刻失效）；任何分区改动必须用户明确同意并说明；
+#   2) 改表必须同步更新本文件、rules.md 与 esp_devices/README.md，并重新线刷分区表；
+#   3) 换表或线刷后必须重新烧 srmodels.bin 到 model 分区（0x810000），否则 VADNet 失效；
+#   4) 严禁用 merged.bin 整片刷写（16MB 整片写会把 model 分区擦成 0xFF）。
+# 适用：仅 S3 主机（esp32s3，16MB Flash）。C6 是 4MB Flash，用内置 no_fs（app 各 0x1F0000），
+#       绝不能套用本表；从机与主机同芯片同表，但 C6 轨不适用。
+# 用法：编译 S3 前复制成同目录 partitions.csv（Arduino 核心 prebuild 钩子自动采用），
+#       并用 PartitionScheme=custom（否则大小检查仍按内置方案的 upload.maximum_size）。
+#       编完 / 编 C6 前删掉 partitions.csv。推荐直接用 esp_devices/tools/build_s3_fw.sh。
+# 刷写：partitions.bin 写 0x8000；srmodels.bin 写 model 分区偏移 0x810000。
 # nvs 位置与原来一致（0x9000/0x5000），刷这张表不会丢 WiFi 与设备配置。
+#
+# 分区用途（总 16MB = 0x1000000）：
+#   nvs      0x9000   0x5000   WiFi / 设备配置 / 校准
+#   otadata  0xe000   0x2000   OTA 启动槽选择
+#   app0     0x10000  0x400000 4MB 主固件槽（繁体字库后 bin 约 1.9MB，余量约 2MB）
+#   app1     0x410000 0x400000 4MB OTA 备用槽
+#   model    0x810000 0x3E0000 3.875MB esp-sr VADNet 模型（srmodels.bin，3340296B，含 vadnet1_medium）
+#   coredump 0xBF0000 0x10000  64KB 崩溃现场
+#   storage  0xC00000 0x400000 4MB 预留（当前固件未挂载文件系统）
 #
 # Name,   Type, SubType, Offset,   Size,     Flags
 nvs,      data, nvs,     0x9000,   0x5000,
 otadata,  data, ota,     0xe000,   0x2000,
 app0,     app,  ota_0,   0x10000,  0x400000,
 app1,     app,  ota_1,   0x410000, 0x400000,
-coredump, data, coredump,0x810000, 0x10000,
-storage,  data, spiffs,  0x820000, 0x7E0000,
+model,    data, spiffs,  0x810000, 0x3E0000,
+coredump, data, coredump,0xBF0000, 0x10000,
+storage,  data, spiffs,  0xC00000, 0x400000,

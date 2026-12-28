@@ -33,11 +33,16 @@
 #include <new>          // placement new：PSRAM 上的对象要显式构造
 #include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
 // 乐鑫官方语音前端（esp-sr，随 esp32 core 3.3.12 预编译提供，无需额外装库）
+#if !defined(CONFIG_IDF_TARGET_ESP32C6)
+#define HAVE_ESP_SR 1
 extern "C" {
 #include "esp_vadn_iface.h"
 #include "esp_vadn_models.h"
 #include "model_path.h"
 }
+#else
+#define HAVE_ESP_SR 0
+#endif
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
 // Edge Impulse 关键词模型（本地 Arduino 库，离线推理）。
 // 注意：该头文件会 undef Arduino 的 min/max 宏，本文件后面仍在用 min()，这里补回。
@@ -476,9 +481,17 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           固件随附 11027 个 12×12 繁体点阵（trad_font.h，约 280KB），
 //           绘制时按字回退（drawTextCN），字宽仍按 12px，跑马灯与换行逻辑不变。
 //           配套：两台 S3 已改用 4MB 双 OTA 槽分区，装得下而且留有余量。
+// oled-9.69：恢复 VADNet + 删除本地 RMS 回落。
+//           1) partitions_s3.csv 加回 model 分区（0x810000/0x3E0000，放 srmodels.bin），
+//              coredump 挪 0xBF0000、storage 挪 0xC00000/0x400000；C6 仍用内置 no_fs（4MB）不动。
+//           2) 固件删除本地 RMS 阈值 VAD（aiVadFeed 回落分支与全部 RMS 常量/状态），只保留官方 VADNet；
+//              模型缺失不再静默降级：开机自检 + 心跳 vad 字段 + 按键/远程触发屏幕提示「VADNet 不可用」，
+//              后台设备卡片红标。
+//           3) 分区契约写入 docs/esp32s3-host-partitions.md、rules.md、esp_devices/README.md：
+//              不得自行删改分区（尤其 model 分区），线刷禁用 merged.bin 整片写。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.68";
+static const char *APP_VER             = "oled-9.69";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -2762,6 +2775,8 @@ void reportToServer(bool isRegister) {
           ",\"i2s\":" + String((unsigned long)stkFree(ampI2sTaskH)) +
           ",\"ota\":" + String((unsigned long)stkFree(otaWatchTaskH)) +
           ",\"loop\":" + String((unsigned long)gLoopStackFree) + "}}";
+  // oled-9.69：VADNet 模型自检状态（后台设备卡片红标「VADNet 不可用」）。
+  body += ",\"vad\":" + srVadJson();
   body += ",\"cfgNow\":{\"role\":\"" + deviceRole + "\",\"master\":\"" + masterMac + "\"";
   body += ",\"auto\":" + String(autoUpdate ? 1 : 0);
   body += ",\"sleep\":" + String(sleepSeconds);
@@ -4881,56 +4896,19 @@ void kwsService() {
   kwsInRun();
 }
 
-// ============ 实验：智能提问的本地静音检测（oled-7.97） ============
-// 只服务「智能提问（自动检测静音提交）」这一个动作码：采集期间按 ~40ms 窗口做
-// 40Hz 高通后算 RMS，与自适应噪声底比较，判断「在说话 / 说完了」。
-// 纯本地计算，不联网、不新增任务与大缓冲；判定过程打 [vad] 日志便于按现场调阈值。
-static const uint16_t AI_VAD_WIN        = 640;    // 40ms @16kHz 一个判定窗
-// oled-9.46：实测远场主麦 RMS 峰值只有 74~94，卡在旧的 80 下限附近且断续，
-// 凑不满连续 8 窗 → 8 秒 no-speech 丢弃；安静环境噪声底仅 15~39，下限降到 55
-// 后远场人声能稳定越过，同时仍远高于噪声底，不会误把静音当说话。
-static const float    AI_VAD_MIN_RMS    = 55.0f;
-// oled-9.47：把「开口阈值」和「收尾/保持阈值」拆开。
-// 开口仍用动态 thr（下限 55、硬上限 65），保证 70~94 的远场弱声能触发；
-// 收尾/保持用独立高阈值 80——实测 9.46 用同一个 55 门限时，56~85 的低电平
-// 环境声/混响都高于它，被当成「还在说话」反复清零静音计时，一次提问拖到
-// 23 秒、STT 拿到混合音频识别错。抬到 80 后这些低电平窗口不再清零。
-// 噪声倍数保持 2.4，只给 thr 加硬上限 65，防止 noise 升高时 noise×2.4 把远场挡住。
-static const float    AI_VAD_HARD_MAX_RMS = 65.0f; // oled-9.47：判定 thr 硬上限（不是噪声底上限）
-static const float    AI_VAD_HOLD_RMS   = 80.0f; // oled-9.47：收尾/保持阈值，高于开口阈值
-static const float    AI_VAD_NOISE_MULT = 2.4f;   // 降低电视背景下噪声底对远场人声的压制
-static const float    AI_VAD_MAX_RMS    = 190.0f; // 动态噪声底上限，避免右侧电视把阈值抬高
-// oled-9.49：远场人声在 55~170 之间起伏，旧的三档计数器（强/弱/超弱）每逢跨档
-// 就把另外两个归零，导致任何一个计数都攒不满连续窗口 → 8 秒 no-speech，必须贴着说。
-// 改为「单一计数 + 1 秒滑动窗口累计」：只要 1 秒内累计命中足够窗口就认开口，
-// 容忍音节间隙；单个噪声尖峰在 1 秒内攒不够数，仍不会误触发。
-static const uint8_t  AI_VAD_OPEN_HITS   = 6;   // 1 秒窗口内累计 6 窗（240ms 有效语音）即认开口
-static const uint32_t AI_VAD_OPEN_WINDOW = 1000; // 累计窗口长度（ms），滑动；超时的命中不计
+// ============ 智能提问的静音检测：只用官方 esp-sr VADNet（oled-9.69） ============
+// oled-9.69：彻底删除本地 RMS 阈值 VAD（aiVadFeed 回落分支、噪声底、阈值/命中窗口全部删掉）。
+// 现在唯一判定来源是 VADNet（libvadnet，模型在独立 model 分区，srmodels.bin 线刷到 0x810000）。
+// 模型分区缺失/加载失败时绝不静默降级：开机自检、心跳 vad 字段、按键/远程触发三处立刻报错，
+// 后台设备卡片红标「VADNet 不可用」，避免像 12-27 那样悄悄退回不可靠的本地 VAD。
+// 保留的常量只是 VADNet 收尾参数（最短说话、一直没说话、开场守卫）。
 static const uint32_t AI_VAD_MIN_SPEECH_MS = 300; // 至少说够 300ms 才允许自动收尾
-// 1200ms 依据历史语音实测：句内停顿 p50=280ms、p90=780ms、p95=1060ms，
-// 900ms 会切在 40% 的历史录音里出现过的句中停顿上；1200ms 覆盖 p95。
-static const uint32_t AI_VAD_SILENCE_MS = 1200;   // 说完后连续静音多久自动提交
 static const uint32_t AI_VAD_NO_SPEECH_MS = 8000; // 一直没检测到说话：取消本次提问
-// oled-9.29：15s 硬上限已移除（AI_VAD_MAX_SPEECH_MS），提问时长恢复由 recMaxSec(30s) 控制。
-// oled-7.99：判定的高通从 40Hz 提到 100Hz。上传音频仍走 recPostProcess 的 40Hz，
-// 这里只影响「判定用」的 RMS——麦克风上电后的近直流漂移（实测约 7Hz）过 40Hz 一阶
-// 高通还剩 116 的 RMS，压在固定下限 90 上，会被当成一直在说话。
-static const float    AI_VAD_HP_HZ      = 100.0f;
-// 开局守卫：上电瞬态（直流台阶）必然把前几个窗口顶过阈值，这段时间只学噪声底，
-// 不累计开口命中。7.97/7.98 的每条录音都在 105ms 被误判成「开口」。
-static const uint32_t AI_VAD_GUARD_MS   = 120; // oled-9.32：40→120，隔离麦克风上电瞬态
-// 现场：40ms 保护窗只挡了第一窗，第二/三窗仍是启动瞬态，rms 高达 370（9.31 有补偿后被放大），
-// 两窗连超门限直接判成「已开口」→ 8 秒取消失效、静音收尾又从 0 开始算。
-// 采集期每秒打一行 [vad] stat，事后按现场对阈值。
-static const uint32_t AI_VAD_STAT_MS    = 1000;
-
-// oled-9.55：这里原来是一整套双麦 NLMS 自适应对消（参考麦=右声道、主麦=左声道、
-// 48 抽头权重、方向自检、VAD 电平补偿）。现场结论是电视声靠 VADNet 自己就能滤掉，
-// AEC 反而把人声一起消掉（离远点就听不见），已整段删除；采集只取左声道单声道。
+static const uint32_t AI_VAD_GUARD_MS   = 120;    // 开场守卫：隔离麦克风上电瞬态
 
 // aiStopReason：0=手动/超时，1=静音自动提交，2=一直没说话，3=连续说话超硬上限(oled-9.26，9.29已移除不再产生)。
 static uint8_t  aiStopReason = 0;
-// oled-8.03：本地 VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
+// oled-8.03：VAD 静音自动提交的时刻（ms）。按键手势有 500ms 双击等待，
 // 用户「说完再按一次」想兜底提交时，VAD 可能已经抢先自动提交了；这补按会在
 // 等待窗口结束后才派发到 handleRecAction，那时已经是空闲态 → 被当成新一轮提问。
 // 用这个时间戳在窗口内忽略那一下补按。0=还没发生过自动提交。
@@ -4942,51 +4920,10 @@ static uint32_t aiAutoStopAt = 0;
 static const uint32_t AI_AUTOSTOP_GUARD_MS = 2000;
 static bool     aiAutoPending = false;   // 动作码设置的「本次开启静音检测」标记
 static bool     aiVadAuto = false;       // 本次采集是否处于静音检测模式
-static bool     aiVadSpeech = false;
-// oled-9.49：单一开口判定 = 1 秒滑动窗口内累计命中窗数。用环形时间戳记录每个
-// 命中窗的墙钟，统计时丢弃超过 AI_VAD_OPEN_WINDOW 的旧命中，容忍音节间隙。
-// 窗口容量 = 1 秒 / 40ms = 25 个槽，固定小数组，无堆分配、无新任务。
-static const uint8_t  AI_VAD_HIT_SLOTS = 25;
-static uint32_t aiVadHitAt[AI_VAD_HIT_SLOTS];
-static uint8_t  aiVadHitHead = 0;
-static uint8_t  aiVadHitCount = 0;
-static uint32_t aiVadSpeechMs = 0;       // 累计说话时长，太短（咳一声）不触发自动收尾
-static uint32_t aiVadSilentSince = 0;
-// oled-9.33：语音峰值跟随值。每窗取 rms 峰值、按 1/4 门限衰减，用于容忍音节间 200ms 的起伏，
-// 替代 9.32 的 aiVadRunAbove（要求连续 2 窗超 1.25 倍门限，现场语音窗大半只有 60~117 达不到）。
-static float    aiVadKeepPeak = 0.0f;
-static uint32_t aiVadStatAt = 0;         // 上一次 [vad] stat 的墙钟（oled-7.99）
-static uint16_t aiVadAccN = 0;
-static float    aiVadAccSq = 0.0f;
-static float    aiVadNoise = 0.0f;
-static float    aiVadHpY = 0.0f;
-static int32_t  aiVadHpX = 0;
-static bool     aiVadHpInit = false;
+static bool     srReady = false;        // VADNet 模型实例已建好（本次采集；C6 恒 false）
+static const char *srErr = "";          // VADNet 不可用原因：no-model / no-vadnet / no-handle / create / nomem
 
-// oled-9.49：记录一次「超阈值命中」的墙钟（相对采集起点）。
-// 环形缓冲固定 25 槽（1 秒 / 40ms），写满后覆盖最旧的，无堆分配。
-static void aiVadHitMark(uint32_t now) {
-  aiVadHitAt[aiVadHitHead] = now + 1;  // +1 区分「未用过(0)」与「0ms 时刻命中」
-  aiVadHitHead = (aiVadHitHead + 1) % AI_VAD_HIT_SLOTS;
-  if (aiVadHitCount < AI_VAD_HIT_SLOTS) aiVadHitCount++;
-}
-// oled-9.49：统计最近 AI_VAD_OPEN_WINDOW 毫秒内的命中窗数。
-// 顺带清除过期槽，保证环形缓冲不会把很久以前的命中算进来。
-static uint8_t aiVadHitLive(uint32_t now) {
-  uint8_t live = 0;
-  for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) {
-    uint32_t t = aiVadHitAt[i];
-    if (t == 0) continue;
-    if (now >= t - 1 && (now - (t - 1)) > AI_VAD_OPEN_WINDOW) {
-      aiVadHitAt[i] = 0;              // 过期，回收槽位
-      if (aiVadHitCount > 0) aiVadHitCount--;
-    } else {
-      live++;
-    }
-  }
-  return live;
-}
-
+#if HAVE_ESP_SR
 // ============ 官方 esp-sr VADNet（oled-9.54，替掉 AFE） ============
 // 9.50~9.53 用 AFE 包着 VADNet 跑，撞上两个死结：
 //   1) AFE 实例吃掉约 13KB 内部 RAM，采集时只剩 4KB，推理任务栈建不起来
@@ -4995,7 +4932,8 @@ static uint8_t aiVadHitLive(uint32_t now) {
 //      保护字上（Stack canary watchpoint triggered (sr_vad)），Core0 立刻重启。
 // 现在直接用 libvadnet 的单模型接口：没有 AFE、没有 NS、没有独立任务，
 // 推理就地在主循环里跑（主循环栈 16KB，模型本体在 PSRAM）。
-// 模型仍在独立 model 分区（0xC10000，分区方案 esp_sr_16），不进 app、不占 OTA 槽。
+// oled-9.69：模型分区固定为 model（0x810000 / 0x3E0000，partitions_s3.csv），
+// 不进 app、不占 OTA 槽；缺分区/缺模型时直接报错，绝不回落本地 RMS VAD。
 // 增益：远场电平只有几十~几百，喂模型前乘固定增益并限幅；上传音频不经过这里。
 static const uint16_t AI_SR_MIN_NOISE_MS = 300;   // 模型内部去抖；真正的收尾时长用 srSilenceMs
 
@@ -5006,8 +4944,7 @@ static model_iface_data_t *srVadM = nullptr;        // 每次采集一份，上�
 static int       srFeedChunk = 0;       // detect 需要的采样点数
 static int16_t  *srFeedBuf = nullptr;   // PSRAM 累积缓冲
 static int       srFeedN = 0;
-static bool      srReady = false;       // 模型就绪 -> aiVadFeed 走模型路径
-static bool      srModelFail = false;   // 分区里没有模型：不再反复重试
+static uint8_t   srStatus = 0;          // 0=未检测 1=可用 2=不可用（心跳/后台展示）
 static volatile bool     srStopFlag = false;
 static volatile bool     srSpeechNow = false;
 static volatile uint32_t srSpeechMs = 0;
@@ -5017,26 +4954,55 @@ static volatile uint32_t srFrameN = 0;  // 已推理帧数
 static uint32_t srDbgAt = 0;
 static uint32_t srInferUs = 0;          // 上一帧推理耗时
 
+// 探测模型分区（不建实例）：成功返回 true。失败不锁死，重刷 model 分区后下一次会重试。
+static bool srVadProbe() {
+  if (srModels && srModelName && srVadIf) { srStatus = 1; srErr = ""; return true; }
+  if (!srModels) {
+    srModels = esp_srmodel_init("model");
+    if (!srModels) { srStatus = 2; srErr = "no-model"; return false; }
+  }
+  if (!srModelName) {
+    srModelName = esp_srmodel_filter(srModels, ESP_VADN_PREFIX, nullptr);
+    if (!srModelName) { srStatus = 2; srErr = "no-vadnet"; return false; }
+  }
+  if (!srVadIf) {
+    srVadIf = esp_vadn_handle_from_name(srModelName);
+    if (!srVadIf) { srStatus = 2; srErr = "no-handle"; return false; }
+  }
+  srStatus = 1; srErr = "";
+  return true;
+}
+
+// 开机自检 / 使用前检查：状态变化时打一条醒目日志（不刷屏），返回 VADNet 是否可用。
+static bool srVadSelfCheck() {
+  uint8_t before = srStatus;
+  bool ok = srVadProbe();
+  if (ok && before != 1) {
+    espEvent("[vad] sr model=%s ok", srModelName ? srModelName : "?");
+  } else if (!ok && before != 2) {
+    espEvent("[vad] sr FAIL err=%s (model partition missing?)", srErr);
+  }
+  return ok;
+}
+
+// 心跳上报 VADNet 状态（后台设备卡片显示；C6 无 esp-sr 报 n/a）。
+static String srVadJson() {
+  if (srStatus == 1) return String("{\"ok\":1,\"m\":\"") + String(srModelName ? srModelName : "") + "\"}";
+  return String("{\"ok\":0,\"e\":\"") + String(srErr && srErr[0] ? srErr : "unchecked") + "\"}";
+}
+
 // 建模型实例（每次采集调用一次）。模型列表与接口句柄只在第一次挂载。
 static bool srVadInit() {
   if (srReady) return true;
-  if (srModelFail) return false;
+  if (!srVadSelfCheck()) return false;
   uint32_t t0 = millis();
-  if (!srModels) {
-    srModels = esp_srmodel_init("model");
-    if (!srModels) { srModelFail = true; espEvent("[vad] sr no model partition, fallback rms"); return false; }
-    srModelName = esp_srmodel_filter(srModels, ESP_VADN_PREFIX, nullptr);
-    if (!srModelName) { srModelFail = true; espEvent("[vad] sr no vadnet in partition"); return false; }
-    srVadIf = esp_vadn_handle_from_name(srModelName);
-    if (!srVadIf) { srModelFail = true; espEvent("[vad] sr no vadnet handle"); return false; }
-    espEvent("[vad] sr model=%s", srModelName);
-  }
   srVadM = srVadIf->create(srModelName, VAD_MODE_0, 1, 96, AI_SR_MIN_NOISE_MS);
-  if (!srVadM) { espEvent("[vad] sr create fail heap=%u", (unsigned)ESP.getFreeHeap()); return false; }
+  if (!srVadM) { srStatus = 2; srErr = "create"; espEvent("[vad] sr FAIL create heap=%u", (unsigned)ESP.getFreeHeap()); return false; }
   srFeedChunk = srVadIf->get_samp_chunksize(srVadM);
   srFeedBuf = (int16_t *)ps_malloc(sizeof(int16_t) * (size_t)(srFeedChunk > 0 ? srFeedChunk : 1));
   if (!srFeedBuf) {
-    espEvent("[vad] sr buf nomem");
+    espEvent("[vad] sr FAIL buf nomem");
+    srStatus = 2; srErr = "nomem";
     srVadIf->destroy(srVadM); srVadM = nullptr;
     return false;
   }
@@ -5073,7 +5039,7 @@ static void srVadArm(bool autoMode) {
   srInferUs = 0;
   srFeedN = 0;
   if (!autoMode) return;
-  if (!srVadInit()) return;   // 失败就由 aiVadFeed 回落旧 RMS
+  if (!srVadInit()) return;   // 失败由 kwsStartCapture 报错中止，不再回落本地 RMS
   srVadIf->clean(srVadM);     // 清模型内部状态，避免上一轮残留
 }
 
@@ -5140,146 +5106,29 @@ static bool srVadFeed(const int16_t *pcm, size_t n) {
   return srStopFlag;
 }
 
-// 每次采集开始都复位；autoMode=true 表示本次走「静音自动提交」。
+// 每次采集开始都复位；autoMode=true 表示本次走「VADNet 静音自动提交」。
 static void aiVadArm(bool autoMode) {
   aiVadAuto = autoMode;
-  aiVadSpeech = false;
-  aiVadHitHead = 0;
-  aiVadHitCount = 0;
-  for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) aiVadHitAt[i] = 0;
-  aiVadSpeechMs = 0;
-  aiVadSilentSince = 0;
-  aiVadKeepPeak = 0.0f; // oled-9.33：峰值跟随清零
-  aiVadStatAt = 0;
-  aiVadAccN = 0;
-  aiVadAccSq = 0.0f;
-  // 保守初值，随固定增益等比缩放；只在低能量背景窗口更新，开场人声不抬高门限。
-  aiVadNoise = 25.0f * (audioGain > 1.0f ? audioGain : 1.0f);
-  aiVadHpY = 0.0f;
-  aiVadHpX = 0;
-  aiVadHpInit = false;
   aiStopReason = 0;
-  srVadArm(autoMode);   // oled-9.50：官方模型路径复位（9.51：这里才建 AFE 实例）
+  srVadArm(autoMode);
 }
 
 // 喂一段刚采到的 PCM（左声道 16bit），返回 true = 该立即收尾。
+// oled-9.69：只有 VADNet 一条路径；不可用时直接取消本次提问（aiStopReason=2），
+// 绝不回落本地 RMS 阈值判断。
 static bool aiVadFeed(const int16_t *pcm, size_t n) {
-  // oled-9.50：模型可用时走 VADNet；9.51 起实例在 aiVadArm 里建好，
-  // 这里不再中途初始化（那样会把主循环卡住、DMA 溢出丢开头的话）。
-  if (srReady) return srVadFeed(pcm, n);
-  // 固定倍数增益下，VAD 的绝对阈值随增益等比放大，换倍数后判定手感保持一致。
-  const float gs = audioGain > 1.0f ? audioGain : 1.0f;
-  const float hpA = 1.0f / (1.0f + 2.0f * PI * AI_VAD_HP_HZ / (float)REC_RATE);
-  for (size_t i = 0; i < n; i++) {
-    int32_t x = pcm[i];
-    if (!aiVadHpInit) { aiVadHpX = x; aiVadHpInit = true; }
-    float y = hpA * (aiVadHpY + (float)x - (float)aiVadHpX);
-    aiVadHpX = x;
-    aiVadHpY = y;
-    aiVadAccSq += y * y;
-    if (aiVadAccN < 0xFFFF) aiVadAccN++;
-    if (aiVadAccN < AI_VAD_WIN) continue;
-    float rms = sqrtf(aiVadAccSq / (float)aiVadAccN);
-    aiVadAccSq = 0.0f;
-    aiVadAccN = 0;
-    uint32_t wall = millis() - recCapStartAt;
-    // 电视持续播放时，动态噪声底可能被抬到 100 以上；既不能让倍数过高
-    // 把人声挡掉，也不能让背景声无限抬高阈值。上限只约束 VAD 判定，不改上传音频。
-    // 固定倍数增益下，阈值随倍数等比折算（基准是 1 倍时的现场实测 55/65/80）。
-    float thr = aiVadNoise * AI_VAD_NOISE_MULT;
-    if (thr < AI_VAD_MIN_RMS * gs) thr = AI_VAD_MIN_RMS * gs;
-    // oled-9.47：硬上限（1 倍时 65）。噪声底一升高 noise×2.4 就会冲到 80+ 把远场
-    // 挡在门外；钳住后 70~94 的远场人声仍能越过开口阈值。注意 AI_VAD_MAX_RMS
-    // 仍用于噪声底学习上限，不再充当 thr 上限。
-    if (thr > AI_VAD_HARD_MAX_RMS * gs) thr = AI_VAD_HARD_MAX_RMS * gs;
-    // oled-7.99：8 秒取消不再挂在「还没判成开口」上。误判成开口（上电瞬态、
-    // 底噪贴着阈值）之后旧条件永远不成立，只能一路录到 30 秒。现在按累计说话
-    // 时长判：到 8 秒还没说够一句话，且此刻已经静下来（或压根没开口）就丢弃。
-    if (wall >= AI_VAD_NO_SPEECH_MS && aiVadSpeechMs < AI_VAD_MIN_SPEECH_MS
-        && (!aiVadSpeech
-            || (aiVadSilentSince && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS))) {
-      aiStopReason = 2;
-      espEvent("[vad] no-speech wall=%ums speech=%ums noise=%d thr=%d",
-               (unsigned)wall, (unsigned)aiVadSpeechMs, (int)aiVadNoise, (int)thr);
-      return true;
-    }
-    // oled-9.29：移除 15s 硬上限——提问时长上限恢复由 recMaxSec(30s) 控制，
-    // 与「按住说话/远程录音」一致。说完自动停仍由下方累计静音(vad-silence)负责。
-    if (!aiVadSpeech) {
-      if (wall < AI_VAD_GUARD_MS) {
-        // 首窗不参与噪声学习，防止用户一按就说话污染背景估计。
-        aiVadHitHead = 0;
-        aiVadHitCount = 0;
-        for (uint8_t i = 0; i < AI_VAD_HIT_SLOTS; i++) aiVadHitAt[i] = 0;
-      } else if (rms > thr) {
-        // oled-9.49：不再分强/弱/超弱三档（旧逻辑每跨档就清零另外两个计数，
-        // 远场人声起伏时永远攒不满连续窗口）。统一：任何一个窗超阈值就记一次命中，
-        // 1 秒滑动窗口内累计够了就认开口。音节间的小间隙不再清零，远场可容忍起伏。
-        aiVadHitMark(wall);
-        uint8_t live = aiVadHitLive(wall);
-        if (live >= AI_VAD_OPEN_HITS) {
-          aiVadSpeech = true;
-          aiVadSpeechMs = (uint32_t)live * 40; // 补计确认开口的候选窗口
-          aiVadSilentSince = 0;
-          espEvent("[vad] speech rms=%d noise=%d thr=%d hits=%d at=%ums",
-                   (int)rms, (int)aiVadNoise, (int)thr, (int)live, (unsigned)wall);
-        }
-      } else {
-        // oled-9.49：低于阈值的窗不清零命中计数（由滑动窗口按时间自然淘汰），
-        // 这样远场语音在音节间隙掉到阈值下时不会被打回原点。
-        // 噪声底只在「没说话」时缓慢跟随，避免被语音抬高后一直误判成静音。
-        // 只跟随低于当前判定阈值的窗口，且限制噪声底上升速度；电视声不能在几秒内
-        // 把阈值推到人声之上。人声窗口不参与学习，避免开口后门限继续被抬高。
-        if (rms < thr * 0.6f) {
-          float nextNoise = aiVadNoise * 0.92f + rms * 0.08f;
-          if (nextNoise > aiVadNoise + 8.0f * gs) nextNoise = aiVadNoise + 8.0f * gs;
-          if (nextNoise > AI_VAD_MAX_RMS * gs / AI_VAD_NOISE_MULT) {
-            nextNoise = AI_VAD_MAX_RMS * gs / AI_VAD_NOISE_MULT;
-          }
-          aiVadNoise = nextNoise;
-        }
-      }
-    } else {
-      // oled-9.33：说话保持改成「峰值跟随」——语音每 40ms 窗起伏极大（现场 60~313），
-      // 单个弱窗不能算停顿。峰值每窗衰减 1/4 门限（约 160ms 落到门限下），
-      // 只要最近 200ms 内有过超过门限的能量，就认为还在说话、静音计时清零。
-      // 9.32 用「连续 2 窗超过 1.25 倍门限」现场仍会在 15.4 秒收尾：那次的语音窗
-      // 大半落在 60~117，很难连出两个 112 以上的窗，计时就被当成停顿走满 1.2 秒。
-      // oled-9.47：收尾/保持改用独立阈值 AI_VAD_HOLD_RMS(80)，不再用开口阈值 thr。
-      // 开口 thr 只有 55~65，56~85 的环境声/混响都高于它，会被当成「还在说话」
-      // 反复清零静音计时，实测把一次提问拖到 23 秒。抬到 80 后这些窗口不再清零。
-      // 注意：累计说话时长仍用 thr（低阈值），保留真实的远场说话时长统计。
-      if (rms > aiVadKeepPeak) aiVadKeepPeak = rms;
-      else {
-        aiVadKeepPeak -= AI_VAD_HOLD_RMS * gs * 0.25f;
-        if (aiVadKeepPeak < 0.0f) aiVadKeepPeak = 0.0f;
-      }
-      if (rms > thr && aiVadSpeechMs < 0xFFFF) aiVadSpeechMs += 40;   // 每窗 40ms，过滤咳嗽/关门声
-      if (aiVadKeepPeak >= AI_VAD_HOLD_RMS * gs) aiVadSilentSince = 0;
-      else if (!aiVadSilentSince) aiVadSilentSince = millis();
-    }
-    // oled-9.33：静音收尾 = 连续 1.2 秒没有任何超门限能量（峰值跟随已含 200ms 容忍）。
-    if (aiVadSpeech && aiVadSilentSince
-        && aiVadSpeechMs >= AI_VAD_MIN_SPEECH_MS
-        && millis() - aiVadSilentSince >= AI_VAD_SILENCE_MS) {
-      aiStopReason = 1;
-      espEvent("[vad] auto-stop silence=%ums keep=%d hold=%d speech=%ums wall=%ums rms=%d thr=%d",
-               (unsigned)(millis() - aiVadSilentSince), (int)aiVadKeepPeak, (int)(AI_VAD_HOLD_RMS * gs),
-               (unsigned)aiVadSpeechMs, (unsigned)wall, (int)rms, (int)thr);
-      return true;
-    }
-    // 每秒一行现场：判成什么、阈值离底噪多远，事后一眼能对上。
-    if (wall - aiVadStatAt >= AI_VAD_STAT_MS) {
-      aiVadStatAt = wall;
-      // oled-9.55：右声道与对消统计已随 AEC 一起删除，只报判定值。
-      espEvent("[vad] stat wall=%ums rms=%d noise=%d thr=%d speech=%d ms=%ums keep=%d sil=%ums",
-               (unsigned)wall, (int)rms, (int)aiVadNoise, (int)thr,
-               aiVadSpeech ? 1 : 0, (unsigned)aiVadSpeechMs, (int)aiVadKeepPeak,
-               (unsigned)(aiVadSilentSince ? millis() - aiVadSilentSince : 0));
-    }
-  }
-  return false;
+  if (!srReady) { aiStopReason = 2; return true; }
+  return srVadFeed(pcm, n);
 }
+#else
+// C6（4MB Flash、无麦克风硬件、无 esp-sr 库）：不参与录音/VADNet，仅提供空实现保持可编译。
+static bool srVadSelfCheck() { return false; }
+static void srVadRelease() {}
+static void srVadArm(bool) {}
+static void aiVadArm(bool autoMode) { aiVadAuto = autoMode; aiStopReason = 0; }
+static bool aiVadFeed(const int16_t *, size_t) { aiStopReason = 2; return true; }
+static String srVadJson() { return String("{\"ok\":0,\"e\":\"n/a\"}"); }
+#endif
 
 // 开始一次非阻塞采集（点按第一下）：留言 / 智能提问 / 远程现场录音共用。
 void kwsStartCapture() {
@@ -5327,8 +5176,17 @@ void kwsStartCapture() {
   recStopReq = false;
   recDiscardOnFinish = false;
   // 智能提问是否走静音自动提交：动作码预先置 aiAutoPending，这里一次性消费。
-  aiVadArm(recIsAi && aiAutoPending);
+  const bool wantVad = recIsAi && aiAutoPending;
   aiAutoPending = false;
+  aiVadArm(wantVad);
+  if (wantVad && !srReady) {
+    // oled-9.69：VADNet 不可用（模型分区缺失/内存不足）绝不静默降级，直接中止并屏幕报错。
+    espEvent("[vad] abort capture: vadnet unavailable err=%s", srErr && srErr[0] ? srErr : "unknown");
+    free(recCapBuf); recCapBuf = nullptr; recCapLen = 0;
+    recIsAi = false; aiVadAuto = false;
+    oledToast("提问", "VADNet 不可用", "模型分区缺失", 3000);
+    return;
+  }
   recCapStartAt = millis();
   recBusy = true;
   wakeScreen();
@@ -5465,7 +5323,7 @@ void kwsStepCapture() {
   // 现在按墙钟应得的字节数补齐，单轮最多 8 块（32ms）以免按键失去响应。
   uint32_t elapsed = millis() - recCapStartAt;
   // oled-8.00：VAD 模式不再按 5 秒封顶，沿用 recMaxSec（30s）作硬上限，
-  // 由 aiVadFeed 判静音自动收尾；只有旧 record5 分支还锁 5 秒。
+  // 由 VADNet（aiVadFeed）判静音自动收尾；只有旧 record5 分支还锁 5 秒。
   size_t expected = (size_t)elapsed * REC_RATE * 2 / 1000;
   if (expected > dataCap) expected = dataCap;
   // oled-9.25：32bit stereo，每帧 8 字节；取左声道 >>16。
@@ -5550,7 +5408,7 @@ void kwsFinishCapture() {
   if (recIsAi) {
     bool tooShort = recCapLen < REC_RATE / 4;
     if (discard || tooShort) {
-      srVadRelease();   // oled-9.51：丢弃也要把 AFE 占的内存还回去
+      srVadRelease();   // oled-9.69：丢弃也要把 VADNet 实例与缓冲还回去
       free(recCapBuf); recCapBuf = nullptr; recCapLen = 0;
       recBusy = false; recIsAi = false;
       oledToast("提问", tooShort ? "太短没听清" : (stopReason == 2 ? "没听到说话" : "已取消"),
@@ -5636,6 +5494,12 @@ void aiTalkToggle(bool autoSilence) {
   }
   if (PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0) {
     oledToast("智能提问", "本机没有麦克风", "请用 S3 板");
+    return;
+  }
+  // oled-9.69：本次要自动静音提交时先确认 VADNet 模型可用；不可用立即屏幕+日志报错，不开始采集。
+  if (autoSilence && !srVadSelfCheck()) {
+    espEvent("[vad] reject talk: vadnet unavailable err=%s", srErr && srErr[0] ? srErr : "unknown");
+    oledToast("提问", "VADNet 不可用", "模型分区缺失", 3000);
     return;
   }
   // 新提问：中断正在进行的应答播放，递增会话号。
@@ -5808,7 +5672,7 @@ void aiUploadCapture() {
   }
   // oled-9.51：上传前把 AFE 实例、推理任务栈、累积缓冲全还回去。
   // 9.50 现场 upload 时 heap=3108，HTTPClient 发 900KB 直接 SEND_PAYLOAD_FAILED。
-  srVadRelease();
+  srVadRelease();   // oled-9.69：释放 VADNet 实例与累积缓冲（上传前把内存还给堆）
   // 音量已经在采集阶段按统一 audioGain 处理；这里直接送 STT，避免二次固定放大。
   recWriteWavHeader(recCapBuf, (uint32_t)recCapLen);
   uint32_t audioMs = (uint32_t)(((uint64_t)recCapLen * 1000) / (REC_RATE * 2));
@@ -10246,6 +10110,8 @@ void setup() {
   }
   // 现场留证的第一条：上次死在哪。必须在 ring 分配之后，才能随事件日志上报。
   sceneAnnounce();
+  // oled-9.69：开机自检 VADNet 模型分区；缺失时 [vad] sr FAIL 进事件日志 + 心跳 vad 字段。
+  srVadSelfCheck();
   // Guard 不单独建任务（省内部 SRAM，见 guardTick 注释），由后面创建的
   // otaWatchTask 每 2 秒调一拍；这里只开总开关。
   guardArmed = true;

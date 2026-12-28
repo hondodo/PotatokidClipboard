@@ -146,7 +146,7 @@ root.innerHTML = `<div class="overlay">
 
 **编译机 ≠ 生产机**：编译机是 `100.83.142.107`（Tailscale 内网名同为 100.83.142.107，Ubuntu，git 仓库 `~/codes/PotatokidClipboard`），生产机是 `ssh aliyun`（8.163.140.176）。编译产物必须再送到 aliyun 发布才会触发 OTA。编译机可免密 `ssh aliyun`、可直连 `http://8.163.140.176:3000`，所以两种场景都不用绕回 Windows 传文件。
 
-**铁律**：源码只能在 Windows 本地改 → `git commit + push` → 编译机 `fetch + reset` 取最新，**绝不在编译机/生产机直接改代码后编译**。真实 `secrets.h` 只在编译机仓库里、不入版本库；`git reset --hard` 不会删它，编译前确认仍在。版本号每次递增（`APP_VER` oled-x.y）。同一 FQBN/core/库版本复用构建目录，不再每版新建缓存：当前 S3 复用 `~/build-9.11`（名称仅历史缓存名，不代表产物版本），版本产物用 `--output-dir ~/firmware-artifacts/oled-<版本>` 分开。2026-12-16 oled-9.12 增量编译实测56.95秒。芯片/编译选项变化用独立缓存；必要时才 --clean。下方旧示例的 build-<VER> 应替换成对应固定缓存目录，核验/发布用 output-dir 的版本产物，禁止以缓存目录名判断版本。
+**铁律**：源码只能在 Windows 本地改 → `git commit + push` → 编译机 `fetch + reset` 取最新，**绝不在编译机/生产机直接改代码后编译**。真实 `secrets.h` 只在编译机仓库里、不入版本库；`git reset --hard` 不会删它，编译前确认仍在。版本号每次递增（`APP_VER` oled-x.y）。同一 FQBN/core/库版本复用构建目录，不再每版新建缓存：S3 主机 oled-9.69 起用 `esp_devices/tools/build_s3_fw.sh`（`~/build-s3-custom`，`PartitionScheme=custom` + 临时的同目录 `partitions.csv`，编完自动删）；旧 `~/build-9.11` 是 `no_fs` 缓存，不可与 custom 混用。版本产物统一在 `~/firmware-artifacts/oled-<版本>/`。2026-12-16 oled-9.12 增量编译实测56.95秒。芯片/编译选项变化用独立缓存；必要时才 --clean。下方旧示例的 `build-<VER>` 仅历史写法，核验/发布一律以 `~/firmware-artifacts/oled-<VER>/` 的版本产物为准，禁止以缓存目录名判断版本。
 
 ### 场景 A：当前在 Windows（Git Bash）
 
@@ -159,13 +159,14 @@ git add <改动文件> && git commit -m "..." && git push origin HEAD
 ssh 100.83.142.107 'cd ~/codes/PotatokidClipboard && git fetch origin && git reset --hard origin/main && git log -1 --oneline && grep -n "APP_VER" esp_devices/firmware/potatokid_esp/potatokid_esp.ino | head -1 && ls esp_devices/firmware/potatokid_esp/secrets.h'
 
 # ③ 编译（只编译，不 --upload；<VER> 换成本次版本号，如 9.1）
-ssh 100.83.142.107 'export PATH="$HOME/.local/bin:$PATH"; cd ~/codes/PotatokidClipboard && arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs" --build-path "$HOME/build-<VER>" esp_devices/firmware/potatokid_esp 2>&1 | tail -35; echo "EXIT=${PIPESTATUS[0]}"'
+#    【S3 主机 · oled-9.69 起】必须先复制 partitions.csv 并用 PartitionScheme=custom；直接跑脚本最稳：
+ssh 100.83.142.107 'cd ~/codes/PotatokidClipboard && bash esp_devices/tools/build_s3_fw.sh'
 
 # ④ 核对 bin 含新版本/新协议字符串 + 记录 sha256
-ssh 100.83.142.107 'grep -a -o "oled-<VER>" ~/build-<VER>/potatokid_esp.ino.bin | head -1; sha256sum ~/build-<VER>/potatokid_esp.ino.bin'
+ssh 100.83.142.107 'grep -a -o "oled-<VER>" ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin | head -1; sha256sum ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin'
 
 # ⑤ 编译机 → 生产机中转目录（先建目录，否则 scp 报 Failure）
-ssh 100.83.142.107 'mkdir -p /tmp/pk-ota && cp ~/build-<VER>/potatokid_esp.ino.bin /tmp/pk-ota/firmware.bin'
+ssh 100.83.142.107 'mkdir -p /tmp/pk-ota && cp ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin /tmp/pk-ota/firmware.bin'
 ssh aliyun 'mkdir -p /tmp/pk-ota'
 scp 100.83.142.107:/tmp/pk-ota/firmware.bin aliyun:/tmp/pk-ota/firmware.bin
 
@@ -183,17 +184,16 @@ git fetch origin && git reset --hard origin/main && git log -1 --oneline
 grep -n "APP_VER" esp_devices/firmware/potatokid_esp/potatokid_esp.ino | head -1
 ls esp_devices/firmware/potatokid_esp/secrets.h
 
-# ② 编译
-export PATH="$HOME/.local/bin:$PATH"
-arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,CDCOnBoot=default,UploadSpeed=921600,PartitionScheme=no_fs" --build-path "$HOME/build-<VER>" esp_devices/firmware/potatokid_esp 2>&1 | tail -35
+# ② 编译（S3 主机：脚本自动复制 partitions.csv + PartitionScheme=custom，编完删临时文件）
+bash esp_devices/tools/build_s3_fw.sh
 
 # ③ 核对 bin
-grep -a -o "oled-<VER>" ~/build-<VER>/potatokid_esp.ino.bin | head -1
-sha256sum ~/build-<VER>/potatokid_esp.ino.bin
+grep -a -o "oled-<VER>" ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin | head -1
+sha256sum ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin
 
 # ④ 编译机直接 scp 到生产机（免密已验证，无需回 Windows）
 ssh aliyun 'mkdir -p /tmp/pk-ota'
-scp ~/build-<VER>/potatokid_esp.ino.bin aliyun:/tmp/pk-ota/firmware.bin
+scp ~/firmware-artifacts/oled-<VER>/potatokid_esp.ino.bin aliyun:/tmp/pk-ota/firmware.bin
 
 # ⑤ 到【发布】一节
 ```
@@ -225,4 +225,19 @@ grep -a -o "oled-<VER>" /home/honghao/services/tools/datas/firmware/firmware.bin
 ```
 
 **核对点**：meta.json 的 sha256 = 磁盘 firmware.bin = 设备下载接口返回，三值相同；bin 内能 grep 到 `oled-<VER>` 和本次新增协议字符串。设备下次心跳检测到版本不同会自行下载升级，无需手动推 OTA。真机升级后用后台测试台下发光照 sid 筛 `[stream] chunk-next` / `[play] end` 验证。
+
+### S3 主机分区表 / VADNet 模型分区（oled-9.69 起的铁律）
+
+**完整契约见 `docs/esp32s3-host-partitions.md`，改分区前必读。** 要点：
+
+- **S3 主机（16MB Flash）**：sketch 目录的 `partitions_s3.csv` 复制为 `partitions.csv` + `PartitionScheme=custom` 编译；当前表 = 4MB `app0`(0x10000) + 4MB `app1`(0x410000) + `model` **0x810000 / 0x3E0000** + `coredump` 0xBF0000 + `storage` 0xC00000/0x400000；`nvs` 仍是 0x9000/0x5000。
+  - **不得自行删掉/缩小 `model` 分区**（放 `srmodels.bin`，VADNet 模型，3340296B）。12-27 为了挤 4MB 双槽删掉它导致 VADNet 静默失效、退回本地 RMS VAD——这是不可接受的事故。除非用户明确表示要调整分区，否则不许改分区表。
+  - 改表必须同一次改动更新 `partitions_s3.csv`、`docs/esp32s3-host-partitions.md`、`rules.md`、`esp_devices/README.md`，重新线刷分区表并重烧 `srmodels.bin`。
+  - **禁用 `merged.bin` 整片刷写**（16MB 整片写会擦掉 model 分区）。线刷：`esptool --chip esp32s3 --port <串口> --baud 921600 write_flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 bootloader.bin 0x8000 partitions.bin 0xe000 boot_app0.bin 0x10000 app.bin 0x810000 srmodels.bin`。线刷前先确认已接线；本机无线刷条件时请用户提供的端口。
+  - `srmodels.bin` 来源：`~/.arduino15/packages/esp32/tools/esp32s3-libs/3.3.12/esp_sr/srmodels.bin`（sha256 `c7ea0195…`）；`boot_app0.bin` 在 `~/.arduino15/packages/esp32/hardware/esp32/3.3.12/tools/partitions/`。
+  - 编译选项变了（`no_fs` → `custom`）要用独立构建缓存（脚本用 `~/build-s3-custom`），不要复用旧 `~/build-9.11`。
+- **C6 从机（4MB Flash）**：内置 `no_fs`，FQBN `esp32:esp32:esp32c6:FlashSize=4M,PartitionScheme=no_fs`（app 槽 `0x1F0000`），**不套用 S3 分区表**，sketch 目录不能残留 `partitions.csv`；C6 库里没有 esp-sr，固件用 `#if !defined(CONFIG_IDF_TARGET_ESP32C6)` 走空实现，心跳 `vad:{"ok":0,"e":"n/a"}`，后台不报警。
+- **固件只用 VADNet**：本地 RMS 阈值 VAD 已删除（oled-9.69）。模型/分区缺失时：开机自检 `[vad] sr FAIL err=no-model`、心跳 `vad:{"ok":0,"e":"no-model"}`、后台卡片红标「VADNet 不可用」、按键提问屏幕提示「VADNet 不可用 / 模型分区缺失」并中止采集。**绝不静默降级**。
+- **发布顺序**：两台 S3 主机 `auto=1`，先线刷（分区表 + `srmodels.bin` + 新 app）再发布 OTA；若先发 OTA 必须立刻线刷，否则设备会报 VADNet 不可用（预期行为）。
+- 服务端 `FW_APP_SLOT = { esp32s3: 0x400000, esp32c6: 0x1F0000 }`；心跳 `vad` 字段必须在 `normalizeMachine` 白名单里（`normalizeVad` + `MACHINES_VOLATILE_KEYS`），否则后台看不到。
 

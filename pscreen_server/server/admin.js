@@ -1377,6 +1377,23 @@ function normalizeLayout(value) {
     };
 }
 
+/**
+ * oled-9.69 提问 VADNet 状态：设备心跳里带的 vad 字段。
+ * ok=1 表示模型分区正常加载（m 为模型名，如 vadnet1_medium）；
+ * ok=0 表示不可用（e 为原因：no-model/no-vadnet/no-handle/create/nomem）；
+ * e='n/a' 表示该芯片没有 esp-sr（C6 从机），后台不报警。
+ */
+function normalizeVad(value) {
+    if (!value || typeof value !== 'object') return null;
+    const ok = Number(value.ok) === 1 ? 1 : 0;
+    return {
+        ok,
+        m: typeof value.m === 'string' ? value.m.slice(0, 32) : '',
+        e: typeof value.e === 'string' ? value.e.slice(0, 16) : '',
+        at: Date.now(),
+    };
+}
+
 function attachAdmin(app, options = {}) {
     const datasDir = path.resolve(options.datasDir);
     const registerUsersDir = path.resolve(options.registerUsersDir);
@@ -1784,6 +1801,8 @@ function attachAdmin(app, options = {}) {
             hangCount: Math.max(0, Math.round(Number(machine.hangCount) || 0)),
             // oled-7.76 内存水位：内部 SRAM 只剩 ~19KB 是历次 NO_MEM 的根因，必须可观测。
             mem: normalizeMem(machine.mem),
+            // oled-9.69 提问 VADNet 状态（心跳上报）：模型分区被误删时后台卡片立刻红标。
+            vad: normalizeVad(machine.vad),
         };
     }
 
@@ -1798,7 +1817,7 @@ function attachAdmin(app, options = {}) {
     // PIR 电平或当前家庭就会顶掉一份真正有价值的备份。
     const MACHINES_VOLATILE_KEYS = new Set([
         'lastSeen', 'lastConnectedAt', 'firstSeen', 'lastWake',
-        'mem', 'espPresence', 'espVolNow', 'batteryMv',
+        'mem', 'vad', 'espPresence', 'espVolNow', 'batteryMv',
         'prevDeath', 'runMode', 'hangCount', 'safeOffAt', 'sleepSec', 'slpErr',
         'pirLevel', 'pirWakes', 'diag', 'playDiag',
         'ip', 'lanIp', 'rfBytes', 'haConnected',
@@ -4650,6 +4669,11 @@ function attachAdmin(app, options = {}) {
         if (body.mem && typeof body.mem === 'object') {
             const mem = normalizeMem(body.mem);
             if (mem) machine.mem = mem;
+        }
+        // oled-9.69 提问 VADNet 状态：分区缺失时上报 {ok:0,e:"no-model"}，后台红标。
+        if (body.vad && typeof body.vad === 'object') {
+            const vad = normalizeVad(body.vad);
+            if (vad) machine.vad = vad;
         }
         // oled-7.77 升级租约：设备已经跑在发布版本上 → 立刻释放，下一台马上能开始，
         // 不用每台都等满 90 秒烧写窗口（多台设备排队升级时差很多）。
@@ -8670,14 +8694,16 @@ function attachAdmin(app, options = {}) {
     //
     // 发布流程：本地编译出 .bin → admin 页上传并填版本号 → 设备心跳时比对版本，
     // 不一致就在屏幕提示，用户在设备本地设置页点「立即升级」从本服务下载写入
-    // 另一个 OTA 槽。分区方案必须是双 app 槽（no_fs / min_spiffs）。
+    // 分区方案必须是双 app 槽（no_fs / min_spiffs / 自定义 4MB 双槽）。
 
     const FW_VERSION_RE = /^[A-Za-z0-9._-]{1,32}$/;
     // 各轨道的 app 槽大小（分区表 ota_0 的 Size）。超过它的 bin 设备端写不完就回滚，
     // 与其发上去让设备反复失败，不如在上传时直接拒绝。
-    // - esp32s3：已线刷 esp_sr_16（app 槽 3MB + 3.9MB model 分区放 esp-sr 模型）；
-    // - esp32c6：仍是 no_fs（4MB flash，app 槽 0x1F0000）。
-    const FW_APP_SLOT = { esp32s3: 0x300000, esp32c6: 0x1F0000 };
+    // - esp32s3（主机）：partitions_s3.csv 已线刷 —— 4MB 双 OTA 槽（app 槽 0x400000）
+    //   + model 分区 0x810000/0x3E0000 放 VADNet 模型（srmodels.bin 3340296B）；
+    //   【铁律】不得再自行删掉 model 分区，详见 docs/esp32s3-host-partitions.md。
+    // - esp32c6（从机）：仍是内置 no_fs（4MB flash，app 槽 0x1F0000），无 esp-sr，不用 VADNet。
+    const FW_APP_SLOT = { esp32s3: 0x400000, esp32c6: 0x1F0000 };
     const firmwareUpload = multer({
         storage: multer.memoryStorage(),
         limits: { fileSize: 8 * 1024 * 1024 },
@@ -9386,6 +9412,7 @@ module.exports = {
     normalizeMachineAliases,
     normalizeParental,
     normalizeQuizQuestions,
+    normalizeVad,
     parentalShare,
     FamilyStore,
 };

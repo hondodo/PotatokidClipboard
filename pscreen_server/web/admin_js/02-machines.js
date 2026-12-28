@@ -232,6 +232,21 @@
     return `<span class="muted esp-mem${warn}">${esc(parts.join(' · '))}</span>`;
   }
 
+  /**
+   * oled-9.69 提问 VADNet 状态：模型分区缺失/加载失败时红标，后台一眼看得到。
+   * C6 从机没有 esp-sr（e='n/a'）不报警；ok=1 时弱化显示模型名。
+   */
+  function vadNote(machine) {
+    const v = machine.vad;
+    if (!v || typeof v !== 'object') return '';
+    if (Number(v.ok) === 1) {
+      return `<span class="muted esp-vad">VAD ${esc(v.m || '就绪')}</span>`;
+    }
+    const err = v.e || 'unknown';
+    if (err === 'n/a') return '';
+    return `<span class="badge esp-mode-warn esp-vad-warn">VADNet 不可用（${esc(err)}）</span>`;
+  }
+
   function machineCells(machine) {
     const online = machine.online === true;
     const kind = machineKind(machine);
@@ -258,6 +273,7 @@
           <span class="muted">客户端上报：${reportedPlatform} · ${reportedVersion}</span>
           ${machine.platform === 'esp32' ? prevDeathNote(machine) : ''}
           ${machine.platform === 'esp32' ? memNote(machine) : ''}
+          ${machine.platform === 'esp32' ? vadNote(machine) : ''}
           ${machine.platform === 'esp32' ? runModeBadge(machine) : ''}
         </div>`,
       kindBadge(machine),
