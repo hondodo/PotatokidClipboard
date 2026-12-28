@@ -164,6 +164,32 @@ test('伪流式：同一文本不重复发布、15s 无新页过期返回 null',
     assert.equal(ps.latest(), null, '超过 15s 不再下发');
 });
 
+test('保活：文本不变时每 5s 递增 seq，播放期间字幕页不再 15s 掉', () => {
+    let now = 1000;
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now, releaseMs: 0 });
+    ps.feed(tone(1100));
+    st.reply(0, '一直显示这句');
+    let p = ps.latest();
+    assert.equal(p.text, '一直显示这句');
+    // 之后没有新音频（识别空档），但设备一直在轮询：每满 5s 必须换一个 seq
+    for (let i = 0; i < 6; i++) {
+        const prev = p.seq;
+        now += 1000;
+        p = ps.latest();
+        assert.ok(p, '1s 轮询不得过期');
+        assert.equal(p.text, '一直显示这句', '保活不改变文本');
+        assert.equal(p.seq, prev, '未满 5s 不递增');
+        now += sub.KEEPALIVE_MS - 1000;
+        p = ps.latest();
+        assert.equal(p.seq, prev + 1, '满 5s 递增一次 seq');
+        assert.equal(p.text, '一直显示这句');
+    }
+    // 没人轮询：仍然按 PAGE_FRESH_MS 过期，避免电台停了屏上永久挂着旧字幕
+    now += sub.PAGE_FRESH_MS + 1;
+    assert.equal(ps.latest(), null);
+});
+
 test('伪流式：并发忙时 transcribe 返回 false 会跳过本 tick，下个 tick 补', () => {
     let busy = true;
     const calls = [];

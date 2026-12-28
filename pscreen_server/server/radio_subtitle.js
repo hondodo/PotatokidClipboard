@@ -16,7 +16,11 @@ const TICK_BYTES = BYTES_PER_SEC;                        // 1.0s 一次前缀重
 const WINDOW_BYTES = BYTES_PER_SEC * 4;                  // 单句最长 4s，到点强制定稿
 const PAUSE_BYTES = (BYTES_PER_SEC * 300) / 1000;        // 连续静音 300ms 判句界
 const MIN_SENTENCE_BYTES = (BYTES_PER_SEC * 300) / 1000; // 太短的（噪声）不定稿
-const PAGE_FRESH_MS = 15000;                             // 超过 15s 没新文本不再下发，交给固件自动退回
+const PAGE_FRESH_MS = 15000;                             // 超过 15s 没人取/没新文本不再下发，交给固件自动退回
+// 保活：固件只在 seq 变化时才把字幕页续到 15s 后（potatokid_esp.ino radioSubUntil），
+// 文本没变就没有新 seq，屏上会 15s 后被兜底清掉。所以文本不变时也每 5s 递增一次 seq，
+// 让「同一句一直挂着」在播放期间稳定成立；没人轮询就不会续期，仍按 PAGE_FRESH_MS 过期。
+const KEEPALIVE_MS = 5000;
 const LINE_PX = 116;                                     // 固件按 122px 换行，这里留余量避免多出一行
 const MAX_TEXT = 120;
 const MAX_COMMITTED_LINES = 6;
@@ -94,7 +98,7 @@ function frameRms(frame) {
 // - debounce() 为真时，临时行只显示相邻两次 tick 的公共前缀（不回跳，代价每字晚约 1 个 tick）。
 function createPseudoStream({
     transcribe, debounce = () => false, log = () => {},
-    now = () => Date.now(), pageFreshMs = PAGE_FRESH_MS,
+    now = () => Date.now(), pageFreshMs = PAGE_FRESH_MS, keepAliveMs = KEEPALIVE_MS,
     releaseMs = RELEASE_MS,
     setTimer = (fn, ms) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; },
     clearTimer = t => clearTimeout(t),
@@ -306,7 +310,11 @@ function createPseudoStream({
 
     function latest() {
         if (!lastText) return null;
-        if (now() - lastAt >= pageFreshMs) return null;
+        const t = now();
+        if (t - lastAt >= pageFreshMs) return null;
+        // 保活：文本没变也周期性递增 seq（页面内容照旧），让固件把字幕页续到下一个 15s。
+        // 多台设备轮询同一页只会命中一次——lastAt 同时被推进。
+        if (t - lastAt >= keepAliveMs) { seq++; lastAt = t; }
         return { seq, text: lastText };
     }
 
@@ -444,5 +452,5 @@ function createSubtitleEngine({
 module.exports = {
     sanitize, wrapLines, paginate, commonPrefix, frameRms, buildWav, postWav,
     createPseudoStream, createSubtitleEngine,
-    TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, FRAME_BYTES, RELEASE_BYTES, RELEASE_MS,
+    TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, KEEPALIVE_MS, FRAME_BYTES, RELEASE_BYTES, RELEASE_MS,
 };
