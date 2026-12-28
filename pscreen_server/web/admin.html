@@ -935,9 +935,13 @@
         <div class="panel-actions"><button class="btn primary" id="radio-add" type="button">从已有列表添加</button><button class="btn" id="radio-manual" type="button">手动添加</button><button class="btn" id="radio-refresh" type="button">刷新</button></div>
       </div>
       <div class="card">
-        <label class="hint" style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
+        <label class="hint" style="display:flex;gap:6px;align-items:center;margin-bottom:8px">
           <input type="checkbox" id="radio-subtitle">
           播放时生成字幕（实验；默认关，开启后几秒内生效）
+        </label>
+        <label class="hint" style="display:flex;gap:6px;align-items:center;margin-bottom:12px">
+          <input type="checkbox" id="radio-subtitle-debounce">
+          字幕防抖（只显示已确认的前缀，不闪不跳；每字晚约 1 秒上屏）
         </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;align-items:center">
           <input type="search" id="radio-search" placeholder="搜索电台名称 / 别名 / 源站 / 授权主机" style="flex:1;min-width:240px">
@@ -1299,7 +1303,7 @@
   <script src="admin_js/16-music.js?v=20261217unifyplay"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
-  <script src="admin_js/19-radio.js?v=20261227sub1"></script>
+  <script src="admin_js/19-radio.js?v=20261228pseudo1"></script>
   <script src="admin_js/98-navigation.js?v=20261216radionav"></script>
   <script src="admin_js/99-boot.js?v=20261216radio1"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">

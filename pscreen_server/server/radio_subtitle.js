@@ -1,18 +1,28 @@
 'use strict';
-// 电台字幕旁路：把已经转码给设备的 MP3 再喂给第二个 ffmpeg 解成 16k PCM，
-// 每 5 秒切一段调用备份机 SenseVoice；文本按小屏 4 行分页，供 /music/pending 搭车下发。
+// 电台字幕旁路（伪流式）：把已经转码给设备的 MP3 再喂给第二个 ffmpeg 解成 16k PCM，
+// 按 1 秒 tick 重解码「当前句到目前为止」的前缀送备份机 SenseVoice；文本按小屏 4 行滚动
+// 显示（已定稿行 + 当前临时行），供 /music/pending 搭车下发。
+// 单句最长 4 秒强制定稿，连续静音 300ms 判句界；可选防抖（只提交相邻两次的公共前缀）。
 // 注意：这条链路只读音频，不参与设备播放，ASR 失败/超时只会丢字幕，不影响电台声音。
 const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
 
 const SAMPLE_RATE = 16000;
-const SEGMENT_BYTES = SAMPLE_RATE * 2 * 5;   // 5s 单声道 s16le
-const PAGE_FRESH_MS = 15000;                 // 超过 15s 的页不再下发，交给固件自动退回
-const MAX_PAGES = 8;
-const MAX_ACTIVE = 2;                        // 同时最多两个 STT 请求，超了直接丢段（直播不补旧课）
-const LINE_PX = 116;                         // 固件按 122px 换行，这里留余量避免多出一行
+const BYTES_PER_SEC = SAMPLE_RATE * 2;
+const FRAME_MS = 50;
+const FRAME_BYTES = (BYTES_PER_SEC * FRAME_MS) / 1000;   // 50ms 帧，用于能量/停顿检测
+const TICK_BYTES = BYTES_PER_SEC;                        // 1.0s 一次前缀重解码
+const WINDOW_BYTES = BYTES_PER_SEC * 4;                  // 单句最长 4s，到点强制定稿
+const PAUSE_BYTES = (BYTES_PER_SEC * 300) / 1000;        // 连续静音 300ms 判句界
+const MIN_SENTENCE_BYTES = (BYTES_PER_SEC * 300) / 1000; // 太短的（噪声）不定稿
+const PAGE_FRESH_MS = 15000;                             // 超过 15s 没新文本不再下发，交给固件自动退回
+const LINE_PX = 116;                                     // 固件按 122px 换行，这里留余量避免多出一行
 const MAX_TEXT = 120;
+const MAX_COMMITTED_LINES = 6;
+const VISIBLE_LINES = 4;
+const MAX_ACTIVE = 2;                                    // 全局同时最多两个 STT 请求，超了跳本 tick
+const MAX_FINAL_QUEUE = 2;
 
 function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
@@ -25,16 +35,15 @@ function sanitize(text) {
     if (!/[\u4e00-\u9fa5a-zA-Z0-9]/.test(s)) return '';
     if (s.length < 2) return '';
     if (/^(?:yeah|yep|thank you|thanks|okay|ok|oh|you|bye)[.!?]*$/i.test(s)) return '';
-    // SenseVoice 是每 5 秒硬切一段识别的，段尾常被补一个句号/逗号，但下一段往往接着
-    // 同一句往下说，屏上就成了「每页都挂一个句号」。收敛掉段尾的续句标点；
-    // 问号/感叹号是实义，保留。
+    // 段尾常被补一个句号/逗号，但下一段往往接着同一句往下说，屏上就成了「每页都挂一个句号」。
+    // 收敛掉段尾的续句标点；问号/感叹号是实义，保留。
     s = s.replace(/[。．.，,、；;：:\s]+$/u, '');
     if (s.length < 2) return '';
     return s.slice(0, MAX_TEXT);
 }
 
-// 按固件 wqy12 的实际像素宽度（中文 12px、ASCII 6px）切成每页最多 4 行。
-function paginate(text) {
+// 按固件 wqy12 的实际像素宽度（中文 12px、ASCII 6px）切成每行不超 116px。
+function wrapLines(text) {
     const lines = [];
     let line = '', width = 0;
     for (const ch of String(text || '')) {
@@ -43,9 +52,200 @@ function paginate(text) {
         line += ch; width += w;
     }
     if (line) lines.push(line);
+    return lines;
+}
+
+// 每页最多 4 行（旧分页接口保留给测试/其他调用方）。
+function paginate(text) {
+    const lines = wrapLines(text);
     const pages = [];
     for (let i = 0; i < lines.length; i += 4) pages.push(lines.slice(i, i + 4).join('\n'));
     return pages;
+}
+
+// 相邻两次 tick 的公共前缀：已确认、不会回改的部分。
+function commonPrefix(a, b) {
+    const x = Array.from(String(a || '')), y = Array.from(String(b || ''));
+    let i = 0;
+    while (i < x.length && i < y.length && x[i] === y[i]) i++;
+    return x.slice(0, i).join('');
+}
+
+// 50ms 帧的归一化 RMS（0..1）。
+function frameRms(frame) {
+    const n = frame.length >> 1;
+    if (!n) return 0;
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+        const v = frame.readInt16LE(i * 2) / 32768;
+        sum += v * v;
+    }
+    return Math.sqrt(sum / n);
+}
+
+// 伪流式字幕状态机：每会话一个。
+// - 喂 16k mono s16le PCM；句首起每满 1s 重解码整句前缀，结果作为「当前临时行」整页下发。
+// - 停顿 300ms 或满 4s 定稿：把整句 PCM 送一次最终解码，定稿行进滚动行缓冲（保留最近几行）。
+// - debounce() 为真时，临时行只显示相邻两次 tick 的公共前缀（不回跳，代价每字晚约 1 个 tick）。
+function createPseudoStream({
+    transcribe, debounce = () => false, log = () => {},
+    now = () => Date.now(), pageFreshMs = PAGE_FRESH_MS,
+} = {}) {
+    let pending = Buffer.alloc(0);
+    let curChunks = [], curLen = 0;
+    let curGen = 0;
+    let epoch = 0;
+    let speechStarted = false;
+    let silenceBytes = 0;
+    let noiseFloor = 0.01;
+    let nextTickBytes = TICK_BYTES;
+    let tempInFlight = false;
+    let prevTickText = '';
+    let tempDisplay = '';
+    let pendingFinalDisplay = '';
+    let committedLines = [];
+    let finalQueue = [];
+    let finalInFlight = false;
+    let seq = 0, lastText = '', lastAt = 0;
+
+    function curBuffer() { return curChunks.length ? Buffer.concat(curChunks) : Buffer.alloc(0); }
+
+    function compose() {
+        const lines = committedLines
+            .concat(pendingFinalDisplay ? wrapLines(pendingFinalDisplay) : [])
+            .concat(tempDisplay ? wrapLines(tempDisplay) : []);
+        return lines.slice(-VISIBLE_LINES).join('\n');
+    }
+
+    function publish() {
+        const text = compose();
+        if (!text || text === lastText) return;
+        lastText = text;
+        seq++;
+        lastAt = now();
+    }
+
+    function applyTemp(raw) {
+        if (debounce()) {
+            const stable = commonPrefix(prevTickText, raw);
+            prevTickText = raw;
+            tempDisplay = stable;
+        } else {
+            // 关防抖也记下本次原始结果，中途打开防抖时第一次 tick 就有可比较的上一拍。
+            prevTickText = raw;
+            tempDisplay = raw;
+        }
+        publish();
+    }
+
+    function tryTemp() {
+        if (tempInFlight || !speechStarted || curLen < TICK_BYTES || curLen < nextTickBytes) return;
+        const pcm = curBuffer(), gen = curGen, ep = epoch;
+        const accepted = transcribe(pcm, (err, out) => {
+            tempInFlight = false;
+            if (ep !== epoch || gen !== curGen) return;
+            if (err) return;
+            applyTemp(sanitize(out && out.text));
+        });
+        if (accepted) {
+            tempInFlight = true;
+            nextTickBytes = curLen + TICK_BYTES;
+        }
+    }
+
+    function tryFinal() {
+        if (finalInFlight || !finalQueue.length) return;
+        const pcm = finalQueue[0];
+        const ep = epoch;
+        const accepted = transcribe(pcm, (err, out) => {
+            finalInFlight = false;
+            if (ep !== epoch) return;
+            finalQueue.shift();
+            if (err) {
+                log('[radio-sub] final stt failed: ' + (err && err.message ? err.message : err));
+            } else {
+                const text = sanitize(out && out.text);
+                if (text) committedLines = committedLines.concat(wrapLines(text)).slice(-MAX_COMMITTED_LINES);
+            }
+            // 后面还有排队的句子时，保留它自己的临时显示，等它定稿回来再清。
+            if (!finalQueue.length) pendingFinalDisplay = '';
+            publish();
+            tryFinal();
+        });
+        if (accepted) finalInFlight = true;
+    }
+
+    function boundary() {
+        const raw = curBuffer();
+        // 句尾静音不算进定稿 PCM（停顿判句界时最多带进来 300ms 静音）。
+        const trim = Math.min(silenceBytes, raw.length);
+        const pcm = trim > 0 ? raw.subarray(0, raw.length - trim) : raw;
+        const hadSpeech = speechStarted;
+        const carry = tempDisplay;
+        curChunks = []; curLen = 0;
+        speechStarted = false; silenceBytes = 0;
+        curGen++;
+        nextTickBytes = TICK_BYTES;
+        prevTickText = '';
+        tempDisplay = '';
+        if (hadSpeech && pcm.length >= MIN_SENTENCE_BYTES) {
+            if (finalQueue.length < MAX_FINAL_QUEUE) {
+                pendingFinalDisplay = carry;
+                finalQueue.push(pcm);
+                tryFinal();
+                return;
+            }
+            if (carry) committedLines = committedLines.concat(wrapLines(carry)).slice(-MAX_COMMITTED_LINES);
+        }
+        publish();
+    }
+
+    function processFrame(frame) {
+        const rms = frameRms(frame);
+        if (rms < noiseFloor * 2.5) noiseFloor = clamp(noiseFloor * 0.97 + rms * 0.03, 0.004, 0.15);
+        const isSpeech = rms > Math.max(noiseFloor * 2.5, 0.012);
+        if (isSpeech) {
+            silenceBytes = 0;
+            if (!speechStarted) { speechStarted = true; curGen++; nextTickBytes = TICK_BYTES; }
+        } else {
+            silenceBytes += FRAME_BYTES;
+        }
+        if (!speechStarted) return;
+        curChunks.push(Buffer.from(frame));
+        curLen += frame.length;
+        if (silenceBytes >= PAUSE_BYTES) { boundary(); return; }
+        if (curLen >= WINDOW_BYTES) { boundary(); return; }
+        if (curLen >= nextTickBytes) tryTemp();
+    }
+
+    function feed(chunk) {
+        if (!chunk || !chunk.length) return;
+        const buf = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+        let off = 0;
+        while (buf.length - off >= FRAME_BYTES) {
+            processFrame(buf.subarray(off, off + FRAME_BYTES));
+            off += FRAME_BYTES;
+        }
+        pending = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
+        tryFinal();
+    }
+
+    function latest() {
+        if (!lastText) return null;
+        if (now() - lastAt >= pageFreshMs) return null;
+        return { seq, text: lastText };
+    }
+
+    function reset() {
+        epoch++;
+        pending = Buffer.alloc(0); curChunks = []; curLen = 0; curGen++;
+        speechStarted = false; silenceBytes = 0; noiseFloor = 0.01; nextTickBytes = TICK_BYTES;
+        tempInFlight = false; prevTickText = ''; tempDisplay = ''; pendingFinalDisplay = '';
+        committedLines = []; finalQueue = []; finalInFlight = false;
+        seq = 0; lastText = ''; lastAt = 0;
+    }
+
+    return { feed, latest, reset };
 }
 
 function buildWav(pcm, sampleRate = SAMPLE_RATE) {
@@ -64,38 +264,6 @@ function buildWav(pcm, sampleRate = SAMPLE_RATE) {
     head.write('data', 36);
     head.writeUInt32LE(pcm.length, 40);
     return Buffer.concat([head, pcm]);
-}
-
-// 分页队列：新文本按“阅读时长”排期（180ms/字，2.5~8s），设备轮询时只取已经到点的最新页。
-// 多个设备轮询同一页不会互相抢；seq 让固件能忽略重复页。
-function createPageQueue({ now = () => Date.now() } = {}) {
-    let seq = 0, pages = [], lastAt = 0, lastText = '';
-    function push(text) {
-        const clean = sanitize(text);
-        if (!clean || clean === lastText) return [];
-        lastText = clean;
-        const at = now();
-        let cursor = Math.max(at, lastAt);
-        const out = [];
-        for (const page of paginate(clean)) {
-            const dwellMs = clamp(page.replace(/\n/g, '').length * 180, 2500, 8000);
-            const item = { seq: ++seq, text: page, dwellMs, at: cursor };
-            pages.push(item); out.push(item); cursor += dwellMs;
-        }
-        lastAt = cursor;
-        if (pages.length > MAX_PAGES) pages = pages.slice(-MAX_PAGES);
-        return out;
-    }
-    function latest() {
-        const t = now();
-        for (let i = pages.length - 1; i >= 0; i--) {
-            const p = pages[i];
-            if (p.at <= t && t - p.at < PAGE_FRESH_MS) return { seq: p.seq, text: p.text, dwellMs: p.dwellMs };
-        }
-        return null;
-    }
-    function clear() { pages = []; lastText = ''; lastAt = 0; }
-    return { push, latest, clear, get size() { return pages.length; } };
 }
 
 function postWav(url, wav, timeoutMs, cb) {
@@ -124,7 +292,8 @@ function postWav(url, wav, timeoutMs, cb) {
     req.end(wav);
 }
 
-// 每个电台会话一个 tap；tap 只在真正有人要字幕时启动，停止后清空 PCM 缓冲。
+// 每个电台会话一个 tap：ffmpeg 把已转码的 MP3 解成 16k PCM 交给 onChunk；
+// transcribe 是全局并发受限的 STT 请求入口（返回 false 表示当前忙/关闭，调用方下个 tick 再试）。
 function createSubtitleEngine({
     ffmpegBin = 'ffmpeg', ffmpegEnv, sttUrl = () => '', enabled = () => true,
     spawnFn = spawn, log = () => {}, maxActive = MAX_ACTIVE,
@@ -134,22 +303,21 @@ function createSubtitleEngine({
         '-probesize', '32768', '-analyzeduration', '0', '-i', 'pipe:0',
         '-vn', '-ac', '1', '-ar', String(SAMPLE_RATE), '-f', 's16le', 'pipe:1'];
 
-    function transcribe(pcm, onText) {
-        if (!enabled() || active >= maxActive) return;
+    function transcribe(pcm, cb) {
+        if (!enabled() || active >= maxActive) return false;
         const url = String(sttUrl() || '').trim();
-        if (!url) return;
+        if (!url) return false;
         active++;
         postWav(url, buildWav(pcm), 15000, (err, out) => {
             active--;
-            if (err) { log('[radio-sub] stt failed: ' + err.message); return; }
-            const text = sanitize(out && out.text);
-            if (text) onText(text);
+            if (err) log('[radio-sub] stt failed: ' + err.message);
+            cb(err, out);
         });
+        return true;
     }
 
-    function createTap(onText) {
-        let child = null, pcm = Buffer.alloc(0), stopping = false, lastFail = 0;
-        function resetPcm() { pcm = Buffer.alloc(0); }
+    function createTap(onChunk) {
+        let child = null, stopping = false, lastFail = 0;
         function start() {
             if (child || !enabled()) return;
             if (Date.now() - lastFail < 3000) return;
@@ -157,23 +325,15 @@ function createSubtitleEngine({
             try {
                 c = spawnFn(ffmpegBin, args, { env: ffmpegEnv, stdio: ['pipe', 'pipe', 'pipe'] });
             } catch (e) { lastFail = Date.now(); log('[radio-sub] spawn failed: ' + e.message); return; }
-            child = c; stopping = false; resetPcm();
+            child = c; stopping = false;
             // 保留一小段 stderr：旁路 ffmpeg 异常退出时能直接看到原因，避免静默重试。
             let errTail = '';
             if (c.stderr) c.stderr.on('data', d => { errTail = (errTail + d).slice(-300); });
             log('[radio-sub] tap start pid=' + (c.pid || '?'));
-            c.stdout.on('data', chunk => {
-                pcm = pcm.length ? Buffer.concat([pcm, chunk]) : chunk;
-                while (pcm.length >= SEGMENT_BYTES) {
-                    const seg = pcm.subarray(0, SEGMENT_BYTES);
-                    pcm = pcm.subarray(SEGMENT_BYTES);
-                    transcribe(seg, onText);
-                }
-            });
+            c.stdout.on('data', chunk => { if (chunk && chunk.length) onChunk(chunk); });
             const done = () => {
                 if (child !== c) return;
                 child = null;
-                resetPcm();
                 if (!stopping) {
                     lastFail = Date.now();
                     log('[radio-sub] tap exit' + (c.exitCode != null ? ' code=' + c.exitCode : '') + (errTail.trim() ? ' stderr=' + errTail.trim() : ''));
@@ -184,7 +344,6 @@ function createSubtitleEngine({
         }
         function stop() {
             stopping = true;
-            resetPcm();
             const c = child; child = null;
             if (c) { try { c.stdin.end(); } catch (_) {} try { c.kill('SIGTERM'); } catch (_) {} }
         }
@@ -202,7 +361,11 @@ function createSubtitleEngine({
             },
         };
     }
-    return { createTap };
+    return { createTap, transcribe };
 }
 
-module.exports = { sanitize, paginate, buildWav, createPageQueue, createSubtitleEngine, postWav, SEGMENT_BYTES, PAGE_FRESH_MS };
+module.exports = {
+    sanitize, wrapLines, paginate, commonPrefix, frameRms, buildWav, postWav,
+    createPseudoStream, createSubtitleEngine,
+    TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, FRAME_BYTES,
+};

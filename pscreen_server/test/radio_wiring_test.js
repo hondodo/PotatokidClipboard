@@ -47,6 +47,21 @@ test('电台字幕只对新固件（sub=1）搭车下发，且严格限长', () 
     has(r, /closeAll, subtitleFor, stopSubtitles, subtitleEnabled \}/, 'service 必须暴露 subtitleEnabled');
 });
 
+test('电台字幕防抖开关：后台页面/脚本/服务端设置三处接线齐全', () => {
+    const r = read('radio.js');
+    const html = fs.readFileSync(path.join(__dirname, '..', 'web', 'admin.html'), 'utf8');
+    const js = fs.readFileSync(path.join(__dirname, '..', 'web', 'admin_js', '19-radio.js'), 'utf8');
+    has(html, /id="radio-subtitle-debounce"/, 'admin.html 有防抖开关');
+    has(html, /19-radio\.js\?v=/, '19-radio.js 带缓存版本');
+    has(js, /radio-subtitle-debounce/, '脚本读写防抖开关');
+    has(js, /subtitleDebounce/, '脚本提交 subtitleDebounce 字段');
+    has(r, /subtitleDebounce/, 'radio.js 透传防抖设置');
+    has(r, /subtitleDebounce: subtitleDebounceOn/, 'settings 接口返回防抖字段');
+    const sub = fs.readFileSync(path.join(__dirname, '..', 'server', 'radio_subtitle.js'), 'utf8');
+    has(sub, /createPseudoStream/, '伪流式状态机接线');
+    assert(!/createPageQueue/.test(sub), '旧 5s 分页队列已移除');
+});
+
 test('ffmpeg 用 /opt/pk-audio-tools 显式路径 + LD_LIBRARY_PATH（不依赖 PATH）', () => {
     const s = read('radio.js');
     has(s, /\/opt\/pk-audio-tools/, '显式工具根路径');

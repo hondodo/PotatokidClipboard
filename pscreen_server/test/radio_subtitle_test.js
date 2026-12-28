@@ -1,6 +1,6 @@
 'use strict';
-// 电台字幕旁路：纯函数（清洗/分页）+ 页面队列排期 + 旁路 ffmpeg 生命周期。
-// 不接真实 ffmpeg / SenseVoice：用假子进程和本地 HTTP 桩验证接线。
+// 电台字幕旁路（伪流式）：纯函数（清洗/换行/公共前缀/能量）+ 伪流式状态机 + 旁路 ffmpeg 生命周期。
+// 不接真实 ffmpeg / SenseVoice：用假子进程、本地 HTTP 桩和同步回调验证接线。
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -20,20 +20,17 @@ test('sanitize：丢弃纯标点/语气词/英文幻觉，保留实义文本', (
     assert.equal(sub.sanitize('今日|天气\t晴'), '今日 天气 晴');
 });
 
-test('sanitize：5 秒硬切补的段尾句号/逗号收敛掉，问号感叹号保留', () => {
+test('sanitize：段尾句号/逗号收敛掉，问号感叹号保留', () => {
     assert.equal(sub.sanitize('今日天气好好。'), '今日天气好好');
     assert.equal(sub.sanitize('我哋去饮茶，'), '我哋去饮茶');
     assert.equal(sub.sanitize('下一段接着讲，。'), '下一段接着讲');
-    // 句中句号是真实断句，只收敛最后一个
     assert.equal(sub.sanitize('第一句。第二句。'), '第一句。第二句');
-    // 问号/感叹号有实义，不清洗
     assert.equal(sub.sanitize('你食咗饭未？'), '你食咗饭未？');
     assert.equal(sub.sanitize('真係好正！'), '真係好正！');
-    // 去掉段尾标点后只剩一个字，仍按噪声丢弃
     assert.equal(sub.sanitize('好。'), '');
 });
 
-test('paginate：每页最多 4 行，中文 12px/ASCII 6px 不超 116px', () => {
+test('wrapLines/paginate：每行中文 12px/ASCII 6px 不超 116px，分页不丢字', () => {
     const text = '国务院新闻办公室今天举行新闻发布会，介绍当前经济运行情况并回答记者提问。';
     const pages = sub.paginate(text);
     assert.ok(pages.length >= 1);
@@ -48,28 +45,161 @@ test('paginate：每页最多 4 行，中文 12px/ASCII 6px 不超 116px', () =>
     assert.equal(pages.join('').replace(/\n/g, ''), text, '分页不丢字');
 });
 
-test('分页队列：按阅读时长排期，只取已到点且 15s 内的最新页', () => {
+test('commonPrefix：取相邻两次 tick 的公共前缀（防抖用）', () => {
+    assert.equal(sub.commonPrefix('现在播重', '现在播放天气'), '现在播');
+    assert.equal(sub.commonPrefix('现在播放天气', '现在播放天气预报'), '现在播放天气');
+    assert.equal(sub.commonPrefix('', '现在播'), '');
+    assert.equal(sub.commonPrefix('完全不同', '另一个'), '');
+});
+
+function tone(ms, amp = 6000) {
+    const n = Math.round((16000 * ms) / 1000);
+    const buf = Buffer.alloc(n * 2);
+    for (let i = 0; i < n; i++) buf.writeInt16LE(Math.round(Math.sin((i / 16) * Math.PI * 2) * amp), i * 2);
+    return buf;
+}
+function silence(ms) { return Buffer.alloc(Math.round((16000 * ms) / 1000) * 2); }
+
+// 可手动放行的 STT 桩：每次调用保存回调，测试里逐次 resolve。
+function stubTranscribe() {
+    const calls = [];
+    const fn = (pcm, cb) => { const c = { len: pcm.length, cb, done: false }; calls.push(c); return true; };
+    const reply = (i, text) => { const c = calls[i]; c.done = true; c.cb(null, { ok: true, text }); };
+    return { fn, calls, reply };
+}
+
+test('伪流式：每 1s tick 重解码前缀并整行覆盖；静音定稿后滚动保留末行', () => {
     let now = 1000;
-    const q = sub.createPageQueue({ now: () => now });
-    const pushed = q.push('第一段新闻内容');
-    assert.equal(pushed.length, 1);
-    assert.equal(q.latest().seq, pushed[0].seq, '刚推入应立即可取');
-    // 同一段文本重复推送不产生新页
-    assert.deepEqual(q.push('第一段新闻内容'), []);
-    // 第二段：第一页读完（dwell）之前不能提前露出
-    const before = q.latest().seq;
-    const next = q.push('第二段新闻内容');
-    assert.equal(next.length, 1);
-    now += Math.max(0, next[0].at - now) - 1;
-    assert.equal(q.latest().seq, before, '第二页未到点不得下发');
-    now = next[0].at;
-    assert.equal(q.latest().seq, next[0].seq, '到点后切到第二页');
-    // 超过 15s 没有新页：字幕过期，交给固件自动退回
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now });
+    // 1.1s 语音 → 触发一次 1.0s 前缀 tick
+    ps.feed(tone(1100));
+    assert.equal(st.calls.length, 1, '满 1s 发起一次前缀解码');
+    assert.equal(st.calls[0].len, sub.TICK_BYTES, '前缀长度=1s');
+    st.reply(0, '现在播重');
+    let p = ps.latest();
+    assert.equal(p.text, '现在播重');
+    const seq1 = p.seq;
+    // 再 1s 语音 → 第二次 tick（2s 前缀），整行覆盖（不防抖）
+    ps.feed(tone(1000));
+    assert.equal(st.calls.length, 2);
+    assert.equal(st.calls[1].len, sub.TICK_BYTES * 2, '第二 tick 送整句 2s 前缀');
+    st.reply(1, '现在播放天气');
+    p = ps.latest();
+    assert.equal(p.text, '现在播放天气', '整行覆盖为最新结果');
+    assert.ok(p.seq > seq1);
+    // 停顿 300ms 定稿：最终解码整句（2s+），进滚动行缓冲
+    ps.feed(silence(400));
+    assert.equal(st.calls.length, 3, '句界定稿发一次最终解码');
+    assert.equal(st.calls[2].len, 67200, '定稿 PCM=整句语音 2.1s，不含句尾静音');
+    st.reply(2, '现在播放天气预报');
+    p = ps.latest();
+    assert.equal(p.text, '现在播放天气预报');
+    // 第二句开始时，第一句仍在保留的已定稿行里
+    ps.feed(tone(1100));
+    assert.equal(st.calls.length, 4);
+    st.reply(3, '下面看看');
+    p = ps.latest();
+    const lines = p.text.split('\n');
+    assert.equal(lines[lines.length - 1], '下面看看', '临时行在末行');
+    assert.ok(p.text.includes('现在播放天气预报'), '上一句定稿保留在滚动行里');
+});
+
+test('伪流式：单句满 4s 强制定稿并开新句', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    ps.feed(tone(1100));
+    st.reply(0, '一二三四');
+    ps.feed(tone(1000));                       // 累计 2.1s
+    st.reply(1, '一二三四五六');
+    ps.feed(tone(1000));                       // 累计 3.1s
+    st.reply(2, '一二三四五六七八');
+    ps.feed(tone(1000));                       // 累计 4.1s → 到窗口强制 boundary，发定稿
+    const finalIdx = st.calls.findIndex(c => c.len >= sub.WINDOW_BYTES);
+    assert.ok(finalIdx >= 0, '满 4s 窗口发定稿解码');
+    st.reply(finalIdx, '一二三四五六七八九十');
+    ps.feed(tone(1100));                       // 新句
+    const last = st.calls[st.calls.length - 1];
+    assert.equal(last.len, sub.TICK_BYTES, '新句从 1s 前缀重新起算，不带上一句');
+});
+
+test('伪流式：静音不计入定稿 PCM', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    ps.feed(tone(1100));
+    st.reply(0, '第一句');
+    ps.feed(silence(400));                     // 定稿
+    const finalCall = st.calls[st.calls.length - 1];
+    assert.ok(finalCall.len >= sub.TICK_BYTES && finalCall.len <= sub.WINDOW_BYTES, '定稿 PCM 长度合理');
+    st.reply(1, '第一句');
+    assert.equal(ps.latest().text, '第一句');
+});
+
+test('伪流式：防抖开启时只提交相邻两次公共前缀，不回跳', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, debounce: () => true });
+    ps.feed(tone(1100));
+    st.reply(0, '现在播重');
+    assert.equal(ps.latest(), null, '首次 tick 无「上一次」可比较，公共前缀为空');
+    ps.feed(tone(1000));
+    st.reply(1, '现在播放天气');
+    assert.equal(ps.latest().text, '现在播', '第二次只提交公共前缀');
+    ps.feed(tone(1000));
+    st.reply(2, '现在播放天气预报');
+    assert.equal(ps.latest().text, '现在播放天气');
+});
+
+test('伪流式：同一文本不重复发布、15s 无新页过期返回 null', () => {
+    let now = 50000;
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now });
+    ps.feed(tone(1100));
+    st.reply(0, '同样的文本');
+    const p1 = ps.latest();
+    assert.ok(p1);
+    ps.feed(tone(1000));
+    st.reply(1, '同样的文本');
+    assert.equal(ps.latest().seq, p1.seq, '文本没变不递增 seq');
     now += sub.PAGE_FRESH_MS + 1;
-    assert.equal(q.latest(), null, '过期页不得再下发');
-    q.push('第三段新闻内容');
-    q.clear();
-    assert.equal(q.size, 0);
+    assert.equal(ps.latest(), null, '超过 15s 不再下发');
+});
+
+test('伪流式：并发忙时 transcribe 返回 false 会跳过本 tick，下个 tick 补', () => {
+    let busy = true;
+    const calls = [];
+    const fn = (pcm, cb) => { if (busy) return false; calls.push({ len: pcm.length, cb }); return true; };
+    const ps = sub.createPseudoStream({ transcribe: fn });
+    ps.feed(tone(1100));
+    assert.equal(calls.length, 0, '忙时跳过');
+    ps.feed(tone(1000));
+    assert.equal(calls.length, 0, '仍忙仍跳过');
+    busy = false;
+    ps.feed(tone(100));                        // 再给一点音频补 tick
+    assert.equal(calls.length, 1, '空闲后补发一个 tick');
+    assert.equal(calls[0].len, 67200 + 1600, '补发时送当前整句前缀 2.15s');
+});
+
+test('伪流式：ctx 过期（定稿/新句）后丢弃旧 tick 回调', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    ps.feed(tone(1100));
+    assert.equal(st.calls.length, 1);
+    ps.feed(silence(400));                     // 定稿使上一 tick 失效，并发起最终解码
+    assert.equal(st.calls.length, 2, '定稿请求已发出');
+    st.reply(0, '迟到的旧结果');                // 旧 tick 的迟到回调
+    assert.equal(ps.latest(), null, '旧句回调不得上屏');
+    st.reply(1, '最终定稿');
+    assert.equal(ps.latest().text, '最终定稿', '定稿结果正常上屏');
+});
+
+test('伪流式：reset 清空全部状态', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    ps.feed(tone(1100));
+    st.reply(0, '有效文本');
+    assert.ok(ps.latest());
+    ps.reset();
+    assert.equal(ps.latest(), null);
 });
 
 function fakeChild() {
@@ -82,73 +212,64 @@ function fakeChild() {
     return child;
 }
 
-test('旁路 ffmpeg：关闭时不 spawn；开启后按 5s 切段送 STT；stop 收尾', async () => {
-    const texts = [];
-    const received = [];
-    const server = http.createServer((req, res) => {
-        const chunks = [];
-        req.on('data', c => chunks.push(c));
-        req.on('end', () => {
-            const wav = Buffer.concat(chunks);
-            received.push(wav.length);
-            assert.equal(wav.slice(0, 4).toString(), 'RIFF', '上传的必须是 WAV');
-            res.setHeader('Content-Type', 'application/json');
-            res.end(JSON.stringify({ ok: true, text: '这里是中央人民广播电台' }));
-        });
-    });
-    await new Promise(r => server.listen(0, '127.0.0.1', r));
-    const url = 'http://127.0.0.1:' + server.address().port + '/transcribe';
-
+test('旁路 ffmpeg：关闭时不 spawn；开启后 PCM 交给 onChunk；stop 收尾', () => {
+    const chunks = [];
     let enabled = false;
     const spawned = [];
     const engine = sub.createSubtitleEngine({
         ffmpegBin: 'fake-ffmpeg',
         spawnFn: () => { const c = fakeChild(); spawned.push(c); return c; },
         enabled: () => enabled,
-        sttUrl: () => url,
+        sttUrl: () => 'http://127.0.0.1:1/transcribe',
     });
-    const tap = engine.createTap(t => texts.push(t));
+    const tap = engine.createTap(chunk => chunks.push(chunk));
     tap.start();
     assert.equal(spawned.length, 0, '字幕关闭时不得起 ffmpeg');
     tap.feed(Buffer.alloc(1024));
     assert.equal(spawned.length, 0, 'feed 也不得偷偷起进程');
 
     enabled = true;
-    const pcm = Buffer.alloc(sub.SEGMENT_BYTES + 100, 1);
-    tap.feed(pcm);
+    tap.feed(Buffer.alloc(1024));
     assert.equal(spawned.length, 1, '开启后第一次 feed 启动旁路 ffmpeg');
     const child = spawned[0];
+    const pcm = Buffer.alloc(6400, 1);
     child.stdout.emit('data', pcm);
-    await new Promise(r => setTimeout(r, 200));
-    assert.equal(received.length, 1, '满 5s PCM 才送一次识别');
-    assert.ok(received[0] > sub.SEGMENT_BYTES, 'WAV 头 + 5s 数据');
-    assert.deepEqual(texts, ['这里是中央人民广播电台'], '识别文本进页面队列');
+    assert.equal(chunks.length, 1, 'PCM 原样交给 onChunk');
+    assert.equal(chunks[0].length, 6400);
 
     tap.stop();
     assert.equal(child.stdin.ended, true);
     assert.equal(child.killed, true);
     assert.equal(tap.running, false);
-    server.close();
 });
 
-test('识别结果被清洗后为空时不会渲染成字幕', async () => {
-    const texts = [];
+test('STT 请求：16k WAV 上传并回调结果；并发上限生效', async () => {
+    const received = [];
+    let release;
     const server = http.createServer((req, res) => {
-        req.resume();
-        req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, text: 'Thank you.' })); });
+        const parts = [];
+        req.on('data', c => parts.push(c));
+        req.on('end', () => {
+            const wav = Buffer.concat(parts);
+            received.push(wav.length);
+            assert.equal(wav.slice(0, 4).toString(), 'RIFF', '上传的必须是 WAV');
+            release = () => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: true, text: '这里是中央人民广播电台' })); };
+        });
     });
     await new Promise(r => server.listen(0, '127.0.0.1', r));
-    let child = null;
+    const url = 'http://127.0.0.1:' + server.address().port + '/transcribe';
     const engine = sub.createSubtitleEngine({
-        spawnFn: () => { child = fakeChild(); return child; },
-        enabled: () => true,
-        sttUrl: () => 'http://127.0.0.1:' + server.address().port + '/transcribe',
+        ffmpegBin: 'fake-ffmpeg', spawnFn: () => fakeChild(),
+        enabled: () => true, sttUrl: () => url, maxActive: 1,
     });
-    const tap = engine.createTap(t => texts.push(t));
-    tap.start();
-    child.stdout.emit('data', Buffer.alloc(sub.SEGMENT_BYTES, 1));
-    await new Promise(r => setTimeout(r, 200));
-    tap.stop();
-    assert.deepEqual(texts, [], '幻觉文本不得进入字幕');
+    const got = [];
+    assert.equal(engine.transcribe(Buffer.alloc(1600, 1), (err, out) => got.push(err || out)), true);
+    assert.equal(engine.transcribe(Buffer.alloc(1600, 1), () => {}), false, '达到并发上限返回 false');
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(received.length, 1);
+    assert.ok(received[0] > 1600, 'WAV 头 + PCM');
+    release();
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(got[0].text, '这里是中央人民广播电台');
     server.close();
 });

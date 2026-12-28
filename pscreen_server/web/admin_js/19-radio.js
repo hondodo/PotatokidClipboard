@@ -407,9 +407,10 @@ async function previewRadio(id) {
 
 async function loadRadioSettings() {
   const box = document.getElementById('radio-subtitle');
-  if (!box) return;
+  const debounce = document.getElementById('radio-subtitle-debounce');
   const data = await api('/api/admin/radio/settings');
-  box.checked = !!(data && data.subtitle);
+  if (box) box.checked = !!(data && data.subtitle);
+  if (debounce) debounce.checked = !!(data && data.subtitleDebounce);
 }
 
 function bindRadioOnce() {
@@ -420,6 +421,12 @@ function bindRadioOnce() {
     const on = !!e.target.checked;
     api('/api/admin/radio/settings', { method: 'POST', body: JSON.stringify({ subtitle: on }) })
       .then(() => toast(on ? '已开启电台字幕' : '已关闭电台字幕'))
+      .catch(err => { e.target.checked = !on; toast(err.message, 'err'); });
+  });
+  document.getElementById('radio-subtitle-debounce')?.addEventListener('change', e => {
+    const on = !!e.target.checked;
+    api('/api/admin/radio/settings', { method: 'POST', body: JSON.stringify({ subtitleDebounce: on }) })
+      .then(() => toast(on ? '已开启字幕防抖' : '已关闭字幕防抖'))
       .catch(err => { e.target.checked = !on; toast(err.message, 'err'); });
   });
   document.getElementById('radio-add')?.addEventListener('click', () => pickRadioSources().catch(e => toast(e.message, 'err')));

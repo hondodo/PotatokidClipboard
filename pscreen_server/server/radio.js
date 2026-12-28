@@ -13,7 +13,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
-const { createPageQueue, createSubtitleEngine } = require('./radio_subtitle');
+const { createPseudoStream, createSubtitleEngine } = require('./radio_subtitle');
 const ID = /^[a-f0-9]{24}$/;
 // 与 esp_audio_transcode.js 一致：aliyun 系统源无 ffmpeg，工具打包在 /opt/pk-audio-tools，
 // 需带 LD_LIBRARY_PATH 才能跑。绝不能依赖 PATH 里的 'ffmpeg'（实测 NO_PATH_FFMPEG）。
@@ -61,7 +61,7 @@ function safeRedirect(location, currentUrl) {
 function createRadioStreamService({
     stationOf = () => null, ffmpegBin = DEFAULT_FFMPEG, ffmpegEnv = DEFAULT_ENV, idleMs = 30000,
     log = () => {}, spawnFn = spawn,
-    subtitleEnabled = () => false, subtitleSttUrl = () => '',
+    subtitleEnabled = () => false, subtitleSttUrl = () => '', subtitleDebounce = () => false,
 }) {
     // key = 源站 URL。同台（同 URL）复用一路 ffmpeg；每台设备只是这条流的一个 subscriber。
     const sessions = new Map();
@@ -91,11 +91,18 @@ function createRadioStreamService({
         const report = (event, fields = {}) => { for (const fn of diagnostics) fn(event, { sessionId, sessionMs: Math.round(performance.now() - born), ...fields }); };
         // 字幕只在这条会话第一次被 /music/pending 查询时才启动识别（见 subtitlePage），
         // 没人要字幕就不额外解一路 PCM，也不调 SenseVoice。
-        const subPages = createPageQueue();
         let subtitleTap = null;
+        let pseudoStream = null;
         function ensureSubtitleTap() {
             if (!subtitleEnabled()) return null;
-            if (!subtitleTap) subtitleTap = subtitleEngine.createTap(text => subPages.push(text));
+            if (!pseudoStream) {
+                pseudoStream = createPseudoStream({
+                    transcribe: (pcm, cb) => subtitleEngine.transcribe(pcm, cb),
+                    debounce: () => subtitleDebounce(),
+                    log,
+                });
+            }
+            if (!subtitleTap) subtitleTap = subtitleEngine.createTap(chunk => pseudoStream.feed(chunk));
             if (!subtitleTap.running) subtitleTap.start();
             return subtitleTap;
         }
@@ -128,7 +135,7 @@ function createRadioStreamService({
             if (ended) return;
             ended = true; clearRecycle();
             if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
-            subPages.clear();
+            if (pseudoStream) { pseudoStream.reset(); pseudoStream = null; }
             if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             try { if (child && !child.killed) child.kill('SIGTERM'); } catch (_) {}
             endSubscribers();
@@ -145,7 +152,7 @@ function createRadioStreamService({
         child.on('close', () => {
             ended = true; clearRecycle();
             if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
-            subPages.clear();
+            if (pseudoStream) { pseudoStream.reset(); pseudoStream = null; }
             if (firstByteTimer) { clearTimeout(firstByteTimer); firstByteTimer = null; }
             if (stderrTail) log('[radio] ffmpeg exit ' + key.slice(0, 60) + ' :: ' + stderrTail.split('\n').pop());
             if (firstOutputMs === null) log('[radio] no-first-byte ' + key.slice(0, 60));
@@ -192,10 +199,10 @@ function createRadioStreamService({
             get ended() { return ended; },
             get size() { return subscribers.size; },
             // 只有设备带 sub=1 轮询时才会走到这里；返回值给 /music/pending 拼第二行。
-            subtitlePage() { ensureSubtitleTap(); return subPages.latest(); },
+            subtitlePage() { ensureSubtitleTap(); return pseudoStream ? pseudoStream.latest() : null; },
             stopSubtitle() {
                 if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
-                subPages.clear();
+                if (pseudoStream) { pseudoStream.reset(); pseudoStream = null; }
             },
         };
     }
@@ -300,8 +307,13 @@ function createRadioCatalog({ adminDir, readJson, writeJson, screenDir }) {
             enabled: b.enabled !== false, grants };
     }
     // 电台字幕是全局开关（默认关）：所有台共用，不做单台配置。
-    function settings() { return { subtitle: read().subtitle === true }; }
-    function setSubtitle(on) { const d = read(); d.subtitle = on === true; write(d); return settings(); }
+    // subtitleDebounce：伪流式临时行只提交相邻两次 tick 的公共前缀（不闪不跳，每字晚约 1 个 tick）。
+    function settings() { const d = read(); return { subtitle: d.subtitle === true, subtitleDebounce: d.subtitleDebounce === true }; }
+    function setSubtitle(on, debounce) {
+        const d = read(); d.subtitle = on === true;
+        if (debounce !== undefined) d.subtitleDebounce = debounce === true;
+        write(d); return settings();
+    }
     return { file, read, write, list, snapshot, stationOf, normalizeStation, settings, setSubtitle };
 }
 
@@ -310,10 +322,12 @@ function attachRadio(app, opts) {
     const catalog = createRadioCatalog({ adminDir: opts.adminDir, readJson, writeJson, screenDir: opts.screenDir });
     // 启动时读一次；后台改开关时同步更新（避免每个 pending 请求都读磁盘）。
     let subtitleOn = catalog.settings().subtitle;
+    let subtitleDebounceOn = catalog.settings().subtitleDebounce;
     const service = createRadioStreamService({
         log,
         stationOf: id => (opts.stationOf || catalog.stationOf)(id),
         subtitleEnabled: () => subtitleOn,
+        subtitleDebounce: () => subtitleDebounceOn,
         subtitleSttUrl: opts.subtitleSttUrl,
     });
     const traces = new Map();
@@ -454,16 +468,20 @@ function attachRadio(app, opts) {
         });
         app.get('/api/admin/radio/stats', requireAdmin, (req, res) => jsonOk(res, { sessions: service.stats() }));
         // 全局字幕开关：开启后设备轮询 /music/pending?sub=1 才会触发旁路识别。
-        app.get('/api/admin/radio/settings', requireAdmin, (req, res) => jsonOk(res, { subtitle: subtitleOn }));
+        app.get('/api/admin/radio/settings', requireAdmin, (req, res) => jsonOk(res, { subtitle: subtitleOn, subtitleDebounce: subtitleDebounceOn }));
         app.post('/api/admin/radio/settings', requireAdmin, wrap((req, res) => {
-            const on = !!(req.body && req.body.subtitle === true);
-            catalog.setSubtitle(on);
-            subtitleOn = on;
-            if (!on) service.stopSubtitles();
-            jsonOk(res, { subtitle: subtitleOn });
+            const body = req.body || {};
+            const hasDebounce = Object.prototype.hasOwnProperty.call(body, 'subtitleDebounce');
+            const nextSubtitle = body.subtitle === undefined ? subtitleOn : body.subtitle === true;
+            const nextDebounce = hasDebounce ? body.subtitleDebounce === true : subtitleDebounceOn;
+            catalog.setSubtitle(nextSubtitle, hasDebounce ? nextDebounce : undefined);
+            subtitleOn = nextSubtitle;
+            subtitleDebounceOn = nextDebounce;
+            if (!subtitleOn) service.stopSubtitles();
+            jsonOk(res, { subtitle: subtitleOn, subtitleDebounce: subtitleDebounceOn });
         }));
     }
-    return { service, catalog, subtitleEnabled: () => subtitleOn };
+    return { service, catalog, subtitleEnabled: () => subtitleOn, subtitleDebounce: () => subtitleDebounceOn };
 }
 
 module.exports = { createRadioStreamService, createRadioCatalog, attachRadio, validateSource, isPublicHostname, safeRedirect };
