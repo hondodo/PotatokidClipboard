@@ -31,6 +31,9 @@ const MAX_FINAL_QUEUE = 2;
 // 这里按 1s 音频为 1 拍、每 1s 墙钟放 1 拍，把一段突发摊成逐拍输出（3s 段 3 拍、7s 段 7 拍）。
 const RELEASE_BYTES = BYTES_PER_SEC;                     // 1 拍 = 1s 音频
 const RELEASE_MS = 1000;                                 // 每拍放出的墙钟间隔
+// 积压上限：正常突发（HLS 3s/7s 一段）不算积压，放出本来就是 1x 对齐播放的；
+// 这里只兜住病态增长（例如长时间卡顿后一次补发十几秒），超过就丢最旧的音频。
+const MAX_LAG_BYTES = 12 * BYTES_PER_SEC;
 
 function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
@@ -137,7 +140,7 @@ function createPseudoStream({
         if (!dbgAt) { dbgAt = t; return; }
         log('[radio-sub] stat 20s: frame=' + dbgFrame + ' speech=' + dbgSpeech + ' tick=' + dbgTick
             + ' tickRej=' + dbgTickRej + ' fin=' + dbgFin + ' pub=' + dbgPub
-            + ' q=' + qLen + ' cur=' + curLen + ' noise=' + noiseFloor.toFixed(4)
+            + ' q=' + qLen + ' qms=' + Math.round(qLen / (BYTES_PER_SEC / 1000)) + ' cur=' + curLen + ' noise=' + noiseFloor.toFixed(4)
             + ' peak=' + peakRms.toFixed(3) + ' thr=' + speechThreshold(noiseFloor, peakRms).toFixed(3)
             + ' tempInFlight=' + tempInFlight + ' seq=' + seq);
         dbgAt = t; dbgFrame = dbgSpeech = dbgTick = dbgTickRej = dbgFin = dbgPub = 0;
@@ -274,11 +277,11 @@ function createPseudoStream({
         dbg(false);
     }
 
-    // 把排队里的音频按拍（1s 音频 / 1s 墙钟）放出；每次放出后立刻尝试解码当前句前缀。
-    function releaseStep() {
-        if (!q.length) return 0;
-        // 一次最多放一拍：把前 min(1s, 队列剩余) 字节喂进帧处理（可能跨多个 q 片段）。
-        let need = Math.min(RELEASE_BYTES, qLen), got = 0;
+    // 把排队里的音频放出 need 字节；每次放出后立刻尝试解码当前句前缀。
+    function releaseBytes(need) {
+        need = Math.min(need, qLen);
+        if (need <= 0 || !q.length) return 0;
+        let got = 0;
         const take = [];
         while (need > 0 && q.length) {
             const c = q[0];
@@ -289,6 +292,28 @@ function createPseudoStream({
         const chunk = take.length === 1 ? take[0] : Buffer.concat(take);
         feedNow(chunk);
         return got;
+    }
+
+    // 队列积压超上限时丢最旧的一段（丢掉的音频和当前句不连续，半句连同在飞的定稿一起清掉，
+    // 免得把两段接成一句）。留下最新的一段，字幕随之回到现场。
+    function trimBacklog() {
+        if (qLen <= MAX_LAG_BYTES) return;
+        let drop = qLen - MAX_LAG_BYTES;
+        const ms = Math.round(drop / (BYTES_PER_SEC / 1000));
+        while (drop > 0 && q.length) {
+            const c = q[0];
+            if (c.length <= drop) { q.shift(); qLen -= c.length; drop -= c.length; }
+            else { q[0] = c.subarray(drop); qLen -= drop; drop = 0; }
+        }
+        pending = Buffer.alloc(0);
+        curChunks = [];
+        curLen = 0;
+        nextTickBytes = TICK_BYTES;
+        silenceBytes = 0;
+        speechStarted = false;
+        finalQueue = [];
+        curGen++;
+        log('[radio-sub] lag drop ' + ms + 'ms q=' + qLen);
     }
 
     // 墙钟拍点：上一拍在 lastTickAt，下一拍 = lastTickAt + releaseMs。
@@ -305,13 +330,16 @@ function createPseudoStream({
         }, wait);
     }
 
-    // 到点就放一拍；没到点（或队列空）就重新排下一次定时。
+    // 到点就放出「这段时间该播的音频」；没到点（或队列空）就重新排下一次定时。
+    // 必须按墙钟折算，而不是固定放一拍：定时器总会迟到几十毫秒，固定一拍会让积压越滚越多。
     function pump() {
         if (!q.length) return;
         const elapsed = now() - lastTickAt;
         if (elapsed >= releaseMs - 20) {
-            lastTickAt = now();
-            releaseStep();
+            const beats = Math.max(1, Math.floor(elapsed / releaseMs));
+            lastTickAt += beats * releaseMs;     // 按整拍推进，避免迟到一点点累积成滞后
+            if (now() - lastTickAt > releaseMs * 5) lastTickAt = now();   // 长时间停顿后重新对齐
+            releaseBytes(RELEASE_BYTES * beats);
         }
         if (q.length) schedule();
     }
@@ -333,9 +361,10 @@ function createPseudoStream({
         // releaseMs<=0 直接处理（测试/关节流）；否则先入队，按墙钟拍点放出。
         if (releaseMs <= 0) { feedNow(chunk); return; }
         q.push(Buffer.from(chunk)); qLen += chunk.length;
+        trimBacklog();
         if (!lastTickAt) {
             lastTickAt = now();
-            releaseStep();
+            releaseBytes(Math.min(RELEASE_BYTES, qLen));
         }
         if (q.length) schedule();
     }

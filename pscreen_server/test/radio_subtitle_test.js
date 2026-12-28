@@ -240,7 +240,7 @@ test('伪流式：reset 清空全部状态', () => {
 
 // 假时钟驱动拍节流：now() 手动推进、定时器不真跑（直接调 pump）。
 function pacedClock() {
-    let t = 0;
+    let t = 1000;
     const timers = [];
     return {
         now: () => t,
@@ -250,6 +250,18 @@ function pacedClock() {
         fireDue() { for (const tm of timers) if (tm && tm.at <= t) { tm.fn(); } },
     };
 }
+
+test('放出按墙钟折算：队列空转几秒后再来一段，欠下的拍一次补齐（否则字幕越拖越远）', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.feed(tone(1000));                 // 首拍立即放出
+    st.reply(0, '第一拍');
+    clock.advance(4000);                 // 墙钟走了 4s，中间没有音频（切台/卡顿）
+    ps.feed(tone(3000));                 // 下一段 3s 一次到达
+    ps.pump();
+    assert.equal(ps.queuedBytes, 0, '欠下的拍要一次补齐，实际剩 ' + ps.queuedBytes + 'B');
+});
 
 test('突发拆分：3s 整段一次到达，按 1s 墙钟逐拍放出并逐拍解码', () => {
     const clock = pacedClock();
