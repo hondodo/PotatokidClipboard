@@ -71,7 +71,7 @@ function stubTranscribe() {
 test('伪流式：每 1s tick 重解码前缀并整行覆盖；静音定稿后滚动保留末行', () => {
     let now = 1000;
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now, releaseMs: 0 });
     // 1.1s 语音 → 触发一次 1.0s 前缀 tick
     ps.feed(tone(1100));
     assert.equal(st.calls.length, 1, '满 1s 发起一次前缀解码');
@@ -107,7 +107,7 @@ test('伪流式：每 1s tick 重解码前缀并整行覆盖；静音定稿后�
 
 test('伪流式：单句满 4s 强制定稿并开新句', () => {
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
     ps.feed(tone(1100));
     st.reply(0, '一二三四');
     ps.feed(tone(1000));                       // 累计 2.1s
@@ -125,7 +125,7 @@ test('伪流式：单句满 4s 强制定稿并开新句', () => {
 
 test('伪流式：静音不计入定稿 PCM', () => {
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
     ps.feed(tone(1100));
     st.reply(0, '第一句');
     ps.feed(silence(400));                     // 定稿
@@ -137,7 +137,7 @@ test('伪流式：静音不计入定稿 PCM', () => {
 
 test('伪流式：防抖开启时只提交相邻两次公共前缀，不回跳', () => {
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn, debounce: () => true });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, debounce: () => true, releaseMs: 0 });
     ps.feed(tone(1100));
     st.reply(0, '现在播重');
     assert.equal(ps.latest(), null, '首次 tick 无「上一次」可比较，公共前缀为空');
@@ -152,7 +152,7 @@ test('伪流式：防抖开启时只提交相邻两次公共前缀，不回跳',
 test('伪流式：同一文本不重复发布、15s 无新页过期返回 null', () => {
     let now = 50000;
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: () => now, releaseMs: 0 });
     ps.feed(tone(1100));
     st.reply(0, '同样的文本');
     const p1 = ps.latest();
@@ -168,7 +168,7 @@ test('伪流式：并发忙时 transcribe 返回 false 会跳过本 tick，下�
     let busy = true;
     const calls = [];
     const fn = (pcm, cb) => { if (busy) return false; calls.push({ len: pcm.length, cb }); return true; };
-    const ps = sub.createPseudoStream({ transcribe: fn });
+    const ps = sub.createPseudoStream({ transcribe: fn, releaseMs: 0 });
     ps.feed(tone(1100));
     assert.equal(calls.length, 0, '忙时跳过');
     ps.feed(tone(1000));
@@ -181,7 +181,7 @@ test('伪流式：并发忙时 transcribe 返回 false 会跳过本 tick，下�
 
 test('伪流式：ctx 过期（定稿/新句）后丢弃旧 tick 回调', () => {
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
     ps.feed(tone(1100));
     assert.equal(st.calls.length, 1);
     ps.feed(silence(400));                     // 定稿使上一 tick 失效，并发起最终解码
@@ -194,12 +194,116 @@ test('伪流式：ctx 过期（定稿/新句）后丢弃旧 tick 回调', () => 
 
 test('伪流式：reset 清空全部状态', () => {
     const st = stubTranscribe();
-    const ps = sub.createPseudoStream({ transcribe: st.fn });
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
     ps.feed(tone(1100));
     st.reply(0, '有效文本');
     assert.ok(ps.latest());
     ps.reset();
     assert.equal(ps.latest(), null);
+});
+
+// 假时钟驱动拍节流：now() 手动推进、定时器不真跑（直接调 pump）。
+function pacedClock() {
+    let t = 0;
+    const timers = [];
+    return {
+        now: () => t,
+        advance(ms) { t += ms; },
+        setTimer: (fn, wait) => { timers.push({ fn, at: t + wait }); return timers.length; },
+        clearTimer: id => { timers[id - 1] = null; },
+        fireDue() { for (const tm of timers) if (tm && tm.at <= t) { tm.fn(); } },
+    };
+}
+
+test('突发拆分：3s 整段一次到达，按 1s 墙钟逐拍放出并逐拍解码', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    const burst = tone(3000);
+    ps.feed(burst);
+    // 首拍：立即放出 1s 并解码 1s 前缀，其余 2s 留在队列
+    assert.equal(st.calls.length, 1, '首拍立即解码 1s 前缀');
+    assert.equal(st.calls[0].len, sub.TICK_BYTES);
+    assert.equal(ps.queuedBytes, sub.TICK_BYTES * 2, '余下 2s 排队等拍');
+    st.reply(0, '第一拍');
+    // 墙钟 1s：放第二拍 → 解码 2s 前缀
+    clock.advance(1000);
+    ps.pump();
+    assert.equal(st.calls.length, 2, '第 2 拍');
+    assert.equal(st.calls[1].len, sub.TICK_BYTES * 2);
+    st.reply(1, '第一拍第二拍');
+    // 墙钟 2s：放第三拍 → 解码 3s 前缀
+    clock.advance(1000);
+    ps.pump();
+    assert.equal(st.calls.length, 3, '第 3 拍');
+    assert.equal(st.calls[2].len, sub.TICK_BYTES * 3);
+    st.reply(2, '第一拍第二拍第三拍');
+    assert.equal(ps.latest().text, '第一拍第二拍第三拍', '3s 整段被摊成 3 次刷新');
+    assert.equal(ps.queuedBytes, 0, '突发已全部放出');
+    // 墙钟 3s 没新音频：不再产生解码
+    clock.advance(1000);
+    ps.pump();
+    assert.equal(st.calls.length, 3, '没新音频不空转解码');
+});
+
+test('突发拆分：7s 整段一次到达，4s 窗口切两句，之后每 1s 继续逐拍', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.feed(tone(7000));
+    // 首拍 1s
+    st.reply(0, '一二三四五六七八');
+    const seqAt = [];
+    for (let i = 1; i <= 6; i++) {
+        clock.advance(1000);
+        ps.pump();
+        // 每个新请求都立即回复（含定稿/临时）
+        while (st.calls.length && !st.calls[st.calls.length - 1].done) {
+            const idx = st.calls.findIndex(c => !c.done);
+            st.reply(idx, '第' + (idx + 1) + '拍');
+        }
+        seqAt.push(ps.latest() ? ps.latest().seq : 0);
+    }
+    assert.equal(ps.queuedBytes, 0, '7s 全部放出');
+    assert.ok(st.calls.length >= 7, '7 拍都有解码请求，实际 ' + st.calls.length);
+    assert.ok(seqAt[seqAt.length - 1] > seqAt[0], '内容持续刷新');
+});
+
+test('突发拆分：源站 7s 分段到达间隔 7s，队列排空后等下段不重复放', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.feed(tone(7000));
+    let guard = 0;
+    while (ps.queuedBytes > 0 && guard++ < 20) {
+        clock.advance(1000);
+        ps.pump();
+        for (let i = 0; i < st.calls.length; i++) if (!st.calls[i].done) st.reply(i, '句' + i);
+    }
+    assert.equal(ps.queuedBytes, 0);
+    const afterFirst = st.calls.length;
+    // 再等 6 秒（到下一段 7s 到达前）都不应有新解码
+    for (let i = 0; i < 6; i++) { clock.advance(1000); ps.pump(); }
+    assert.equal(st.calls.length, afterFirst, '队列排空后空闲拍不产生解码');
+    // 下一段 7s 到达：又能继续逐拍
+    ps.feed(tone(7000));
+    assert.ok(ps.queuedBytes > 0, '新段重新入队');
+    clock.advance(1000); ps.pump();
+    assert.ok(st.calls.length > afterFirst, '新段继续逐拍解码');
+});
+
+test('突发拆分：reset 清掉排队音频与定时器，之后 pump 不再放出旧数据', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.feed(tone(3000));
+    assert.equal(ps.queuedBytes, sub.TICK_BYTES * 2);
+    ps.reset();
+    assert.equal(ps.queuedBytes, 0, 'reset 清空队列');
+    const before = st.calls.length;
+    clock.advance(3000);
+    ps.pump();
+    assert.equal(st.calls.length, before, 'reset 后旧排队音频不再解码');
 });
 
 function fakeChild() {

@@ -23,6 +23,10 @@ const MAX_COMMITTED_LINES = 6;
 const VISIBLE_LINES = 4;
 const MAX_ACTIVE = 2;                                    // 全局同时最多两个 STT 请求，超了跳本 tick
 const MAX_FINAL_QUEUE = 2;
+// 突发拆分节奏：HLS 源每段 3s 或 7s 一次性到达，若直接整段送解码，字幕就会每段才刷新一次。
+// 这里按 1s 音频为 1 拍、每 1s 墙钟放 1 拍，把一段突发摊成逐拍输出（3s 段 3 拍、7s 段 7 拍）。
+const RELEASE_BYTES = BYTES_PER_SEC;                     // 1 拍 = 1s 音频
+const RELEASE_MS = 1000;                                 // 每拍放出的墙钟间隔
 
 function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
@@ -84,12 +88,16 @@ function frameRms(frame) {
 }
 
 // 伪流式字幕状态机：每会话一个。
-// - 喂 16k mono s16le PCM；句首起每满 1s 重解码整句前缀，结果作为「当前临时行」整页下发。
+// - 喂 16k mono s16le PCM（MP3 解码后）；先按 1s 拍节流：一拍的音频按 1s 墙钟放出，
+//   HLS 整段 3s/7s 突发到达时被摊成逐拍，每拍重解码「当前句到目前为止」的前缀作为临时行。
 // - 停顿 300ms 或满 4s 定稿：把整句 PCM 送一次最终解码，定稿行进滚动行缓冲（保留最近几行）。
 // - debounce() 为真时，临时行只显示相邻两次 tick 的公共前缀（不回跳，代价每字晚约 1 个 tick）。
 function createPseudoStream({
     transcribe, debounce = () => false, log = () => {},
     now = () => Date.now(), pageFreshMs = PAGE_FRESH_MS,
+    releaseMs = RELEASE_MS,
+    setTimer = (fn, ms) => { const t = setTimeout(fn, ms); if (t.unref) t.unref(); return t; },
+    clearTimer = t => clearTimeout(t),
 } = {}) {
     let pending = Buffer.alloc(0);
     let curChunks = [], curLen = 0;
@@ -107,6 +115,13 @@ function createPseudoStream({
     let finalQueue = [];
     let finalInFlight = false;
     let seq = 0, lastText = '', lastAt = 0;
+    // 拍节流（墙钟）：HLS 整段突发先入队，按 1s 音频/1s 墙钟逐拍放出。
+    // 拍点由 now() 判定、pump() 驱动；生产里 pump 由 setTimeout 定时调用，测试可直接调 pump()。
+    let q = [];                 // 已到达、尚未到点放出的 PCM 片段
+    let qLen = 0;
+    let lastTickAt = 0;
+    let timer = null;
+    let timerGen = 0;
 
     function curBuffer() { return curChunks.length ? Buffer.concat(curChunks) : Buffer.alloc(0); }
 
@@ -141,6 +156,9 @@ function createPseudoStream({
     function tryTemp() {
         if (tempInFlight || !speechStarted || curLen < TICK_BYTES || curLen < nextTickBytes) return;
         const pcm = curBuffer(), gen = curGen, ep = epoch;
+        // 先占位再发请求：transcribe 的回调可能同步回来（桩/缓存命中），
+        // 若回调后才置 tempInFlight=true 会永远卡住后续 tick。
+        tempInFlight = true;
         const accepted = transcribe(pcm, (err, out) => {
             tempInFlight = false;
             if (ep !== epoch || gen !== curGen) return;
@@ -148,8 +166,9 @@ function createPseudoStream({
             applyTemp(sanitize(out && out.text));
         });
         if (accepted) {
-            tempInFlight = true;
             nextTickBytes = curLen + TICK_BYTES;
+        } else {
+            tempInFlight = false;
         }
     }
 
@@ -157,6 +176,7 @@ function createPseudoStream({
         if (finalInFlight || !finalQueue.length) return;
         const pcm = finalQueue[0];
         const ep = epoch;
+        finalInFlight = true;
         const accepted = transcribe(pcm, (err, out) => {
             finalInFlight = false;
             if (ep !== epoch) return;
@@ -172,7 +192,7 @@ function createPseudoStream({
             publish();
             tryFinal();
         });
-        if (accepted) finalInFlight = true;
+        if (!accepted) finalInFlight = false;
     }
 
     function boundary() {
@@ -218,7 +238,49 @@ function createPseudoStream({
         if (curLen >= nextTickBytes) tryTemp();
     }
 
-    function feed(chunk) {
+    // 把排队里的音频按拍（1s 音频 / 1s 墙钟）放出；每次放出后立刻尝试解码当前句前缀。
+    function releaseStep() {
+        if (!q.length) return 0;
+        // 一次最多放一拍：把前 min(1s, 队列剩余) 字节喂进帧处理（可能跨多个 q 片段）。
+        let need = Math.min(RELEASE_BYTES, qLen), got = 0;
+        const take = [];
+        while (need > 0 && q.length) {
+            const c = q[0];
+            if (c.length <= need) { take.push(c); q.shift(); qLen -= c.length; need -= c.length; got += c.length; }
+            else { take.push(c.subarray(0, need)); q[0] = c.subarray(need); qLen -= need; got += need; need = 0; }
+        }
+        if (!got) return 0;
+        const chunk = take.length === 1 ? take[0] : Buffer.concat(take);
+        feedNow(chunk);
+        return got;
+    }
+
+    // 墙钟拍点：上一拍在 lastTickAt，下一拍 = lastTickAt + releaseMs。
+    // 段尾不足 1s 的零头也占一拍，下一拍仍按墙钟整拍等。
+    function schedule() {
+        if (timer || !q.length) return;
+        const wait = Math.max(0, releaseMs - (now() - lastTickAt));
+        timerGen++;
+        const gen = timerGen;
+        timer = setTimer(() => {
+            if (gen !== timerGen) return;
+            timer = null;
+            pump();
+        }, wait);
+    }
+
+    // 到点就放一拍；没到点（或队列空）就重新排下一次定时。
+    function pump() {
+        if (!q.length) return;
+        const elapsed = now() - lastTickAt;
+        if (elapsed >= releaseMs - 20) {
+            lastTickAt = now();
+            releaseStep();
+        }
+        if (q.length) schedule();
+    }
+
+    function feedNow(chunk) {
         if (!chunk || !chunk.length) return;
         const buf = pending.length ? Buffer.concat([pending, chunk]) : chunk;
         let off = 0;
@@ -230,6 +292,18 @@ function createPseudoStream({
         tryFinal();
     }
 
+    function feed(chunk) {
+        if (!chunk || !chunk.length) return;
+        // releaseMs<=0 直接处理（测试/关节流）；否则先入队，按墙钟拍点放出。
+        if (releaseMs <= 0) { feedNow(chunk); return; }
+        q.push(Buffer.from(chunk)); qLen += chunk.length;
+        if (!lastTickAt) {
+            lastTickAt = now();
+            releaseStep();
+        }
+        if (q.length) schedule();
+    }
+
     function latest() {
         if (!lastText) return null;
         if (now() - lastAt >= pageFreshMs) return null;
@@ -238,14 +312,17 @@ function createPseudoStream({
 
     function reset() {
         epoch++;
+        timerGen++;
+        if (timer) { clearTimer(timer); timer = null; }
         pending = Buffer.alloc(0); curChunks = []; curLen = 0; curGen++;
         speechStarted = false; silenceBytes = 0; noiseFloor = 0.01; nextTickBytes = TICK_BYTES;
         tempInFlight = false; prevTickText = ''; tempDisplay = ''; pendingFinalDisplay = '';
         committedLines = []; finalQueue = []; finalInFlight = false;
+        q = []; qLen = 0; lastTickAt = 0;
         seq = 0; lastText = ''; lastAt = 0;
     }
 
-    return { feed, latest, reset };
+    return { feed, latest, reset, pump, get queuedBytes() { return qLen; } };
 }
 
 function buildWav(pcm, sampleRate = SAMPLE_RATE) {
@@ -367,5 +444,5 @@ function createSubtitleEngine({
 module.exports = {
     sanitize, wrapLines, paginate, commonPrefix, frameRms, buildWav, postWav,
     createPseudoStream, createSubtitleEngine,
-    TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, FRAME_BYTES,
+    TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, FRAME_BYTES, RELEASE_BYTES, RELEASE_MS,
 };
