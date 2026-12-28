@@ -2406,7 +2406,7 @@ function attachAdmin(app, options = {}) {
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
         radioSubtitleEnabled: () => !!(radioService && radioService.subtitleEnabled && radioService.subtitleEnabled()),
-        radioSubtitle: id => (radioService ? radioService.subtitleFor(id) : null),
+        radioSubtitle: (id, bufms) => (radioService ? radioService.subtitleFor(id, bufms) : null),
     });
     const scheduleFile = path.join(adminDir, 'playback-schedule.json');
     const scheduleModule = require('./playback_schedule');

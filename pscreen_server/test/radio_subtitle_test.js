@@ -334,6 +334,47 @@ test('突发拆分：源站 7s 分段到达间隔 7s，队列排空后等下段�
     assert.ok(st.calls.length > afterFirst, '新段继续逐拍解码');
 });
 
+test('闭环对齐：设备缓冲大（6s）时保留积压，字幕不抢跑到直播边', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.setDeviceBufferedMs(6000);        // 设备 6s 缓冲 → 目标积压 6-1.2=4.8s
+    ps.feed(tone(10000));
+    for (let i = 0; i < 12; i++) {
+        clock.advance(1000);
+        ps.pump();
+        for (let j = 0; j < st.calls.length; j++) if (!st.calls[j].done) st.reply(j, '句' + j);
+    }
+    const qms = ps.queuedBytes / (sub.TICK_BYTES / 1000);
+    assert.ok(qms > 2500, '不能把积压抽干（否则字幕抢到直播边变成提前），实际 ' + qms + 'ms');
+    assert.ok(qms < 7000, '积压也不该继续上涨，实际 ' + qms + 'ms');
+});
+
+test('闭环对齐：设备缓冲小（300ms，卡顿后）时抽干积压，字幕贴住播放位置', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.setDeviceBufferedMs(300);         // 缓冲比补偿量还小 → 目标积压 0
+    ps.feed(tone(6000));
+    for (let i = 0; i < 10; i++) {
+        clock.advance(1000);
+        ps.pump();
+        for (let j = 0; j < st.calls.length; j++) if (!st.calls[j].done) st.reply(j, '句' + j);
+    }
+    assert.equal(ps.queuedBytes, 0, '积压必须追平到 0，实际 ' + ps.queuedBytes + 'B');
+});
+
+test('闭环对齐：没人上报 bufms 时保持旧的墙钟 1:1（老固件不受影响）', () => {
+    const clock = pacedClock();
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    ps.setDeviceBufferedMs('bad');       // 非法值忽略
+    ps.feed(tone(3000));
+    clock.advance(1000); ps.pump();
+    clock.advance(1000); ps.pump();
+    assert.equal(ps.queuedBytes, 0, '3s 突发按 1s 一拍放完');
+});
+
 test('突发拆分：reset 清掉排队音频与定时器，之后 pump 不再放出旧数据', () => {
     const clock = pacedClock();
     const st = stubTranscribe();

@@ -40,7 +40,7 @@ test('电台字幕只对新固件（sub=1）搭车下发，且严格限长', () 
     // 客户端没请求/开关关闭时必须原样返回，不改变老固件行为
     has(s, /opts\.radioSubtitleEnabled && opts\.radioSubtitleEnabled\(\)/, '全局开关关闭不拼字幕');
     const r = read('radio.js');
-    has(r, /function subtitleFor\(stationId\)/, '按电台 id 取当前会话字幕页');
+    has(r, /function subtitleFor\(stationId, bufms\)/, '按电台 id 取当前会话字幕页（bufms 为设备缓冲）');
     has(r, /function stopSubtitles\(\)/, '关闭开关可立即停识别');
     has(r, /stationUrls\.set/, '打开过的电台才登记字幕映射');
     // admin.js 只持有 service（radio.service），开关判断必须从 service 上能读到，否则永远 false。

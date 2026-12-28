@@ -494,9 +494,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           标题超宽时按 12px 行高跑马灯滚动；下面 4 行正文的滚动/翻页逻辑不变。
 // oled-9.71：修 9.70 的标题消失——marqueeLine 的裁剪上沿 baseline-12 在首行算出 -1，
 //           无符号坐标变 255 导致整行被裁掉；现在把上沿夹到 0。
+// oled-9.72：① 字幕页时间里的半角冒号在 12px 字里太窄、和数字粘在一起，改全角「：」；
+//           ② 字幕闭环对齐——music/pending 带上 &bufms=（环形缓冲里已收到未播放的毫秒数），
+//              服务端按设备真实播放位置调整字幕时间线，不再靠一次性提前量，卡顿/重连后能自动追平。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.71";
+static const char *APP_VER             = "oled-9.72";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -8358,7 +8361,8 @@ void drawMain() {
     }
     // oled-9.70：标题行 = 电台名 + 时间 + 直播中（超宽由 drawTextPage 跑马灯显示）。
     String subHead = musicScreenName[0] ? String(musicScreenName) : String("电台");
-    if (barTime.length()) { subHead += " "; subHead += barTime; }
+    // 半角冒号在 wqy12 里只有 3px 宽，紧跟数字会「粘」在一起；换成全角「：」拉开间距。
+    if (barTime.length()) { String hhmm = barTime; hhmm.replace(":", "："); subHead += " "; subHead += hhmm; }
     subHead += " 直播中";
     drawTextPage(subHead.c_str(), "", radioSubText);
     return;
@@ -9087,7 +9091,16 @@ void netTask(void *) {
         && WiFi.status() == WL_CONNECTED && millis() - lastMusicPoll >= 1200) {
       lastMusicPoll = millis();
       String musicBody;
-      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&deviceId=" + deviceId, musicBody)) {
+      // oled-9.72 闭环字幕对齐：把环形缓冲里「已收到、还没播」的时长报给服务端，
+      // 服务端据此把字幕贴到设备真实播放位置（不再靠一次性提前量猜）。
+      // 电台由本机 ffmpeg 统一转成 96kbps CBR，12 字节/毫秒，字节数除以 12 即毫秒。
+      String bufQ = "";
+      if (musicIsRadio && streamActive && streamRing) {
+        int used = (int)(streamHead - streamTail);
+        if (used < 0) used += (int)STREAM_CAP;
+        bufQ = "&bufms=" + String((unsigned)(used / 12));
+      }
+      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&deviceId=" + deviceId + bufQ, musicBody)) {
         // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
         // 只置标志交给主循环处理（netTask 不碰 NVS/绘制）；不写音乐邮箱，不当音乐命令。
         if (musicBody.startsWith("wake|")) {

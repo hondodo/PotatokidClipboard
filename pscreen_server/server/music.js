@@ -607,7 +607,8 @@ function attachMusic(app, opts) {
         if (body && isRadio && req.query.sub === '1' && !s.paused && !s.resumePending
             && opts.radioSubtitleEnabled && opts.radioSubtitleEnabled() && opts.radioSubtitle) {
             try {
-                const page = opts.radioSubtitle(s.trackId);
+                // bufms：设备上报的「已缓冲未播放」毫秒数，字幕按它闭环对齐（旧固件没有该参数）。
+                const page = opts.radioSubtitle(s.trackId, req.query.bufms);
                 if (page && page.text) {
                     const text = String(page.text).replace(/\|/g, ' ').replace(/\r?\n/g, '~');
                     const line = 'sub|' + s.job + '|' + (Number(page.seq) || 0) + '|' + text;

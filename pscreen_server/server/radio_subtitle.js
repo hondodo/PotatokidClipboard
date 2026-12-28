@@ -34,6 +34,12 @@ const RELEASE_MS = 1000;                                 // 每拍放出的墙�
 // 积压上限：正常突发（HLS 3s/7s 一段）不算积压，放出本来就是 1x 对齐播放的；
 // 这里只兜住病态增长（例如长时间卡顿后一次补发十几秒），超过就丢最旧的音频。
 const MAX_LAG_BYTES = 12 * BYTES_PER_SEC;
+// 闭环对齐：设备每次轮询上报「已收到但还没播」的毫秒数（bufms），字幕时间线按它对齐，
+// 不再靠一次性提前量去猜。设备真实播放位置 = 到达边 - 设备缓冲，字幕应贴住播放位置：
+// 目标积压（已到达未放出）= 设备缓冲 - 补偿量。补偿量 ≈ 一次识别（≤1s）+ 1.2s 轮询的平均
+// 0.6s，取 1200ms 让字幕略早于声音而不是晚于它。
+const SYNC_COMP_MS = 1200;
+// 收到设备上报后最多按 2 倍速追平（一拍最多多放一拍），避免字幕一下子跳一大段。
 
 function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
@@ -296,6 +302,10 @@ function createPseudoStream({
 
     // 起步要「多放一拍」补掉的音频字节数；补完即归零，之后一直按 1:1 跟随播放边。
     let leadPending = 0;
+    // 设备上报的缓冲（字节）。-1 = 还没收到（旧服务端/旧固件），退回墙钟 1:1 模式。
+    let deviceBufBytes = -1;
+    // 刚丢过音频（trimBacklog）后先按 1:1 跟一会再让闭环接管，否则会把断档当成「落后」猛追。
+    let syncHoldUntil = 0;
 
     // 队列积压超上限时丢最旧的一段（丢掉的音频和当前句不连续，半句连同在飞的定稿一起清掉，
     // 免得把两段接成一句）。留下最新的一段，字幕随之回到现场。
@@ -316,6 +326,8 @@ function createPseudoStream({
         speechStarted = false;
         finalQueue = [];
         curGen++;
+        // 丢过一段音频后播放边和识别边已经对不上，先按 1:1 跟 3 秒再让闭环接管。
+        syncHoldUntil = now() + 3000;
         log('[radio-sub] lag drop ' + ms + 'ms q=' + qLen);
     }
 
@@ -339,7 +351,8 @@ function createPseudoStream({
         }, wait);
     }
 
-    // 到点就放出「这段时间该播的音频」；没到点（或队列空）就重新排下一次定时。
+    // 闭环：按墙钟折算放出量，再用设备上报的缓冲把积压调到目标值。
+    // 没到点（或队列空）就重新排下一次定时。
     // 必须按墙钟折算，而不是固定放一拍：定时器总会迟到几十毫秒，固定一拍会让积压越滚越多。
     function pump() {
         if (!q.length) return;
@@ -348,7 +361,15 @@ function createPseudoStream({
             const beats = Math.max(1, Math.floor(elapsed / releaseMs));
             lastTickAt += beats * releaseMs;     // 按整拍推进，避免迟到一点点累积成滞后
             if (now() - lastTickAt > releaseMs * 5) lastTickAt = now();   // 长时间停顿后重新对齐
-            releaseBytes(RELEASE_BYTES * beats);
+            const step = RELEASE_BYTES * beats;
+            let need = step;
+            if (deviceBufBytes >= 0 && now() >= syncHoldUntil) {
+                const target = Math.max(0, deviceBufBytes - (SYNC_COMP_MS * BYTES_PER_SEC) / 1000);
+                const err = qLen - target;       // >0：字幕落后播放，多放；<0：提前，少放/停一拍
+                if (err > step) need += Math.min(err - step, step);
+                else if (err < -step) need = 0;
+            }
+            if (need > 0) releaseBytes(need);
         }
         if (q.length) schedule();
     }
@@ -374,15 +395,32 @@ function createPseudoStream({
         if (!lastTickAt) {
             lastTickAt = now();
             releaseBytes(Math.min(RELEASE_BYTES, qLen));
-            // 起步多放一拍：一拍识别 + 设备 1.2s 轮询会给字幕带来 ~1s 的固定延后，
-            // 而播放端本来就预缓冲了好几秒音频，这里先多消费 1s，字幕时间线就恒定领先
-            // 播放边 1s，把延后抵掉。队列暂时不够就先欠着，等音频到了再补。
-            leadPending = RELEASE_BYTES;
-            releaseLead();
+            // 闭环已经接管时不用一次性提前量：提前量会立刻被控制器判断成「提前」再压回去，
+            // 画面先跳一下又回来，没有意义。
+            if (deviceBufBytes < 0) {
+                // 起步多放一拍：一拍识别 + 设备 1.2s 轮询会给字幕带来 ~1s 的固定延后，
+                // 而播放端本来就预缓冲了好几秒音频，这里先多消费 1s，字幕时间线就恒定领先
+                // 播放边 1s，把延后抵掉。队列暂时不够就先欠着，等音频到了再补。
+                leadPending = RELEASE_BYTES;
+                releaseLead();
+            }
         } else {
             releaseLead();
         }
         if (q.length) schedule();
+    }
+
+    // 设备在 music/pending 里上报的缓冲毫秒数（已收到、还没播）。非法值忽略，保持上一份。
+    function setDeviceBufferedMs(ms) {
+        const v = Number(ms);
+        if (!Number.isFinite(v) || v < 0) return;
+        const first = deviceBufBytes < 0;
+        deviceBufBytes = Math.min(v, 15000) * BYTES_PER_SEC / 1000;
+        if (first) {
+            // 闭环第一次接管：丢掉一次性提前量，避免上来就多放 1s 又被控制器拉回，画面先跳一下。
+            leadPending = 0;
+            syncHoldUntil = now() + 1000;
+        }
     }
 
     function latest() {
@@ -404,10 +442,11 @@ function createPseudoStream({
         tempInFlight = false; prevTickText = ''; tempDisplay = ''; pendingFinalDisplay = '';
         committedLines = []; finalQueue = []; finalInFlight = false;
         q = []; qLen = 0; lastTickAt = 0; leadPending = 0;
+        deviceBufBytes = -1; syncHoldUntil = 0;
         seq = 0; lastText = ''; lastAt = 0;
     }
 
-    return { feed, latest, reset, pump, get queuedBytes() { return qLen; } };
+    return { feed, latest, reset, pump, setDeviceBufferedMs, get queuedBytes() { return qLen; } };
 }
 
 function buildWav(pcm, sampleRate = SAMPLE_RATE) {

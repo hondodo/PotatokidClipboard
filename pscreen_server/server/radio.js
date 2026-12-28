@@ -199,7 +199,13 @@ function createRadioStreamService({
             get ended() { return ended; },
             get size() { return subscribers.size; },
             // 只有设备带 sub=1 轮询时才会走到这里；返回值给 /music/pending 拼第二行。
-            subtitlePage() { ensureSubtitleTap(); return pseudoStream ? pseudoStream.latest() : null; },
+            // bufms = 设备当前缓冲的毫秒数（固件上报），用于闭环对齐字幕与真实播放位置。
+            subtitlePage(bufms) {
+                ensureSubtitleTap();
+                if (!pseudoStream) return null;
+                if (bufms != null && bufms !== '') pseudoStream.setDeviceBufferedMs(bufms);
+                return pseudoStream.latest();
+            },
             stopSubtitle() {
                 if (subtitleTap) { try { subtitleTap.stop(); } catch (_) {} subtitleTap = null; }
                 if (pseudoStream) { pseudoStream.reset(); pseudoStream = null; }
@@ -220,12 +226,13 @@ function createRadioStreamService({
         return Array.from(sessions.entries()).map(([url, s]) => ({ source: url.slice(0, 120), subscribers: s.size }));
     }
     // 给 /music/pending 用：按电台 id 找当前会话的最新一页字幕；没有会话/没开启就返回 null。
-    function subtitleFor(stationId) {
+    // bufms 同 subtitlePage：设备上报的缓冲毫秒，可缺省（旧固件）。
+    function subtitleFor(stationId, bufms) {
         if (!subtitleEnabled()) return null;
         const url = stationUrls.get(String(stationId || ''));
         const session = url ? sessions.get(url) : null;
         if (!session || session.ended) return null;
-        try { return session.subtitlePage(); } catch (_) { return null; }
+        try { return session.subtitlePage(bufms); } catch (_) { return null; }
     }
     // 后台关掉字幕开关时立即停掉所有识别进程；重新打开后等下一次轮询自动重启。
     function stopSubtitles() { for (const s of sessions.values()) s.stopSubtitle(); }
