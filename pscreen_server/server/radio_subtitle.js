@@ -294,6 +294,9 @@ function createPseudoStream({
         return got;
     }
 
+    // 起步要「多放一拍」补掉的音频字节数；补完即归零，之后一直按 1:1 跟随播放边。
+    let leadPending = 0;
+
     // 队列积压超上限时丢最旧的一段（丢掉的音频和当前句不连续，半句连同在飞的定稿一起清掉，
     // 免得把两段接成一句）。留下最新的一段，字幕随之回到现场。
     function trimBacklog() {
@@ -314,6 +317,12 @@ function createPseudoStream({
         finalQueue = [];
         curGen++;
         log('[radio-sub] lag drop ' + ms + 'ms q=' + qLen);
+    }
+
+    // 把「起步领先」的欠账补上（队列暂时不够就留着，下次到音频再补）。
+    function releaseLead() {
+        if (!leadPending || !qLen) return;
+        leadPending -= releaseBytes(leadPending);
     }
 
     // 墙钟拍点：上一拍在 lastTickAt，下一拍 = lastTickAt + releaseMs。
@@ -365,6 +374,13 @@ function createPseudoStream({
         if (!lastTickAt) {
             lastTickAt = now();
             releaseBytes(Math.min(RELEASE_BYTES, qLen));
+            // 起步多放一拍：一拍识别 + 设备 1.2s 轮询会给字幕带来 ~1s 的固定延后，
+            // 而播放端本来就预缓冲了好几秒音频，这里先多消费 1s，字幕时间线就恒定领先
+            // 播放边 1s，把延后抵掉。队列暂时不够就先欠着，等音频到了再补。
+            leadPending = RELEASE_BYTES;
+            releaseLead();
+        } else {
+            releaseLead();
         }
         if (q.length) schedule();
     }
@@ -387,7 +403,7 @@ function createPseudoStream({
         speechStarted = false; silenceBytes = 0; noiseFloor = 0.01; nextTickBytes = TICK_BYTES;
         tempInFlight = false; prevTickText = ''; tempDisplay = ''; pendingFinalDisplay = '';
         committedLines = []; finalQueue = []; finalInFlight = false;
-        q = []; qLen = 0; lastTickAt = 0;
+        q = []; qLen = 0; lastTickAt = 0; leadPending = 0;
         seq = 0; lastText = ''; lastAt = 0;
     }
 

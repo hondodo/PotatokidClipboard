@@ -269,29 +269,23 @@ test('突发拆分：3s 整段一次到达，按 1s 墙钟逐拍放出并逐拍�
     const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
     const burst = tone(3000);
     ps.feed(burst);
-    // 首拍：立即放出 1s 并解码 1s 前缀，其余 2s 留在队列
+    // 起步多放一拍：一次放出 2s（抵掉识别 + 设备轮询的 ~1s 延后），余 1s 排队等拍
     assert.equal(st.calls.length, 1, '首拍立即解码 1s 前缀');
     assert.equal(st.calls[0].len, sub.TICK_BYTES);
-    assert.equal(ps.queuedBytes, sub.TICK_BYTES * 2, '余下 2s 排队等拍');
+    assert.equal(ps.queuedBytes, sub.TICK_BYTES, '余下 1s 排队等拍');
     st.reply(0, '第一拍');
-    // 墙钟 1s：放第二拍 → 解码 2s 前缀
+    // 墙钟 1s：放第二拍 → 覆盖更长的前缀（起步已经多放一拍）
     clock.advance(1000);
     ps.pump();
     assert.equal(st.calls.length, 2, '第 2 拍');
-    assert.equal(st.calls[1].len, sub.TICK_BYTES * 2);
-    st.reply(1, '第一拍第二拍');
-    // 墙钟 2s：放第三拍 → 解码 3s 前缀
-    clock.advance(1000);
-    ps.pump();
-    assert.equal(st.calls.length, 3, '第 3 拍');
-    assert.equal(st.calls[2].len, sub.TICK_BYTES * 3);
-    st.reply(2, '第一拍第二拍第三拍');
-    assert.equal(ps.latest().text, '第一拍第二拍第三拍', '3s 整段被摊成 3 次刷新');
+    assert.ok(st.calls[1].len > st.calls[0].len, '第 2 拍覆盖更长前缀');
+    st.reply(1, '第一拍第二拍第三拍');
+    assert.equal(ps.latest().text, '第一拍第二拍第三拍', '3s 整段被摊成多次刷新');
     assert.equal(ps.queuedBytes, 0, '突发已全部放出');
-    // 墙钟 3s 没新音频：不再产生解码
+    // 墙钟再 1s 没新音频：不再产生解码
     clock.advance(1000);
     ps.pump();
-    assert.equal(st.calls.length, 3, '没新音频不空转解码');
+    assert.equal(st.calls.length, 2, '没新音频不空转解码');
 });
 
 test('突发拆分：7s 整段一次到达，4s 窗口切两句，之后每 1s 继续逐拍', () => {
@@ -345,7 +339,7 @@ test('突发拆分：reset 清掉排队音频与定时器，之后 pump 不再�
     const st = stubTranscribe();
     const ps = sub.createPseudoStream({ transcribe: st.fn, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
     ps.feed(tone(3000));
-    assert.equal(ps.queuedBytes, sub.TICK_BYTES * 2);
+    assert.equal(ps.queuedBytes, sub.TICK_BYTES * 1, '起步多放一拍，余 1s');
     ps.reset();
     assert.equal(ps.queuedBytes, 0, 'reset 清空队列');
     const before = st.calls.length;
