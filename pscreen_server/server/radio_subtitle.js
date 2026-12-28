@@ -119,6 +119,18 @@ function createPseudoStream({
     let finalQueue = [];
     let finalInFlight = false;
     let seq = 0, lastText = '', lastAt = 0;
+    // 临时诊断（排查「字幕很久才变一页」用，确认原因后删除）。
+    let dbgAt = 0, dbgFrame = 0, dbgSpeech = 0, dbgTick = 0, dbgTickRej = 0, dbgFin = 0, dbgPub = 0;
+    function dbg(forced) {
+        const t = now();
+        if (!forced && t - dbgAt < 20000) return;
+        if (!dbgAt) { dbgAt = t; return; }
+        log('[radio-sub] stat 20s: frame=' + dbgFrame + ' speech=' + dbgSpeech + ' tick=' + dbgTick
+            + ' tickRej=' + dbgTickRej + ' fin=' + dbgFin + ' pub=' + dbgPub
+            + ' q=' + qLen + ' cur=' + curLen + ' noise=' + noiseFloor.toFixed(4)
+            + ' tempInFlight=' + tempInFlight + ' seq=' + seq);
+        dbgAt = t; dbgFrame = dbgSpeech = dbgTick = dbgTickRej = dbgFin = dbgPub = 0;
+    }
     // 拍节流（墙钟）：HLS 整段突发先入队，按 1s 音频/1s 墙钟逐拍放出。
     // 拍点由 now() 判定、pump() 驱动；生产里 pump 由 setTimeout 定时调用，测试可直接调 pump()。
     let q = [];                 // 已到达、尚未到点放出的 PCM 片段
@@ -139,6 +151,7 @@ function createPseudoStream({
     function publish() {
         const text = compose();
         if (!text || text === lastText) return;
+        dbgPub++;
         lastText = text;
         seq++;
         lastAt = now();
@@ -170,8 +183,10 @@ function createPseudoStream({
             applyTemp(sanitize(out && out.text));
         });
         if (accepted) {
+            dbgTick++;
             nextTickBytes = curLen + TICK_BYTES;
         } else {
+            dbgTickRej++;
             tempInFlight = false;
         }
     }
@@ -197,6 +212,7 @@ function createPseudoStream({
             tryFinal();
         });
         if (!accepted) finalInFlight = false;
+        else dbgFin++;
     }
 
     function boundary() {
@@ -225,9 +241,11 @@ function createPseudoStream({
     }
 
     function processFrame(frame) {
+        dbgFrame++;
         const rms = frameRms(frame);
         if (rms < noiseFloor * 2.5) noiseFloor = clamp(noiseFloor * 0.97 + rms * 0.03, 0.004, 0.15);
         const isSpeech = rms > Math.max(noiseFloor * 2.5, 0.012);
+        if (isSpeech) dbgSpeech++;
         if (isSpeech) {
             silenceBytes = 0;
             if (!speechStarted) { speechStarted = true; curGen++; nextTickBytes = TICK_BYTES; }
@@ -240,6 +258,7 @@ function createPseudoStream({
         if (silenceBytes >= PAUSE_BYTES) { boundary(); return; }
         if (curLen >= WINDOW_BYTES) { boundary(); return; }
         if (curLen >= nextTickBytes) tryTemp();
+        dbg(false);
     }
 
     // 把排队里的音频按拍（1s 音频 / 1s 墙钟）放出；每次放出后立刻尝试解码当前句前缀。
@@ -352,8 +371,17 @@ function buildWav(pcm, sampleRate = SAMPLE_RATE) {
 }
 
 function postWav(url, wav, timeoutMs, cb) {
+    // 只允许回调一次：这个请求占着一个全局并发名额（createSubtitleEngine 的 active），
+    // 回调漏掉或重复都会让字幕整条链路停摆（曾出现在线上：进程重启前再也不更新）。
+    let done = false, guard = null;
+    const finish = (err, out) => {
+        if (done) return;
+        done = true;
+        if (guard) { clearTimeout(guard); guard = null; }
+        cb(err, out);
+    };
     let u;
-    try { u = new URL(String(url || '')); } catch (_) { cb(new Error('字幕识别地址无效')); return; }
+    try { u = new URL(String(url || '')); } catch (_) { finish(new Error('字幕识别地址无效')); return; }
     const lib = u.protocol === 'https:' ? https : http;
     const req = lib.request(u, {
         method: 'POST',
@@ -363,17 +391,26 @@ function postWav(url, wav, timeoutMs, cb) {
         let body = '';
         res.setEncoding('utf8');
         res.on('data', c => { if (body.length < 65536) body += c; });
+        res.on('aborted', () => finish(new Error('字幕识别中断')));
+        res.on('error', e => finish(e));
         res.on('end', () => {
-            if (res.statusCode !== 200) { cb(new Error('字幕识别 HTTP ' + res.statusCode)); return; }
+            if (res.statusCode !== 200) { finish(new Error('字幕识别 HTTP ' + res.statusCode)); return; }
             try {
                 const out = JSON.parse(body);
-                if (!out || out.ok === false) { cb(new Error('字幕识别失败')); return; }
-                cb(null, out);
-            } catch (e) { cb(new Error('字幕识别返回无法解析')); }
+                if (!out || out.ok === false) { finish(new Error('字幕识别失败')); return; }
+                finish(null, out);
+            } catch (e) { finish(new Error('字幕识别返回无法解析')); }
         });
     });
+    // socket 上的 timeout 只统计「完全没有数据」，对方一直滴数据时永不触发；
+    // 再加一道墙钟兜底，保证名额一定被释放。
+    guard = setTimeout(() => {
+        try { req.destroy(); } catch (_) {}
+        finish(new Error('字幕识别超时'));
+    }, timeoutMs + 1000);
+    if (guard.unref) guard.unref();
     req.on('timeout', () => req.destroy(new Error('字幕识别超时')));
-    req.on('error', cb);
+    req.on('error', e => finish(e));
     req.end(wav);
 }
 

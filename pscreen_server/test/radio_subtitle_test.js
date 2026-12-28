@@ -406,3 +406,28 @@ test('STT 请求：16k WAV 上传并回调结果；并发上限生效', async ()
     assert.equal(got[0].text, '这里是中央人民广播电台');
     server.close();
 });
+
+test('STT 响应一直滴数据不结束时，墙钟兜底只回调一次，不会永久占住并发名额', async () => {
+    // 场景：对端一直发心跳/半截 JSON，socket 的 inactivity timeout 永不触发。
+    const server = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.write('{"ok":true,');
+            const tick = setInterval(() => { try { res.write(' '); } catch (_) {} }, 20);
+            res.on('close', () => clearInterval(tick));
+        });
+    });
+    await new Promise(r => server.listen(0, '127.0.0.1', r));
+    const url = 'http://127.0.0.1:' + server.address().port + '/transcribe';
+    let calls = 0;
+    const err = await new Promise(resolve => {
+        sub.postWav(url, sub.buildWav(Buffer.alloc(320)), 50, e => { calls++; resolve(e); });
+    });
+    assert.equal(calls, 1, '只能回调一次');
+    assert.ok(err instanceof Error, '应报超时而不是静默挂住');
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(calls, 1, '兜底之后不得再回调');
+    if (server.closeAllConnections) server.closeAllConnections();
+    server.close();
+});
