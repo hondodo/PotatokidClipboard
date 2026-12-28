@@ -7,10 +7,10 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.72（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.72"/, 'APP_VER 必须是 oled-9.72');
+test('版本号为 oled-9.73（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.73"/, 'APP_VER 必须是 oled-9.73');
     assert(!/APP_VER\s*=\s*"oled-9\.6[1-9]"/.test(fw), '不得残留 9.61~9.69');
-    assert(!/APP_VER\s*=\s*"oled-9\.7[01]"/.test(fw), '不得残留 9.70/9.71');
+    assert(!/APP_VER\s*=\s*"oled-9\.7[0-2]"/.test(fw), '不得残留 9.70~9.72');
 });
 
 test('字幕页标题行：跑马灯裁剪上沿必须夹到 0（baseline 11 算出 -1 会整行消失）', () => {
@@ -29,8 +29,9 @@ test('电台字幕页标题行：电台名 + 时间 + 直播中，超宽走跑�
 });
 
 test('字幕闭环对齐：music/pending 上报环形缓冲毫秒数（bufms）', () => {
-    has(/bufQ = "&bufms=" \+ String\(\(unsigned\)\(used \/ 12\)\)/, '必须上报 bufms（96kbps CBR：12 字节/毫秒）');
-    has(/if \(musicIsRadio && streamActive && streamRing\)/, '只在电台流式播放时上报');
+    has(/bufQ = "&bufms=" \+ String\(used \/ \(bytesPerSec \/ 1000\)\)/, '必须上报 bufms（PCM：streamRate×声道×2 字节/秒）');
+    has(/const uint32_t bytesPerSec = streamRate \* \(uint32_t\)streamCh \* 2;/, '缓冲按解码后 PCM 换算，不能按 MP3 码率');
+    has(/if \(musicIsRadio && streamActive && streamRing && bytesPerSec >= 1000\)/, '只在电台流式播放时上报');
 });
 
 test('电台识别只靠 URL 字符串，不解析服务端时间戳', () => {

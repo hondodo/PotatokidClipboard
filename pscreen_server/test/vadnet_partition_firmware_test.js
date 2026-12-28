@@ -100,7 +100,7 @@ test('固件：VADNet 唯一路径 + 显式报错三处（开机自检 / 心跳 
         'aiTalkToggle 自动静音模式前必须预检并提示');
     // 心跳 JSON 的 C6 分支
     assert(/static String srVadJson\(\) \{ return String\("\{\\"ok\\":0,\\"e\\":\\"n\/a\\"\}"\); \}/.test(ino), 'C6 的 srVadJson 必须返回 n/a');
-    assert(/APP_VER\s*=\s*"oled-9\.(?:69|70|71|72)"/.test(ino), 'APP_VER 必须为 oled-9.69 及以上');
+    assert(/APP_VER\s*=\s*"oled-9\.(?:69|7[0-3])"/.test(ino), 'APP_VER 必须为 oled-9.69 及以上');
 });
 
 test('服务端：FW_APP_SLOT esp32s3=0x400000（4MB 槽）、c6=0x1F0000；心跳 vad 字段入白名单', () => {

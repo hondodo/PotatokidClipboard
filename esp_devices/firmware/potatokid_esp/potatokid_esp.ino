@@ -497,9 +497,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.72：① 字幕页时间里的半角冒号在 12px 字里太窄、和数字粘在一起，改全角「：」；
 //           ② 字幕闭环对齐——music/pending 带上 &bufms=（环形缓冲里已收到未播放的毫秒数），
 //              服务端按设备真实播放位置调整字幕时间线，不再靠一次性提前量，卡顿/重连后能自动追平。
+// oled-9.73：修 bufms 换算——环形缓冲是解码后的 PCM（streamRate×声道×2），
+//           原来按 12 字节/毫秒（MP3 码率）算，缓冲被放大约 7 倍，目标积压虚高、字幕更落后。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.72";
+static const char *APP_VER             = "oled-9.73";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9093,12 +9095,13 @@ void netTask(void *) {
       String musicBody;
       // oled-9.72 闭环字幕对齐：把环形缓冲里「已收到、还没播」的时长报给服务端，
       // 服务端据此把字幕贴到设备真实播放位置（不再靠一次性提前量猜）。
-      // 电台由本机 ffmpeg 统一转成 96kbps CBR，12 字节/毫秒，字节数除以 12 即毫秒。
+      // oled-9.73：环形缓冲存的是解码后的 PCM（streamRate × 声道 × 2 字节/样本），
+      // 不是 MP3 字节——按 12 字节/毫秒算会把缓冲放大约 7 倍，字幕反而更落后。
       String bufQ = "";
-      if (musicIsRadio && streamActive && streamRing) {
-        int used = (int)(streamHead - streamTail);
-        if (used < 0) used += (int)STREAM_CAP;
-        bufQ = "&bufms=" + String((unsigned)(used / 12));
+      const uint32_t bytesPerSec = streamRate * (uint32_t)streamCh * 2;
+      if (musicIsRadio && streamActive && streamRing && bytesPerSec >= 1000) {
+        uint32_t used = streamHead - streamTail;
+        bufQ = "&bufms=" + String(used / (bytesPerSec / 1000));
       }
       if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&deviceId=" + deviceId + bufQ, musicBody)) {
         // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
