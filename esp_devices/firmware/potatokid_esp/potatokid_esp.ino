@@ -492,9 +492,11 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.70：电台字幕页标题行改版——原来是固定「电台字幕  LIVE」，现在显示
 //           「电台名 时间 直播中」（时间取服务端 TIME 下发的 HH:MM，没有就省略），
 //           标题超宽时按 12px 行高跑马灯滚动；下面 4 行正文的滚动/翻页逻辑不变。
+// oled-9.71：修 9.70 的标题消失——marqueeLine 的裁剪上沿 baseline-12 在首行算出 -1，
+//           无符号坐标变 255 导致整行被裁掉；现在把上沿夹到 0。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.70";
+static const char *APP_VER             = "oled-9.71";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -1870,7 +1872,11 @@ float rowSpeed(int i) {
 void marqueeLine(const String &txt, int x, int baseline, int maxPx,
                  float phase, bool useCn) {
   // oled-9.68：上沿从 baseline-10 放到 -12，给繁体回退字（12 行高）留出头顶一行。
-  u8g2.setClipWindow(x, baseline - 12, min((int)(x + maxPx), 128), min(baseline + 3, 64));
+  // oled-9.71：首行（baseline 11，如字幕页标题）会算出 -1；setClipWindow 的坐标是
+  //            无符号 8 位，-1 变 255 → 裁剪窗口失效、整行不画（标题直接消失）。夹到 0。
+  int top = baseline - 12;
+  if (top < 0) top = 0;
+  u8g2.setClipWindow(x, top, min((int)(x + maxPx), 128), min(baseline + 3, 64));
   int w = useCn ? utf8Width(txt) : (int)txt.length() * 6;
   if (w <= maxPx) {
     if (useCn) drawTextCN(x, baseline, txt.c_str());

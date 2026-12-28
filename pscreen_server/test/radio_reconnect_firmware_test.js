@@ -7,9 +7,14 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.70（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.70"/, 'APP_VER 必须是 oled-9.70');
+test('版本号为 oled-9.71（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.71"/, 'APP_VER 必须是 oled-9.71');
     assert(!/APP_VER\s*=\s*"oled-9\.6[1-9]"/.test(fw), '不得残留 9.61~9.69');
+    assert(!/APP_VER\s*=\s*"oled-9\.70"/.test(fw), '不得残留 9.70（标题行会被裁掉）');
+});
+
+test('字幕页标题行：跑马灯裁剪上沿必须夹到 0（baseline 11 算出 -1 会整行消失）', () => {
+    has(/int top = baseline - 12;\s*\n\s*if \(top < 0\) top = 0;\s*\n\s*u8g2\.setClipWindow\(x, top,/, 'marqueeLine 上沿必须夹到 0');
 });
 
 test('电台字幕页标题行：电台名 + 时间 + 直播中，超宽走跑马灯', () => {
