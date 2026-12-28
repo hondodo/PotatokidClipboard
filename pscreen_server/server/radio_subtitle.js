@@ -91,6 +91,14 @@ function frameRms(frame) {
     return Math.sqrt(sum / n);
 }
 
+// 判「有人说话」的能量门限。
+// 底噪只在被判定为非语音的帧上慢速跟随，电台的歌曲/伴奏会把它一路抬到人声电平，
+// 而门限恒为底噪的 2.5 倍——一旦抬上去，正常人声就永远判不到（表现为字幕冻在某一页、
+// 几十秒才换一次）。所以再用「长期峰值的 30%」给门限封顶：节目再响，人声也进得来。
+function speechThreshold(noiseFloor, peakRms) {
+    return Math.max(Math.min(noiseFloor * 2.5, peakRms * 0.3), 0.012);
+}
+
 // 伪流式字幕状态机：每会话一个。
 // - 喂 16k mono s16le PCM（MP3 解码后）；先按 1s 拍节流：一拍的音频按 1s 墙钟放出，
 //   HLS 整段 3s/7s 突发到达时被摊成逐拍，每拍重解码「当前句到目前为止」的前缀作为临时行。
@@ -110,6 +118,8 @@ function createPseudoStream({
     let speechStarted = false;
     let silenceBytes = 0;
     let noiseFloor = 0.01;
+    // 慢衰减的长期峰值（半衰期约 50s），只用来给语音门限封顶。
+    let peakRms = 0;
     let nextTickBytes = TICK_BYTES;
     let tempInFlight = false;
     let prevTickText = '';
@@ -128,6 +138,7 @@ function createPseudoStream({
         log('[radio-sub] stat 20s: frame=' + dbgFrame + ' speech=' + dbgSpeech + ' tick=' + dbgTick
             + ' tickRej=' + dbgTickRej + ' fin=' + dbgFin + ' pub=' + dbgPub
             + ' q=' + qLen + ' cur=' + curLen + ' noise=' + noiseFloor.toFixed(4)
+            + ' peak=' + peakRms.toFixed(3) + ' thr=' + speechThreshold(noiseFloor, peakRms).toFixed(3)
             + ' tempInFlight=' + tempInFlight + ' seq=' + seq);
         dbgAt = t; dbgFrame = dbgSpeech = dbgTick = dbgTickRej = dbgFin = dbgPub = 0;
     }
@@ -243,8 +254,10 @@ function createPseudoStream({
     function processFrame(frame) {
         dbgFrame++;
         const rms = frameRms(frame);
-        if (rms < noiseFloor * 2.5) noiseFloor = clamp(noiseFloor * 0.97 + rms * 0.03, 0.004, 0.15);
-        const isSpeech = rms > Math.max(noiseFloor * 2.5, 0.012);
+        peakRms = Math.max(rms, peakRms * 0.9993);
+        const thr = speechThreshold(noiseFloor, peakRms);
+        if (rms < thr) noiseFloor = clamp(noiseFloor * 0.97 + rms * 0.03, 0.004, 0.15);
+        const isSpeech = rms > thr;
         if (isSpeech) dbgSpeech++;
         if (isSpeech) {
             silenceBytes = 0;
@@ -487,7 +500,7 @@ function createSubtitleEngine({
 }
 
 module.exports = {
-    sanitize, wrapLines, paginate, commonPrefix, frameRms, buildWav, postWav,
+    sanitize, wrapLines, paginate, commonPrefix, frameRms, speechThreshold, buildWav, postWav,
     createPseudoStream, createSubtitleEngine,
     TICK_BYTES, WINDOW_BYTES, PAUSE_BYTES, PAGE_FRESH_MS, KEEPALIVE_MS, FRAME_BYTES, RELEASE_BYTES, RELEASE_MS,
 };

@@ -164,6 +164,16 @@ test('伪流式：同一文本不重复发布、15s 无新页过期返回 null',
     assert.equal(ps.latest(), null, '超过 15s 不再下发');
 });
 
+test('语音门限：底噪被伴奏抬到上限时，人声仍判为语音（否则字幕冻住）', () => {
+    // 线上实测：noise 爬到 0.15（clamp 上限），旧阈值 0.375 远高于人声 RMS ~0.1，
+    // 于是 speech 帧归零、tick=0，屏上只剩 keepalive 推同一页。
+    assert.ok(sub.speechThreshold(0.15, 0.12) <= 0.04, '响节目里人声必须能进来');
+    assert.ok(sub.speechThreshold(0.15, 0.3) <= 0.09);
+    // 安静节目不受峰值封顶影响，仍按底噪的 2.5 倍
+    assert.equal(sub.speechThreshold(0.01, 0.02), 0.012);
+    assert.ok(sub.speechThreshold(0.01, 0.1) <= 0.03);
+});
+
 test('保活：文本不变时每 5s 递增 seq，播放期间字幕页不再 15s 掉', () => {
     let now = 1000;
     const st = stubTranscribe();
