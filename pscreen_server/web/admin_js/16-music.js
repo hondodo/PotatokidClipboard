@@ -179,7 +179,7 @@ function bindMusicBulkPicker(host, rows, changed, options = {}) {
     const boxWrap = document.createElement('div'); boxWrap.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;max-height:96px;overflow:auto';
     checkboxes = playlists.map(p => {
       const item = document.createElement('label'); item.style.cssText = 'display:inline-flex;align-items:center;gap:4px;cursor:pointer'; item.title = '筛选列表：' + p.name;
-      const box = document.createElement('input'); box.type = 'checkbox'; box.value = p.id; box.checked = false; box.onchange = update;
+      const box = document.createElement('input'); box.type = 'checkbox'; box.value = p.id; box.checked = false; box.dataset.listFilter = '1'; box.onchange = update;
       const name = document.createElement('span'); name.textContent = p.name;
       item.appendChild(box); item.appendChild(name); boxWrap.appendChild(item);
       return box;
@@ -202,7 +202,9 @@ async function editMusicPlaylist(id) {
   const old = musicLibrary.playlists.find(p => p.id === id);
   let name = old ? old.name : '', tracks = old ? old.tracks.slice() : [];
   const overlay = document.createElement('div'); overlay.className='overlay'; overlay.style.zIndex='10050'; document.body.appendChild(overlay);
-  const render = () => {
+  const render = (keepScroll = false) => {
+    const prevBody = overlay.querySelector('.dialog-body');
+    const prevTop = keepScroll && prevBody ? prevBody.scrollTop : 0;
     overlay.innerHTML = `<div class="card dialog wide" role="dialog" aria-modal="true" aria-labelledby="music-list-title">
       <div class="dialog-head"><h3 id="music-list-title">编辑播放列表</h3><button class="icon-btn" type="button" data-close aria-label="关闭">×</button></div>
       <div class="dialog-body">
@@ -215,16 +217,20 @@ async function editMusicPlaylist(id) {
       </div>
       <div class="dialog-foot"><button class="btn" data-close>取消</button><button class="btn primary" data-save>保存列表</button></div>
     </div>`;
+    if (prevTop) { const nextBody = overlay.querySelector('.dialog-body'); if (nextBody) nextBody.scrollTop = prevTop; }
     overlay.querySelector('[data-name]').oninput=e=>name=e.target.value;
     overlay.querySelectorAll('[data-close]').forEach(el=>el.onclick=()=>overlay.remove());
     const picker = overlay.querySelector('[data-picker]');
     bindMusicBulkPicker(picker, Array.from(picker.querySelectorAll('[data-pick-row]')), () => {}, {
       playlists: musicLibrary.playlists, excludePlaylistId: id,
     });
-    overlay.querySelector('[data-add]').onclick=()=>{picker.querySelectorAll('input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});render();};
-    overlay.querySelectorAll('[data-up],[data-down],[data-remove]').forEach(el=>el.onclick=()=>{const k=Number(el.dataset.up??el.dataset.down??el.dataset.remove);if(el.hasAttribute('data-remove'))tracks.splice(k,1);else{const j=k+(el.hasAttribute('data-up')?-1:1);[tracks[k],tracks[j]]=[tracks[j],tracks[k]];}render();});
+    // 只收歌曲行里的勾选，不能把「按列表筛」的歌单复选框（data-list-filter）当成歌曲 ID 提交。
+    overlay.querySelector('[data-add]').onclick=()=>{picker.querySelectorAll('[data-pick-row] input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});render(true);};
+    overlay.querySelectorAll('[data-up],[data-down],[data-remove]').forEach(el=>el.onclick=()=>{const k=Number(el.dataset.up??el.dataset.down??el.dataset.remove);if(el.hasAttribute('data-remove'))tracks.splice(k,1);else{const j=k+(el.hasAttribute('data-up')?-1:1);[tracks[k],tracks[j]]=[tracks[j],tracks[k]];}render(true);});
     overlay.querySelector('[data-save]').onclick=async()=>{try{
-      picker.querySelectorAll('input[type=checkbox]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});
+      picker.querySelectorAll('[data-pick-row] input[type="checkbox"]:checked').forEach(el=>{if(!tracks.includes(el.value))tracks.push(el.value);});
+      // 防御：若此前误把歌单筛选 ID 加进 tracks，提交前剔除，避免整次保存被服务端拒绝。
+      tracks = tracks.filter(t => musicLibrary.tracks.some(v => v.id === t));
       await api('/api/admin/music/playlist',{method:'POST',body:JSON.stringify({id,name,tracks})});overlay.remove();await refreshMusicLibrary();toast('列表已保存','ok');
     }catch(e){toast(e.message,'err');}};
   };render();
