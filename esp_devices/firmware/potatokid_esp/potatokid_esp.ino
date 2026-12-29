@@ -502,9 +502,14 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 // oled-9.74：电台字幕页标题行改由后台整行模板配置——服务端按设备模板 + 服务时区渲染后
 //           经 music/pending 的 head| 行下发，固件只画收到的纯文本（保留超宽跑马灯）；
 //           删除硬编码「直播中」与时间拼接，收不到 head| 时回退「电台名 时间」。
+// oled-9.75：音量键不再打断任何进行中的功能。旧版按键统一先走「退出语音列表 / 清跟问窗口」，
+//           按一下音量就把正在播的智能应答、留言连播掐断，跟问窗口也被取消。
+//           现在音量类动作（vol_up/vol_down/mute/mute_on/mute_off/vol_set）在 onButtonPress
+//           最前面独立分流：只改本机软件音量 + 屏幕短暂显示（1.2s），应答播放/留言连播/
+//           提问录音/思考中/跟问窗口一律原样继续；录音屏与常规重绘在提示期间不覆盖屏幕。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.74";
+static const char *APP_VER             = "oled-9.75";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -545,6 +550,9 @@ bool     wifiLostLogged = false;     // 本次掉线是否已记过起始日志
 
 // 屏幕临时提示（按键结果）与按钮名称缓存（来自服务端当前页按键表）
 uint32_t toastUntil = 0;
+// oled-9.75：音量提示专用截止时刻。音量键不打断任何功能，只把当前音量短暂盖在屏上；
+// 采集屏/常规页在这段时间内不重绘，否则 250ms 就把音量盖没了。
+uint32_t volToastUntil = 0;
 String btnLabel[MAX_BTN + 1];   // 短标签（屏幕底部提示条用）
 String btnName[MAX_BTN + 1];    // 完整名称（按键反馈 / 设置页展示）
 String btnAction[MAX_BTN + 1];  // 服务端动作名：next_page/prev_page 等系统动作在固件本地执行
@@ -3847,7 +3855,8 @@ bool applySysActionLocal(const String &act) {
     ampVolume = v;
     ampVolMarkLocal();
     Serial.printf("[sys] vol_set: vol=%d\n", ampVolume);
-    oledToast("音量", String(ampVolume), ampVolume == 0 ? "静音" : "");
+    volToastUntil = millis() + 1200;
+    oledToast("音量", String(ampVolume), ampVolume == 0 ? "静音" : "", 1200);
     return true;
   }
   if (act == "vol_up" || act == "vol_down" || act == "mute" || act == "mute_on" || act == "mute_off") {
@@ -3863,7 +3872,8 @@ bool applySysActionLocal(const String &act) {
     }
     Serial.printf("[sys] %s: vol=%d\n", act.c_str(), ampVolume);
     ampVolMarkLocal();
-    oledToast("音量", String(ampVolume), (act == "mute" && ampVolume == 0) ? "静音" : "");
+    volToastUntil = millis() + 1200;
+    oledToast("音量", String(ampVolume), (act == "mute" && ampVolume == 0) ? "静音" : "", 1200);
     return true;
   }
   // oled-9.0：停止提醒/闹钟（指定键停止模式下，按键动作绑 alarm_stop 时生效）。
@@ -3927,10 +3937,32 @@ static bool stopAlarmByKey(const String &act) {
   return true;
 }
 
+// oled-9.75：是否为音量类本地动作。这类动作只影响喇叭音量，
+// 不应该像其它按键那样中断智能应答/留言连播/提问录音。
+static bool isVolumeAction(const String &act) {
+  return act == "vol_up" || act == "vol_down" || act == "mute"
+      || act == "mute_on" || act == "mute_off" || act.startsWith("vol_set:");
+}
+
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
   // 闹钟响铃时先判停止，避免按键被当成翻页/HA 动作执行。
   if (stopAlarmByKey(act)) return;
+  // oled-9.75：音量类动作走独立通道——只调本机音量 + 屏幕短暂显示，
+  // 不打断任何进行中的功能：智能应答播放、留言连播、提问录音、思考中、
+  // 应答后的跟问窗口全部原样继续。旧版这些键会落到下面的
+  // 「退出语音列表 / 清跟问窗口」分支，一按就把正在播的回答掐断。
+  if (isVolumeAction(act)) {
+    espEvent("[key] btn=%d g=%s act=%s vol-only busy=%d phase=%d cap=%d", slot,
+             gesture ? gesture : "single", act.c_str(),
+             recBusy ? 1 : 0, (int)recPhase, recCapMicOpen ? 1 : 0);
+    lastActionAt = millis();
+    lastActivityAt = millis();
+    lastPresenceAt = millis();
+    wakeScreen();
+    applySysActionLocal(act);
+    return;
+  }
   aiFollowAt = 0; aiFollowMax = 0;
   aiAnswerHoldUntil = 0;
   musicScreenUntil = 0;
@@ -5380,7 +5412,12 @@ void kwsStepCapture() {
       if (aiStopReason == 2) recDiscardOnFinish = true;
     }
   }
-  if (millis() - recCapUiAt >= 250) { recCapUiAt = millis(); drawRecCapture(); }
+  // oled-9.75：按键反馈（音量）占屏期间不重画采集屏，否则 250ms 内就把
+  // 「音量 75」盖回「提问中…」，音量根本看不见。提示到期后主循环会补画。
+  if (millis() - recCapUiAt >= 250 && !(volToastUntil && (int32_t)(volToastUntil - millis()) > 0)) {
+    recCapUiAt = millis();
+    drawRecCapture();
+  }
   // 到上限自动收尾；停止请求由按键/433 设置。
   elapsed = millis() - recCapStartAt;
   if (aiRemoteCapture && !aiRemoteVad && aiRemoteFixedSec
@@ -8329,6 +8366,9 @@ void drawMain() {
     return;
   }
   SCENE(P_DRAW);           // 刷屏是 I2C 阻塞点：屏幕定格但心跳还在时，看这里
+  // oled-9.75：按键反馈（音量）占屏期间不做常规重绘，否则采集屏/应答屏/页面
+  // 会在 250ms 内把它盖掉，音量看不见。到期后主循环的 toastUntil 分支会补一次重绘。
+  if (volToastUntil && (int32_t)(volToastUntil - millis()) > 0) return;
   // oled-7.58：采集阶段 recPhase 还是 IDLE，但麦克风已开；这里必须优先画
   // 采集屏，否则定时刷新/跑马灯/按键 toast 恢复都会把「录音中」盖掉，闪屏。
   // oled-7.71：原来是每轮主循环都画（内部堆反复 new String + 全屏 I2C），
