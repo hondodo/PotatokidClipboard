@@ -28,6 +28,10 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AsyncLocalStorage } = require('async_hooks');
 const { createTtsScheduler } = require('./tts_scheduler');
+
+// 腾讯混元 Hy4.1 flash（TokenHub 按量）：正确域名不含 cloud；旧默认值用于兼容迁移。
+const HY_TOKENHUB_URL = 'https://tokenhub.tencentmaas.com/v1/chat/completions';
+const HY_TOKENHUB_LEGACY_URL = 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions';
 const { sanitizeMusicCommand, MUSIC_KEYS } = require('./music');
 
 // Azure TTS：该 F0+eastasia 资源上 REST POST /cognitiveservices/v1 恒 400（网关拒绝），
@@ -86,7 +90,7 @@ const DEFAULT_CONFIG = () => ({
     // 腾讯混元 Hy4.1 flash（TokenHub 按量计费，model=hy4-flash；订阅地址 /plan/v3 禁止用于应用后端）。
     // 默认关闭深度思考，避免 reasoning_content 挤占 12s 问答预算并干扰 JSON 指令抽取。
     hyKey: '',
-    hyUrl: 'https://tokenhub.tencentmaas.com/v1/chat/completions',
+    hyUrl: HY_TOKENHUB_URL,
     hyModel: 'hy4-flash',
     hyReasoningEffort: 'no_think',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
@@ -153,8 +157,7 @@ function llmProviderInfo(cfg) {
     }
     if (provider === 'hy') {
         // 旧默认域名多了 cloud，实际按量接口是 tokenhub.tencentmaas.com；旧配置自动纠正，不影响自定义代理。
-        const hyUrl = (c.hyUrl && c.hyUrl !== 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions')
-            ? c.hyUrl : 'https://tokenhub.tencentmaas.com/v1/chat/completions';
+        const hyUrl = (c.hyUrl && c.hyUrl !== HY_TOKENHUB_LEGACY_URL) ? c.hyUrl : HY_TOKENHUB_URL;
         return {
             provider, name: '腾讯混元', key: c.hyKey,
             url: hyUrl,
@@ -1253,6 +1256,8 @@ function attachAiReply(app, opts) {
                 }
             }
         }
+        // 后台页面若缓存了旧 TokenHub 域名再保存，写入前自动纠正，避免再次 401002。
+        if (next.hyUrl === HY_TOKENHUB_LEGACY_URL) next.hyUrl = HY_TOKENHUB_URL;
         return clampCfg(next);
     }
 
