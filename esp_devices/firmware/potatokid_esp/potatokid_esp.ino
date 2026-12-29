@@ -511,9 +511,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           旧逻辑按整串比较，文字一变就把相位清零（并停 800ms），看着像重新开始。
 //           改为按显示宽度判断：宽度不变（时间换数字）保留相位继续滚；宽度变了
 //           （换电台 / 改模板 / 换状态词）才回行首。不依赖任何具体模板写法。
+// oled-9.77：英文/英文符号恢复 6x10 等宽混排——wqy12 自带的西文是比例宽度，
+//           l/i/: 步进只有 2px（6x10 是 6px），英文单词和冒号等符号会挤在一起。
+//           现在 ASCII 交 6x10 绘制、汉字仍走 wqy12/繁体回退；cnWidth 同步按
+//           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.76";
+static const char *APP_VER             = "oled-9.77";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -1798,7 +1802,7 @@ String fit(const String &s) {
   return s.length() > 21 ? s.substring(0, 21) : s;
 }
 
-// UTF-8 显示宽度（ASCII 按 6px，中文按 12px），用于跑马灯测宽与反白块宽度。
+// UTF-8 显示宽度（ASCII 按 6x10 的 6px，中文按 12px），用于跑马灯测宽与反白块宽度。
 int utf8Width(const String &s) {
   int px = 0, i = 0;
   while (i < (int)s.length()) {
@@ -1830,6 +1834,7 @@ static const uint8_t *tradGlyph(uint16_t cp) {
 void drawTextCN(int x, int y, const char *s) {
   int px = x;
   u8g2.setBitmapMode(1);   // 透明：只画点亮的像素，不覆盖底下的图/反白块
+  bool cnFont = true;      // 进入时调用方已 setFont(wqy12)
   while (*s) {
     uint8_t c = (uint8_t)*s;
     int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
@@ -1843,21 +1848,33 @@ void drawTextCN(int x, int y, const char *s) {
         continue;
       }
     }
+    // oled-9.77：ASCII 用 6x10 等宽（wqy12 西文是比例宽度，l/i/: 只有 2px 步进，会挤）。
+    if (c < 0x80) {
+      if (cnFont) { u8g2.setFont(u8g2_font_6x10_tf); cnFont = false; }
+      char one[2] = { (char)c, 0 };
+      u8g2.drawStr(px, y, one);
+      px += 6;
+      s += 1;
+      continue;
+    }
+    if (!cnFont) { u8g2.setFont(u8g2_font_wqy12_t_gb2312); cnFont = true; }
     char one[5] = {0};
     for (int i = 0; i < n; i++) one[i] = s[i];
     u8g2.drawUTF8(px, y, one);
     px += u8g2.getUTF8Width(one);
     s += n;
   }
+  if (!cnFont) u8g2.setFont(u8g2_font_wqy12_t_gb2312);   // 还原调用方预期的字库
   u8g2.setBitmapMode(0);
 }
 
-// 与 drawTextCN 一致的累计字宽（字库字取字库宽度，回退字按 12），用于折行判断。
+// 与 drawTextCN 一致的累计字宽（ASCII 按 6x10 的 6px，字库字取字库宽度，回退字按 12），用于折行判断。
 static int cnWidth(const char *s) {
   int px = 0;
   while (*s) {
     uint8_t c = (uint8_t)*s;
-    int n = c < 0x80 ? 1 : (c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4));
+    if (c < 0x80) { px += 6; s += 1; continue; }
+    int n = c < 0xE0 ? 2 : (c < 0xF0 ? 3 : 4);
     if (n == 3) {
       uint16_t cp = (uint16_t)(((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
       if (tradGlyph(cp)) { px += 12; s += 3; continue; }
