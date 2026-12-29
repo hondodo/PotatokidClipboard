@@ -5,7 +5,7 @@ const assert = require('assert');
 const { DEFAULT_CONFIG, llmProviderInfo } = require('../server/ai_reply');
 
 const base = DEFAULT_CONFIG();
-assert.strictEqual(base.hyUrl, 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions');
+assert.strictEqual(base.hyUrl, 'https://tokenhub.tencentmaas.com/v1/chat/completions');
 assert.strictEqual(base.hyModel, 'hy4-flash');
 assert.strictEqual(base.hyReasoningEffort, 'no_think');
 assert.strictEqual(base.hyKey, '');
@@ -35,7 +35,7 @@ const hy = llmProviderInfo(Object.assign({}, base, {
 assert.strictEqual(hy.provider, 'hy');
 assert.strictEqual(hy.name, '腾讯混元');
 assert.strictEqual(hy.key, 'sk-hy');
-assert.strictEqual(hy.url, 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions');
+assert.strictEqual(hy.url, 'https://tokenhub.tencentmaas.com/v1/chat/completions');
 assert.ok(!hy.url.includes('/plan/v3'), '应用后端不得使用订阅地址 /plan/v3');
 assert.strictEqual(hy.model, 'hy4-flash');
 
@@ -45,6 +45,12 @@ const hyCustom = llmProviderInfo(Object.assign({}, base, {
 }));
 assert.strictEqual(hyCustom.url, 'https://proxy.example.com/v1/chat/completions');
 assert.strictEqual(hyCustom.model, 'hy4');
+
+// 旧默认域名（多了 cloud）自动纠正，自定义代理不受影响
+const hyLegacy = llmProviderInfo(Object.assign({}, base, {
+  llmProvider: 'hy', hyKey: 'sk-hy', hyUrl: 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions',
+}));
+assert.strictEqual(hyLegacy.url, 'https://tokenhub.tencentmaas.com/v1/chat/completions');
 
 // 未知 provider 安全回退 DeepSeek，旧配置不受影响
 const unknown = llmProviderInfo(Object.assign({}, base, { llmProvider: 'other', deepseekKey: 'sk-ds' }));

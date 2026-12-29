@@ -86,7 +86,7 @@ const DEFAULT_CONFIG = () => ({
     // 腾讯混元 Hy4.1 flash（TokenHub 按量计费，model=hy4-flash；订阅地址 /plan/v3 禁止用于应用后端）。
     // 默认关闭深度思考，避免 reasoning_content 挤占 12s 问答预算并干扰 JSON 指令抽取。
     hyKey: '',
-    hyUrl: 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions',
+    hyUrl: 'https://tokenhub.tencentmaas.com/v1/chat/completions',
     hyModel: 'hy4-flash',
     hyReasoningEffort: 'no_think',
     ttsVoice: 'zh-CN-XiaoxiaoNeural',
@@ -152,9 +152,12 @@ function llmProviderInfo(cfg) {
         };
     }
     if (provider === 'hy') {
+        // 旧默认域名多了 cloud，实际按量接口是 tokenhub.tencentmaas.com；旧配置自动纠正，不影响自定义代理。
+        const hyUrl = (c.hyUrl && c.hyUrl !== 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions')
+            ? c.hyUrl : 'https://tokenhub.tencentmaas.com/v1/chat/completions';
         return {
             provider, name: '腾讯混元', key: c.hyKey,
-            url: c.hyUrl || 'https://tokenhub.tencentcloudmaas.com/v1/chat/completions',
+            url: hyUrl,
             model: c.hyModel || 'hy4-flash',
         };
     }
