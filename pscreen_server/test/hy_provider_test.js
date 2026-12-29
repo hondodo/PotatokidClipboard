@@ -9,6 +9,7 @@ assert.strictEqual(base.hyUrl, 'https://tokenhub.tencentmaas.com/v1/chat/complet
 assert.strictEqual(base.hyModel, 'hy4-flash');
 assert.strictEqual(base.hyReasoningEffort, 'no_think');
 assert.strictEqual(base.hyKey, '');
+assert.strictEqual(base.qwenModel, 'qwen-flash');
 
 // 默认 DeepSeek 不被新配置覆盖
 const ds = llmProviderInfo(Object.assign({}, base, { deepseekKey: 'sk-ds' }));
@@ -18,15 +19,15 @@ assert.strictEqual(ds.key, 'sk-ds');
 assert.strictEqual(ds.url, 'https://api.deepseek.com/chat/completions');
 assert.strictEqual(ds.model, 'deepseek-chat');
 
-// Qwen 仍复用百炼凭据与兼容模式地址
+// Qwen 仍复用百炼凭据与兼容模式地址，默认模型为 qwen-flash
 const qwen = llmProviderInfo(Object.assign({}, base, {
-  llmProvider: 'qwen', bailianKey: 'sk-bailian', bailianWorkspaceId: 'ws123', qwenModel: 'qwen-plus',
+  llmProvider: 'qwen', bailianKey: 'sk-bailian', bailianWorkspaceId: 'ws123',
 }));
 assert.strictEqual(qwen.provider, 'qwen');
 assert.strictEqual(qwen.name, 'Qwen');
 assert.strictEqual(qwen.key, 'sk-bailian');
 assert.strictEqual(qwen.url, 'https://ws123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions');
-assert.strictEqual(qwen.model, 'qwen-plus');
+assert.strictEqual(qwen.model, 'qwen-flash');
 
 // 腾讯混元 Hy4.1 flash：TokenHub /v1 按量地址，独立于 DeepSeek/百炼凭据
 const hy = llmProviderInfo(Object.assign({}, base, {

@@ -205,14 +205,14 @@
   }
   function aiLlmInfo(cfg) {
     const provider = cfg.llmProvider === 'qwen' ? 'qwen' : cfg.llmProvider === 'hy' ? 'hy' : 'deepseek';
-    const model = provider === 'qwen' ? (cfg.qwenModel || 'qwen-plus')
+    const model = provider === 'qwen' ? (cfg.qwenModel || 'qwen-flash')
       : provider === 'hy' ? (cfg.hyModel || 'hy4-flash') : (cfg.deepseekModel || 'deepseek-chat');
     return { provider, name: llmProviderName(provider), model };
   }
   function aiCurrentLlmInfo() {
     const provider = $('ai-llm-provider')?.value === 'qwen' ? 'qwen'
       : $('ai-llm-provider')?.value === 'hy' ? 'hy' : 'deepseek';
-    const model = provider === 'qwen' ? (aiVal('ai-qwen-model') || 'qwen-plus')
+    const model = provider === 'qwen' ? (aiVal('ai-qwen-model') || 'qwen-flash')
       : provider === 'hy' ? (aiVal('ai-hy-model') || 'hy4-flash')
       : (aiVal('ai-ds-model') || 'deepseek-chat');
     return { provider, name: llmProviderName(provider), model };

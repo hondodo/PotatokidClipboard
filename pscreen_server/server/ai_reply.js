@@ -86,7 +86,7 @@ const DEFAULT_CONFIG = () => ({
     deepseekKey: '',
     deepseekUrl: 'https://api.deepseek.com/chat/completions',
     deepseekModel: 'deepseek-chat',
-    qwenModel: 'qwen-plus',
+    qwenModel: 'qwen-flash',
     // 腾讯混元 Hy4.1 flash（TokenHub 按量计费，model=hy4-flash；订阅地址 /plan/v3 禁止用于应用后端）。
     // 默认关闭深度思考，避免 reasoning_content 挤占 12s 问答预算并干扰 JSON 指令抽取。
     hyKey: '',
@@ -152,7 +152,7 @@ function llmProviderInfo(cfg) {
         return {
             provider, name: 'Qwen', key: c.bailianKey,
             url: `https://${c.bailianWorkspaceId}.${c.bailianRegion || 'cn-beijing'}.maas.aliyuncs.com/compatible-mode/v1/chat/completions`,
-            model: c.qwenModel || 'qwen-plus',
+            model: c.qwenModel || 'qwen-flash',
         };
     }
     if (provider === 'hy') {
@@ -2192,6 +2192,8 @@ mute_off｜取消静音
             // Hy4.1 flash 默认 reasoning_effort=high，思考 token 会挤占 12s 预算；
             // 后台只允许 no_think / high 两档，默认 no_think 保住语音问答的实时性。
             if (provider === 'hy') payload.reasoning_effort = cfg.hyReasoningEffort === 'high' ? 'high' : 'no_think';
+            // Qwen3 系列支持思考/非思考切换，锁死非思考，避免思维链挤占 12s 预算与输出成本。
+            if (provider === 'qwen') payload.enable_thinking = false;
             if (withJsonMode && cfg.cmdEnabled) payload.response_format = { type: 'json_object' };
             const body = JSON.stringify(payload);
             const res = await httpsPost(llmUrl, {
