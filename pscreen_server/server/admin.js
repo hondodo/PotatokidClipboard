@@ -8004,6 +8004,8 @@ function attachAdmin(app, options = {}) {
             // 电台字幕页标题行模板：留空表示沿用全局兜底 {station} {time:HH:mm}。
             radioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
             radioTitleDefault: espRadioTitle.DEFAULT_RADIO_TITLE_TPL,
+            // 供后台预览按同一服务时区渲染（与设备实际显示一致）。
+            espTimezone: Number.isFinite(Number(machine.espTimezone)) ? Number(machine.espTimezone) : 480,
             // 语音播放音量（0~100）。
             volume: normalizeEspVolume(machine.espVolume),
             // 设备上次心跳上报的实际音量（0=静音）；与 volume 不同说明设备本地调过。

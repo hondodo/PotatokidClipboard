@@ -101,4 +101,19 @@ test('服务端接线：设备级字段进白名单，music/pending 按 head=1 �
     assert(/req\.query\.head === '1'/.test(music), '只有带 head=1 的新固件才追加标题行');
     assert(/'head\|' \+ head/.test(music), '协议行格式 head|<渲染后的标题>');
     assert(/Buffer\.byteLength\(body\) \+ 1 \+ Buffer\.byteLength\(line\) <= 500/.test(music), '标题行同样受 500 字节上限保护');
+    const html = fs.readFileSync(path.join(root, 'web', 'admin.html'), 'utf8');
+    assert(/11-esp\.js\?v=20261229radiotitle/.test(html), 'admin.html 必须升 11-esp.js 缓存版本');
+});
+
+test('后台按设备配置与预览：同构格式表、三段式弹窗、随页面配置一起保存', () => {
+    const js = fs.readFileSync(path.join(__dirname, '..', 'web', 'admin_js', '11-esp.js'), 'utf8');
+    assert(/id="esp-radio-title-tpl"/.test(js), '后台有标题行模板输入框');
+    assert(/id="esp-radio-title-pick"/.test(js), '后台有插入占位符按钮');
+    assert(/id="esp-radio-title-preview"/.test(js), '后台有实时预览');
+    assert(/dialog-head[\s\S]{0,200}dialog-body[\s\S]{0,600}dialog-foot/.test(js), '弹窗必须三段式');
+    assert(/\$\('dialog-root'\)/.test(js), '浮层挂 dialog-root（body 下 fixed 层）');
+    assert(/ESP_RADIO_TITLE_DEFAULT = '\{station\} \{time:HH:mm\}'/.test(js), '前台兜底与服务端一致');
+    assert(/A: h24 < 12 \? '上午' : '下午'/.test(js) && /a: h24 < 12 \? 'AM' : 'PM'/.test(js), 'A/a 语义与服务端同构');
+    assert(/radioTitleTpl: String\(espDevDraft\.radioTitleTpl \|\| ''\)/.test(js), 'PUT 随页面配置提交设备级模板');
+    assert(/espTimezone: cfg\.espTimezone/.test(js), '预览取设备服务时区');
 });

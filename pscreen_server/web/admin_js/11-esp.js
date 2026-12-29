@@ -13,6 +13,85 @@
     yellow: { on: '#ffd23f' },
   };
 
+  // 电台字幕页标题行：与服务端 esp_radio_title.js 同构，后台预览所见即真机所见。
+  const ESP_RADIO_TITLE_DEFAULT = '{station} {time:HH:mm}';
+  const ESP_RADIO_TITLE_TOKENS = [
+    ['{station}', '当前电台名'],
+    ['{time:HH:mm}', '24 小时 时:分'],
+    ['{time:yyyy年MM月dd日 HH:mm}', '日期 + 24 小时'],
+    ['{time:hh:mm a}', '12 小时 + AM/PM'],
+    ['{time:A hh:mm}', '上午/下午 + 12 小时'],
+    ['{time:yyyy年MM月dd日 A hh:mm}', '日期 + 上午/下午 + 12 小时'],
+  ];
+
+  function espFormatRadioTime(date, fmt) {
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const h24 = date.getUTCHours();
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    const map = {
+      yyyy: String(date.getUTCFullYear()),
+      MM: pad2(date.getUTCMonth() + 1),
+      dd: pad2(date.getUTCDate()),
+      HH: pad2(h24),
+      hh: pad2(h12),
+      mm: pad2(date.getUTCMinutes()),
+      ss: pad2(date.getUTCSeconds()),
+      A: h24 < 12 ? '上午' : '下午',
+      a: h24 < 12 ? 'AM' : 'PM',
+    };
+    return String(fmt || '').replace(/yyyy|MM|dd|HH|hh|mm|ss|A|a/g, (token) => map[token]);
+  }
+
+  function espRenderRadioTitle(tpl, tzMin, station = '交通广播') {
+    const template = String(tpl || '').replace(/[|\r\n]/g, ' ').replace(/[ \t]+/g, ' ').trim().slice(0, 120)
+      || ESP_RADIO_TITLE_DEFAULT;
+    const tz = Number.isFinite(Number(tzMin)) ? Number(tzMin) : 480;
+    const date = new Date(Date.now() + tz * 60000);
+    return template
+      .replace(/\{station\}/g, station)
+      .replace(/\{time:([^{}]+)\}/g, (_, fmt) => espFormatRadioTime(date, fmt))
+      .replace(/\{time\}/g, () => espFormatRadioTime(date, 'HH:mm'))
+      .replace(/[ \t]+/g, ' ')
+      .trim();
+  }
+
+  /** 插入标题行占位符弹窗：三段式，挂 dialog-root（body 下 fixed 层）。 */
+  function espPickRadioTitleToken(input) {
+    const root = $('dialog-root');
+    if (!root || !input) return;
+    const layer = document.createElement('div');
+    layer.className = 'ent-pick-layer esp-radio-title-layer';
+    root.appendChild(layer);
+    const close = () => layer.remove();
+    layer.innerHTML = `<div class="overlay">
+      <div class="card dialog" role="dialog" aria-modal="true">
+        <div class="dialog-head"><h3>插入标题行占位符</h3><button class="icon-btn" type="button" data-rt-close>×</button></div>
+        <div class="dialog-body">
+          <p class="hint">点击插入到光标处；普通文字（如「直播中」）直接写在模板里即可。时间按设备服务时区计算。</p>
+          <div class="esp-radio-token-list" style="display:flex;flex-wrap:wrap;gap:8px;margin:10px 0">
+            ${ESP_RADIO_TITLE_TOKENS.map(([token, label]) =>
+              `<button class="btn small" type="button" data-rt-token="${esc(token)}">${esc(label)} · ${esc(token)}</button>`).join('')}
+          </div>
+          <p class="hint">格式符（大小写敏感）：yyyy 年 / MM 月 / dd 日 / HH 24 小时 / hh 12 小时 / mm 分 / ss 秒 / A 上午·下午 / a AM·PM。</p>
+        </div>
+        <div class="dialog-foot"><button class="btn" type="button" data-rt-close>关闭</button></div>
+      </div>
+    </div>`;
+    layer.addEventListener('click', (event) => {
+      if (event.target.closest('[data-rt-close]') || event.target.classList.contains('overlay')) return close();
+      const btn = event.target.closest('[data-rt-token]');
+      if (!btn) return;
+      const token = btn.dataset.rtToken;
+      const start = input.selectionStart ?? input.value.length;
+      const end = input.selectionEnd ?? input.value.length;
+      input.value = input.value.slice(0, start) + token + input.value.slice(end);
+      input.focus();
+      input.setSelectionRange(start + token.length, start + token.length);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      close();
+    });
+  }
+
   // 常用 HA 动作（带参写法与服务端白名单一致）。当前配置不在列表里时，
   // 下拉会把原值补在最前面，不会被静默改掉。
   const ESP_HA_ACTIONS = [
@@ -1356,6 +1435,17 @@
         </div>
       </div>
       <div class="esp-section">
+        <h4>电台字幕页标题行 <span class="tag">按设备生效 · 整行模板</span></h4>
+        <div class="esp-field-row tall"><label>标题行模板</label>
+          <div class="esp-ent-cell">
+            <input id="esp-radio-title-tpl" maxlength="120" placeholder="留空默认：{station} {time:HH:mm}" value="${esc(espDevDraft.radioTitleTpl || '')}">
+            <button class="btn small" type="button" id="esp-radio-title-pick">插入占位符</button>
+          </div>
+        </div>
+        <p class="hint" id="esp-radio-title-preview">标题行预览：—</p>
+        <p class="hint">播放电台字幕时显示在第一行。普通文字直接写（如「直播中」），动态值用 <b>{station}</b>（电台名）与 <b>{time:格式}</b>（服务时区时间）：HH=24 小时、hh=12 小时、A=上午/下午、a=AM/PM、yyyy/MM/dd/mm/ss。留空回落全局默认 <b>{station} {time:HH:mm}</b>（不带「直播中」）。超宽自动跑马灯。</p>
+      </div>
+      <div class="esp-section">
         <h4>②b 状态栏 <span class="tag">本页独立</span></h4>
         <div class="esp-field-row"><label>状态栏</label>
           <label class="inline-check"><input type="checkbox" id="esp-sb-enabled" ${sb.enabled ? 'checked' : ''}> 显示</label>
@@ -1547,6 +1637,19 @@
       page.entityValueMap = event.target.value;
       drawEspPreview();
     });
+    // 电台字幕页标题行（设备级）：预览按服务时区与服务端同构渲染。
+    const radioTitleInput = $('esp-radio-title-tpl');
+    const refreshRadioTitlePreview = () => {
+      const tpl = espDevDraft.radioTitleTpl || '';
+      const rendered = espRenderRadioTitle(tpl, espDevDraft.espTimezone);
+      $('esp-radio-title-preview').innerHTML = `标题行预览：<b>${esc(rendered)}</b>${tpl ? '' : '（当前使用全局默认）'}`;
+    };
+    radioTitleInput?.addEventListener('input', (event) => {
+      espDevDraft.radioTitleTpl = event.target.value;
+      refreshRadioTitlePreview();
+    });
+    $('esp-radio-title-pick')?.addEventListener('click', () => espPickRadioTitleToken(radioTitleInput));
+    refreshRadioTitlePreview();
     // 状态栏：每页独立。关掉总开关时子项只读，隐藏后正文在预览里上移。
     if (!page.statusBar) page.statusBar = espStatusBarOf(null);
     $('esp-sb-enabled').addEventListener('change', (event) => {
@@ -2625,6 +2728,9 @@
       })),
       // 熄屏秒数（设备级）：0 = 常亮。
       screen: Object.assign({ onSeconds: 0 }, cfg.screen || {}),
+      // 电台字幕页标题行模板（设备级覆盖；空串 = 全局兜底）与设备服务时区（预览用）。
+      radioTitleTpl: String(cfg.radioTitleTpl || ''),
+      espTimezone: cfg.espTimezone,
       // 语音播放音量（设备级）：0~100，随心跳下发。
       volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 70,
       // 设备上次心跳上报的实际音量（0=静音）：和配置值不同就说明设备本地调过。
@@ -3004,6 +3110,8 @@
       })),
       // 熄屏秒数（设备级）：0 = 常亮。
       screen: { onSeconds: Number((espDevDraft.screen || {}).onSeconds) || 0 },
+      // 电台字幕页标题行模板（设备级覆盖；空串 = 全局默认）。
+      radioTitleTpl: String(espDevDraft.radioTitleTpl || ''),
       // 语音音量（设备级）：随心跳下发。
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
       // 单条录音上限（设备级）：10/20/30 秒。
