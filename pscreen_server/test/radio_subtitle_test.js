@@ -464,6 +464,53 @@ test('STT 请求：16k WAV 上传并回调结果；并发上限生效', async ()
     server.close();
 });
 
+test('临时行只增不减：新一拍更短或空串时保留已显示文本，改写仍生效', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
+    ps.feed(tone(1100));
+    st.reply(0, '现在播放天气预报');
+    assert.equal(ps.latest().text, '现在播放天气预报');
+    const seq1 = ps.latest().seq;
+    // 第二拍整句重识别把尾字吞掉（新结果是旧文本的前缀）→ 屏上不得变短
+    ps.feed(tone(1000));
+    st.reply(1, '现在播放天气');
+    assert.equal(ps.latest().text, '现在播放天气预报', '纯缩短时保留已显示文本');
+    assert.equal(ps.latest().seq, seq1, '文本没变就不推进 seq');
+    // 空串（模型偶发无输出）也不许把整行清掉
+    ps.feed(tone(1000));
+    st.reply(2, '');
+    assert.equal(ps.latest().text, '现在播放天气预报', '空结果不得清空临时行');
+    // 中间字符改写（真纠错）仍要换新结果
+    ps.feed(tone(1000));
+    st.reply(3, '现在播放天气预报员');
+    assert.equal(ps.latest().text, '现在播放天气预报员', '变长照常覆盖');
+});
+
+test('定稿失败/空结果：回退用句内临时文本，整句不留洞', () => {
+    const st = stubTranscribe();
+    const ps = sub.createPseudoStream({ transcribe: st.fn, releaseMs: 0 });
+    ps.feed(tone(1100));
+    st.reply(0, '现在播报新闻');
+    ps.feed(tone(1000));
+    st.reply(1, '现在播报新闻联播');
+    // 停顿定稿：最终解码失败
+    ps.feed(silence(400));
+    const finalIdx = st.calls.length - 1;
+    assert.ok(st.calls[finalIdx].len > sub.TICK_BYTES, '定稿请求已发出');
+    st.calls[finalIdx].cb(new Error('字幕识别超时'));
+    let p = ps.latest();
+    assert.equal(p.text, '现在播报新闻联播', '定稿失败回退临时文本，句子不消失');
+    // 第二句：定稿返回空串（清洗后为空）同样回退
+    ps.feed(tone(1100));
+    st.reply(st.calls.length - 1, '下面看看天气');
+    ps.feed(silence(400));
+    st.calls[st.calls.length - 1].cb(null, { ok: true, text: '。' });
+    p = ps.latest();
+    const lines = p.text.split('\n');
+    assert.equal(lines[lines.length - 1], '下面看看天气', '空结果也回退临时文本');
+    assert.ok(p.text.includes('现在播报新闻联播'), '上一句仍在滚动区');
+});
+
 test('STT 响应一直滴数据不结束时，墙钟兜底只回调一次，不会永久占住并发名额', async () => {
     // 场景：对端一直发心跳/半截 JSON，socket 的 inactivity timeout 永不触发。
     const server = http.createServer((req, res) => {

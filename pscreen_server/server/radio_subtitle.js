@@ -3,6 +3,7 @@
 // 按 1 秒 tick 重解码「当前句到目前为止」的前缀送备份机 SenseVoice；文本按小屏 4 行滚动
 // 显示（已定稿行 + 当前临时行），供 /music/pending 搭车下发。
 // 单句最长 4 秒强制定稿，连续静音 300ms 判句界；可选防抖（只提交相邻两次的公共前缀）。
+// 防抖关闭时临时行只增不减（新结果变短/为空就保留旧文本），定稿失败或空结果回退临时文本。
 // 注意：这条链路只读音频，不参与设备播放，ASR 失败/超时只会丢字幕，不影响电台声音。
 const http = require('http');
 const https = require('https');
@@ -177,6 +178,15 @@ function createPseudoStream({
         lastAt = now();
     }
 
+    // 句内临时行只增不减：每拍都是「整句从头重识别」，模型可能把上一拍已经显示的尾字吞掉，
+    // 甚至偶发返回空串。若新结果只是旧文本的缩短（是它的前缀），保留旧文本，避免屏上字
+    // 反复消失再出现；中间字符有改写（真纠错）仍换新结果，保持校正能力。
+    function mergeTemp(cur, raw) {
+        if (!raw) return cur;
+        if (raw.length < cur.length && cur.startsWith(raw)) return cur;
+        return raw;
+    }
+
     function applyTemp(raw) {
         if (debounce()) {
             const stable = commonPrefix(prevTickText, raw);
@@ -185,7 +195,7 @@ function createPseudoStream({
         } else {
             // 关防抖也记下本次原始结果，中途打开防抖时第一次 tick 就有可比较的上一拍。
             prevTickText = raw;
-            tempDisplay = raw;
+            tempDisplay = mergeTemp(tempDisplay, raw);
         }
         publish();
     }
@@ -213,21 +223,21 @@ function createPseudoStream({
 
     function tryFinal() {
         if (finalInFlight || !finalQueue.length) return;
-        const pcm = finalQueue[0];
+        const item = finalQueue[0];
         const ep = epoch;
         finalInFlight = true;
-        const accepted = transcribe(pcm, (err, out) => {
+        const accepted = transcribe(item.pcm, (err, out) => {
             finalInFlight = false;
             if (ep !== epoch) return;
             finalQueue.shift();
-            if (err) {
-                log('[radio-sub] final stt failed: ' + (err && err.message ? err.message : err));
-            } else {
-                const text = sanitize(out && out.text);
-                if (text) committedLines = committedLines.concat(wrapLines(text)).slice(-MAX_COMMITTED_LINES);
-            }
+            const text = err ? '' : sanitize(out && out.text);
+            if (err) log('[radio-sub] final stt failed: ' + (err && err.message ? err.message : err));
+            // 定稿失败或清洗后为空时不能让整句凭空消失：回退用句内最后一版临时文本兜底，
+            // 宁可少一两个字，也不要在屏上留一个洞。
+            const keep = text || item.carry;
+            if (keep) committedLines = committedLines.concat(wrapLines(keep)).slice(-MAX_COMMITTED_LINES);
             // 后面还有排队的句子时，保留它自己的临时显示，等它定稿回来再清。
-            if (!finalQueue.length) pendingFinalDisplay = '';
+            pendingFinalDisplay = finalQueue.length ? finalQueue[0].carry : '';
             publish();
             tryFinal();
         });
@@ -250,8 +260,8 @@ function createPseudoStream({
         tempDisplay = '';
         if (hadSpeech && pcm.length >= MIN_SENTENCE_BYTES) {
             if (finalQueue.length < MAX_FINAL_QUEUE) {
+                finalQueue.push({ pcm, carry });
                 pendingFinalDisplay = carry;
-                finalQueue.push(pcm);
                 tryFinal();
                 return;
             }
