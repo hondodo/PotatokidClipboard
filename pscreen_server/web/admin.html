@@ -1068,6 +1068,7 @@
             <label>会话空闲超时（分钟）<input id="ai-idle" type="number" min="1" max="1440" style="margin-top:6px"></label>
             <label>模型生成超时（毫秒，含重试）<input id="ai-llm-timeout" type="number" min="3000" max="60000" step="1000" style="margin-top:6px"></label>
             <div class="hint" style="margin:-2px 0 4px">这是「一次问答必须在这个时间内结束」的总预算，不是网络空闲超时。超时后走兜底语音。</div>
+            <label>音乐候选歌曲上限（5~100）<input id="ai-catalog-limit" type="number" min="5" max="100" style="margin-top:6px"><span class="hint">按歌名/歌手找歌时，服务端从授权目录里筛出的候选数量；越小越省 token，越大越不容易漏歌。</span></label>
           </div>
           <div>
             <h3 style="margin:0 0 8px;font-size:13px">兜底（失败时播放）</h3>
@@ -1309,7 +1310,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261224fixedgain"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261229qwenflash"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261229catalog"></script>
   <script src="admin_js/16-music.js?v=20261217unifyplay"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>

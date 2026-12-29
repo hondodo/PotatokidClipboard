@@ -126,6 +126,9 @@ const DEFAULT_CONFIG = () => ({
     // 默认关闭，避免升级后设备突然能控制家电。
     cmdEnabled: false,
     cmdMaxActions: 3,     // 单次语音最多执行几个手动控制
+    // 音乐目录按需检索：system 只放歌单名，模型按歌名/歌手输出检索词后，服务端从授权目录里筛出候选。
+    // 避免 1000 首全量注入撑大 system 前缀、拖垮缓存命中与 12s 预算。
+    catalogLookupLimit: 20,
     // 联网资料：走 DeepSeek 独立的 Search API（不是模型的联网工具），默认关闭。
     // 三档而不是布尔：off 完全不出网 / auto 只在命中时效词时搜 / always 纯问答都搜。
     // 默认 off 是硬要求 —— 家里说的话会被当作 query 发到搜索服务并落到第三方站点日志。
@@ -535,7 +538,7 @@ function judgePlayableRewrite(originalIntent, conflicts, retryRaw, deviceId) {
         dropped: second.dropped, raw: retryRaw };
 }
 
-function buildPlayableRetryMessages(systemContent, question, raw, intent, reason, conflicts) {
+function buildPlayableRetryMessages(systemContent, question, raw, intent, reason, conflicts, catalogBlock = '') {
     const focus = [];
     if (conflicts.some(c => PLAYABLE_TIMING_KEY_RE.test(c))) {
         focus.push('music 对象和定时任务的 command 里都不得出现 afterMin、durationMin、schedule、at、time 等定时/限时字段。'
@@ -547,12 +550,12 @@ function buildPlayableRetryMessages(systemContent, question, raw, intent, reason
     }
     const meaningful = conflicts.filter(c => PLAYABLE_MEANINGFUL_EXTRA_RE.test(c));
     if (meaningful.length) {
-        focus.push('你多写的 ' + meaningful.join('、') + ' 无法直接执行：歌曲/歌单/电台只能从 system 里的可用目录选择，把用户要的内容匹配成目录里的真实 ID 放进 id，'
+        focus.push('你多写的 ' + meaningful.join('、') + ' 无法直接执行：歌曲/歌单/电台只能从本轮可用目录（system 歌单清单或候选歌曲目录）选择，把用户要的内容匹配成目录里的真实 ID 放进 id，'
             + '并按来源选 source（电台=radio、歌曲=track、歌单=playlist、全部授权歌曲=all；all 时 id 留空）；目录里找不到对应目标时改用 {"intent":"chat","say":"简短说明没找到并追问"}，不能编造。');
     }
     focus.push('music 对象/command 只允许以下字段：' + MUSIC_KEYS.join('、') + '；不得附加 url、name、say、station、song、query 等未列出的字段，id 只能用可用目录里已有的 ID。');
     return [
-        { role: 'system', content: String(systemContent || '') + '\n\n【输出修正，必须遵守】你上一次输出的指令被服务端参数校验拒绝：' + reason + '\n'
+        { role: 'system', content: String(systemContent || '') + (catalogBlock ? '\n\n' + catalogBlock : '') + '\n\n【输出修正，必须遵守】你上一次输出的指令被服务端参数校验拒绝：' + reason + '\n'
             + focus.join('\n') + '\n现在重新输出并只输出一个修正后的完整 JSON 对象（包含 intent 和 say），不要解释、不要 Markdown，不要沿用上一次多余的字段。' },
         { role: 'user', content: '用户原话：' + String(question || '').slice(0, 200) + '\n上一次被拒绝的输出：' + String(raw || '').slice(0, 800) },
     ];
@@ -1209,6 +1212,7 @@ function attachAiReply(app, opts) {
         cfg.ctxRounds = Math.min(20, Math.max(0, Number(cfg.ctxRounds) || 0));
         cfg.idleTimeoutMin = Math.min(1440, Math.max(1, Number(cfg.idleTimeoutMin) || 10));
         cfg.cmdMaxActions = Math.min(5, Math.max(1, Number(cfg.cmdMaxActions) || 3));
+        cfg.catalogLookupLimit = Math.min(100, Math.max(5, Math.floor(Number(cfg.catalogLookupLimit) || 20)));
         const wsMode = String(cfg.webSearchMode || 'off');
         cfg.webSearchMode = (wsMode === 'auto' || wsMode === 'always') ? wsMode : 'off';
         cfg.webSearchTimeoutMs = Math.min(10000, Math.max(500, Number(cfg.webSearchTimeoutMs) || 3000));
@@ -1492,7 +1496,9 @@ ${wrapperReadLines}
 高级读取兜底（只能选这些；同一实体的多个属性会一起返回）：
 ${readLines}
 
-音乐播放仅限当前提问主机，不允许指定其他设备或URL。可用目录：${JSON.stringify(music ? music.catalog(deviceId) : { tracks: [], playlists: [] })}
+音乐播放仅限当前提问主机，不允许指定其他设备或URL。本机可用歌单：${JSON.stringify((music ? music.catalog(deviceId) : { tracks: [], playlists: [] }).playlists)}
+【找歌两步走】按歌名/歌手找具体歌曲时，若本轮消息末尾没有「候选歌曲目录」，先只输出 {"intent":"catalog_lookup","keywords":["歌名或歌手关键词"],"playlist":"可选歌单名，没有就留空","exclude":[]}，不要猜 ID、不要直接输出 intent:music；服务端会把候选歌曲目录附在消息末尾后再由你输出最终音乐指令。keywords 用 1~3 个短词，不要把整句话塞进去。
+无需检索可直接输出最终音乐指令：播放某歌单（playlist + 歌单 ID）、播放全部/随机若干首（source=all，id 留空）、上一首/下一首/停止/暂停/继续、排除歌单（excludePlaylists）、电台播放。若本轮消息末尾已有「候选歌曲目录」，歌曲 ID 只能从候选里选，找不到对应目标时用 chat 追问，禁止编造 ID。
 音乐格式：{"intent":"music","say":"简短回应","music":{"op":"play","source":"track或playlist或all","id":"目录中的ID，all留空","order":"sequential或shuffle","repeat":"none或one或all"}}
 数量规则（必须落实到music参数，不能只在say中承诺）：用户说三首/五首等明确数量时返回limit:3/5；“几首/来几首”默认limit:3；“一首/来首歌”返回limit:1；“全部/整个列表”或未提数量时省略limit。limit必须是1至1000整数，有limit时repeat必须为none，先随机排序再截取数量，不足时只播实际可用数量，say不得承诺超出可用数量。例：随机三首={"intent":"music","say":"随机选最多三首播放。","music":{"op":"play","source":"all","id":"","order":"shuffle","repeat":"none","limit":3}}。歌曲范围仍须对应授权目录，指定歌手/儿歌列表时不可无依据改成全部。
 排除条件已支持：play可添加excludeTracks:["目录中的歌曲ID"]和excludePlaylists:["目录中的歌单ID"]，不排除时省略。不要儿歌、不要圣诞歌等要求应匹配目录的“儿歌”“Christmas”等歌单，source=all，并把相应歌单ID放入excludePlaylists；排除指定歌曲用excludeTracks。服务端会先排除再选歌，歌单成员即使也在其他歌单中仍排除。只按目录已有歌曲/歌单匹配，不猜曲风、不编造ID；找不到对应分类时chat澄清，不能忽略条件直接随机。历史回答声称不支持排除已经过时，以本规则为准。用户说“换另外三首，不要儿歌”等带数量或新筛选条件的请求，使用新的play和limit及排除参数，不用next。候选不足时服务端报告实际数量，禁止承诺一定凑够。已有排除条件下仅说“再换一首”用next，服务端自动保留条件。
@@ -2261,7 +2267,7 @@ mute_off｜取消静音
         // 重写只预算 6s，且不占用主模型已经用掉的时间：总超时从进入重写开始算。
         const retryBudget = Math.min(Number(cfg.llmTimeoutMs) || 12000, 6000);
         try {
-            const retryMessages = buildPlayableRetryMessages(ctx.messages?.[0]?.content || '', question, raw, intent, reason, first.conflicts);
+            const retryMessages = buildPlayableRetryMessages(ctx.messages?.[0]?.content || '', question, raw, intent, reason, first.conflicts, ctx.catalogBlock || '');
             retryRaw = await llm(retryMessages, { ...cfg, llmTimeoutMs: Math.max(3000, Math.min(retryBudget, 4500)) });
         } catch (e) {
             if (e?.message === 'TTS_CANCELLED') throw e;
@@ -2279,6 +2285,42 @@ mute_off｜取消静音
         if (verdict.dropped.length) log('[ai] ' + deviceId + ' 重写结果仍有无害多余字段，已丢弃：' + verdict.dropped.join('、'));
         log('[ai] ' + deviceId + ' 音乐指令已重写为 ' + verdict.intent);
         return finish({ cmdObj: verdict.cmdObj, intent: verdict.intent, raw: retryRaw, outcome: 'fixed' });
+    }
+
+    // 音乐目录按需检索的两阶段指令调用：
+    // 阶段一用稳定 system 让模型只输出检索词；服务端在授权目录内筛出 ≤catalogLookupLimit 首候选，
+    // 附加到消息尾部（不进 system，保护前缀缓存）后再由阶段二输出最终指令。
+    // 语音主循环与后台文字测试共用此函数，保证线上行为与测试一致。
+    async function runCommandLlm(deviceId, question, cfg, ctx, timed = (stage, fn) => fn()) {
+        const start = Date.now();
+        const budget = Number(cfg.llmTimeoutMs) || 12000;
+        let raw = await timed('llm', () => llm(ctx.messages, { ...cfg, llmTimeoutMs: Math.min(budget, 7000) }));
+        let parsed = cfg.cmdEnabled ? parseCommand(raw) : null;
+        let lookupMeta = null;
+        if (parsed && parsed.intent === 'catalog_lookup' && music && typeof music.lookup === 'function') {
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
+            const q = (parsed.catalogLookup && typeof parsed.catalogLookup === 'object') ? parsed.catalogLookup : parsed;
+            const t0 = Date.now();
+            const found = music.lookup(deviceId, {
+                keywords: q.keywords, playlist: q.playlist || '', exclude: q.exclude,
+            }, cfg.catalogLookupLimit);
+            const block = '【候选歌曲目录】仅下列歌曲 ID 可用于本次音乐指令（候选 ' + found.tracks.length + ' 首，匹配 ' + found.total + ' 首'
+                + (found.truncated ? '，已按上限截断' : '') + '）：\n'
+                + JSON.stringify({ tracks: found.tracks, playlists: found.playlists })
+                + '\n只能从候选里选 ID；找不到对应目标时用 {"intent":"chat","say":"简短说明没找到并追问"}，禁止编造 ID。';
+            ctx.catalogBlock = block;
+            ctx.messages.push({ role: 'user', content: block });
+            lookupMeta = { keywords: q.keywords || [], playlist: q.playlist || '',
+                tracks: found.tracks.length, total: found.total, truncated: found.truncated,
+                limit: found.limit, ms: Date.now() - t0 };
+            if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
+            const remain = Math.max(3000, budget - (Date.now() - start));
+            raw = await timed('llm.catalog', () => llm(ctx.messages, { ...cfg, llmTimeoutMs: remain }));
+            parsed = parseCommand(raw);
+        } else if (parsed && parsed.intent === 'catalog_lookup') {
+            parsed = null; // 检索能力不可用时不能把检索词当最终指令播报
+        }
+        return { raw, parsed, lookupMeta };
     }
 
     // SDK 合成：输出 24k 48kbps mono mp3，与设备 minimp3 链路一致。
@@ -3102,15 +3144,17 @@ mute_off｜取消静音
             const now = Date.now();
             // 指令模式：system 里追加「当前设备 + 白名单 + JSON 格式」，并要求模型只输出 JSON。
             const ctx = await timed('context', () => buildMessages(deviceId, question, cfg, now, hintLang, cfg.cmdEnabled));
-            let raw = await timed('llm', () => llm(ctx.messages, cfg));
+            const { raw: firstRaw, parsed: firstParsed, lookupMeta } = await runCommandLlm(deviceId, question, cfg, ctx, timed);
+            let raw = firstRaw;
             diagnosticRaw = raw;
             diagnosticStage = 'command.dispatch';
             if (questionScope.getStore()?.cancelled) throw new Error('TTS_CANCELLED');
+            if (lookupMeta) log('[ai] ' + deviceId + ' 音乐目录按需检索：' + JSON.stringify(lookupMeta));
             // 音色一律用 hintLang（= 用户说的语言），模型标记只用于核对。
             const lang = hintLang;
             const voice = (cfg.ttsEngine || 'azure') === 'bailian'
                 ? bailianVoiceFor(lang, cfg) : voiceFor(lang, cfg);
-            let cmdObj = cfg.cmdEnabled ? parseCommand(raw) : null;
+            let cmdObj = cfg.cmdEnabled ? firstParsed : null;
             if (cfg.cmdEnabled && !cmdObj) {
                 diagnosticStage = 'command.parse';
                 const error = new Error('模型返回不是唯一有效的指令JSON');
@@ -3752,8 +3796,9 @@ mute_off｜取消静音
                 ? requestedLang : decided.lang;
             const now = Date.now();
             const ctx = await buildMessages(id, question, cfg, now, hintLang, cfg.cmdEnabled, { dryRun: true });
-            let raw = await llm(ctx.messages, cfg);
-            let parsed = parseCommand(raw);
+            const { raw: testRaw, parsed: testParsed, lookupMeta } = await runCommandLlm(id, question, cfg, ctx);
+            let raw = testRaw;
+            let parsed = testParsed;
             // 与真实语音走同一套字段清洗/一次重写，后台「文字测试」看到的就是线上真实行为。
             let repair = null;
             if (parsed && (parsed.intent === 'music' || (parsed.intent === 'playback_schedule' && parsed.playbackSchedule?.op === 'create'))) {
@@ -3775,7 +3820,8 @@ mute_off｜取消静音
             if (textTests.size >= 100) textTests.delete(textTests.keys().next().value);
             textTests.set(token, { id, question, parsed, plan, expires: Date.now() + 5 * 60 * 1000, owner: JSON.stringify(req.adminUser) });
             return jsonOk(res, {
-                source: '后台文字测试', token, raw, parsed, plan, ...(repair ? { repair } : {}),
+                source: '后台文字测试', token, raw, parsed, plan,
+                ...(repair ? { repair } : {}), ...(lookupMeta ? { catalogLookup: lookupMeta } : {}),
                 lang: hintLang, langSource: requestedLang ? 'manual' : decided.source,
                 env: ctx.debug.env, systemTail: ctx.debug.systemTail, ctx: ctx.debug.ctx,
                 elapsedMs: Date.now() - start,

@@ -76,3 +76,23 @@ test('候选上限可配置且钳制在 5~100，并标记截断', () => {
     assert.equal(s.lookup('esp1', { keywords: ['测试'] }, 1).limit, 5);
     assert.equal(s.lookup('esp1', { keywords: ['测试'] }, 999).limit, 100);
 });
+
+test('指令重写时能带上按需检索的候选目录，且默认 system 不再全量注入曲目', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const vm = require('node:vm');
+    const src = fs.readFileSync(path.join(__dirname, '../server/ai_reply.js'), 'utf8');
+    assert.match(src, /本机可用歌单：\$\{JSON\.stringify\(/);
+    assert.doesNotMatch(src, /可用目录：\$\{JSON\.stringify\(music \? music\.catalog/);
+    const start = src.indexOf('function buildPlayableRetryMessages(');
+    const end = src.indexOf('\nfunction ', start + 1);
+    const ctx = { PLAYABLE_TIMING_KEY_RE: /afterMin|durationMin|schedule|at|time/, PLAYABLE_DEVICE_KEY_RE: /deviceId|target/,
+        PLAYABLE_MEANINGFUL_EXTRA_RE: /(?:^|\.)(station|song|query|url)$/, MUSIC_KEYS: ['op', 'source', 'id'] };
+    vm.createContext(ctx);
+    vm.runInContext(src.slice(start, end), ctx);
+    const msgs = ctx.buildPlayableRetryMessages('SYS', '放小星星', '{"raw":1}', 'music', '不允许目标设备或额外参数：music.durationMin',
+        ['music.durationMin'], '【候选歌曲目录】{"tracks":[{"id":"t1","name":"小星星"}]}');
+    assert.match(msgs[0].content, /【候选歌曲目录】/);
+    assert.match(msgs[0].content, /"id":"t1"/);
+    assert.match(msgs[0].content, /【输出修正，必须遵守】/);
+});

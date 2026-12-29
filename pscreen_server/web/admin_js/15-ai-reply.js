@@ -44,7 +44,7 @@
     'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model',
     'ai-hy-key', 'ai-hy-url', 'ai-hy-model', 'ai-hy-effort', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
-    'ai-llm-timeout', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
+    'ai-llm-timeout', 'ai-catalog-limit', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
   ];
 
   function aiSet(id, value) {
@@ -137,7 +137,7 @@
     const configContent = document.createElement('div'); configContent.className = 'ai-config-content';
     configBody.append(configNav, configContent);
     const groups = [
-      ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout']],
+      ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout', 'ai-catalog-limit']],
       ['语音识别', ['ai-stt-engine', 'ai-stt-lang', 'ai-sv-url']],
       ['语音合成', ['ai-tts-engine', 'ai-tts-voice', 'ai-tts-voice-yue', 'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint']],
       ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model',
@@ -356,7 +356,7 @@
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
       'ai-query-style': 'queryStylePrompt',
       'ai-cmd-max': 'cmdMaxActions',
-      'ai-llm-timeout': 'llmTimeoutMs',
+      'ai-llm-timeout': 'llmTimeoutMs', 'ai-catalog-limit': 'catalogLookupLimit',
       'ai-web-mode': 'webSearchMode', 'ai-web-url': 'webSearchUrl',
       'ai-web-timeout': 'webSearchTimeoutMs', 'ai-web-max': 'webSearchMaxResults',
       'ai-web-cache': 'webSearchCacheMin',
@@ -869,6 +869,7 @@
       cmdEnabled: !!($('ai-cmd-enabled') && $('ai-cmd-enabled').checked),
       cmdMaxActions: Number(aiVal('ai-cmd-max')) || 3,
       llmTimeoutMs: aiNum('ai-llm-timeout', 12000),
+      catalogLookupLimit: aiNum('ai-catalog-limit', 20),
       webSearchMode: aiVal('ai-web-mode') || 'off',
       webSearchUrl: aiVal('ai-web-url') || 'https://api.deepseek.com/v1/tools/search',
       webSearchTimeoutMs: aiNum('ai-web-timeout', 3000),
