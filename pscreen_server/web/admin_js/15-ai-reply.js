@@ -41,7 +41,8 @@
     'ai-tts-voice', 'ai-tts-voice-yue',
     'ai-tts-engine', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region',
     'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint',
-    'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model', 'ai-max-chars', 'ai-max-sent',
+    'ai-llm-provider', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model',
+    'ai-hy-key', 'ai-hy-url', 'ai-hy-model', 'ai-hy-effort', 'ai-max-chars', 'ai-max-sent',
     'ai-ctx', 'ai-idle', 'ai-fallback-text', 'ai-system', 'ai-query-style', 'ai-cmd-max',
     'ai-llm-timeout', 'ai-web-mode', 'ai-web-url', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache',
   ];
@@ -139,7 +140,8 @@
       ['基础与回答', ['ai-enabled', 'ai-cmd-enabled', 'ai-cmd-max', 'ai-max-chars', 'ai-max-sent', 'ai-ctx', 'ai-idle', 'ai-llm-timeout']],
       ['语音识别', ['ai-stt-engine', 'ai-stt-lang', 'ai-sv-url']],
       ['语音合成', ['ai-tts-engine', 'ai-tts-voice', 'ai-tts-voice-yue', 'ai-bailian-model', 'ai-bailian-voice', 'ai-bailian-voice-yue', 'ai-bailian-yue-hint']],
-      ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model']],
+      ['服务连接', ['ai-llm-provider', 'ai-azure-key', 'ai-azure-region', 'ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-ds-key', 'ai-ds-url', 'ai-ds-model', 'ai-qwen-model',
+        'ai-hy-key', 'ai-hy-url', 'ai-hy-model', 'ai-hy-effort']],
       ['联网与提示词', ['ai-web-mode', 'ai-web-timeout', 'ai-web-max', 'ai-web-cache', 'ai-web-rewrite', 'ai-web-url', 'ai-system', 'ai-query-style']],
       ['失败兜底', ['ai-fallback-text', 'ai-fallback-file']],
     ];
@@ -160,6 +162,7 @@
           ['Azure 语音服务', ['ai-azure-key', 'ai-azure-region']],
           ['阿里云百炼（Qwen 文本 / ASR / TTS 共用）', ['ai-bailian-key', 'ai-bailian-ws', 'ai-bailian-region', 'ai-qwen-model']],
           ['DeepSeek 文本模型', ['ai-ds-key', 'ai-ds-url', 'ai-ds-model']],
+          ['腾讯混元 Hy4.1 flash（TokenHub）', ['ai-hy-key', 'ai-hy-url', 'ai-hy-model', 'ai-hy-effort']],
         ];
         providerCards.forEach(([name, fields]) => {
           const card = document.createElement('div'); card.className = 'ai-provider-card';
@@ -193,9 +196,26 @@
     for (const id of ['history', 'test', 'host', 'config']) $('ai-work-' + id).hidden = id !== aiWorkspaceTab;
   }
 
+  function llmProviderName(provider) {
+    return provider === 'qwen' ? 'Qwen' : provider === 'hy' ? '腾讯混元'
+      : provider === 'deepseek' ? 'DeepSeek' : (provider || '未知模型');
+  }
   function llmLabel(provider, model) {
-    const name = provider === 'qwen' ? 'Qwen' : provider === 'deepseek' ? 'DeepSeek' : (provider || '未知模型');
-    return name + (model ? '（' + model + '）' : '');
+    return llmProviderName(provider) + (model ? '（' + model + '）' : '');
+  }
+  function aiLlmInfo(cfg) {
+    const provider = cfg.llmProvider === 'qwen' ? 'qwen' : cfg.llmProvider === 'hy' ? 'hy' : 'deepseek';
+    const model = provider === 'qwen' ? (cfg.qwenModel || 'qwen-plus')
+      : provider === 'hy' ? (cfg.hyModel || 'hy4-flash') : (cfg.deepseekModel || 'deepseek-chat');
+    return { provider, name: llmProviderName(provider), model };
+  }
+  function aiCurrentLlmInfo() {
+    const provider = $('ai-llm-provider')?.value === 'qwen' ? 'qwen'
+      : $('ai-llm-provider')?.value === 'hy' ? 'hy' : 'deepseek';
+    const model = provider === 'qwen' ? (aiVal('ai-qwen-model') || 'qwen-plus')
+      : provider === 'hy' ? (aiVal('ai-hy-model') || 'hy4-flash')
+      : (aiVal('ai-ds-model') || 'deepseek-chat');
+    return { provider, name: llmProviderName(provider), model };
   }
 
   let aiLoadedProvider = 'deepseek', aiLoadedModel = 'deepseek-chat';
@@ -268,7 +288,7 @@
       // 有值 → 显示打码；无值 → 明确写「未配置」，绝不表现为「看起来像没填/空白」。
       const keyHints = {
         'ai-azure-key': cfg.azureKey, 'ai-ds-key': cfg.deepseekKey,
-        'ai-bailian-key': cfg.bailianKey,
+        'ai-bailian-key': cfg.bailianKey, 'ai-hy-key': cfg.hyKey,
       };
       AI_FIELD_IDS.forEach((id) => {
         const el = $(id);
@@ -291,8 +311,9 @@
         ? ' · 音色 ' + (cfg.bailianVoice || '-') + '/' + (cfg.bailianVoiceYue || '-')
           + ' · 模型 ' + (cfg.bailianModel || '-') + (cfg.bailianWorkspaceId ? ' · 空间已填' : ' · 空间未填')
         : ' · 普通话 ' + (cfg.ttsVoice || '-') + ' · 粤语 ' + (cfg.ttsVoiceYue || '-');
-      aiLoadedProvider = cfg.llmProvider === 'qwen' ? 'qwen' : 'deepseek';
-      aiLoadedModel = aiLoadedProvider === 'qwen' ? (cfg.qwenModel || 'qwen-plus') : (cfg.deepseekModel || 'deepseek-chat');
+      const loadedLlm = aiLlmInfo(cfg);
+      aiLoadedProvider = loadedLlm.provider;
+      aiLoadedModel = loadedLlm.model;
       const llmDetail = ' · 文本模型 ' + llmLabel(aiLoadedProvider, aiLoadedModel);
       const webModeLabel = { off: '关', auto: '自动搜', always: '总是搜' }[cfg.webSearchMode] || '关';
       if (status) status.textContent = cfg.enabled
@@ -328,7 +349,9 @@
       'ai-bailian-voice': 'bailianVoice', 'ai-bailian-voice-yue': 'bailianVoiceYue',
       'ai-bailian-yue-hint': 'bailianYueHint',
       'ai-ds-url': 'deepseekUrl', 'ai-ds-model': 'deepseekModel',
-      'ai-qwen-model': 'qwenModel', 'ai-max-chars': 'maxChars',
+      'ai-qwen-model': 'qwenModel',
+      'ai-hy-key': 'hyKey', 'ai-hy-url': 'hyUrl', 'ai-hy-model': 'hyModel',
+      'ai-hy-effort': 'hyReasoningEffort', 'ai-max-chars': 'maxChars',
       'ai-max-sent': 'maxPages', 'ai-ctx': 'ctxRounds', 'ai-idle': 'idleTimeoutMin',
       'ai-fallback-text': 'fallbackText', 'ai-system': 'systemPrompt',
       'ai-query-style': 'queryStylePrompt',
@@ -832,6 +855,10 @@
       deepseekUrl: aiVal('ai-ds-url'),
       deepseekModel: aiVal('ai-ds-model'),
       qwenModel: aiVal('ai-qwen-model'),
+      hyKey: aiVal('ai-hy-key'),
+      hyUrl: aiVal('ai-hy-url'),
+      hyModel: aiVal('ai-hy-model'),
+      hyReasoningEffort: aiVal('ai-hy-effort') || 'no_think',
       maxChars: Number(aiVal('ai-max-chars')) || 200,
       maxPages: Number(aiVal('ai-max-sent')) || 10,
       ctxRounds: Number(aiVal('ai-ctx')) || 0,
@@ -970,10 +997,8 @@
       if (!id || !text) { toast('请选择测试主机并输入测试文字', 'err'); return; }
       invalidateTextTest();
       const button = $('ai-text-test-parse'); button.disabled = true;
-      const providerField = $('ai-llm-provider');
-      const provider = providerField?.value === 'qwen' ? 'qwen' : 'deepseek';
-      const modelField = provider === 'qwen' ? $('ai-qwen-model') : $('ai-ds-model');
-      $('ai-text-test-status').textContent = '正在调用 ' + llmLabel(provider, modelField?.value.trim() || (provider === 'qwen' ? 'qwen-plus' : 'deepseek-chat')) + '，仅解析，不操作设备…';
+      const testingLlm = aiCurrentLlmInfo();
+      $('ai-text-test-status').textContent = '正在调用 ' + llmLabel(testingLlm.provider, testingLlm.model) + '，仅解析，不操作设备…';
       $('ai-text-test-result').textContent = '';
       try {
         const result = await api('/api/admin/ai-reply/text-test', { method: 'POST', body: JSON.stringify({ deviceId: id, text }) });
@@ -1006,7 +1031,7 @@
       invalidateTextTest(); $('ai-text-test-parse').disabled = true;
       $('ai-text-test-status').textContent = it === 'reminder'
         ? '正在执行提醒/闹钟操作；将真实改动该主机的提醒配置…'
-        : '正在执行本次已确认结果；查询完成后将由 DeepSeek 整理回答，不会重新决定操作…';
+        : '正在执行本次已确认结果；查询完成后将由当前文本模型整理回答，不会重新决定操作…';
       try {
         const result = await api('/api/admin/ai-reply/text-test/execute', { method: 'POST', body: JSON.stringify({ token: current.token, confirmed: true }) });
         $('ai-text-test-result').insertAdjacentHTML('beforeend', testSection('真实执行 / 读取结果', result));
