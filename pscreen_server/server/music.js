@@ -193,6 +193,45 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         return { tracks: d.tracks.filter(t => allowed.has(t.id) && fileExists(t.id)).map(({ id, name, artist, aliases }) => ({ id, name, artist, aliases })),
             playlists: playlists.map(({ id, name }) => ({ id, name })) };
     }
+    // 按需目录检索：只在本机已授权且文件存在的曲目里筛，绝不扩大授权边界。
+    // query: { keywords?: string[], playlist?: string|id }，也接受字符串/数组简写。
+    // 上限由后台配置传入，5~100 钳制；返回曲目按「精确 > 名称/别名包含 > 歌手包含」排序。
+    function lookup(deviceId, query, limit = 20) {
+        const c = catalog(deviceId);
+        const max = Math.min(100, Math.max(5, Math.floor(Number(limit) || 20)));
+        const q = (query && typeof query === 'object' && !Array.isArray(query)) ? query : { keywords: query };
+        const raw = Array.isArray(q.keywords) ? q.keywords : (q.keywords ? [q.keywords] : []);
+        const keywords = raw.map(k => String(k || '').trim().toLowerCase()).filter(Boolean).slice(0, 8);
+        const playlistName = String(q.playlist || '').trim().toLowerCase();
+        const playlist = playlistName ? c.playlists.find(p => p.name.toLowerCase() === playlistName || p.id === q.playlist) : null;
+        let scoped = c.tracks;
+        if (playlist) {
+            const members = new Set((db().playlists.find(p => p.id === playlist.id)?.tracks) || []);
+            scoped = c.tracks.filter(t => members.has(t.id));
+        }
+        const score = (t) => {
+            const name = String(t.name || '').toLowerCase();
+            const artist = String(t.artist || '').toLowerCase();
+            const aliases = String(t.aliases || '').toLowerCase();
+            let best = 0;
+            for (const k of keywords) {
+                if (name === k || aliases === k) best = Math.max(best, 4);
+                else if (name.includes(k) || aliases.includes(k)) best = Math.max(best, 3);
+                else if (artist.includes(k)) best = Math.max(best, 2);
+                else if (k.includes(name) && name.length >= 2) best = Math.max(best, 1);
+            }
+            return best;
+        };
+        if (!keywords.length) {
+            return { tracks: [], playlists: c.playlists, limit: max, total: scoped.length, truncated: false,
+                playlist: playlist ? { id: playlist.id, name: playlist.name } : null };
+        }
+        const ranked = scoped.map(t => ({ t, s: score(t) })).filter(x => x.s > 0)
+            .sort((a, b) => b.s - a.s || String(a.t.name).localeCompare(String(b.t.name), 'zh-CN'));
+        return { tracks: ranked.slice(0, max).map(x => x.t), playlists: c.playlists,
+            limit: max, total: ranked.length, truncated: ranked.length > max,
+            playlist: playlist ? { id: playlist.id, name: playlist.name } : null };
+    }
     function normalize(input) {
         if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('音乐指令无效');
         const invalidFields = Object.keys(input).filter(k => !MUSIC_KEYS.includes(k));
@@ -471,7 +510,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         if (!s || s.job !== job) return false;
         s.schedulePending = false; return true;
     }
-    return { catalog, normalize, plan, preview, scheduleState, scheduleConfirm: durable(scheduleConfirm), execute: (...args) => {
+    return { catalog, lookup, normalize, plan, preview, scheduleState, scheduleConfirm: durable(scheduleConfirm), execute: (...args) => {
         const result = durable(execute)(...args);
         if (args[1]?.op === 'stop') onManualStop(args[0]);
         return result;
