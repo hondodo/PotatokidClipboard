@@ -32,6 +32,7 @@ const { attachScenes } = require('./scenes');
 const { createRemindersStore } = require('./reminders');
 const { buildSequence: buildReminderSequence } = require('./reminders_audio');
 const { createEspSys, lunarText } = require('./esp_sys');
+const espRadioTitle = require('./esp_radio_title');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
@@ -1735,6 +1736,8 @@ function attachAdmin(app, options = {}) {
             espSlotNames: normalizeEspSlotNames(machine.espSlotNames),
             // 熄屏（人体感应）：设备级，SCREEN 行下发给固件。
             espScreen: normalizeEspScreen(machine.espScreen),
+            // 电台字幕页标题行模板（设备级覆盖；空串 = 全局兜底 {station} {time:HH:mm}）。
+            espRadioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
             // 智能应答「当地天气城市」：设备级，城市表里的 id；与屏显模板 {sys.weather.*} 解耦。
             localWeatherCity: typeof machine.localWeatherCity === 'string'
                 ? machine.localWeatherCity.slice(0, 24) : '',
@@ -2407,6 +2410,14 @@ function attachAdmin(app, options = {}) {
         stationOf: id => radioCatalog.stationOf(id),
         radioSubtitleEnabled: () => !!(radioService && radioService.subtitleEnabled && radioService.subtitleEnabled()),
         radioSubtitle: (id, bufms) => (radioService ? radioService.subtitleFor(id, bufms) : null),
+        // 电台字幕页标题行：服务端按设备模板 + 服务时区渲染，固件只画收到的纯文本。
+        radioTitleHead: (id, stationName) => {
+            const machine = readMachines()[id] || {};
+            return espRadioTitle.renderRadioTitle(machine.espRadioTitleTpl, {
+                station: stationName,
+                tzMin: machine.espTimezone,
+            });
+        },
     });
     const scheduleFile = path.join(adminDir, 'playback-schedule.json');
     const scheduleModule = require('./playback_schedule');
@@ -7990,6 +8001,9 @@ function attachAdmin(app, options = {}) {
             rfKeys: machine.espRfKeys || [],
             // 熄屏（人体感应）：人离开后多少秒熄屏，0 = 常亮。
             screen: normalizeEspScreen(machine.espScreen),
+            // 电台字幕页标题行模板：留空表示沿用全局兜底 {station} {time:HH:mm}。
+            radioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
+            radioTitleDefault: espRadioTitle.DEFAULT_RADIO_TITLE_TPL,
             // 语音播放音量（0~100）。
             volume: normalizeEspVolume(machine.espVolume),
             // 设备上次心跳上报的实际音量（0=静音）；与 volume 不同说明设备本地调过。
@@ -8034,6 +8048,10 @@ function attachAdmin(app, options = {}) {
         // 熄屏（人体感应）也是设备级配置；没传时保留原值。
         if (body.screen !== undefined) {
             machines[id].espScreen = normalizeEspScreen(body.screen);
+        }
+        // 电台字幕页标题行模板（设备级覆盖）；没传时保留原值，传空串 = 回到全局兜底。
+        if (body.radioTitleTpl !== undefined) {
+            machines[id].espRadioTitleTpl = espRadioTitle.normalizeRadioTitleTemplate(body.radioTitleTpl);
         }
         // 语音音量（设备级）；没传时保留原值。
         // oled-8.14：只有真的改过才换时间戳——每次保存都换的话，设备本地调的音量

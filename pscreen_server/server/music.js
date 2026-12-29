@@ -602,8 +602,18 @@ function attachMusic(app, opts) {
             if (req.query.schedule !== '1' || !run || !['dispatching', 'sent'].includes(run.status) || Date.now() > run.expiresAt) body = '';
             else body = body.replace('|play|', '|schedule_play|').replace('|stop', '|schedule_stop');
         }
+        // 电台字幕页标题行：整行模板由后台按设备配置，服务端按服务时区渲染。
+        // 第二行格式 head|<渲染后的标题>；只有新固件带 head=1 才追加，旧固件无感。
+        // 放在字幕行之前，500 字节预算里标题优先、字幕自动让位。
+        if (body && isRadio && req.query.head === '1' && !s.paused && !s.resumePending && opts.radioTitleHead) {
+            try {
+                const head = String(opts.radioTitleHead(id, s.name) || '').replace(/[|\r\n]/g, ' ');
+                const line = 'head|' + head;
+                if (Buffer.byteLength(body) + 1 + Buffer.byteLength(line) <= 500) body += '\n' + line;
+            } catch (_) { /* 标题渲染失败不能影响音乐/电台命令本身 */ }
+        }
         // 电台字幕搭车：只有新固件带 sub=1 才追加，旧固件拿到的仍是原样四段命令。
-        // 第二行格式 sub|<job>|<seq>|<text>，text 里的换行用 ~ 表示。
+        // 格式 sub|<job>|<seq>|<text>（head 行之后），text 里的换行用 ~ 表示。
         if (body && isRadio && req.query.sub === '1' && !s.paused && !s.resumePending
             && opts.radioSubtitleEnabled && opts.radioSubtitleEnabled() && opts.radioSubtitle) {
             try {
