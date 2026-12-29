@@ -33,7 +33,8 @@
     .ai-provider-card { grid-column: 1 / -1; padding: var(--space-3); border: 1px solid rgba(56, 189, 248, .45); border-radius: 12px; background: rgba(56, 189, 248, .08); }
     .ai-provider-card h4 { color: var(--accent); }
     .ai-config-group input:not([type="checkbox"]), .ai-config-group select, .ai-config-group textarea { width: 100%; }
-    .ai-work-save { position: sticky; bottom: 0; background: var(--bg-2); padding: var(--space-3); display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); }
+    /* 底部固定备案条占 20px，保存栏须抬高到它上方，否则按钮与提示文字会被遮住 */
+    .ai-work-save { position: sticky; bottom: 20px; background: var(--bg-2); padding: var(--space-3); display: flex; gap: var(--space-3); align-items: center; flex-wrap: wrap; border-top: 1px solid var(--line); }
     .ai-history-split { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); gap: var(--space-4); }
     #ai-history-summaries, #ai-history-detail { max-height: 65vh; overflow: auto; min-width: 0; }
     #ai-history-detail { padding: var(--space-3); background: var(--bg-2); border-radius: var(--radius); overflow-wrap: anywhere; }
