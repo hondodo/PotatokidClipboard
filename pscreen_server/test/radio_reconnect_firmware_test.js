@@ -7,22 +7,26 @@ const path = require('node:path');
 const fw = fs.readFileSync(path.join(__dirname, '..', '..', 'esp_devices', 'firmware', 'potatokid_esp', 'potatokid_esp.ino'), 'utf8');
 const has = (re, msg) => assert(re.test(fw), msg);
 
-test('版本号为 oled-9.73（递增，OTA 可检测）', () => {
-    has(/APP_VER\s*=\s*"oled-9\.73"/, 'APP_VER 必须是 oled-9.73');
+test('版本号为 oled-9.74（递增，OTA 可检测）', () => {
+    has(/APP_VER\s*=\s*"oled-9\.74"/, 'APP_VER 必须是 oled-9.74');
     assert(!/APP_VER\s*=\s*"oled-9\.6[1-9]"/.test(fw), '不得残留 9.61~9.69');
-    assert(!/APP_VER\s*=\s*"oled-9\.7[0-2]"/.test(fw), '不得残留 9.70~9.72');
+    assert(!/APP_VER\s*=\s*"oled-9\.7[0-3]"/.test(fw), '不得残留 9.70~9.73');
 });
 
 test('字幕页标题行：跑马灯裁剪上沿必须夹到 0（baseline 11 算出 -1 会整行消失）', () => {
     has(/int top = baseline - 12;\s*\n\s*if \(top < 0\) top = 0;\s*\n\s*u8g2\.setClipWindow\(x, top,/, 'marqueeLine 上沿必须夹到 0');
 });
 
-test('电台字幕页标题行：电台名 + 时间 + 直播中，超宽走跑马灯', () => {
-    has(/subHead \+= " 直播中"/, '标题行要带「直播中」');
-    has(/String subHead = musicScreenName\[0\] \? String\(musicScreenName\)/, '标题行取当前电台名');
-    has(/hhmm\.replace\(":", "："\)/, '时间里的半角冒号要换全角，否则和数字粘在一起');
-    has(/if \(barTime\.length\(\)\) \{ String hhmm = barTime;/, '时间取服务端下发的 HH:MM');
-    has(/drawTextPage\(subHead\.c_str\(\), "", radioSubText\)/, '字幕页改用组合标题，去掉 LIVE 右标');
+test('电台字幕页标题行：服务端整行模板下发，固件不硬编码「直播中」', () => {
+    assert(!/subHead \+= " 直播中"/.test(fw), '固件不得硬编码「直播中」');
+    has(/char radioHeadLine\[96\] = \{0\};/, '标题行缓冲 ≤96 字节，与服务端截断一致');
+    has(/String subHead = radioHeadLine\[0\] \? String\(radioHeadLine\)/, '标题行优先取服务端下发内容');
+    has(/musicScreenName\[0\] \? musicScreenName : "电台"\)/, '缺 head| 时回退当前电台名');
+    has(/barTime\.length\(\) \? " " \+ barTime : ""/, '回退时仅拼时间，不带「直播中」');
+    has(/drawTextPage\(subHead\.c_str\(\), "", radioSubText\)/, '字幕页用标题行 + 正文绘制');
+    has(/&sub=1&head=1&deviceId=/, '轮询带 head=1 请求服务端下发标题行');
+    has(/line\.startsWith\("head\|"\)/, '邮箱解析识别 head| 行');
+    has(/head\.toCharArray\(radioHeadLine, sizeof\(radioHeadLine\)\)/, '标题行写入缓存');
     // 标题超宽要交给现有滚动 tick（scrScrollRows 位 0 + phaseTitle）
     has(/marqueeLine\(String\(left\), 3, 11, titlePx, phaseTitle, true\)/, '标题行用跑马灯绘制');
     has(/scrScrollRows = \(utf8Width\(String\(left\)\) > titlePx\) \? 1u : 0u;/, '超宽时置滚动位');
@@ -85,5 +89,6 @@ test('RAM 零增长：未新增全局缓冲/Task（oled-9.62 字幕状态除外�
     assert.equal(addedGlobals.length, 0, '重连路径不得新增电台相关静态全局（RAM 零增长）');
     // 字幕页只允许：4 个状态 + 1 个 ≤200 字节文本缓冲，且必须能被统一清理。
     has(/char radioSubText\[200\] = \{0\};/, '字幕文本缓冲上限 200 字节');
-    has(/static void radioSubtitleClear\(\)[\s\S]{0,220}radioSubText\[0\] = 0;/, '字幕状态必须集中清理');
+    has(/static void radioSubtitleClear\(\)[\s\S]{0,400}radioSubText\[0\] = 0;/, '字幕状态必须集中清理');
+    has(/static void radioSubtitleClear\(\)[\s\S]{0,400}radioHeadLine\[0\] = 0;/, '标题行状态也必须集中清理');
 });

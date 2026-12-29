@@ -50,7 +50,9 @@ test('绘制入口统一走 drawTextCN（不能再用 drawUTF8 画服务端文�
 });
 
 test('跑马灯裁剪带上沿留出 12 行，避免切掉回退字顶行', () => {
-    has(/u8g2\.setClipWindow\(x, baseline - 12,/, 'marqueeLine 裁剪带必须从 baseline-12 起');
+    // oled-9.71：baseline=11 时 baseline-12=-1，无符号变 255 会整行裁掉；先夹到 0。
+    has(/int top = baseline - 12;\s*\n\s*if \(top < 0\) top = 0;\s*\n\s*u8g2\.setClipWindow\(x, top,/,
+        'marqueeLine 裁剪带必须从 baseline-12 起并把负值夹到 0');
 });
 
 test('字库自带字仍交给 u8g2：回退表找不到时走 drawUTF8 + 字库宽度', () => {

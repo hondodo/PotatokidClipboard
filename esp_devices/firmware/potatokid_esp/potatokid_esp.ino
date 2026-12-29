@@ -499,9 +499,12 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //              服务端按设备真实播放位置调整字幕时间线，不再靠一次性提前量，卡顿/重连后能自动追平。
 // oled-9.73：修 bufms 换算——环形缓冲是解码后的 PCM（streamRate×声道×2），
 //           原来按 12 字节/毫秒（MP3 码率）算，缓冲被放大约 7 倍，目标积压虚高、字幕更落后。
+// oled-9.74：电台字幕页标题行改由后台整行模板配置——服务端按设备模板 + 服务时区渲染后
+//           经 music/pending 的 head| 行下发，固件只画收到的纯文本（保留超宽跑马灯）；
+//           删除硬编码「直播中」与时间拼接，收不到 head| 时回退「电台名 时间」。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.73";
+static const char *APP_VER             = "oled-9.74";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -742,6 +745,8 @@ bool radioSubActive = false;
 uint32_t radioSubUntil = 0;
 uint32_t radioSubSeq = 0;
 char radioSubText[200] = {0};
+// oled-9.74：服务端按后台整行模板渲染的标题行（≤96 字节 UTF-8），固件只画不拼装。
+char radioHeadLine[96] = {0};
 static void radioSubtitleClear();
 uint32_t aiLastSeq = 0;       // 已 handled 的应答序号（NVS 持久化，防重启重播）
 uint32_t aiBatchPos = 0;      // 逐句连播位置
@@ -7874,7 +7879,7 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
   if (!oledOk || screenOff) return;
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_wqy12_t_gb2312);
-  // oled-9.70：标题行改成「电台名 时间 直播中」，超宽走跑马灯（相位由 drawScreen 的滚动 tick 推进）。
+  // oled-9.74：标题行内容由服务端按后台模板下发，超宽走跑马灯（相位由 drawScreen 的滚动 tick 推进）。
   // 右侧标签存在时给它留出 96px 起的 32px，只在左侧 90px 内滚。
   const int titlePx = (right && *right) ? 90 : 122;
   static String titleCache;
@@ -7914,6 +7919,7 @@ static void radioSubtitleClear() {
   radioSubUntil = 0;
   radioSubSeq = 0;
   radioSubText[0] = 0;
+  radioHeadLine[0] = 0;
 }
 
 static void showVoiceList() {
@@ -8361,11 +8367,12 @@ void drawMain() {
         espEvent("[sub] branch seq=%u", (unsigned)radioSubSeq);
       }
     }
-    // oled-9.70：标题行 = 电台名 + 时间 + 直播中（超宽由 drawTextPage 跑马灯显示）。
-    String subHead = musicScreenName[0] ? String(musicScreenName) : String("电台");
-    // 半角冒号在 wqy12 里只有 3px 宽，紧跟数字会「粘」在一起；换成全角「：」拉开间距。
-    if (barTime.length()) { String hhmm = barTime; hhmm.replace(":", "："); subHead += " "; subHead += hhmm; }
-    subHead += " 直播中";
+    // oled-9.74：标题行由后台整行模板 + 服务时区在服务端渲染后经 head| 下发；
+    // 固件不再硬编码「直播中」或拼装时间，收不到 head| 时回退「电台名 时间」。
+    // 超宽由 drawTextPage 跑马灯显示。
+    String subHead = radioHeadLine[0] ? String(radioHeadLine)
+        : (String(musicScreenName[0] ? musicScreenName : "电台")
+           + (barTime.length() ? " " + barTime : ""));
     drawTextPage(subHead.c_str(), "", radioSubText);
     return;
   }
@@ -9103,7 +9110,8 @@ void netTask(void *) {
         uint32_t used = streamHead - streamTail;
         bufQ = "&bufms=" + String(used / (bytesPerSec / 1000));
       }
-      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&deviceId=" + deviceId + bufQ, musicBody)) {
+      // oled-9.74：head=1 请求服务端按后台整行模板下发电台标题行。
+      if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&head=1&deviceId=" + deviceId + bufQ, musicBody)) {
         // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
         // 只置标志交给主循环处理（netTask 不碰 NVS/绘制）；不写音乐邮箱，不当音乐命令。
         if (musicBody.startsWith("wake|")) {
@@ -10456,11 +10464,27 @@ void loop() {
     musicPendingHit = false;
     portEXIT_CRITICAL(&musicMailboxMux);
     String raw(musicRaw);
-    // oled-9.62：新服务端会在音乐命令后追加第二行 sub|<job>|<seq>|<text>。
-    // 命令解析只看第一行，避免字幕文本被当成曲名；老服务端没有换行，行为不变。
+    // oled-9.62 / 9.74：新服务端会在音乐命令后追加 head|<标题> 与 sub|<job>|<seq>|<text>。
+    // 命令解析只看第一行，避免字幕/标题文本被当成曲名；老服务端没有换行，行为不变。
     String subLine;
     int nl = raw.indexOf('\n');
-    if (nl >= 0) { subLine = raw.substring(nl + 1); raw = raw.substring(0, nl); }
+    if (nl >= 0) {
+      String extra = raw.substring(nl + 1);
+      raw = raw.substring(0, nl);
+      int s = 0;
+      while (s < (int)extra.length()) {
+        int e = extra.indexOf('\n', s);
+        if (e < 0) e = extra.length();
+        String line = extra.substring(s, e);
+        line.trim();
+        s = e + 1;
+        if (line.startsWith("head|")) {
+          String head = line.substring(5);
+          head.replace("|", " ");
+          head.toCharArray(radioHeadLine, sizeof(radioHeadLine));
+        } else if (line.startsWith("sub|")) subLine = line;
+      }
+    }
     // oled-9.65：诊断——每 10 秒记录一次「有没有收到字幕行 / 当前是否电台」。
     // 排查「服务端有字幕但屏上不显示」时看设备日志里的 [pend]/[sub] 两行即可。
     {
