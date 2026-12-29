@@ -148,7 +148,7 @@ async function identifyMusic(buffer, filename) {
 
 // Independent of transport: all playback targets are supplied by the trusted caller,
 // never by the model or an action's payload. Grants apply to live playlist membership.
-function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null, readSessions = () => null, writeSessions = () => {}, onManualStop = () => {} }) {
+function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null, stations = null, readSessions = () => null, writeSessions = () => {}, onManualStop = () => {} }) {
     const stored = readSessions();
     if (stored != null && (stored.version !== 1 || !Array.isArray(stored.sessions) || stored.sessions.some(row =>
         !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !row[1] ||
@@ -237,8 +237,10 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         const invalidFields = Object.keys(input).filter(k => !MUSIC_KEYS.includes(k));
         if (invalidFields.length) throw musicFieldError(invalidFields);
         const op = input.op;
-        if (!['play', 'next', 'previous', 'stop', 'pause', 'resume'].includes(op)) throw new Error('不支持的音乐操作');
-        if (op !== 'play') {
+        // toggle＝按键「开始/暂停」（电台为开始/停止）：首次按下要能直接开播，
+        // 所以和 play 共用目标字段校验；后续按下由 execute 按当前会话翻译成暂停/继续/停止。
+        if (!['play', 'toggle', 'next', 'previous', 'stop', 'pause', 'resume'].includes(op)) throw new Error('不支持的音乐操作');
+        if (op !== 'play' && op !== 'toggle') {
             const extra = Object.keys(input).filter(k => k !== 'op');
             if (extra.length) {
                 const error = new Error('控制指令只允许 op 字段，多写了：' + extra.join('、'));
@@ -247,6 +249,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
             }
             return { op };
         }
+        if (op === 'toggle' && !input.source) throw new Error('「开始/暂停」需要绑定歌曲、列表或电台');
         const { source, id = '', order = 'sequential', repeat = 'none' } = input;
         // radio=电台：id 是电台 ID（同样 24hex），URL 由服务端电台目录提供，不接受设备/模型传入 URL。
         if (!['track', 'playlist', 'all', 'radio'].includes(source) || (source !== 'all' && !ID.test(id))) throw new Error('请选择歌曲、列表或电台');
@@ -347,6 +350,38 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         }
         return true;
     }
+    // 「按键绑定的目标」是否就是此刻正在放的那个：是才做暂停/停止，否则按换歌/换台处理。
+    function sameTarget(s, cmd) {
+        if (s.cmd.source !== cmd.source) return false;
+        if (cmd.source === 'all') return true;
+        if (cmd.source === 'radio') return s.queue[s.index] === cmd.id;
+        return s.cmd.id === cmd.id;
+    }
+    // 「上一个 / 下一个电台」：按电台目录顺序切台（到头循环），不在单台队列里空转。
+    // 返回 { station } 表示切到该台；{ same: true } 表示只有这一个可用台；null 表示不归电台切换管。
+    function radioStep(deviceId, op, origin) {
+        if (!stations) return null;
+        const s = sessions.get(deviceId);
+        if (s && !s.stopped && s.cmd.source !== 'radio') return null;
+        let list = stations().filter(st => st && st.enabled !== false && st.url &&
+            !(st.sourceType === 'linked' && st.linkState && st.linkState.status !== 'ok'));
+        if (origin === 'voice') {
+            list = list.filter(st => !Array.isArray(st.grants) || !st.grants.length || st.grants.includes(deviceId));
+        }
+        if (!list.length) return null;
+        if (!s || s.stopped) {
+            // 按键在空闲时也要有反应：下一个从列表第一个开始，上一个从最后一个开始。
+            // 语音没上下文时不擅自开台，仍由 plan 报「本机没有音乐队列」。
+            if (origin === 'voice') return null;
+            return { station: op === 'next' ? list[0] : list[list.length - 1] };
+        }
+        const cur = s.queue[s.index];
+        const idx = list.findIndex(st => st.id === cur);
+        if (idx < 0) return { station: op === 'next' ? list[0] : list[list.length - 1] };
+        const next = list[(idx + (op === 'next' ? 1 : list.length - 1)) % list.length];
+        if (next.id === cur) return { same: true };
+        return { station: next };
+    }
     function select(deviceId, s, step) {
         for (let n = 0; n < s.queue.length; n++) {
             s.index += step;
@@ -373,6 +408,35 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
             }) };
     }
     function execute(deviceId, input, origin = 'voice', prepared = null) {
+        // 按键「开始/暂停」与「上一个/下一个电台」必须先看当前会话，才能把一条指令
+        // 翻译成真正要执行的 play/pause/resume/stop；这一步不改变语音指令的严格校验。
+        const pre = normalize(input);
+        if (pre.op === 'toggle') {
+            const s = sessions.get(deviceId);
+            // 电台是「开始/停止」：只要当前在放电台，这个键就是停止，不看它绑的是哪个台。
+            // 否则用「下一个/上一个电台」换台后，再按开始/停止会跳回绑定台而不是停下。
+            if (s && !s.stopped && (sameTarget(s, pre) || (pre.source === 'radio' && s.cmd.source === 'radio'))) {
+                if (s.cmd.source === 'radio') return execute(deviceId, { op: 'stop' }, origin);
+                return execute(deviceId, { op: s.paused && s.pausedBy === 'user' ? 'resume' : 'pause' }, origin);
+            }
+            // 没在放 / 放的是别的目标：直接开播本键绑定的目标（换台、换歌都算「开始」）。
+            return execute(deviceId, { op: 'play', source: pre.source, id: pre.id, order: pre.order, repeat: pre.repeat,
+                ...(pre.limit === undefined ? {} : { limit: pre.limit }),
+                ...(pre.excludeTracks ? { excludeTracks: pre.excludeTracks } : {}),
+                ...(pre.excludePlaylists ? { excludePlaylists: pre.excludePlaylists } : {}) }, origin, prepared);
+        }
+        if (pre.op === 'next' || pre.op === 'previous') {
+            const step = radioStep(deviceId, pre.op, origin);
+            if (step && step.same) {
+                return { ok: true, name: '', op: pre.op, count: 0, stopped: false, message: '只有一个可用电台',
+                    excludeTracks: [], excludePlaylists: [] };
+            }
+            if (step && step.station) {
+                const result = execute(deviceId, { op: 'play', source: 'radio', id: step.station.id }, origin);
+                if (!result.stopped) result.message = '正在切换电台：' + result.name;
+                return result;
+            }
+        }
         const p = plan(deviceId, input, origin);
         if (prepared && (JSON.stringify(prepared.cmd) !== JSON.stringify(p.cmd) || JSON.stringify(prepared.candidateTracks) !== JSON.stringify(p.tracks))) throw new Error('授权或候选歌曲已变化，请重新解析');
         let s = sessions.get(deviceId);
@@ -437,6 +501,29 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         }
         return { job: s.job, stopped: s.stopped, trackId: s.stopped ? '' : s.queue[s.index], name: s.name, source: s.cmd.source,
             paused: !!s.paused, pausedBy: s.pausedBy || '', pausePending: !!s.pausePending, resumePending: !!s.resumePending, posMs: s.posMs || 0 };
+    }
+    // 只读快照：本机此刻在播什么（屏幕显示 / 语音问答用），不推进队列、不改状态。
+    // 与 current() 的区别：current() 是给固件轮询的逻辑状态（可能顺手跳过失效曲目），
+    // 这里只描述「用户现在听到的是什么」，不确定就返回 null。
+    function nowPlaying(deviceId) {
+        const s = sessions.get(deviceId);
+        if (!s || s.stopped) return null;
+        const radio = s.cmd.source === 'radio';
+        const trackId = s.queue[s.index] || '';
+        const track = radio ? null : db().tracks.find(t => t.id === trackId);
+        const station = radio && stationOf ? stationOf(trackId) : null;
+        return {
+            kind: radio ? 'radio' : 'music',
+            source: s.cmd.source,
+            trackId,
+            title: String(radio ? ((station && station.name) || s.name || '') : ((track && track.name) || s.name || '')),
+            // 歌单名单独给：卡片上「歌单·当前曲目」要能一起说清楚。
+            listName: s.cmd.source === 'playlist' ? String(s.name || '') : '',
+            // 只有用户主动暂停才算「已暂停」；被语音打断（pausedBy=interrupt）会自动续播，
+            // 对外仍按播放中描述，避免问「在放什么」时答成「已经停了」。
+            paused: !!s.paused && s.pausedBy === 'user',
+            interruptPaused: !!s.paused && s.pausedBy === 'interrupt',
+        };
     }
     function done(deviceId, job, ok) {
         const s = sessions.get(deviceId);
@@ -514,19 +601,19 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         const result = durable(execute)(...args);
         if (args[1]?.op === 'stop') onManualStop(args[0]);
         return result;
-    }, current: durable(current),
+    }, current: durable(current), nowPlaying,
         done: durable(done), paused: durable(paused), resumed: durable(resumed),
         scheduleExecute: durable(scheduleExecute), saveGrants };
 }
 
 function attachMusic(app, opts) {
-    const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail, stationOf = null } = opts;
+    const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail, stationOf = null, stations = null } = opts;
     const root = path.join(adminDir, 'music'); fs.mkdirSync(root, { recursive: true });
     const file = path.join(root, 'library.json');
     const read = () => readJson(file, { tracks: [], playlists: [], grants: {} });
     const write = d => writeJson(file, d);
     const sessionsFile = path.join(root, 'sessions.json');
-    const service = createMusicService({ read, write, machineOf, stationOf,
+    const service = createMusicService({ read, write, machineOf, stationOf, stations,
         onManualStop: opts.onManualStop,
         readSessions: () => fs.existsSync(sessionsFile) ? JSON.parse(fs.readFileSync(sessionsFile, 'utf8')) : null,
         writeSessions: value => {
@@ -592,6 +679,8 @@ function attachMusic(app, opts) {
         service.catalog(req.params.deviceId);
         jsonOk(res, read().grants[req.params.deviceId] || { tracks: [], playlists: [] });
     }));
+    // 后台「当前播放」：只读快照，用于确认这台主机此刻是否在播、播的是什么。
+    app.get('/api/admin/music/now/:deviceId', requireAdmin, wrap((req, res) => jsonOk(res, service.nowPlaying(req.params.deviceId))));
     app.post('/api/admin/music/grants/:deviceId', requireAdmin, wrap((req, res) => jsonOk(res, service.saveGrants(req.params.deviceId, req.body || {}))));
     app.get('/api/admin/music/audio/:id', requireAdmin, (req, res) => {
         if (!ID.test(req.params.id) || !read().tracks.some(t => t.id === req.params.id)) return res.status(404).end();

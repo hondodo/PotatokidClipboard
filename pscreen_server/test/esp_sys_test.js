@@ -124,11 +124,43 @@ fs.writeFileSync(machinesFile, JSON.stringify({
       loop: true,
       idle: 0,
       statusBar: { enabled: true, showPage: true, showTime: true, showWifiIcon: true, showRssi: false, showIp: false },
+    }, {
+      // 第 7 页：播放状态变量 —— 服务端按音乐会话算好，未播/在播都要有明确文本。
+      id: 'p7',
+      name: '播放页',
+      tplMain: '{sys.play} {sys.playType}{sys.playName} 音量{sys.vol}',
+      tplSub: '',
+      bindings: {},
+      valueMap: '',
+      entityValueMap: '',
+      remoteTarget: '',
+      buttons: [],
+      loop: true,
+      idle: 0,
+      statusBar: { enabled: true, showPage: true, showTime: true, showWifiIcon: true, showRssi: false, showIp: false },
     }],
     espButtons: [],
     espSlotNames: {},
     espScreen: { onSeconds: 0 },
+    espVolNow: 45,
   },
+}), 'utf8');
+
+// 预置一条「正在播放歌曲」的音乐会话 + 曲库，供第 7 页验证播放变量取值。
+const musicDir = path.join(datasDir, 'admin', 'music');
+fs.mkdirSync(musicDir, { recursive: true });
+const playTrackId = 'a'.repeat(24);
+fs.writeFileSync(path.join(musicDir, 'library.json'), JSON.stringify({
+  tracks: [{ id: playTrackId, name: '晴天' }], playlists: [], grants: {},
+}), 'utf8');
+fs.writeFileSync(path.join(musicDir, 'sessions.json'), JSON.stringify({
+  version: 1,
+  sessions: [[testDeviceId, {
+    cmd: { op: 'play', source: 'track', id: playTrackId, order: 'sequential', repeat: 'none' },
+    queue: [playTrackId], origin: 'button', index: 0, job: 'job-1', stopped: false,
+    name: '晴天', paused: false, pausedBy: '', posMs: 0, pausePending: false, resumePending: false,
+  }]],
+  scheduleReceipts: [],
 }), 'utf8');
 
 const app = express();
@@ -159,7 +191,7 @@ const server = app.listen(0, async () => {
     ok('PAGE 行存在且页码正确', () => {
       assert.ok(pageLine);
       assert.strictEqual(pageLine.split('|')[1], '1');
-      assert.strictEqual(pageLine.split('|')[2], '6'); // 桩数据六页
+      assert.strictEqual(pageLine.split('|')[2], '7'); // 桩数据七页
     });
     ok('BAR 行按每页配置下发 7 段', () => {
       assert.ok(barLine);
@@ -248,6 +280,14 @@ const server = app.listen(0, async () => {
       assert.deepStrictEqual(f, ['默认页面名', '主', '2:下一页'],
         `默认开关下只显示页面名/主/按键，实际=${f}`);
       assert.ok(!f.some((x) => x.includes('不该出现')), `行3/4 未开放时不得下发，实际=${f}`);
+    });
+
+    // 1f. 播放变量：服务端按音乐会话算好状态/类型/内容，屏幕无需知道电台与歌曲结构。
+    const p7Text = await (await fetch(`${base}/api/device/esp/actions?format=text&deviceId=${testDeviceId}&page=7`)).text();
+    const p7Disp = p7Text.split('\n').find((l) => l.startsWith('DISPLAY|'));
+    ok('播放与音量变量渲染出「播放中 音乐晴天 音量45」', () => {
+      assert.ok(p7Disp, 'DISPLAY 行必须存在');
+      assert.strictEqual(p7Disp.split('|')[2], '播放中 音乐晴天 音量45');
     });
 
     // 2. 城市映射表纯逻辑（generateCityId / normalizeCities），不依赖鉴权。

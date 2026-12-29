@@ -670,6 +670,11 @@
       ['sys.present', '人体感应'], ['sys.occupied', '占用状态'], ['sys.ip', '本机 IP'],
       ['sys.batt', '电量 %'], ['sys.volt', '电池电压 V'],
       ['sys.page', '当前页'], ['sys.total', '总页数'], ['sys.pageOf', '页码 4/5'],
+      // 播放状态（服务端按音乐会话算好）：先有「是否在播」，再拆类型 + 内容名。
+      ['sys.vol', '当前音量 %'],
+      ['sys.play', '播放状态（播放中/已暂停/未播放）'],
+      ['sys.playType', '播放类型（电台/音乐）'],
+      ['sys.playName', '播放内容（电台名/歌曲名）'],
     ];
     const out = SYS_VARS.map(([id, name]) => ({
       id, name, state: '',
@@ -699,6 +704,10 @@
       ['sys.present', '人体感应'], ['sys.occupied', '占用状态'], ['sys.ip', '本机 IP'],
       ['sys.batt', '电量 %'], ['sys.volt', '电池电压 V'],
       ['sys.page', '当前页'], ['sys.total', '总页数'], ['sys.pageOf', '页码 4/5'],
+      ['sys.vol', '当前音量 %'],
+      ['sys.play', '播放状态（播放中/已暂停/未播放）'],
+      ['sys.playType', '播放类型（电台/音乐）'],
+      ['sys.playName', '播放内容（电台名/歌曲名）'],
       // 图片不再靠模板 token：在「屏幕显示内容 → 图片显示」上传并勾选即可。
     ];
     const sysItems = SYS_VARS.map(([id, name]) => ({ id, name, value: `{${id}}` }));
@@ -911,6 +920,11 @@
       'sys.date': `${p2(nowD.getMonth() + 1)}-${p2(nowD.getDate())} 周${wk}`,
       'sys.lunar': '十月十一',
       'sys.weather.auto': '晴 26°',
+      // 播放变量是服务端按音乐会话算的，预览给示例值，真机显示实时值。
+      'sys.vol': '45',
+      'sys.play': '播放中',
+      'sys.playType': '电台',
+      'sys.playName': '珠江经济台',
     };
     for (const t of sysTokens) {
       const key = t.slice(1, -1);

@@ -8,8 +8,17 @@ let musicGrantSave = null;
 function musicActionSummary(raw) {
   try {
     const c = JSON.parse(raw || '{}');
-    const label = { next: '下一首', previous: '上一首', stop: '停止播放', pause: '暂停播放', resume: '继续播放' }[c.op];
+    const label = { next: '下一首 / 下一个电台', previous: '上一首 / 上一个电台', stop: '停止播放', pause: '暂停播放', resume: '继续播放' }[c.op];
     if (label) return c.source === 'radio' ? '电台 · ' + label : '音乐 · ' + label;
+    if (c.op === 'toggle') {
+      const prefix = c.source === 'radio' ? '电台 · 开始/停止' : '音乐 · 开始/暂停';
+      if (!c.id) return prefix + ' · 未选择目标';
+      const name = c.source === 'radio'
+        ? (musicRadioStations.find(s => s.id === c.id) || {}).name
+        : (c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).find(t => t.id === c.id)?.name;
+      // 电台名要等打开过编辑器才有缓存；没缓存时只显示动作，不写误导性的「未选择」。
+      return name ? prefix + ' · ' + name : prefix;
+    }
     if (c.source === 'radio') {
       const st = musicRadioStations.find(s => s.id === c.id);
       return '电台 · ' + (st ? st.name : '选择电台');
@@ -18,7 +27,9 @@ function musicActionSummary(raw) {
     return '音乐 · ' + (item ? item.name : '选择歌曲/列表') + ' · ' + (c.order === 'shuffle' ? '随机' : '顺序') + ' · ' + ({ none: '不循环', one: '单曲循环', all: '列表循环' }[c.repeat] || '不循环');
   } catch (_) { return '配置音乐播放'; }
 }
-async function editMusicAction(spec, changed) {
+async function editMusicAction(spec, changed, opts = {}) {
+  // 定时播放只能用「开始播放」；按键/手势才开放「开始/暂停」切换。
+  const allowToggle = opts.allowToggle !== false;
   try {
     [musicLibrary, musicRadioStations] = await Promise.all([
       api('/api/admin/music'),
@@ -26,27 +37,35 @@ async function editMusicAction(spec, changed) {
     ]);
   } catch (e) { toast(e.message, 'err'); return; }
   let c; try { c = JSON.parse(spec.param || '{}'); } catch (_) { c = {}; }
-  c = Object.assign({ op: 'play', source: 'playlist', id: '', order: 'sequential', repeat: 'none' }, c);
+  c = Object.assign({ op: allowToggle ? 'toggle' : 'play', source: 'playlist', id: '', order: 'sequential', repeat: 'none' }, c);
+  // 老按键存的是 op='play'，按键侧一律按「开始/暂停」执行；打开编辑器时显示成新选项，
+  // 用户点确定即完成迁移，不会再以为选了「开始播放」却按不出暂停。
+  if (allowToggle && c.op === 'play') c.op = 'toggle';
   const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.style.zIndex = '10050'; document.body.appendChild(overlay);
   const render = () => {
     const options = (pairs, value) => pairs.map(([v, n]) => `<option value="${esc(v)}" ${v === value ? 'selected' : ''}>${esc(n)}</option>`).join('');
     overlay.innerHTML = `<div class="card dialog" role="dialog" aria-modal="true" aria-labelledby="music-action-title">
       <div class="dialog-head"><h3 id="music-action-title">本机音乐播放</h3><button class="icon-btn" type="button" data-cancel aria-label="关闭">×</button></div>
       <div class="dialog-body">
-        <label>操作<select data-m="op">${options([['play','开始播放'],['pause','暂停播放'],['resume','继续播放'],['next','下一首'],['previous','上一首'],['stop','停止播放']], c.op)}</select></label>
-        ${c.op === 'play' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表'],...(musicRadioStations.length ? [['radio','广播电台']] : [])],c.source)}</select></label>
+        <label>操作<select data-m="op">${options([...(allowToggle ? [['toggle','开始 / 暂停（电台为开始 / 停止）']] : [['play','开始播放']]),['pause','暂停播放'],['resume','继续播放'],['next','下一首 / 下一个电台'],['previous','上一首 / 上一个电台'],['stop','停止播放']], c.op)}</select></label>
+        ${c.op === 'play' || c.op === 'toggle' ? `<label>来源<select data-m="source">${options([['track','指定歌曲'],['playlist','指定列表'],...(musicRadioStations.length ? [['radio','广播电台']] : [])],c.source)}</select></label>
         <label>${c.source === 'radio' ? '电台' : '歌曲或列表'}<select data-m="id"><option value="">请选择</option>${options((c.source === 'radio' ? musicRadioStations : c.source === 'track' ? musicLibrary.tracks : musicLibrary.playlists).map(t => [t.id,t.name]),c.id)}</select></label>
         ${c.source === 'playlist' ? `<label>顺序<select data-m="order">${options([['sequential','顺序'],['shuffle','随机']],c.order)}</select></label>` : ''}
         ${c.source !== 'radio' ? `<label>循环<select data-m="repeat">${options(c.source === 'track' ? [['none','不循环'],['one','单曲循环']] : [['none','不循环'],['one','单曲循环'],['all','列表循环']],c.repeat)}</select></label>` : ''}` : ''}
-        <p class="hint">仅在按下此按钮的主机播放；按钮绑定不自动授予语音权限。保存后还需保存设备页面配置。</p>
+        <p class="hint">${c.op === 'toggle'
+          ? (c.source === 'radio' ? '按一下开始这个电台，再按一下停止（正在放别的电台时也会先停下）；换台请另配「下一个电台 / 上一个电台」键。' : '按一下开始，再按一下暂停，再按继续；停止后下一次按下会从头播放。')
+          : c.op === 'next' || c.op === 'previous'
+            ? '电台上按此键会按后台「电台」列表顺序切换（到头循环）；音乐上则是上一首/下一首。'
+            : '仅在按下此按钮的主机播放；按钮绑定不自动授予语音权限。'}保存后还需保存设备页面配置。</p>
       </div>
       <div class="dialog-foot"><button class="btn" data-cancel>取消</button><button class="btn primary" data-save>确定</button></div>
     </div>`;
     overlay.querySelectorAll('[data-cancel]').forEach(el => el.onclick = () => overlay.remove());
     overlay.querySelectorAll('[data-m]').forEach(el => el.onchange = () => { c[el.dataset.m] = el.value; if (el.dataset.m === 'source') { c.id = ''; c.order = 'sequential'; c.repeat = 'none'; } render(); });
     overlay.querySelector('[data-save]').onclick = () => {
-      if (c.op === 'play' && !c.id) { toast('请选择歌曲或列表','err'); return; }
-      spec.kind = 'music'; spec.action = 'music'; spec.entityId = ''; spec.param = JSON.stringify(c.op === 'play' ? c : { op: c.op });
+      const withTarget = c.op === 'play' || c.op === 'toggle';
+      if (withTarget && !c.id) { toast('请选择歌曲、列表或电台','err'); return; }
+      spec.kind = 'music'; spec.action = 'music'; spec.entityId = ''; spec.param = JSON.stringify(withTarget ? c : { op: c.op });
       overlay.remove(); changed();
     };
   }; render();
@@ -72,7 +91,7 @@ async function editPlaybackSchedules(editId = '') {
       <h4>最近执行</h4>${data.runs.slice(-20).reverse().map(r => `<p>${esc(r.deviceId)} · ${esc(r.status)} · ${esc(r.reason || '')}</p>`).join('')}</div><div class="dialog-foot"><button class="btn" data-close>关闭</button><button class="btn primary" data-create>新建任务</button></div></div>`;
       overlay.querySelectorAll('[data-close]').forEach(b => b.onclick = () => overlay.remove());
       overlay.querySelector('[data-preset]').onchange = e => { if (e.target.value) { overlay.querySelector('[data-days]').value = e.target.value; overlay.querySelector('[data-mode]').value = 'weekly'; } };
-      overlay.querySelector('[data-target]').onclick = () => editMusicAction(spec, () => { overlay.querySelector('[data-summary]').textContent = musicActionSummary(spec.param); });
+      overlay.querySelector('[data-target]').onclick = () => editMusicAction(spec, () => { overlay.querySelector('[data-summary]').textContent = musicActionSummary(spec.param); }, { allowToggle: false });
       overlay.querySelectorAll('[data-toggle]').forEach(b => b.onclick = async () => { try { const t = data.tasks.find(t => t.id === b.dataset.toggle); await api('/api/admin/playback-schedule/' + t.id, { method: 'PUT', body: JSON.stringify({ enabled: !t.enabled }) }); await render(); } catch(e) { toast(e.message, 'err'); } });
       overlay.querySelectorAll('[data-delete]').forEach(b => b.onclick = async () => { if (!confirm('删除此任务？')) return; try { await api('/api/admin/playback-schedule/' + b.dataset.delete, { method: 'DELETE' }); await render(); } catch(e) { toast(e.message, 'err'); } });
       overlay.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
@@ -235,6 +254,14 @@ async function editMusicPlaylist(id) {
     }catch(e){toast(e.message,'err');}};
   };render();
 }
+/** 当前播放的一句话摘要（服务端只读快照，用来核对这台主机此刻在放什么）。 */
+function musicNowText(now) {
+  if (!now) return '当前播放：没有在播放';
+  const what = now.kind === 'radio'
+    ? `电台「${now.title}」`
+    : `音乐「${now.title}」${now.listName ? `（歌单「${now.listName}」）` : ''}`;
+  return now.paused ? `当前播放：已暂停，停在${what}` : `当前播放：${what}`;
+}
 async function loadMusicGrants() {
   if (musicGrantsDirty && !confirm('音乐授权尚未保存，确定放弃变更并重新加载？')) return;
   musicGrantsDirty = false;
@@ -246,9 +273,10 @@ async function loadMusicGrants() {
   box.innerHTML=''; setStatus('加载中…');
   if(!id){box.textContent='请先选择语音来源主机';musicGrantsLoadedId='';setStatus('请先选择语音来源主机');return;}
   try {
-    const [lib,g]=await Promise.all([api('/api/admin/music'),api('/api/admin/music/grants/'+encodeURIComponent(id))]);
+    const [lib,g,now]=await Promise.all([api('/api/admin/music'),api('/api/admin/music/grants/'+encodeURIComponent(id)),api('/api/admin/music/now/'+encodeURIComponent(id)).catch(()=>null)]);
     if(seq!==musicGrantsLoadSeq || document.getElementById('ai-cmd-dev')?.value!==id)return;
-    box.innerHTML=['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<div class="music-grants-save" style="position:sticky;bottom:20px;z-index:2;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--panel);padding:8px 0;margin-top:6px"><p data-dirty style="margin:0;color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button></div>';
+    const nowRow=`<div class="music-now" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 8px"><p data-now-play style="margin:0">${esc(musicNowText(now))}</p><button class="btn small" type="button" data-now-refresh>刷新播放状态</button></div>`;
+    box.innerHTML=nowRow+['playlists','tracks'].map(k=>`<h4>${k==='tracks'?'单独授权歌曲':'动态列表授权'}</h4>${lib[k].map(t=>`<label style="display:flex;align-items:center;justify-content:flex-start;gap:8px;margin:6px 0"><input style="width:16px;flex:0 0 16px" type="checkbox" data-grant="${k}" value="${t.id}" ${g[k].includes(t.id)?'checked':''}><span>${esc([t.name,t.artist,t.album].filter(Boolean).join(' · '))}</span></label>`).join('')}`).join('')+'<div class="music-grants-save" style="position:sticky;bottom:20px;z-index:2;display:flex;gap:8px;align-items:center;flex-wrap:wrap;background:var(--panel);padding:8px 0;margin-top:6px"><p data-dirty style="margin:0;color:#ff7043;font-weight:700"></p><button class="btn primary" data-save>保存本机音乐授权</button></div>';
     musicGrantsLoadedId=id; setStatus('已加载，尚未修改');
     for (const [index, kind] of ['playlists', 'tracks'].entries()) {
       const heading = box.querySelectorAll('h4')[index];
@@ -276,6 +304,16 @@ async function loadMusicGrants() {
     };
     musicGrantSave=save;
     box.querySelector('[data-save]').onclick=save;
+    const nowPlay=box.querySelector('[data-now-play]');
+    const nowBtn=box.querySelector('[data-now-refresh]');
+    if(nowBtn)nowBtn.onclick=async()=>{
+      nowBtn.disabled=true;
+      try{
+        const value=await api('/api/admin/music/now/'+encodeURIComponent(id));
+        if(nowPlay&&document.getElementById('ai-cmd-dev')?.value===id)nowPlay.textContent=musicNowText(value);
+      }catch(e){toast(e.message,'err');}
+      finally{nowBtn.disabled=false;}
+    };
   }catch(e){box.textContent=e.message;musicGrantsLoadedId='';musicGrantSave=null;setStatus('加载失败');}
 }
 document.getElementById('music-refresh')?.addEventListener('click',()=>refreshMusicLibrary().catch(e=>toast(e.message,'err')));

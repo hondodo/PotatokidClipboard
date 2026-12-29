@@ -670,3 +670,114 @@ test('音乐授权保存入口：顶部按钮随页签切换，音乐页不再�
     assert.match(js, /musicGrantSave=save/, '顶部按钮复用音乐授权保存函数');
     assert.match(js, /position:sticky;bottom:0/, '底部保存条吸底，长列表滚动时仍可见');
 });
+test('nowPlaying 只读快照：说清是否在播、电台还是音乐、具体内容', () => {
+    const st = 'e'.repeat(24);
+    const d = {
+        tracks: [{ id: a, name: '晴天' }, { id: b, name: '海阔天空' }],
+        playlists: [{ id: p, name: '车载', tracks: [a, b] }],
+        grants: { esp1: { tracks: [a, b], playlists: [p] } },
+    };
+    const s = createMusicService({
+        read: () => d, write: () => {},
+        machineOf: () => ({ role: 'master' }),
+        stationOf: id => (id === st ? { id: st, name: '珠江经济台', enabled: true, url: 'http://x' } : null),
+    });
+    assert.equal(s.nowPlaying('esp1'), null, '没有播放会话时返回 null');
+    s.execute('esp1', { op: 'play', source: 'playlist', id: p }, 'admin');
+    assert.deepEqual(s.nowPlaying('esp1'), {
+        kind: 'music', source: 'playlist', trackId: a, title: '晴天', listName: '车载',
+        paused: false, interruptPaused: false,
+    });
+    // 被语音打断（自动续播）不算用户暂停，问「在放什么」时仍应按播放中回答。
+    s.paused('esp1', s.current('esp1').job, 1234);
+    assert.equal(s.nowPlaying('esp1').paused, false);
+    assert.equal(s.nowPlaying('esp1').interruptPaused, true);
+    // 用户显式暂停才是「已暂停」，并保留停在哪首。
+    s.execute('esp1', { op: 'pause' }, 'admin');
+    const paused = s.nowPlaying('esp1');
+    assert.equal(paused.paused, true);
+    assert.equal(paused.title, '晴天');
+    s.execute('esp1', { op: 'resume' }, 'admin');
+    // 电台：内容是电台名（来自目录），而不是队列里的 24hex id。
+    s.execute('esp1', { op: 'play', source: 'radio', id: st }, 'admin');
+    const radio = s.nowPlaying('esp1');
+    assert.equal(radio.kind, 'radio');
+    assert.equal(radio.title, '珠江经济台');
+    assert.equal(radio.listName, '');
+    // 停止后回到「没有在播放」。
+    s.execute('esp1', { op: 'stop' }, 'admin');
+    assert.equal(s.nowPlaying('esp1'), null);
+});
+test('按键 toggle：一键开始/暂停（电台为开始/停止）', () => {
+    const st = 'e'.repeat(24), st2 = 'd'.repeat(24);
+    const stInfo = id => ({ id, name: id === st ? '珠江经济台' : '音乐台', enabled: true, url: 'http://x' });
+    const d = { tracks: [{ id: a, name: '晴天' }], playlists: [], grants: {} };
+    const s = createMusicService({
+        read: () => d, write: () => {},
+        machineOf: () => ({ role: 'master' }),
+        stationOf: id => (id === st || id === st2 ? stInfo(id) : null),
+        stations: () => [stInfo(st), stInfo(st2)],
+    });
+    // 归一化：toggle 必须绑定目标，且可以带来源字段（和 play 同一套校验）。
+    assert.equal(s.normalize({ op: 'toggle', source: 'radio', id: st }).op, 'toggle');
+    assert.throws(() => s.normalize({ op: 'toggle' }), /需要绑定/);
+    // 音乐：第一下开播，第二下暂停，第三下继续。
+    assert.equal(s.execute('esp1', { op: 'toggle', source: 'track', id: a }, 'button').stopped, false);
+    assert.equal(s.current('esp1').paused, false);
+    s.execute('esp1', { op: 'toggle', source: 'track', id: a }, 'button');
+    assert.equal(s.current('esp1').paused, true);
+    assert.equal(s.current('esp1').pausedBy, 'user');
+    s.execute('esp1', { op: 'toggle', source: 'track', id: a }, 'button');
+    assert.equal(s.current('esp1').paused, false);
+    // 电台：第一下开播，第二下停止，第三下重新开播。
+    s.execute('esp1', { op: 'toggle', source: 'radio', id: st }, 'button');
+    assert.equal(s.nowPlaying('esp1').kind, 'radio');
+    s.execute('esp1', { op: 'toggle', source: 'radio', id: st }, 'button');
+    assert.equal(s.nowPlaying('esp1'), null);
+    s.execute('esp1', { op: 'toggle', source: 'radio', id: st }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, '珠江经济台');
+    // 用「下一个电台」换台后再按开始/停止：停的是当前台，不会跳回键上绑的那个台。
+    s.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, '音乐台');
+    s.execute('esp1', { op: 'toggle', source: 'radio', id: st }, 'button');
+    assert.equal(s.nowPlaying('esp1'), null);
+    s.execute('esp1', { op: 'toggle', source: 'radio', id: st }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, '珠江经济台', '停止后按下从键绑定台开始');
+});
+test('按键「下一个/上一个电台」按电台列表循环切换', () => {
+    const st1 = '1'.repeat(24), st2 = '2'.repeat(24), st3 = '3'.repeat(24);
+    const list = [
+        { id: st1, name: 'A台', enabled: true, url: 'http://a' },
+        { id: st2, name: 'B台', enabled: true, url: 'http://b' },
+        { id: st3, name: 'C台', enabled: true, url: 'http://c' },
+    ];
+    const make = stations => createMusicService({
+        read: () => ({ tracks: [], playlists: [], grants: {} }), write: () => {},
+        machineOf: () => ({ role: 'master' }),
+        stationOf: id => stations.find(x => x.id === id) || null,
+        stations: () => stations,
+    });
+    const s = make(list);
+    s.execute('esp1', { op: 'play', source: 'radio', id: st1 }, 'button');
+    s.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'B台');
+    s.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'C台');
+    s.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'A台', '到列表末尾后循环回第一个');
+    s.execute('esp1', { op: 'previous' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'C台', '第一个再往前循环到最后一个');
+    // 空闲（停止后）按一下就开播列表边缘的台，不会报「没有音乐队列」。
+    s.execute('esp1', { op: 'stop' }, 'button');
+    s.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'A台');
+    s.execute('esp1', { op: 'stop' }, 'button');
+    s.execute('esp1', { op: 'previous' }, 'button');
+    assert.equal(s.nowPlaying('esp1').title, 'C台');
+    // 只有一个可用电台：保持原台继续播，只给出提示。
+    const one = make([list[0]]);
+    one.execute('esp1', { op: 'play', source: 'radio', id: st1 }, 'button');
+    const result = one.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(result.message, '只有一个可用电台');
+    assert.equal(one.nowPlaying('esp1').title, 'A台');
+});

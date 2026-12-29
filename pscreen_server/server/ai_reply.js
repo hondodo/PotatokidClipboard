@@ -2755,12 +2755,45 @@ mute_off｜取消静音
             }
         } catch (_) {}
 
+        // 本机当前播放：来自 music 服务的播放会话，和音量一样单独注入。
+        // 「现在在放电台吗 / 是哪个台 / 在放什么歌」此前无据可答，模型只能回不知道。
+        let playLine = '';
+        let playStatus = 'unknown';   // idle | playing | paused | unknown
+        try {
+            const np = music && typeof music.nowPlaying === 'function' ? music.nowPlaying(deviceId) : null;
+            if (!np) {
+                playStatus = 'idle';
+                playLine = '本机当前没有播放电台或音乐。';
+            } else {
+                playStatus = np.paused ? 'paused' : 'playing';
+                const what = np.kind === 'radio'
+                    ? `电台「${np.title}」`
+                    : `音乐「${np.title}」${np.listName ? `（歌单「${np.listName}」）` : ''}`;
+                playLine = np.paused ? `本机已暂停播放，暂停的内容是${what}。` : `本机正在播放${what}。`;
+            }
+        } catch (_) {}
+        // 播放约束：只有真的读到状态时才允许模型「断言」，否则明确说读不到，绝不编台名歌名。
+        const playRule = playStatus === 'playing' || playStatus === 'paused'
+            ? '用户问本机是否在播放、放的是电台还是音乐、哪个台或哪首歌时，按上面这条播放信息回答，'
+                + '不要说不知道，也不要编造别的台名或歌名。'
+            : playStatus === 'idle'
+                ? '本机现在没有在播放，用户问在放什么时直接说没有在播放，不要编造台名或歌名。'
+                : '用户问本机播放状态时说暂时读不到，不要编造台名或歌名。';
+
         if (!weatherProvider || typeof weatherProvider.lunarText !== 'function') {
-            let t = volumeLine ? `\n\n【当前环境】${volumeLine}` : '';
-            if (t) t += volumeLine
-                ? '本机音量按上面给出的数值回答。'
-                : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。';
-            return { text: t, debug: volumeVal === null ? null : { volume: volumeVal } };
+            const parts = [volumeLine, playLine].filter(Boolean);
+            if (!parts.length) return { text: '', debug: null };
+            const debug = {};
+            if (volumeVal !== null) debug.volume = volumeVal;
+            if (playStatus !== 'unknown') debug.play = playStatus;
+            return {
+                text: `\n\n【当前环境】${parts.join('')}`
+                    + (volumeLine
+                        ? '本机音量按上面给出的数值回答。'
+                        : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。')
+                    + playRule,
+                debug,
+            };
         }
         const d = new Date(now);
         const datePart = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 `
@@ -2840,6 +2873,7 @@ mute_off｜取消静音
         if (weatherText) text += weatherText;
         if (forecastText) text += forecastText + askedDayText;
         if (volumeLine) text += volumeLine;
+        if (playLine) text += playLine;
         // 给模型的边界约束：日期/时间/农历照此回答；天气只认城市表里的城市，
         // 表外城市明确说不知道，绝不编造。粤语/普通话用语跟随【本次语言】。
         text += '日期、时间、星期、农历按上面给出的信息回答，不要说不知道。'
@@ -2852,7 +2886,8 @@ mute_off｜取消静音
                 // 没取到预报时：不许把实况推到别的日子上。
                 : '如果用户问的是明天、后天或未来几天，而上面只有「当前天气」，'
                     + '就明确说查不到那天的预报，绝不能把当前天气说成明天的。')
-            + (volumeLine ? '本机音量按上面给出的数值回答。' : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。');
+            + (volumeLine ? '本机音量按上面给出的数值回答。' : '用户问本机音量时说暂时读不到，绝不能编造具体百分比。')
+            + playRule;
         return {
             text,
             debug: {
@@ -2860,6 +2895,7 @@ mute_off｜取消静音
                 city: city ? `${city.name}(${city.id})` : '', citySource, weatherSource,
                 forecast: forecastDays,
                 volume: volumeVal,
+                play: playStatus === 'unknown' ? null : playStatus,
             },
         };
     }

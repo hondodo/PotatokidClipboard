@@ -2408,6 +2408,8 @@ function attachAdmin(app, options = {}) {
         adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail,
         machineOf: id => readMachines()[id] || null,
         stationOf: id => radioCatalog.stationOf(id),
+        // 「上一个/下一个电台」按后台电台列表顺序切换，因此需要整份目录（含 linkState）。
+        stations: () => radioCatalog.list(),
         radioSubtitleEnabled: () => !!(radioService && radioService.subtitleEnabled && radioService.subtitleEnabled()),
         radioSubtitle: (id, bufms) => (radioService ? radioService.subtitleFor(id, bufms) : null),
         // 电台字幕页标题行：服务端按设备模板 + 服务时区渲染，固件只画收到的纯文本。
@@ -5339,6 +5341,32 @@ function attachAdmin(app, options = {}) {
             .trim();
     }
 
+    /**
+     * 屏幕实时变量：{sys.play} / {sys.playType} / {sys.playName} / {sys.vol}。
+     * 播放来自 music 播放会话（与语音问答同一份事实），音量来自心跳上报的 ampVolume。
+     * 只读快照，不推进队列；未播放时状态给「未播放」，类型与名称留空。
+     */
+    function espLiveSysValues(deviceId) {
+        const values = { 'sys.play': '未播放', 'sys.playType': '', 'sys.playName': '', 'sys.vol': '' };
+        try {
+            const np = typeof music.nowPlaying === 'function' ? music.nowPlaying(deviceId) : null;
+            if (np) {
+                values['sys.play'] = np.paused ? '已暂停' : '播放中';
+                values['sys.playType'] = np.kind === 'radio' ? '电台' : '音乐';
+                values['sys.playName'] = np.title || '';
+            }
+        } catch (_) { /* 播放会话读不到时按未播放处理，不让屏幕整页失败 */ }
+        const machine = readMachines()[deviceId];
+        const volRaw = machine && machine.espVolNow;
+        if (volRaw !== null && volRaw !== undefined && volRaw !== '' && Number.isFinite(Number(volRaw))) {
+            values['sys.vol'] = String(Math.max(0, Math.min(100, Math.round(Number(volRaw)))));
+        }
+        // 手写模板大小写可能不一致（{sys.playtype}），补一份小写别名。
+        values['sys.playtype'] = values['sys.playType'];
+        values['sys.playname'] = values['sys.playName'];
+        return values;
+    }
+
     app.get('/api/device/esp/actions', async (req, res) => {
         const id = safeDeviceId(req.query.deviceId);
         const machine = espMachineOrFail(req, res, id);
@@ -5443,6 +5471,14 @@ function attachAdmin(app, options = {}) {
                     }
                 }
                 // 图片不进文本 ctx：点阵走独立 IMG 行下发，{image} 在正文里恒为空串。
+                // 播放/音量：只对模板引用到的变量取数，避免每页都去查会话与心跳。
+                // 注意 sys.vol 与固件的电池电压 sys.volt 只差一个字母，必须精确匹配。
+                if ([...sysTokens].some((k) => {
+                    const key = k.toLowerCase();
+                    return key.startsWith('sys.play') || key === 'sys.vol';
+                })) {
+                    Object.assign(ctx.sys, espLiveSysValues(id));
+                }
             }
 
             if (haIds.length) {
@@ -7490,8 +7526,14 @@ function attachAdmin(app, options = {}) {
         }
 
         if (action.kind === 'music') {
+            // 按键上的「开始播放」按「开始/暂停」执行：同一个目标正在放就先暂停（电台为停止），
+            // 不再从头重播。老配置（param.op='play'）不重新编辑也能一键开始/暂停；
+            // 定时播放走独立的调度入口，仍是严格的「开始播放」。
+            let spec = {};
+            try { spec = JSON.parse(action.param || '{}') || {}; } catch (_) { spec = {}; }
+            if (spec.op === 'play') spec.op = 'toggle';
             try {
-                const result = music.execute(id, JSON.parse(action.param || '{}'), 'button');
+                const result = music.execute(id, spec, 'button');
                 return { ok: true, msg: '音乐指令已提交', data: result };
             } catch (e) { return { ok: false, msg: e.message }; }
         }
