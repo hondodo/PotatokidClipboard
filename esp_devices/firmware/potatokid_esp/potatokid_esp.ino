@@ -507,9 +507,13 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           现在音量类动作（vol_up/vol_down/mute/mute_on/mute_off/vol_set）在 onButtonPress
 //           最前面独立分流：只改本机软件音量 + 屏幕短暂显示（1.2s），应答播放/留言连播/
 //           提问录音/思考中/跟问窗口一律原样继续；录音屏与常规重绘在提示期间不覆盖屏幕。
+// oled-9.76：修电台字幕页标题跑马灯「每分钟跳回行首」——标题模板里的时间每分钟换数字，
+//           旧逻辑按整串比较，文字一变就把相位清零（并停 800ms），看着像重新开始。
+//           改为按显示宽度判断：宽度不变（时间换数字）保留相位继续滚；宽度变了
+//           （换电台 / 改模板 / 换状态词）才回行首。不依赖任何具体模板写法。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.75";
+static const char *APP_VER             = "oled-9.76";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7920,7 +7924,16 @@ static void drawTextPage(const char *left, const char *right, const char *text) 
   // 右侧标签存在时给它留出 96px 起的 32px，只在左侧 90px 内滚。
   const int titlePx = (right && *right) ? 90 : 122;
   static String titleCache;
-  if (titleCache != left) { titleCache = left; phaseTitle = 0; rowPhaseAt[0] = millis(); }
+  static int titleCacheW = -1;
+  // oled-9.76：文字变了不等于要重滚。时间类占位符每分钟只换数字、显示宽度不变，
+  // 这时保留相位继续滚；只有宽度变了（换电台 / 改模板 / 换状态词）才回行首。
+  // 按宽度判断不依赖具体模板写法；代价是同宽度的新内容也会接着滚。
+  if (titleCache != left) {
+    int w = utf8Width(String(left));
+    if (w != titleCacheW) { phaseTitle = 0; rowPhaseAt[0] = millis(); }
+    titleCache = left;
+    titleCacheW = w;
+  }
   marqueeLine(String(left), 3, 11, titlePx, phaseTitle, true);
   if (right && *right) {
     u8g2.setFont(u8g2_font_6x10_tf); u8g2.drawStr(96, 10, right);

@@ -100,7 +100,7 @@ test('固件：VADNet 唯一路径 + 显式报错三处（开机自检 / 心跳 
         'aiTalkToggle 自动静音模式前必须预检并提示');
     // 心跳 JSON 的 C6 分支
     assert(/static String srVadJson\(\) \{ return String\("\{\\"ok\\":0,\\"e\\":\\"n\/a\\"\}"\); \}/.test(ino), 'C6 的 srVadJson 必须返回 n/a');
-    assert(/APP_VER\s*=\s*"oled-9\.(?:69|7[0-3])"/.test(ino), 'APP_VER 必须为 oled-9.69 及以上');
+    assert(/APP_VER\s*=\s*"oled-9\.(?:69|7\d)"/.test(ino), 'APP_VER 必须为 oled-9.69 及以上');
 });
 
 test('服务端：FW_APP_SLOT esp32s3=0x400000（4MB 槽）、c6=0x1F0000；心跳 vad 字段入白名单', () => {
@@ -137,7 +137,7 @@ test('后台设备卡片：VADNet 不可用红标、C6 n/a 不报警、可用弱
     assert(/esp-mode-warn esp-vad-warn/.test(machinesUi), '红标复用 esp-mode-warn 样式');
     const html = fs.readFileSync(path.join(repo, 'pscreen_server', 'web', 'admin.html'), 'utf8');
     assert(/02-machines\.js\?v=20261228vad/.test(html), 'admin.html 必须升 02-machines.js?v=');
-    assert(/admin\.css\?v=20261228/.test(html), 'admin.html 必须升 admin.css?v=');
+    assert(/admin\.css\?v=20261229savebar/.test(html), 'admin.html 必须升 admin.css?v=');
 });
 
 test('编译脚本 build_s3_fw.sh：复制 partitions.csv、PartitionScheme=custom、校验 model、编完删除', () => {
