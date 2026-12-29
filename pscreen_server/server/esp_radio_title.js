@@ -7,12 +7,14 @@ const DEFAULT_RADIO_TITLE_TPL = '{station} {time:HH:mm}';
 const MAX_RADIO_TITLE_TPL_LEN = 120;
 const MAX_RADIO_TITLE_BYTES = 96;   // 与固件 radioHeadLine 缓冲一致
 
-/** 设备级模板归一化：空串 = 沿用全局兜底；清洗会破坏 | 分隔协议的字符。 */
+/**
+ * 设备级模板归一化：空串 = 沿用全局兜底；清洗会破坏 | 分隔协议的字符。
+ * 只换掉 | 与换行、去掉首尾空白，中间的空格按后台输入原样保留（排版用）。
+ */
 function normalizeRadioTitleTemplate(value) {
     if (typeof value !== 'string') return '';
     return value
         .replace(/[|\r\n]/g, ' ')
-        .replace(/[ \t]+/g, ' ')
         .trim()
         .slice(0, MAX_RADIO_TITLE_TPL_LEN);
 }
@@ -78,7 +80,6 @@ function renderRadioTitle(tpl, opts = {}) {
         .replace(/\{station\}/g, station)
         .replace(/\{time:([^{}]+)\}/g, (_, fmt) => formatEspTime(date, fmt))
         .replace(/\{time\}/g, () => formatEspTime(date, 'HH:mm'))
-        .replace(/[ \t]+/g, ' ')
         .trim();
     return truncateUtf8(text, MAX_RADIO_TITLE_BYTES);
 }

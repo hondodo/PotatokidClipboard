@@ -43,7 +43,8 @@
   }
 
   function espRenderRadioTitle(tpl, tzMin, station = '交通广播') {
-    const template = String(tpl || '').replace(/[|\r\n]/g, ' ').replace(/[ \t]+/g, ' ').trim().slice(0, 120)
+    // 只换掉 | 与换行、去首尾空白；中间空格按输入原样保留（排版用），与服务端同构。
+    const template = String(tpl || '').replace(/[|\r\n]/g, ' ').trim().slice(0, 120)
       || ESP_RADIO_TITLE_DEFAULT;
     const tz = Number.isFinite(Number(tzMin)) ? Number(tzMin) : 480;
     const date = new Date(Date.now() + tz * 60000);
@@ -51,7 +52,6 @@
       .replace(/\{station\}/g, station)
       .replace(/\{time:([^{}]+)\}/g, (_, fmt) => espFormatRadioTime(date, fmt))
       .replace(/\{time\}/g, () => espFormatRadioTime(date, 'HH:mm'))
-      .replace(/[ \t]+/g, ' ')
       .trim();
   }
 
@@ -1642,7 +1642,7 @@
     const refreshRadioTitlePreview = () => {
       const tpl = espDevDraft.radioTitleTpl || '';
       const rendered = espRenderRadioTitle(tpl, espDevDraft.espTimezone);
-      $('esp-radio-title-preview').innerHTML = `标题行预览：<b>${esc(rendered)}</b>${tpl ? '' : '（当前使用全局默认）'}`;
+      $('esp-radio-title-preview').innerHTML = `标题行预览：<b style="white-space:pre-wrap">${esc(rendered)}</b>${tpl ? '' : '（当前使用全局默认）'}`;
     };
     radioTitleInput?.addEventListener('input', (event) => {
       espDevDraft.radioTitleTpl = event.target.value;
