@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="format-detection" content="telephone=no">
+<title>家庭留言板</title><style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif;margin:0 auto;padding:14px 16px 150px;background:#f6f8fa;color:#1a1d21;max-width:520px;min-height:100vh}
+.hd{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+h1{font-size:20px;font-weight:700;margin:0}
+.sub{font-size:13px;color:#6b7280;margin:4px 0 0}
+.badge{font-size:12px;background:#e6faf6;color:#0f766e;border-radius:999px;padding:5px 10px;white-space:nowrap}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+.tab{flex:1;border:none;border-radius:12px;padding:11px 8px;background:#fff;color:#4b5563;font-size:15px;font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+.tab.on{background:#2DD4BF;color:#063b34}
+.tab .cnt{font-size:12px;opacity:.75;margin-left:3px}
+.guide{display:none;background:#fff7ed;border:1px solid #fed7aa;border-radius:12px;padding:12px 14px;font-size:13px;color:#9a3412;line-height:1.7;margin-bottom:12px}
+.card{background:#fff;border-radius:16px;padding:4px 16px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+.item{padding:13px 0;border-bottom:1px solid #f0f1f3}
+.item:last-child{border-bottom:none}
+.item-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.item-title{font-size:15px;font-weight:600;display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.tag{font-size:11px;font-weight:600;border-radius:6px;padding:2px 6px;background:#e6faf6;color:#0f766e}
+.tag.new{background:#FF7043;color:#fff}
+.tag.unread{background:#fff1e8;color:#d24b1c}
+.tag.read{background:#f3f4f6;color:#6b7280}
+.item-meta{font-size:12px;color:#9ca3af;flex-shrink:0}
+.play{margin-top:9px;border:1px solid #cff5ee;background:#f0fdfa;color:#0f766e;border-radius:10px;padding:7px 14px;font-size:14px;font-weight:600;cursor:pointer}
+.play:active{background:#ccfbf1}
+audio{display:block;width:100%;margin-top:10px;height:40px}
+.empty{text-align:center;color:#9ca3af;font-size:14px;padding:34px 10px}
+.tip{font-size:12px;color:#9ca3af;line-height:1.6;text-align:center;margin-top:8px}
+.dock{position:fixed;bottom:0;left:0;right:0;max-width:520px;margin:0 auto;padding:16px 16px calc(14px + env(safe-area-inset-bottom));background:linear-gradient(to bottom,rgba(246,248,250,0),#f6f8fa 22%);z-index:10}
+.talkbtn{width:100%;padding:20px 0;border:none;border-radius:16px;background:#2DD4BF;color:#063b34;font-size:19px;font-weight:700;touch-action:none;user-select:none;box-shadow:0 3px 10px rgba(45,212,191,.35)}
+.talkbtn.rec{background:#FF7043;color:#fff;box-shadow:0 3px 10px rgba(255,112,67,.35)}
+.talkbtn:disabled{background:#e5e7eb;color:#9ca3af;box-shadow:none}
+.toast{position:fixed;left:50%;top:24px;transform:translateX(-50%);background:rgba(26,29,33,.9);color:#fff;padding:10px 18px;border-radius:999px;font-size:14px;z-index:30;display:none;max-width:86%;text-align:center}
+</style></head><body>
+<div class="hd"><div><h1>家庭留言板</h1><p class="sub" id="dev">正在打开…</p></div><span class="badge" id="badge">加载中</span></div>
+<div class="tabs"><button class="tab on" type="button" data-tab="rec">设备留言<span class="cnt" id="cnt-rec"></span></button><button class="tab" type="button" data-tab="inbox">发给设备<span class="cnt" id="cnt-inbox"></span></button></div>
+<div class="guide" id="guide">录音无法启动。如果你正在微信里打开，请点右上角「···」→「在浏览器中打开」，再按住说话。</div>
+<div class="card" id="list"><div class="empty">正在加载留言…</div></div>
+<div class="tip" id="tip">按住下方按钮录语音，松开发给设备；设备收到后会播放。</div>
+<div class="dock"><button class="talkbtn" id="talk" disabled>加载中…</button></div>
+<div class="toast" id="toast"></div>
+<script src="/recorder.wav.min.js"></script>
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var m = /\/m\/([A-Za-z0-9]{4,24})/.exec(location.pathname || '');
+  var CODE = m ? m[1] : '';
+  var API = '/api/m/' + encodeURIComponent(CODE);
+  var data = { recordings: [], inbox: [] }, tab = 'rec';
+  var rec = null, busy = false, ready = false, recStart = 0, recTimer = null, openedAudio = null;
+  var isWechat = /MicroMessenger/i.test(navigator.userAgent || '');
+
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+  function fmt(ts){
+    var d = new Date(Number(ts) || Date.now());
+    function p(n){ return ('0'+n).slice(-2); }
+    return p(d.getMonth()+1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  function secs(ms){ return Math.max(1, Math.round((Number(ms) || 0) / 1000)); }
+  function toast(msg){
+    var el = $('toast'); el.textContent = msg; el.style.display = 'block';
+    clearTimeout(toast.t); toast.t = setTimeout(function(){ el.style.display = 'none'; }, 2600);
+  }
+  function stopAudio(){
+    if (openedAudio) { try { openedAudio.pause(); } catch(e){} openedAudio = null; }
+  }
+  function render(){
+    var items = tab === 'rec' ? data.recordings : data.inbox;
+    $('cnt-rec').textContent = data.recordings.length ? '(' + data.recordings.length + ')' : '';
+    $('cnt-inbox').textContent = data.inbox.length ? '(' + data.inbox.length + ')' : '';
+    var unread = data.inbox.filter(function(it){ return !it.read; }).length;
+    $('badge').textContent = unread ? unread + ' 条未读' : '已全部播放';
+    if (!items.length) {
+      $('list').innerHTML = '<div class="empty">' + (tab === 'rec' ? '还没有设备发来的语音留言' : '还没有发给设备的留言') + '</div>';
+      return;
+    }
+    $('list').innerHTML = items.map(function(it, i){
+      var tag;
+      if (tab === 'rec') tag = i === 0 ? '<span class="tag new">最新</span>' : '<span class="tag">设备留言</span>';
+      else tag = it.read ? '<span class="tag read">已播</span>' : '<span class="tag unread">待播</span>';
+      var title = tab === 'rec' ? '设备发来的语音' : esc(it.name || '微信留言');
+      return '<div class="item"><div class="item-top"><div class="item-title">' + title + tag + '</div>'
+        + '<div class="item-meta">' + fmt(it.ts) + ' · ' + secs(it.ms) + '秒</div></div>'
+        + '<button class="play" type="button" data-i="' + i + '">▶ 点击播放</button>'
+        + '<div class="audio-box" data-box="' + i + '"></div></div>';
+    }).join('');
+  }
+  function load(){
+    if (!CODE) { $('dev').textContent = '链接无效'; $('list').innerHTML = '<div class="empty">链接无效，请从微信消息重新打开</div>'; return; }
+    fetch(API + '/data', { credentials:'same-origin', cache:'no-store' })
+      .then(function(r){ return r.json().catch(function(){ return {}; }); })
+      .then(function(j){
+        if (!j || j.code !== 0) { $('dev').textContent = '链接已失效'; $('list').innerHTML = '<div class="empty">' + esc((j && j.msg) || '无法读取留言') + '</div>'; $('talk').disabled = true; return; }
+        var d = j.data || {};
+        data.recordings = Array.isArray(d.recordings) ? d.recordings : [];
+        data.inbox = Array.isArray(d.inbox) ? d.inbox : [];
+        $('dev').textContent = d.deviceName || 'ESP 主机';
+        render();
+        checkRecordSupport();
+      }).catch(function(){ $('dev').textContent = '网络异常'; $('list').innerHTML = '<div class="empty">加载失败，请下拉刷新重试</div>'; });
+  }
+  function checkRecordSupport(){
+    ready = (typeof Recorder !== 'undefined');
+    $('talk').disabled = !ready;
+    $('talk').textContent = ready ? '按住说话 · 给设备留言' : '录音不可用';
+    if (!ready && isWechat) $('guide').style.display = 'block';
+  }
+  function resetBtn(){
+    if (recTimer) { clearInterval(recTimer); recTimer = null; }
+    $('talk').classList.remove('rec');
+    $('talk').textContent = ready ? '按住说话 · 给设备留言' : '录音不可用';
+  }
+  function start(){
+    if (busy || !ready || !CODE) return;
+    try {
+      rec = new Recorder({ type:'wav', sampleRate:16000, bitRate:16 });
+      rec.open(function(){
+        rec.start();
+        busy = true; recStart = Date.now();
+        $('talk').classList.add('rec'); $('talk').textContent = '录音中 0 秒 · 松开发送';
+        recTimer = setInterval(function(){
+          $('talk').textContent = '录音中 ' + Math.floor((Date.now() - recStart)/1000) + ' 秒 · 松开发送';
+        }, 500);
+      }, function(){ toast('无法使用麦克风，请检查权限'); $('guide').style.display = 'block'; });
+    } catch(e) { toast('录音启动失败'); }
+  }
+  function stop(){
+    if (!rec || busy === false) return;
+    var ms = Date.now() - recStart;
+    busy = false; resetBtn();
+    rec.stop(function(blob){
+      var tracks = (rec.stream && rec.stream.getTracks) ? rec.stream.getTracks() : [];
+      tracks.forEach(function(t){ try{ t.stop(); }catch(e){} });
+      rec = null;
+      if (!blob || blob.size < 200) { toast('没录到声音，请重试'); return; }
+      $('talk').disabled = true; $('talk').textContent = '发送中…';
+      fetch(API + '/voice?ms=' + Math.min(60000, ms), {
+        method:'POST', headers:{'Content-Type':'audio/wav'}, body:blob, credentials:'same-origin'
+      }).then(function(r){ return r.json().catch(function(){ return {}; }); })
+        .then(function(j){
+          if (j && j.code === 0) { toast('已发给设备，等它播给你听'); load(); }
+          else toast((j && j.msg) || '发送失败，请重试');
+        }).catch(function(){ toast('网络异常，发送失败'); })
+        .then(function(){ checkRecordSupport(); });
+    }, function(){ rec = null; toast('录音失败，请重试'); });
+  }
+  Array.prototype.forEach.call(document.querySelectorAll('.tab'), function(btn){
+    btn.addEventListener('click', function(){
+      tab = btn.getAttribute('data-tab'); stopAudio();
+      Array.prototype.forEach.call(document.querySelectorAll('.tab'), function(b){ b.classList.toggle('on', b === btn); });
+      render();
+    });
+  });
+  $('list').addEventListener('click', function(e){
+    var btn = e.target.closest('.play');
+    if (!btn) return;
+    var items = tab === 'rec' ? data.recordings : data.inbox;
+    var it = items[Number(btn.getAttribute('data-i'))];
+    if (!it || !it.url) return;
+    stopAudio();
+    var box = $('list').querySelector('[data-box="' + btn.getAttribute('data-i') + '"]');
+    if (!box) return;
+    var a = document.createElement('audio');
+    a.controls = true; a.src = it.url; a.preload = 'auto';
+    box.innerHTML = ''; box.appendChild(a);
+    openedAudio = a;
+    btn.textContent = '正在播放';
+    a.addEventListener('ended', function(){ btn.textContent = '▶ 重新播放'; });
+    a.addEventListener('error', function(){ btn.textContent = '▶ 播放失败，重试'; toast('音频加载失败'); });
+    var p = a.play();
+    if (p && p.catch) p.catch(function(){ /* 用户点按后一般可播；保留 controls 手动播放 */ });
+  });
+  var btn = $('talk');
+  btn.addEventListener('touchstart', function(e){ e.preventDefault(); start(); }, { passive:false });
+  btn.addEventListener('touchend', function(e){ e.preventDefault(); stop(); }, { passive:false });
+  btn.addEventListener('mousedown', function(e){ e.preventDefault(); start(); });
+  btn.addEventListener('mouseup', function(e){ e.preventDefault(); stop(); });
+  btn.addEventListener('mouseleave', function(){ if (busy && rec) stop(); });
+  load();
+})();
+</script></body></html>

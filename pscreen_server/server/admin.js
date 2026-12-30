@@ -6078,20 +6078,18 @@ function attachAdmin(app, options = {}) {
             }
             // 录音只落 aliyun 本地（datas/esp_audio/），不做任何 yuntu 镜像。
             console.log(`[esp] ${id} 录音已上传：${name}（${buf.length} 字节 / ${ms}ms）`);
-            // 企业微信推送：异步生成 7 天有效的 aliyun 签名收听直链，绝不阻塞设备 HTTP 响应。
+            // 企业微信推送：固定用已备案 HTTPS 域名的留言页短链，绝不依赖请求 Host（避免 127.0.0.1）。
             if (wecomPush && wecomPush.hasTarget && wecomPush.hasTarget(id)) {
                 const machine = readMachines()[id];
-                const exp = nowMs() + 7 * 24 * 3600 * 1000;
-                const sig = crypto.createHmac('sha256', secret)
-                    .update(`${id}.${name}.${exp}`).digest('hex').slice(0, 32);
-                const base = `${req.protocol}://${req.get('host') || '8.163.140.176:3000'}`;
-                const pushUrl = `${base}/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}`
-                    + `&name=${encodeURIComponent(name)}&exp=${exp}&sig=${sig}`;
+                const code = wecomPush.codeForDevice(id);
+                const pageUrl = code
+                    ? `${process.env.WECOM_PUBLIC_BASE || 'https://www.potatokid.cn'}/m/${code}`
+                    : '';
                 Promise.resolve(wecomPush.notifyRecording({
                     deviceId: id,
                     ms,
-                    url: pushUrl,
-                    name: (machine && machine.name) || id,
+                    pageUrl,
+                    name: (machine && (machine.displayName || machine.name)) || id,
                 })).catch((err) => console.warn('[wecom] 推送异常:', err.message));
             }
             return jsonOk(res, { name, size: buf.length, ms }, '录音已收到');
@@ -9370,6 +9368,128 @@ function attachAdmin(app, options = {}) {
         res.setHeader('Cache-Control', 'no-cache');
         return res.sendFile(talkHtml);
     });
+    // ---- 家庭留言板 H5：企业微信推送的 /m/<短码> 落地页 ----
+    // 短码由 wecom_push.codeForDevice 稳定分配；同源 HTTPS（www.potatokid.cn）下可听设备录音、给设备留言。
+    const messageHtml = path.join(webAppPath, 'message.html');
+    const messageRate = new Map();
+    function messageAllowed(code) {
+        const now = nowMs();
+        const hits = (messageRate.get(code) || []).filter((t) => now - t < 3600000);
+        if (hits.length >= 30) { messageRate.set(code, hits); return false; }
+        hits.push(now);
+        messageRate.set(code, hits);
+        return true;
+    }
+    function messageDevice(req, res) {
+        const code = String(req.params.code || '');
+        const id = wecomPush && wecomPush.deviceForCode ? wecomPush.deviceForCode(code) : '';
+        const machine = id && readMachines()[id];
+        if (!machine || !isEspMachine(machine)) {
+            jsonFail(res, '链接无效或设备不存在', definds.code.FAILED, 404);
+            return null;
+        }
+        return { code, id, machine };
+    }
+    function signedMessageAudioUrl(id, name) {
+        const exp = nowMs() + 7 * 24 * 3600 * 1000;
+        const sig = crypto.createHmac('sha256', secret)
+            .update(`${id}.${name}.${exp}`).digest('hex').slice(0, 32);
+        return `/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}`
+            + `&name=${encodeURIComponent(name)}&exp=${exp}&sig=${sig}`;
+    }
+    app.get('/m/:code', (req, res) => {
+        const hit = messageDevice(req, res);
+        if (!hit) return undefined;
+        if (!fs.existsSync(messageHtml)) return res.status(404).send('message.html 未部署');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.sendFile(messageHtml);
+    });
+    app.get('/api/m/:code/data', (req, res) => {
+        const hit = messageDevice(req, res);
+        if (!hit) return undefined;
+        const { id, machine } = hit;
+        const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
+        const deleted = readAudioDeleted();
+        let names = [];
+        try { names = fs.readdirSync(espAudioDir); } catch (_) { /* 空目录 */ }
+        const recordings = names
+            .filter((n) => n.startsWith(`${safeId}_`) && ESP_AUDIO_FILE_RE.test(n)
+                && !deleted[`${safeId}/${n}`])
+            .map((n) => {
+                let size = 0;
+                try { size = fs.statSync(path.join(espAudioDir, n)).size; } catch (_) { /* 忽略 */ }
+                return {
+                    name: n,
+                    ts: Number(n.slice(safeId.length + 1).split('_')[0]) || 0,
+                    ms: audioMsFor(safeId, n, size, path.join(espAudioDir, n)),
+                    url: signedMessageAudioUrl(id, n),
+                };
+            })
+            .sort((a, b) => b.ts - a.ts)
+            .slice(0, ESP_AUDIO_KEEP);
+        const inbox = espInboxListFor(id)
+            .slice()
+            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))
+            .slice(0, ESP_INBOX_KEEP)
+            .map((item) => ({
+                id: item.id,
+                ts: Number(item.createdAt) || 0,
+                ms: storedMsOrWav(item),
+                read: item.read === true,
+                name: String(item.name || '语音留言'),
+                url: inboxAudioUrl(id, item),
+            }));
+        return jsonOk(res, {
+            deviceId: id,
+            deviceName: machine.displayName || machine.name || id,
+            recordings,
+            inbox,
+        }, 'ok');
+    });
+    app.post('/api/m/:code/voice',
+        express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
+        (req, res) => {
+            const hit = messageDevice(req, res);
+            if (!hit) return undefined;
+            const { code, id } = hit;
+            if (!messageAllowed(code)) return jsonFail(res, '发送太频繁，请稍后再试', definds.code.FAILED, 429);
+            const buf = Buffer.isBuffer(req.body) ? req.body : null;
+            if (!buf || buf.length < 200) return jsonFail(res, '录音数据为空或过短');
+            if (buf.length > ESP_AUDIO_MAX_BYTES) return jsonFail(res, '录音文件过大');
+            if (buf.slice(0, 4).toString('ascii') !== 'RIFF'
+                || buf.slice(8, 12).toString('ascii') !== 'WAVE') {
+                return jsonFail(res, '只支持 PCM WAV');
+            }
+            const msgId = crypto.randomBytes(6).toString('hex');
+            const file = `inbox_${msgId}.wav`;
+            try { fs.writeFileSync(path.join(espInboxDir, file), buf); }
+            catch (error) { return jsonFail(res, `保存失败：${error.message}`); }
+            const ms = Math.min(60000, Math.max(0, Number(req.query.ms) || 0));
+            const map = readInbox();
+            const list = Array.isArray(map[id]) ? map[id] : [];
+            list.push({
+                id: msgId,
+                file,
+                fileUrl: '',
+                name: '微信留言',
+                from: 'wechat',
+                size: buf.length,
+                durationMs: ms,
+                createdAt: nowMs(),
+                read: false,
+            });
+            while (list.length > ESP_INBOX_KEEP) {
+                const old = list.shift();
+                if (old && ESP_INBOX_FILE_RE.test(old.file || '')) {
+                    try { fs.rmSync(path.join(espInboxDir, old.file), { force: true }); } catch (_) { /* 忽略 */ }
+                }
+            }
+            map[id] = list;
+            writeInbox(map);
+            notifyInboxChanged(id);
+            return jsonOk(res, { id: msgId, unread: list.filter((it) => !it.read).length }, '已发给设备');
+        });
+
     // oled-9.23 现场配对页：8 位数字码手输（老人友好，无字母）。
     const pairHtml = path.join(webAppPath, 'pair.html');
     app.get('/pair', (req, res) => {

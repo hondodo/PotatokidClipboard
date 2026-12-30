@@ -60,13 +60,15 @@ function renderWecomTargets() {
     return;
   }
   const targets = (wecomCfg && wecomCfg.targets) || {};
-  host.innerHTML = `<div class="table-wrap"><table style="min-width:760px"><thead><tr>
-    <th style="width:220px">主机名称</th><th style="width:200px">设备 ID</th><th style="width:120px">角色</th><th>留言推送给</th>
+  const links = (wecomCfg && wecomCfg.pageLinks) || {};
+  host.innerHTML = `<div class="table-wrap"><table style="min-width:920px"><thead><tr>
+    <th style="width:180px">主机名称</th><th style="width:180px">设备 ID</th><th style="width:80px">角色</th><th style="width:160px">留言推送给</th><th>留言页短链</th>
   </tr></thead><tbody>${machines.map((m) => `<tr>
     <td>${esc(m.displayName || m.name || m.id)}</td>
     <td class="mono" style="overflow-wrap:anywhere">${esc(m.id)}</td>
     <td>${esc(m.role === 'slave' ? '从机' : '主机')}</td>
     <td><select class="btn small" data-wc-target="${esc(m.id)}" style="max-width:100%">${wecomRecipientOptions(targets[m.id] || '')}</select></td>
+    <td class="mono" style="overflow-wrap:anywhere">${links[m.id] ? `<a href="${esc(links[m.id])}" target="_blank" rel="noopener">${esc(links[m.id])}</a>` : '—'}</td>
   </tr>`).join('')}</tbody></table></div>`;
 }
 

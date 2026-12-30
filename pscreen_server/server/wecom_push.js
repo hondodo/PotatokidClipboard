@@ -86,6 +86,8 @@ function decryptEchostr(token, encodingAesKey, echostr, msgSignature, timestamp,
 function attachWecomPush(app, options = {}) {
     const { adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail, log = console.log } = options;
     const configFile = require('path').join(adminDir, 'wecom_push.json');
+    // 短链映射独立存文件：后台保存配置时只写白名单字段，避免把短链冲掉。
+    const linkFile = require('path').join(adminDir, 'wecom_links.json');
     const MAX_LOGS = 80;
     let tokenCache = { token: '', expiresAt: 0 };
 
@@ -107,6 +109,33 @@ function attachWecomPush(app, options = {}) {
         cfg.logs = list.slice(0, MAX_LOGS);
         writeJson(configFile, cfg);
         log(`[wecom] ${kind} ${JSON.stringify(detail)}`);
+    }
+
+    // 每台 ESP 主机一个固定的 8 位短码，用于 https://www.potatokid.cn/m/<code> 留言页。
+    const LINK_ALPHABET = 'abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    function readLinks() {
+        const raw = readJson(linkFile, {});
+        return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    }
+    function codeForDevice(deviceId) {
+        if (!deviceId) return '';
+        const links = readLinks();
+        for (const [code, item] of Object.entries(links)) {
+            if (item && item.deviceId === deviceId) return code;
+        }
+        let code;
+        do {
+            code = Array.from(crypto.randomBytes(8))
+                .map((b) => LINK_ALPHABET[b % LINK_ALPHABET.length]).join('');
+        } while (links[code]);
+        links[code] = { deviceId, createdAt: Date.now() };
+        writeJson(linkFile, links);
+        return code;
+    }
+    function deviceForCode(code) {
+        const clean = String(code || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 24);
+        const item = clean && readLinks()[clean];
+        return item && item.deviceId ? item.deviceId : '';
     }
 
     async function getAccessToken(force) {
@@ -172,6 +201,12 @@ function attachWecomPush(app, options = {}) {
     app.get('/api/admin/wecom/config', requireAdmin, (req, res) => {
         const cfg = read();
         const secret = String(cfg.secret || '');
+        const base = process.env.WECOM_PUBLIC_BASE || 'https://www.potatokid.cn';
+        const pageLinks = {};
+        for (const id of Object.keys(cfg.targets || {})) {
+            const code = codeForDevice(id);
+            if (code) pageLinks[id] = `${base}/m/${code}`;
+        }
         return jsonOk(res, {
             enabled: cfg.enabled === true,
             corpId: cfg.corpId || '',
@@ -182,6 +217,7 @@ function attachWecomPush(app, options = {}) {
             encodingAesKey: cfg.encodingAesKey || '',
             recipients: Array.isArray(cfg.recipients) ? cfg.recipients : [],
             targets: cfg.targets || {},
+            pageLinks,
             logs: Array.isArray(cfg.logs) ? cfg.logs.slice(0, 30) : [],
         });
     });
@@ -229,21 +265,22 @@ function attachWecomPush(app, options = {}) {
         }
     });
 
-    /** 录音上传成功后调用：按设备配置的接收人推送文字提醒 + 公网收听链接。绝不抛错阻塞调用方。 */
-    async function notifyRecording({ deviceId, ms, url, name }) {
+    /** 录音上传成功后调用：按设备配置的接收人推送文字提醒 + 留言页短链。绝不抛错阻塞调用方。 */
+    async function notifyRecording({ deviceId, ms, url, pageUrl, name }) {
         try {
             const cfg = read();
             if (cfg.enabled !== true) return { sent: false, reason: 'disabled' };
             const recipientId = cfg.targets && cfg.targets[deviceId];
             const recipient = (cfg.recipients || []).find((r) => r.id === recipientId);
             if (!recipient) return { sent: false, reason: 'no-target' };
-            if (!url || !/^https?:\/\//i.test(url)) {
+            const link = pageUrl || url;
+            if (!link || !/^https?:\/\//i.test(link)) {
                 logEvent('error', { label: 'recording', userId: recipient.userId, error: '没有公网收听链接' });
                 return { sent: false, reason: 'no-public-url' };
             }
             const secs = Math.max(0, Math.round((Number(ms) || 0) / 1000));
             const who = String(name || 'ESP 主机').slice(0, 40);
-            const content = `【新留言】${who} 有一条 ${secs} 秒语音留言\n点击收听：${url}`;
+            const content = `【新留言】${who} 有一条 ${secs} 秒语音留言\n收听并回复：${link}`;
             await sendText(recipient.userId, content, 'recording');
             return { sent: true };
         } catch (e) {
@@ -252,7 +289,7 @@ function attachWecomPush(app, options = {}) {
         }
     }
 
-    /** 该设备是否配置了接收人且推送已启用（决定是否值得为微信侧单独镜像录音）。 */
+    /** 该设备是否配置了接收人且推送已启用。 */
     function hasTarget(deviceId) {
         const cfg = read();
         if (cfg.enabled !== true || !deviceId) return false;
@@ -260,7 +297,7 @@ function attachWecomPush(app, options = {}) {
         return !!(recipientId && (cfg.recipients || []).some((r) => r.id === recipientId));
     }
 
-    return { notifyRecording, hasTarget, read, sendText };
+    return { notifyRecording, hasTarget, read, sendText, codeForDevice, deviceForCode };
 }
 
 module.exports = { attachWecomPush, decryptEchostr };
