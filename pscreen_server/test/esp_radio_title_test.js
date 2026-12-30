@@ -108,7 +108,7 @@ test('服务端接线：设备级字段进白名单，music/pending 按 head=1 �
     assert(/'head\|' \+ head/.test(music), '协议行格式 head|<渲染后的标题>');
     assert(/Buffer\.byteLength\(body\) \+ 1 \+ Buffer\.byteLength\(line\) <= 500/.test(music), '标题行同样受 500 字节上限保护');
     const html = fs.readFileSync(path.join(root, 'web', 'admin.html'), 'utf8');
-    assert(/11-esp\.js\?v=20261229radiotitlespace/.test(html), 'admin.html 必须升 11-esp.js 缓存版本');
+    assert(/11-esp\.js\?v=20261230musictitle1/.test(html), 'admin.html 必须升 11-esp.js 缓存版本');
 });
 
 test('后台按设备配置与预览：同构格式表、三段式弹窗、随页面配置一起保存', () => {

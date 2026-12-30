@@ -639,12 +639,16 @@ function attachMusic(app, opts) {
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
     // 设备 pending 与后台歌词屏预览共用同一套 head|/sub| 构造与 500B 预算判断，保证预览即真机将收到的文本。
     const PENDING_MAX_BYTES = 500;
-    function buildMusicLyricTail(body, s, query) {
+    function buildMusicLyricTail(body, s, query, track = null) {
         const page = (opts.musicLyricPage || ((tid, pos) => pool.page(tid, pos)))(s.trackId, query.mpos);
         if (!page || !page.text) return { body, added: [], subText: '', page: null };
         let out = body, headLine = '', subLine = '', subText = '';
         if (query.head === '1') {
-            headLine = 'head|' + String(s.name || '').replace(/[|\r\n]/g, ' ');
+            // 音乐歌词首行用按设备生效的独立模板（admin.js 装配），与电台标题模板分开。
+            const headText = opts.musicTitleHead
+                ? opts.musicTitleHead(query.deviceId, track || { name: s.name })
+                : String(s.name || '');
+            headLine = 'head|' + String(headText || '').replace(/[|\r\n]/g, ' ');
             if (Buffer.byteLength(out) + 1 + Buffer.byteLength(headLine) <= PENDING_MAX_BYTES) out += '\n' + headLine;
             else headLine = '';
         }
@@ -751,9 +755,10 @@ function attachMusic(app, opts) {
         const cleanName = String(t.name || '').replace(/[|\r\n]/g, ' ');
         const base = 'mupreview|play|/api/device/esp/music/file?deviceId=preview&job=mupreview|' + cleanName;
         let result = { body: base, added: [], subText: '', page: null };
-        try { result = buildMusicLyricTail(base, { trackId, name: t.name, job: 'mupreview' }, { head: '1', sub: '1', mpos: posMs }); } catch (_) {}
+        try { result = buildMusicLyricTail(base, { trackId, name: t.name, job: 'mupreview' }, { deviceId: req.query.deviceId, head: '1', sub: '1', mpos: posMs }, t); } catch (_) {}
         jsonOk(res, {
             trackId, name: t.name, posMs, durationMs: t.durationMs || 0,
+            deviceId: String(req.query.deviceId || ''),
             hasLyric: !!(result.page && result.subText),
             head: result.added.find(l => l.startsWith('head|')) || '',
             sub: result.added.find(l => l.startsWith('sub|')) || '',
@@ -852,7 +857,10 @@ function attachMusic(app, opts) {
         // 音乐歌词：复用电台字幕的 sub| 搭车协议。设备上报 mpos（真实播放位置），
         // 服务端按曲目的 LRC 查当前句 + 上下文；无歌词则保持原样四段命令。
         if (body && !isRadio && req.query.sub === '1' && !s.paused && !s.resumePending) {
-            try { body = buildMusicLyricTail(body, s, req.query).body; } catch (_) { /* 歌词失败不能影响音乐命令本身 */ }
+            try {
+                const track = read().tracks.find(t => t.id === s.trackId);
+                body = buildMusicLyricTail(body, s, req.query, track).body;
+            } catch (_) { /* 歌词失败不能影响音乐命令本身 */ }
         }
         res.type('text/plain').send(body);
     }));

@@ -485,7 +485,9 @@ async function previewLyric(id) {
 // 歌词屏预览：本机播放同一首歌，按播放进度拉取与设备 pending 同源的 head|/sub| 页，模拟 OLED 显示。
 function previewLyricScreen(track) {
   const overlay = lyricDialog('歌词屏预览 · ' + track.name,
-    '本机模拟 OLED 显示，不是设备屏幕实拍；歌词文本与设备收到的 head| / sub| 同源。', 10080, true);
+    '本机模拟 OLED 显示，不是设备屏幕实拍；首行按所选设备的「音乐歌词页标题行」独立模板渲染，歌词文本与设备收到的 head| / sub| 同源。', 10080, true);
+  const espDevices = (typeof state !== 'undefined' && Array.isArray(state.espDevices)) ? state.espDevices : [];
+  const devOptions = espDevices.map(d => `<option value="${esc(d.id)}" ${d.id === state.espDevEditId ? 'selected' : ''}>${esc(d.name || d.id)}</option>`).join('');
   const box = overlay.querySelector('[data-content]');
   box.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
     <div style="width:256px;flex:none">
@@ -496,6 +498,7 @@ function previewLyricScreen(track) {
       <p class="hint" style="margin:6px 0 0">模拟 128×64 单色 OLED（2 倍显示），标题 + 最多 4 行；超长标题在设备上走跑马灯</p>
     </div>
     <div style="flex:1 0 260px">
+      ${devOptions ? `<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="hint">按设备模板</span><select data-device style="flex:1">${devOptions}</select></div>` : ''}
       <p data-status class="hint" style="margin:0 0 8px">正在准备预览…</p>
       <audio controls preload="none" src="/api/admin/music/audio/${esc(track.id)}" style="width:100%"></audio>
       <p data-meta class="hint" style="margin:8px 0 10px">seq — · — / 500 B · 位置 00:00</p>
@@ -505,7 +508,7 @@ function previewLyricScreen(track) {
   overlay.querySelector('.dialog-foot').insertAdjacentHTML('afterbegin', '<button class="btn" type="button" data-stop>停止预览</button>');
   const audio = box.querySelector('audio'), status = box.querySelector('[data-status]');
   const headEl = box.querySelector('[data-screen-head]'), linesEl = box.querySelector('[data-screen-lines]');
-  const meta = box.querySelector('[data-meta]');
+  const meta = box.querySelector('[data-meta]'), deviceSel = box.querySelector('[data-device]');
   headEl.textContent = track.name;
   let timer = null, inFlight = false, active = true;
   const fmt = ms => { const s = Math.floor(Math.max(0, ms) / 1000); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
@@ -514,7 +517,9 @@ function previewLyricScreen(track) {
     inFlight = true;
     try {
       const posMs = Math.round((audio.currentTime || 0) * 1000);
-      const d = await api('/api/admin/music/lyrics/preview?trackId=' + encodeURIComponent(track.id) + '&posMs=' + posMs);
+      const deviceId = deviceSel ? deviceSel.value : '';
+      const d = await api('/api/admin/music/lyrics/preview?trackId=' + encodeURIComponent(track.id) + '&posMs=' + posMs
+        + (deviceId ? '&deviceId=' + encodeURIComponent(deviceId) : ''));
       if (!active) return;
       headEl.textContent = d.head ? d.head.slice(5) : track.name;
       linesEl.textContent = d.hasLyric ? d.lines.join('\n') : '无歌词，设备显示原音乐屏';
@@ -529,6 +534,7 @@ function previewLyricScreen(track) {
   overlay.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', stop));
   overlay.querySelector('[data-stop]').addEventListener('click', stop);
   overlay.addEventListener('click', e => { if (e.target === overlay) stop(); });
+  deviceSel?.addEventListener('change', () => { if (active) refresh(); });
   audio.addEventListener('play', () => { if (!active) return; startTimer(); refresh(); });
   audio.addEventListener('seeked', () => { if (active) refresh(); });
   audio.addEventListener('pause', () => { stopTimer(); if (active) refresh(); });

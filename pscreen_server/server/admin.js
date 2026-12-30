@@ -33,6 +33,7 @@ const { createRemindersStore } = require('./reminders');
 const { buildSequence: buildReminderSequence } = require('./reminders_audio');
 const { createEspSys, lunarText } = require('./esp_sys');
 const espRadioTitle = require('./esp_radio_title');
+const espMusicTitle = require('./esp_music_title');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
@@ -1738,6 +1739,8 @@ function attachAdmin(app, options = {}) {
             espScreen: normalizeEspScreen(machine.espScreen),
             // 电台字幕页标题行模板（设备级覆盖；空串 = 全局兜底 {station} {time:HH:mm}）。
             espRadioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
+            // 音乐歌词页标题行模板（设备级覆盖，与电台独立；空串 = 全局兜底 {name}）。
+            espMusicTitleTpl: espMusicTitle.normalizeMusicTitleTemplate(machine.espMusicTitleTpl),
             // 智能应答「当地天气城市」：设备级，城市表里的 id；与屏显模板 {sys.weather.*} 解耦。
             localWeatherCity: typeof machine.localWeatherCity === 'string'
                 ? machine.localWeatherCity.slice(0, 24) : '',
@@ -2421,6 +2424,11 @@ function attachAdmin(app, options = {}) {
                 station: stationName,
                 tzMin: machine.espTimezone,
             });
+        },
+        // 音乐歌词页标题行：按设备独立模板 + 歌曲元数据渲染，与电台模板互不干扰。
+        musicTitleHead: (id, track) => {
+            const machine = readMachines()[id] || {};
+            return espMusicTitle.renderMusicTitle(machine.espMusicTitleTpl, track);
         },
     });
     const scheduleFile = path.join(adminDir, 'playback-schedule.json');
@@ -8048,6 +8056,9 @@ function attachAdmin(app, options = {}) {
             // 电台字幕页标题行模板：留空表示沿用全局兜底 {station} {time:HH:mm}。
             radioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
             radioTitleDefault: espRadioTitle.DEFAULT_RADIO_TITLE_TPL,
+            // 音乐歌词页标题行模板：留空表示沿用全局兜底 {name}（与电台模板独立）。
+            musicTitleTpl: espMusicTitle.normalizeMusicTitleTemplate(machine.espMusicTitleTpl),
+            musicTitleDefault: espMusicTitle.DEFAULT_MUSIC_TITLE_TPL,
             // 供后台预览按同一服务时区渲染（与设备实际显示一致）。
             espTimezone: Number.isFinite(Number(machine.espTimezone)) ? Number(machine.espTimezone) : 480,
             // 语音播放音量（0~100）。
@@ -8098,6 +8109,10 @@ function attachAdmin(app, options = {}) {
         // 电台字幕页标题行模板（设备级覆盖）；没传时保留原值，传空串 = 回到全局兜底。
         if (body.radioTitleTpl !== undefined) {
             machines[id].espRadioTitleTpl = espRadioTitle.normalizeRadioTitleTemplate(body.radioTitleTpl);
+        }
+        // 音乐歌词页标题行模板（设备级覆盖，与电台独立）；没传时保留原值，传空串 = 回到全局兜底。
+        if (body.musicTitleTpl !== undefined) {
+            machines[id].espMusicTitleTpl = espMusicTitle.normalizeMusicTitleTemplate(body.musicTitleTpl);
         }
         // 语音音量（设备级）；没传时保留原值。
         // oled-8.14：只有真的改过才换时间戳——每次保存都换的话，设备本地调的音量

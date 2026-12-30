@@ -55,8 +55,37 @@
       .trim();
   }
 
+  // 音乐歌词页标题行：与电台标题模板完全独立，按歌曲元数据渲染，默认 {name}。
+  const ESP_MUSIC_TITLE_DEFAULT = '{name}';
+  const ESP_MUSIC_TITLE_TOKENS = [
+    ['{name}', '歌名'],
+    ['{artist}', '歌手'],
+    ['{album}', '专辑'],
+    ['{name} · {artist}', '歌名 · 歌手'],
+    ['{name} - {artist} ({album})', '歌名 - 歌手 (专辑)'],
+  ];
+
+  function espRenderMusicTitle(tpl, track = { name: '一千零一个愿望', artist: '4 In Love', album: 'First Love' }) {
+    // 与服务端 esp_music_title.js 同构，后台预览所见即真机所见。
+    const template = String(tpl || '').replace(/[|\r\n]/g, ' ').trim().slice(0, 120)
+      || ESP_MUSIC_TITLE_DEFAULT;
+    const clean = v => String(v || '').replace(/[|\r\n]/g, ' ').trim();
+    const name = clean(track.name) || '我的音乐';
+    const text = template
+      .replace(/\{name\}/g, name)
+      .replace(/\{artist\}/g, clean(track.artist))
+      .replace(/\{album\}/g, clean(track.album))
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[（(]\s*[）)]/g, '')
+      .trim()
+      .replace(/^(\s*[·•\-–—]\s*)+/, '')
+      .replace(/(\s*[·•\-–—]\s*)+$/, '')
+      .trim();
+    return text || name;
+  }
+
   /** 插入标题行占位符弹窗：三段式，挂 dialog-root（body 下 fixed 层）。 */
-  function espPickRadioTitleToken(input) {
+  function espPickTitleToken(input, tokens, heading, hint, footnote = '') {
     const root = $('dialog-root');
     if (!root || !input) return;
     const layer = document.createElement('div');
@@ -65,14 +94,14 @@
     const close = () => layer.remove();
     layer.innerHTML = `<div class="overlay">
       <div class="card dialog" role="dialog" aria-modal="true">
-        <div class="dialog-head"><h3>插入标题行占位符</h3><button class="icon-btn" type="button" data-rt-close>×</button></div>
+        <div class="dialog-head"><h3>${esc(heading)}</h3><button class="icon-btn" type="button" data-rt-close>×</button></div>
         <div class="dialog-body">
-          <p class="hint">点击插入到光标处；普通文字（如「直播中」）直接写在模板里即可。时间按设备服务时区计算。</p>
+          <p class="hint">${esc(hint)}</p>
           <div class="esp-radio-token-list" style="display:flex;flex-wrap:wrap;gap:8px;margin:10px 0">
-            ${ESP_RADIO_TITLE_TOKENS.map(([token, label]) =>
+            ${tokens.map(([token, label]) =>
               `<button class="btn small" type="button" data-rt-token="${esc(token)}">${esc(label)} · ${esc(token)}</button>`).join('')}
           </div>
-          <p class="hint">格式符（大小写敏感）：yyyy 年 / MM 月 / dd 日 / HH 24 小时 / hh 12 小时 / mm 分 / ss 秒 / A 上午·下午 / a AM·PM。</p>
+          ${footnote ? `<p class="hint">${esc(footnote)}</p>` : ''}
         </div>
         <div class="dialog-foot"><button class="btn" type="button" data-rt-close>关闭</button></div>
       </div>
@@ -90,6 +119,18 @@
       input.dispatchEvent(new Event('input', { bubbles: true }));
       close();
     });
+  }
+
+  function espPickRadioTitleToken(input) {
+    espPickTitleToken(input, ESP_RADIO_TITLE_TOKENS, '插入标题行占位符',
+      '点击插入到光标处；普通文字（如「直播中」）直接写在模板里即可。时间按设备服务时区计算。',
+      '格式符（大小写敏感）：yyyy 年 / MM 月 / dd 日 / HH 24 小时 / hh 12 小时 / mm 分 / ss 秒 / A 上午·下午 / a AM·PM。');
+  }
+
+  function espPickMusicTitleToken(input) {
+    espPickTitleToken(input, ESP_MUSIC_TITLE_TOKENS, '插入音乐标题行占位符',
+      '点击插入到光标处；普通文字直接写在模板里即可。该模板只对音乐歌词生效，与电台标题模板独立。',
+      '字段为空时，多余的连接符（· / -）与空括号会自动清理；超宽自动跑马灯。');
   }
 
   // 常用 HA 动作（带参写法与服务端白名单一致）。当前配置不在列表里时，
@@ -1460,6 +1501,17 @@
         <p class="hint">播放电台字幕时显示在第一行。普通文字直接写（如「直播中」），动态值用 <b>{station}</b>（电台名）与 <b>{time:格式}</b>（服务时区时间）：HH=24 小时、hh=12 小时、A=上午/下午、a=AM/PM、yyyy/MM/dd/mm/ss。留空回落全局默认 <b>{station} {time:HH:mm}</b>（不带「直播中」）。超宽自动跑马灯。</p>
       </div>
       <div class="esp-section">
+        <h4>音乐歌词页标题行 <span class="tag">按设备生效 · 独立模板</span></h4>
+        <div class="esp-field-row tall"><label>标题行模板</label>
+          <div class="esp-ent-cell">
+            <input id="esp-music-title-tpl" maxlength="120" placeholder="留空默认：{name}" value="${esc(espDevDraft.musicTitleTpl || '')}">
+            <button class="btn small" type="button" id="esp-music-title-pick">插入占位符</button>
+          </div>
+        </div>
+        <p class="hint" id="esp-music-title-preview">标题行预览：—</p>
+        <p class="hint">播放音乐且有 LRC 歌词时显示在第一行，与上面的电台标题模板相互独立。动态值用 <b>{name}</b>（歌名）、<b>{artist}</b>（歌手）、<b>{album}</b>（专辑）；留空回落默认 <b>{name}</b>。空字段连接符与空括号自动清理，超宽自动跑马灯。</p>
+      </div>
+      <div class="esp-section">
         <h4>②b 状态栏 <span class="tag">本页独立</span></h4>
         <div class="esp-field-row"><label>状态栏</label>
           <label class="inline-check"><input type="checkbox" id="esp-sb-enabled" ${sb.enabled ? 'checked' : ''}> 显示</label>
@@ -1664,6 +1716,19 @@
     });
     $('esp-radio-title-pick')?.addEventListener('click', () => espPickRadioTitleToken(radioTitleInput));
     refreshRadioTitlePreview();
+    // 音乐歌词页标题行（设备级、与电台独立）：预览用真实歌曲元数据结构与服务端同构渲染。
+    const musicTitleInput = $('esp-music-title-tpl');
+    const refreshMusicTitlePreview = () => {
+      const tpl = espDevDraft.musicTitleTpl || '';
+      const rendered = espRenderMusicTitle(tpl);
+      $('esp-music-title-preview').innerHTML = `标题行预览：<b style="white-space:pre-wrap">${esc(rendered)}</b>${tpl ? '' : '（当前使用全局默认）'}`;
+    };
+    musicTitleInput?.addEventListener('input', (event) => {
+      espDevDraft.musicTitleTpl = event.target.value;
+      refreshMusicTitlePreview();
+    });
+    $('esp-music-title-pick')?.addEventListener('click', () => espPickMusicTitleToken(musicTitleInput));
+    refreshMusicTitlePreview();
     // 状态栏：每页独立。关掉总开关时子项只读，隐藏后正文在预览里上移。
     if (!page.statusBar) page.statusBar = espStatusBarOf(null);
     $('esp-sb-enabled').addEventListener('change', (event) => {
@@ -2744,6 +2809,8 @@
       screen: Object.assign({ onSeconds: 0 }, cfg.screen || {}),
       // 电台字幕页标题行模板（设备级覆盖；空串 = 全局兜底）与设备服务时区（预览用）。
       radioTitleTpl: String(cfg.radioTitleTpl || ''),
+      // 音乐歌词页标题行模板（设备级覆盖；空串 = 全局兜底 {name}，与电台独立）。
+      musicTitleTpl: String(cfg.musicTitleTpl || ''),
       espTimezone: cfg.espTimezone,
       // 语音播放音量（设备级）：0~100，随心跳下发。
       volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 70,
@@ -3126,6 +3193,8 @@
       screen: { onSeconds: Number((espDevDraft.screen || {}).onSeconds) || 0 },
       // 电台字幕页标题行模板（设备级覆盖；空串 = 全局默认）。
       radioTitleTpl: String(espDevDraft.radioTitleTpl || ''),
+      // 音乐歌词页标题行模板（设备级覆盖；空串 = 全局默认，与电台独立）。
+      musicTitleTpl: String(espDevDraft.musicTitleTpl || ''),
       // 语音音量（设备级）：随心跳下发。
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
       // 单条录音上限（设备级）：10/20/30 秒。
