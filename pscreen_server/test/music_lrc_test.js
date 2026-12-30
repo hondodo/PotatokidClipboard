@@ -82,20 +82,39 @@ test('pageAt：前奏不显示、当前行居中带上下文、最多 4 行且�
     assert.ok(p3.text.includes('第三句歌词'));
 });
 
-test('createLyricPager：同页 5s 保活自增 seq，换页重置，15s 无请求重置', () => {
+test('createLyricPager：换页与同页 5s 保活都递增 seq，全局单调不回 1', () => {
     let t = 100000;
     const pager = lrc.createLyricPager({ now: () => t });
     const lines = [{ ms: 0, text: '第一行' }, { ms: 5000, text: '第二行' }, { ms: 20000, text: '第三行' }];
     const a = pager.page('t1', 0, lines);
-    assert.equal(a.seq, 1);
-    assert.equal(pager.page('t1', 100, lines).seq, 1);
+    assert.ok(a.seq > 0);
+    assert.equal(pager.page('t1', 100, lines).seq, a.seq, '同页未到保活周期时 seq 稳定');
     t += 5000;
-    assert.equal(pager.page('t1', 200, lines).seq, 2);
+    const keep = pager.page('t1', 200, lines);
+    assert.ok(keep.seq > a.seq, '同页 5s 保活 seq 递增');
     const b = pager.page('t1', 20000, lines);
-    assert.equal(b.seq, 1);
+    assert.ok(b.seq > keep.seq, '换页时 seq 必须递增，不能重置为 1');
     assert.notEqual(b.text, a.text);
     t += 16000;
-    assert.equal(pager.page('t1', 20000, lines).seq, 1);
+    const fresh = pager.page('t1', 20000, lines);
+    assert.ok(fresh.seq > b.seq, '15s 无请求后重新取页仍递增，避免与固件已见 seq 碰撞');
     pager.clear('t1');
-    assert.equal(pager.page('t1', 20000, lines).seq, 1);
+    assert.ok(pager.page('t1', 20000, lines).seq > fresh.seq, 'clear 后也不回退到 1');
+});
+
+test('createLyricPager：模拟 1.2s 轮询、每 4.8s 换句，每次换句 seq 都变化', () => {
+    let t = 200000;
+    const pager = lrc.createLyricPager({ now: () => t });
+    const lines = Array.from({ length: 20 }, (_, i) => ({ ms: i * 4800, text: `第${i + 1}句歌词` }));
+    let lastSeq = 0, lastText = '', changes = 0;
+    for (let pos = 0; pos < 60000; pos += 1200) {
+        const p = pager.page('song', pos, lines);
+        if (p.text !== lastText) {
+            assert.ok(p.seq > lastSeq, `换句时 seq 必须递增（pos=${pos}）`);
+            changes++;
+            lastText = p.text;
+        }
+        lastSeq = p.seq;
+    }
+    assert.ok(changes >= 10, '应覆盖多次换句');
 });

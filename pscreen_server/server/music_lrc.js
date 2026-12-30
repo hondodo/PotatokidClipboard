@@ -164,8 +164,16 @@ function pageAt(lines, posMs, { leadMs = LEAD_MS, maxLines = MAX_LINES, maxBytes
     return { index: idx, text, key: String(idx) + '\u0000' + text };
 }
 
-// 分页保活：固件只在 seq 变化时才把字幕页续到 15s 后，所以文本没变也每 5s 递增一次 seq；
-// 超过 15s 没有请求（没人播放/轮询）自动清除状态。
+// 分页保活：固件只在 seq 变化时才刷新歌词页并把字幕页续到 15s 后。
+// seq 必须**单调递增**：换句（key 变）时也要递增，绝不能重置为 1——
+// 正常歌曲每 4~5s 换一句，若换句重置 seq=1，固件会认为 seq 没变而不刷新歌词、
+// 也不续期，15s 超时跳回首页再被 seq=1 拉回来（真机实测「不同步 + 跳首页」根因）。
+// 全局以秒级时间戳起底，跨曲目/解绑/服务重启都不会与固件已见过的 seq 碰撞。
+let globalSeq = Math.floor(Date.now() / 1000) & 0x7fffffff;
+function nextLyricSeq() {
+    globalSeq = (globalSeq + 1) & 0x7fffffff;
+    return globalSeq;
+}
 function createLyricPager({ now = () => Date.now(), keepAliveMs = KEEPALIVE_MS, freshMs = PAGE_FRESH_MS } = {}) {
     const state = new Map();
     function page(trackId, posMs, lines) {
@@ -174,9 +182,9 @@ function createLyricPager({ now = () => Date.now(), keepAliveMs = KEEPALIVE_MS, 
         const id = String(trackId);
         let s = state.get(id);
         if (!s || s.key !== hit.key || now() - s.at >= freshMs) {
-            s = { key: hit.key, seq: 1, at: now() };
+            s = { key: hit.key, seq: nextLyricSeq(), at: now() };
         } else if (now() - s.at >= keepAliveMs) {
-            s.seq++;
+            s.seq = nextLyricSeq();
             s.at = now();
         }
         state.set(id, s);

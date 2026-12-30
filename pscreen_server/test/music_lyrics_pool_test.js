@@ -73,9 +73,10 @@ test('page + autoMatch：曲库后加歌自动命中，按 mpos 返回当前句�
     assert.equal(pool.autoMatch(), 1);
     const p1 = pool.page('cccccccccccccccccccccccc', 1000);
     assert.ok(p1.text.includes('渴望'));
-    assert.equal(p1.seq, 1);
+    assert.ok(p1.seq > 0);
     const p2 = pool.page('cccccccccccccccccccccccc', 4000);
     assert.ok(p2.text.includes('张开翅膀'));
+    assert.ok(p2.seq > p1.seq, '换句时 seq 必须递增，固件才会刷新歌词');
     pool.unbindTrack('cccccccccccccccccccccccc');
     assert.equal(pool.page('cccccccccccccccccccccccc', 4000), null);
 });
