@@ -517,7 +517,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.77";
+static const char *APP_VER             = "oled-9.78";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -8423,10 +8423,10 @@ void drawMain() {
     drawThinking();
     return;
   }
-  // oled-9.62：电台字幕页优先于音乐屏。闹钟/语音/思考屏在上面已经抢占；
-  // 15s 没有新页、暂停/停止、切到音乐时都会自动退回，不在这里做按键退出。
+  // oled-9.62 / 9.78：电台字幕与音乐歌词页优先于音乐状态屏。闹钟/语音/思考屏在上面已经抢占；
+  // 15s 没有新页、暂停/停止、切歌时都会自动退回，不在这里做按键退出。
   if (radioSubActive && radioSubUntil && (int32_t)(radioSubUntil - millis()) > 0
-      && musicIsRadio && (musicOwnsAmp || streamActive)
+      && (musicOwnsAmp || streamActive)
       && !(musicFlags & MF_PAUSED_UI)
       && !(toastUntil && (int32_t)(toastUntil - millis()) > 0)) {
     // oled-9.66 诊断：字幕分支确实被画到（10 秒最多一条，避免刷日志）。
@@ -9179,8 +9179,12 @@ void netTask(void *) {
       if (musicIsRadio && streamActive && streamRing && bytesPerSec >= 1000) {
         uint32_t used = streamHead - streamTail;
         bufQ = "&bufms=" + String(used / (bytesPerSec / 1000));
+      } else if (musicOwnsAmp && !musicIsRadio) {
+        // oled-9.78：音乐播放上报已写入 I2S 的真实位置，服务端按 LRC 时间戳查当前句。
+        bufQ = "&mpos=" + String((unsigned long)musicPosMs());
       }
-      // oled-9.74：head=1 请求服务端按后台整行模板下发电台标题行。
+      // oled-9.74：head=1 请求服务端按后台整行模板下发电台标题行；
+      // oled-9.78：音乐有歌词时也下发 head|歌名 + sub|歌词页。
       if (getText("/api/device/esp/music/pending?inbox=1&schedule=1&sub=1&head=1&deviceId=" + deviceId + bufQ, musicBody)) {
         // oled-talk：手机经 HTTPS 远程提问时，后端在此响应搭车 wake|<sid>。
         // 只置标志交给主循环处理（netTask 不碰 NVS/绘制）；不写音乐邮箱，不当音乐命令。
@@ -10621,6 +10625,7 @@ void loop() {
           musicSeenJob = job;
           musicFlags &= (uint8_t)~MF_PAUSED_UI;
           musicBaseMs = 0;
+          radioSubtitleClear();   // oled-9.78：显式停止时清掉残留字幕/歌词页
           if (scheduledCmd) { AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK; strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1); ampReqPush(ack); }
           espEvent("[music] stop job=%s", job.c_str());
         }
@@ -10695,7 +10700,7 @@ void loop() {
                 musicSeenJob = job;
                 musicFlags &= (uint8_t)~MF_PAUSE_DONE;
                 musicFlags |= MF_OWNS;
-                // oled-9.62：只有电台流才会有字幕页；换台/换曲后旧字幕已在上面的停播里清干净。
+                // oled-9.78：电台与音乐都可能有字幕/歌词页；换台/换曲时旧页在停播里清干净。
                 musicIsRadio = url.indexOf("/radio/stream") >= 0;
                 if (scheduledCmd) { AmpJob ack; ack.type = AMPREQ_SCHEDULE_ACK; strncpy(ack.id, job.c_str(), sizeof(ack.id) - 1); ampReqPush(ack); }
                 if (resumeCmd) {
@@ -10710,8 +10715,8 @@ void loop() {
           }
         }
       }
-      // oled-9.62：第二行是电台字幕页。必须和当前 job 对齐，切台/换曲后旧页直接丢弃。
-      if (musicIsRadio && subLine.startsWith("sub|")) {
+      // oled-9.62 / 9.78：第二行是电台字幕页或音乐歌词页。必须和当前 job 对齐，切台/换曲后旧页直接丢弃。
+      if (subLine.startsWith("sub|")) {
         int a = 4;
         int b = subLine.indexOf('|', a);
         int c = b > 0 ? subLine.indexOf('|', b + 1) : -1;
