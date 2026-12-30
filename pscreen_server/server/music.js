@@ -606,6 +606,19 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
         scheduleExecute: durable(scheduleExecute), saveGrants };
 }
 
+// multer/busboy 按 latin1 读取 multipart 的 filename；浏览器和 Node 客户端按 UTF-8 发送中文/日文文件名
+// 时会变成「ä¸­æ–‡」这类乱码，导致按文件名匹配歌词全部落空。按 latin1->utf8 还原，仅在还原结果
+// 无替换符/控制字符时采用，避免破坏本来就是合法 latin1 的文件名。
+function fixUploadFilename(name) {
+    const s = String(name || '');
+    if (!/[\u0080-\u00ff]/.test(s)) return s;
+    try {
+        const restored = Buffer.from(s, 'latin1').toString('utf8');
+        if (restored !== s && !restored.includes('\uFFFD') && !/[\u0000-\u001f]/.test(restored)) return restored;
+    } catch (_) {}
+    return s;
+}
+
 function attachMusic(app, opts) {
     const { adminDir, requireAdmin, readJson, writeJson, machineOf, jsonOk, jsonFail, stationOf = null, stations = null } = opts;
     const root = path.join(adminDir, 'music'); fs.mkdirSync(root, { recursive: true });
@@ -644,7 +657,7 @@ function attachMusic(app, opts) {
                 const sourceHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
                 const duplicate = read().tracks.find(t => t.sourceHash === sourceHash);
                 if (duplicate) return jsonOk(res, { ...duplicate, duplicate: true });
-                const filename = String(req.body.filename || req.file.originalname);
+                const filename = fixUploadFilename(String(req.body.filename || req.file.originalname));
                 const detected = await identifyMusic(req.file.buffer, filename);
                 const name = String(req.body.name || detected.name).trim().slice(0, 80);
                 if (!name) throw new Error('请填写歌曲名称');
@@ -702,7 +715,7 @@ function attachMusic(app, opts) {
             try {
                 if (error) throw error;
                 if (!req.files || !req.files.length) throw new Error('请选择 LRC 文件');
-                jsonOk(res, pool.importFiles(req.files.map(f => ({ filename: f.originalname, buffer: f.buffer }))));
+                jsonOk(res, pool.importFiles(req.files.map(f => ({ filename: fixUploadFilename(f.originalname), buffer: f.buffer }))));
             } catch (e) { jsonFail(res, e.message); }
         });
     });
@@ -877,4 +890,4 @@ function attachMusic(app, opts) {
 }
 
 const normalizeMusicCommand = input => createMusicService({ read: () => null, write: () => {}, machineOf: () => null }).normalize(input);
-module.exports = { createMusicService, attachMusic, normalizeMusicCommand, identifyMusic, MUSIC_KEYS, sanitizeMusicCommand, musicFieldError };
+module.exports = { createMusicService, attachMusic, normalizeMusicCommand, identifyMusic, MUSIC_KEYS, sanitizeMusicCommand, musicFieldError, fixUploadFilename };
