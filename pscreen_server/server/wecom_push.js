@@ -252,7 +252,15 @@ function attachWecomPush(app, options = {}) {
         }
     }
 
-    return { notifyRecording, read, sendText };
+    /** 该设备是否配置了接收人且推送已启用（决定是否值得为微信侧单独镜像录音）。 */
+    function hasTarget(deviceId) {
+        const cfg = read();
+        if (cfg.enabled !== true || !deviceId) return false;
+        const recipientId = cfg.targets && cfg.targets[deviceId];
+        return !!(recipientId && (cfg.recipients || []).some((r) => r.id === recipientId));
+    }
+
+    return { notifyRecording, hasTarget, read, sendText };
 }
 
 module.exports = { attachWecomPush, decryptEchostr };

@@ -5814,9 +5814,9 @@ function attachAdmin(app, options = {}) {
     }
 
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
-    function yuntuAudioUrl(fileId) {
+    function yuntuAudioUrl(fileId, force = false) {
         const { enabled, audioEnabled, baseUrl, serviceToken } = readYuntuConfig();
-        if (!enabled || !audioEnabled || !baseUrl || !serviceToken || !fileId) return '';
+        if (!enabled || (!force && !audioEnabled) || !baseUrl || !serviceToken || !fileId) return '';
         const exp = nowMs() + 7 * 24 * 3600 * 1000;
         const sig = crypto.createHmac('sha256', serviceToken)
             .update(`${fileId}.${exp}`).digest('hex').slice(0, 32);
@@ -6095,15 +6095,25 @@ function attachAdmin(app, options = {}) {
                 }
             }
             console.log(`[esp] ${id} 录音已上传：${name}（${buf.length} 字节 / ${ms}ms）`);
-            // 企业微信推送：仅在镜像成功拿到公网签名直链时异步触发，绝不阻塞设备 HTTP 响应。
-            if (fileUrl) {
+            // 企业微信推送：仅当该设备配置了接收人时，为微信侧单独镜像一份到 yuntu 拿公网签名直链，
+            // 本地文件保留、espAudioEnabled 保持 false，不改变「设备从 aliyun 下载录音」的现有链路。
+            // 异步执行，绝不阻塞设备 HTTP 响应。
+            if (fileUrl || (wecomPush && wecomPush.hasTarget && wecomPush.hasTarget(id))) {
                 const machine = readMachines()[id];
-                Promise.resolve(wecomPush.notifyRecording({
-                    deviceId: id,
-                    ms,
-                    url: fileUrl,
-                    name: (machine && machine.name) || id,
-                })).catch((err) => console.warn('[wecom] 推送异常:', err.message));
+                Promise.resolve().then(async () => {
+                    let pushUrl = fileUrl;
+                    if (!pushUrl && forward) {
+                        const result = await forward.mirrorAndWait(
+                            path.join(espAudioDir, name), `wecom_push/${safeId}/${name}`);
+                        if (result && result.id) pushUrl = yuntuAudioUrl(result.id, true);
+                    }
+                    return wecomPush.notifyRecording({
+                        deviceId: id,
+                        ms,
+                        url: pushUrl,
+                        name: (machine && machine.name) || id,
+                    });
+                }).catch((err) => console.warn('[wecom] 推送异常:', err.message));
             }
             return jsonOk(res, { name, size: buf.length, ms }, '录音已收到');
         });
