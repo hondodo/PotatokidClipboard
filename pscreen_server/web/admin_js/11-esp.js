@@ -55,7 +55,7 @@
       .trim();
   }
 
-  // 音乐歌词页标题行：与电台标题模板完全独立，按歌曲元数据渲染，默认 {name}。
+  // 音乐歌词页标题行：与电台标题模板完全独立，按歌曲元数据 + 设备服务时区时间渲染，默认 {name}。
   const ESP_MUSIC_TITLE_DEFAULT = '{name}';
   const ESP_MUSIC_TITLE_TOKENS = [
     ['{name}', '歌名'],
@@ -63,15 +63,24 @@
     ['{album}', '专辑'],
     ['{name} · {artist}', '歌名 · 歌手'],
     ['{name} - {artist} ({album})', '歌名 - 歌手 (专辑)'],
+    ['{time:HH:mm}', '24 小时 时:分'],
+    ['{time:yyyy年MM月dd日 HH:mm}', '日期 + 24 小时'],
+    ['{time:hh:mm a}', '12 小时 + AM/PM'],
+    ['{time:A hh:mm}', '上午/下午 + 12 小时'],
+    ['{time:yyyy年MM月dd日 A hh:mm}', '日期 + 上午/下午 + 12 小时'],
   ];
 
-  function espRenderMusicTitle(tpl, track = { name: '一千零一个愿望', artist: '4 In Love', album: 'First Love' }) {
+  function espRenderMusicTitle(tpl, tzMin, track = { name: '一千零一个愿望', artist: '4 In Love', album: 'First Love' }) {
     // 与服务端 esp_music_title.js 同构，后台预览所见即真机所见。
     const template = String(tpl || '').replace(/[|\r\n]/g, ' ').trim().slice(0, 120)
       || ESP_MUSIC_TITLE_DEFAULT;
+    const tz = Number.isFinite(Number(tzMin)) ? Number(tzMin) : 480;
+    const date = new Date(Date.now() + tz * 60000);
     const clean = v => String(v || '').replace(/[|\r\n]/g, ' ').trim();
     const name = clean(track.name) || '我的音乐';
     const text = template
+      .replace(/\{time:([^{}]+)\}/g, (_, fmt) => espFormatRadioTime(date, fmt))
+      .replace(/\{time\}/g, () => espFormatRadioTime(date, 'HH:mm'))
       .replace(/\{name\}/g, name)
       .replace(/\{artist\}/g, clean(track.artist))
       .replace(/\{album\}/g, clean(track.album))
@@ -129,8 +138,8 @@
 
   function espPickMusicTitleToken(input) {
     espPickTitleToken(input, ESP_MUSIC_TITLE_TOKENS, '插入音乐标题行占位符',
-      '点击插入到光标处；普通文字直接写在模板里即可。该模板只对音乐歌词生效，与电台标题模板独立。',
-      '字段为空时，多余的连接符（· / -）与空括号会自动清理；超宽自动跑马灯。');
+      '点击插入到光标处；普通文字直接写在模板里即可。该模板只对音乐歌词生效，与电台标题模板独立，时间按设备服务时区计算。',
+      '时间格式符（大小写敏感）：yyyy 年 / MM 月 / dd 日 / HH 24 小时 / hh 12 小时 / mm 分 / ss 秒 / A 上午·下午 / a AM·PM。字段为空时，多余的连接符（· / -）与空括号会自动清理；超宽自动跑马灯。');
   }
 
   // 常用 HA 动作（带参写法与服务端白名单一致）。当前配置不在列表里时，
@@ -1509,7 +1518,7 @@
           </div>
         </div>
         <p class="hint" id="esp-music-title-preview">标题行预览：—</p>
-        <p class="hint">播放音乐且有 LRC 歌词时显示在第一行，与上面的电台标题模板相互独立。动态值用 <b>{name}</b>（歌名）、<b>{artist}</b>（歌手）、<b>{album}</b>（专辑）；留空回落默认 <b>{name}</b>。空字段连接符与空括号自动清理，超宽自动跑马灯。</p>
+        <p class="hint">播放音乐且有 LRC 歌词时显示在第一行，与上面的电台标题模板相互独立。动态值用 <b>{name}</b>（歌名）、<b>{artist}</b>（歌手）、<b>{album}</b>（专辑）与 <b>{time:格式}</b>（设备服务时区时间）：HH=24 小时、hh=12 小时、A=上午/下午、a=AM/PM、yyyy/MM/dd/mm/ss。留空回落默认 <b>{name}</b>。空字段连接符与空括号自动清理，超宽自动跑马灯。</p>
       </div>
       <div class="esp-section">
         <h4>②b 状态栏 <span class="tag">本页独立</span></h4>
@@ -1716,11 +1725,11 @@
     });
     $('esp-radio-title-pick')?.addEventListener('click', () => espPickRadioTitleToken(radioTitleInput));
     refreshRadioTitlePreview();
-    // 音乐歌词页标题行（设备级、与电台独立）：预览用真实歌曲元数据结构与服务端同构渲染。
+    // 音乐歌词页标题行（设备级、与电台独立）：预览用真实歌曲元数据与设备服务时区，与服务端同构渲染。
     const musicTitleInput = $('esp-music-title-tpl');
     const refreshMusicTitlePreview = () => {
       const tpl = espDevDraft.musicTitleTpl || '';
-      const rendered = espRenderMusicTitle(tpl);
+      const rendered = espRenderMusicTitle(tpl, espDevDraft.espTimezone);
       $('esp-music-title-preview').innerHTML = `标题行预览：<b style="white-space:pre-wrap">${esc(rendered)}</b>${tpl ? '' : '（当前使用全局默认）'}`;
     };
     musicTitleInput?.addEventListener('input', (event) => {

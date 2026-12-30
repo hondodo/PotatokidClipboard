@@ -2425,10 +2425,10 @@ function attachAdmin(app, options = {}) {
                 tzMin: machine.espTimezone,
             });
         },
-        // 音乐歌词页标题行：按设备独立模板 + 歌曲元数据渲染，与电台模板互不干扰。
+        // 音乐歌词页标题行：按设备独立模板 + 歌曲元数据与服务时区时间渲染，与电台模板互不干扰。
         musicTitleHead: (id, track) => {
             const machine = readMachines()[id] || {};
-            return espMusicTitle.renderMusicTitle(machine.espMusicTitleTpl, track);
+            return espMusicTitle.renderMusicTitle(machine.espMusicTitleTpl, track, { tzMin: machine.espTimezone });
         },
     });
     const scheduleFile = path.join(adminDir, 'playback-schedule.json');
