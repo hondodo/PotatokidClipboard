@@ -62,6 +62,7 @@
       <button class="tab" type="button" data-tab="music">我的音乐</button>
       <button class="tab" type="button" data-tab="radio">广播电台</button>
       <button class="tab" type="button" data-tab="config">配置</button>
+      <button class="tab" type="button" data-tab="wecom">微信推送</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -1295,6 +1296,80 @@
         </div>
       </div>
     </section>
+
+    <section id="tab-wecom" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>微信推送</h2>
+          <p>ESP 主机录音上传成功后，按「设备 → 家人」配置推送文字提醒与公网收听链接到家人微信。固件无需改动。</p>
+          <p class="hint">通道为企业微信自建应用 + 微信插件：家人在个人微信扫码关注插件即可收消息，不用装企业微信 App。Secret 仅保存在服务端、页面打码显示。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="wc-reload-btn" type="button">重新加载</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <h3>企业微信应用</h3>
+        <p class="hint">企业 ID 在「我的企业 → 企业信息」底部；AgentID / Secret 在「应用管理 → 自建 → 留言提醒」详情。企业可信 IP 填 8.163.140.176。</p>
+        <label class="inline-check"><input id="wc-enabled" type="checkbox"> 启用微信推送</label>
+        <div class="esp-field-row"><label for="wc-corp">企业 ID</label>
+          <input id="wc-corp" type="text" autocomplete="off" placeholder="ww...">
+        </div>
+        <div class="esp-field-row"><label for="wc-agent">AgentID</label>
+          <input id="wc-agent" type="text" autocomplete="off" placeholder="1000002">
+        </div>
+        <div class="esp-field-row"><label for="wc-secret">Secret</label>
+          <input id="wc-secret" type="password" autocomplete="off" placeholder="留空表示不修改已保存的密钥">
+        </div>
+        <p class="hint" id="wc-secret-status">—</p>
+        <div class="esp-field-row"><label for="wc-token">回调 Token</label>
+          <input id="wc-token" type="text" autocomplete="off">
+        </div>
+        <div class="esp-field-row"><label for="wc-aeskey">EncodingAESKey</label>
+          <input id="wc-aeskey" type="text" autocomplete="off">
+        </div>
+        <p class="hint">回调凭证须与企微「接收消息服务器 URL」保存的值一致，用于解锁企业可信 IP；已默认填好，一般无需改动。</p>
+        <p class="hint" id="wc-status">—</p>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button class="btn small primary" id="wc-save" type="button">保存应用配置</button>
+          <select id="wc-test-recipient" class="btn small" style="min-width:150px"></select>
+          <button class="btn small" id="wc-test" type="button">测试发送</button>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div class="panel-head">
+          <div>
+            <h3>家人接收人</h3>
+            <p class="hint">UserID 是企微通讯录成员的「账号」（大小写敏感）；家人用个人微信扫「微信插件」二维码后即可收消息。</p>
+          </div>
+          <div class="panel-actions">
+            <button class="btn small primary" id="wc-add-recipient" type="button">新增接收人</button>
+          </div>
+        </div>
+        <div id="wc-recipients"></div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px">
+        <div class="panel-head">
+          <div>
+            <h3>ESP 主机 → 接收人</h3>
+            <p class="hint">测试阶段为每台 ESP 主机固定指定一位家人。仅在镜像成功拿到公网收听直链时推送；未指定则不推送。</p>
+          </div>
+          <div class="panel-actions">
+            <button class="btn small primary" id="wc-save-targets" type="button">保存主机映射</button>
+          </div>
+        </div>
+        <div id="wc-targets"></div>
+      </div>
+
+      <div class="card">
+        <h3>推送记录</h3>
+        <p class="hint">最近 30 条成功 / 失败记录，便于排查 60020（可信 IP）、81013（可见范围 / UserID）、40001（Secret）、无公网链接等问题。</p>
+        <div id="wc-logs"></div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -1322,8 +1397,9 @@
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
   <script src="admin_js/19-radio.js?v=20261228subpreview"></script>
-  <script src="admin_js/98-navigation.js?v=20261216radionav"></script>
-  <script src="admin_js/99-boot.js?v=20261216radio1"></script>
+  <script src="admin_js/20-wecom.js?v=20261230wecom1"></script>
+  <script src="admin_js/98-navigation.js?v=20261230wecomnav"></script>
+  <script src="admin_js/99-boot.js?v=20261230wecom1"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

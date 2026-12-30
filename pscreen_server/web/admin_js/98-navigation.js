@@ -6,7 +6,7 @@ const adminNavGroups = [
   { id: 'devices', name: '硬件设备', tabs: ['users', 'device-placements', 'ha-devices', 'ha-entities', 'esp-devices', 'device-rules'] },
   { id: 'content', name: '内容与屏幕', tabs: ['layouts', 'programs', 'music', 'radio', 'parental'] },
   { id: 'intelligence', name: '智能与语音', tabs: ['smart', 'reminders', 'ai-reply', 'kws'] },
-  { id: 'settings', name: '系统设置', tabs: ['config'] },
+  { id: 'settings', name: '系统设置', tabs: ['config', 'wecom'] },
 ];
 let adminNavReady = false;
 let adminNavSaved = {};

@@ -7,7 +7,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'reminders', 'kws', 'ai-reply', 'music', 'radio', 'config'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'reminders', 'kws', 'ai-reply', 'music', 'radio', 'config', 'wecom'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -89,6 +89,11 @@
     // 配置：HA 连接 / 天气 / 转发服务，首次进入拉一次。
     if (tab === 'config') {
       loadSettings();
+    }
+    // 微信推送：每次进入刷新配置、主机映射与推送记录。
+    if (tab === 'wecom') {
+      bindWecomOnce();
+      loadWecom();
     }
   }
 

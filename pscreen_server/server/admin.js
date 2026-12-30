@@ -6077,11 +6077,13 @@ function attachAdmin(app, options = {}) {
                 writeAudioIndex(index);
             }
             // 转发到 yuntu，成功后删本地；失败保留本地兜底。
+            let fileUrl = '';
             if (forward && readYuntuConfig().audioEnabled) {
                 try {
                     const result = await forward.mirrorAndWait(
                         path.join(espAudioDir, name), `esp_audio/${safeId}/${name}`);
                     if (result && result.id) {
+                        fileUrl = yuntuAudioUrl(result.id);
                         const index = readAudioIndex();
                         const prev = index[`${safeId}/${name}`] || {};
                         index[`${safeId}/${name}`] = Object.assign(prev, { id: result.id, ts: nowMs() });
