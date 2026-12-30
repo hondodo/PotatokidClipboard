@@ -127,7 +127,7 @@ async function editPlaybackSchedules(editId = '') {
 async function refreshMusicLibrary() {
   musicLibrary = await api('/api/admin/music');
   const box = document.getElementById('music-library-content'); if (!box) return;
-  box.innerHTML = `<button class="btn" id="music-schedules">管理定时播放</button><h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).some(w => w.includes('乱码')) ? '字段可能乱码，点编辑查看' : (t.metadataWarnings || []).length ? '有导入提示 · 点编辑查看' : '')}</span><span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
+  box.innerHTML = `<button class="btn" id="music-schedules">管理定时播放</button><h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).some(w => w.includes('乱码')) ? '字段可能乱码，点编辑查看' : (t.metadataWarnings || []).length ? '有导入提示 · 点编辑查看' : '')}</span>${t.hasLyric ? '<span title="已绑定 LRC 歌词，播放时屏上显示" style="color:var(--status-success)">♪ 歌词</span>' : ''}<span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-track-lyric="${t.id}">${t.hasLyric ? '歌词' : '绑定歌词'}</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
     <h4>播放列表</h4>${musicLibrary.playlists.map(p => `<div style="margin:8px 0"><b>${esc(p.name)}</b> · ${p.tracks.length}首 <button class="btn small" data-playlist-edit="${p.id}">编辑及排序</button> <button class="btn small" data-m-del="playlists/${p.id}">删除</button></div>`).join('') || '<p>尚无列表</p>'}`;
   box.querySelector('#music-schedules').onclick = () => editPlaybackSchedules();
   box.querySelectorAll('[data-m-del]').forEach(el => el.onclick = async () => {
@@ -139,6 +139,11 @@ async function refreshMusicLibrary() {
     const t = musicLibrary.tracks.find(t => t.id === el.dataset.trackEdit);
     editMusicTrack(t);
   });
+  box.querySelectorAll('[data-track-lyric]').forEach(el => el.onclick = () => {
+    const t = musicLibrary.tracks.find(v => v.id === el.dataset.trackLyric);
+    if (t) pickTrackLyric(t);
+  });
+  refreshLyricsSummary().catch(() => {});
 }
 function editMusicTrack(t) {
   const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.style.cssText = 'z-index:10050;display:flex;align-items:center;justify-content:center';
@@ -393,4 +398,216 @@ document.getElementById('music-upload')?.addEventListener('submit', e => {
   e.preventDefault();
   uploadMusicBatch(musicUploads.filter(x => (x.status === '等待上传' || x.failed) && !(musicSkipDuplicates && x.dup)));
 });
-window.addEventListener('beforeunload', e => { if (musicUploading) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', e => { if (musicUploading || lyricUploading) { e.preventDefault(); e.returnValue = ''; } });
+
+// ===== LRC 歌词池：全量上传、自动匹配、手动绑定、歌曲列表歌词标记 =====
+let lyricUploads = [], lyricUploading = false, lyricUploadCompleted = 0;
+async function refreshLyricsSummary() {
+  const box = document.getElementById('lyrics-summary'); if (!box) return;
+  const d = await api('/api/admin/music/lyrics');
+  box.textContent = `已入库 ${d.total} 份 · 已匹配 ${d.bound} 首 · 未匹配 ${d.unbound} 份`;
+}
+function renderLyricUploads() {
+  const box = document.getElementById('lyrics-upload-queue'); if (!box) return;
+  const rows = lyricUploads.map((x, i) => `<div style="margin:6px 0"><b>${esc(x.file.name)}</b> — ${esc(x.status)} ${x.failed ? `<button class="btn small" type="button" data-lrc-retry="${i}" ${lyricUploading ? 'disabled' : ''}>重试</button>` : ''}</div>`).join('');
+  box.innerHTML = `<p>已完成 ${lyricUploadCompleted} 份，剩余 ${lyricUploads.length} 份；成功项自动移出。</p>${rows}`;
+  box.querySelectorAll('[data-lrc-retry]').forEach(b => b.onclick = () => uploadLyricsBatch([lyricUploads[Number(b.dataset.lrcRetry)]]));
+}
+async function uploadLyricsBatch(items) {
+  if (lyricUploading || !items.length) return;
+  lyricUploading = true;
+  const form = document.getElementById('lyrics-upload');
+  form.querySelectorAll('input,button').forEach(el => el.disabled = true);
+  try {
+    for (let i = 0; i < items.length; i += 200) {
+      const batch = items.slice(i, i + 200);
+      batch.forEach(x => { x.failed = false; x.status = '上传并匹配中'; });
+      renderLyricUploads();
+      const data = new FormData(); batch.forEach(x => data.append('files', x.file, x.file.name));
+      let result;
+      try {
+        const r = await fetch('/api/admin/music/lyrics/upload', { method: 'POST', body: data, credentials: 'same-origin' });
+        const j = await r.json();
+        if (!r.ok || j.code !== 0) throw new Error(j.msg || j.message || '上传失败');
+        result = j;
+      } catch (e) {
+        batch.forEach(x => { x.failed = true; x.status = '失败：' + e.message; });
+        renderLyricUploads();
+        continue;
+      }
+      lyricUploadCompleted += result.added + result.updated;
+      lyricUploads = lyricUploads.filter(x => !batch.includes(x));
+      renderLyricUploads();
+    }
+    await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]);
+    toast('歌词上传完成，已自动匹配当前曲库', 'ok');
+  } finally {
+    lyricUploading = false;
+    form.querySelectorAll('input,button').forEach(el => el.disabled = false);
+    form.querySelector('input[type="file"]').value = '';
+    renderLyricUploads();
+  }
+}
+document.querySelector('#lyrics-upload input[type="file"]')?.addEventListener('change', e => {
+  lyricUploads.push(...Array.from(e.target.files).map(file => ({ file, status: '等待上传', failed: false })));
+  renderLyricUploads();
+});
+document.getElementById('lyrics-upload')?.addEventListener('submit', e => {
+  e.preventDefault();
+  uploadLyricsBatch(lyricUploads.filter(x => !x.failed || x.status.startsWith('失败')));
+});
+
+function lyricDialog(title, hint, zIndex, wide = false) {
+  const overlay = document.createElement('div');
+  overlay.className = 'overlay'; overlay.style.zIndex = String(zIndex);
+  document.body.appendChild(overlay);
+  overlay.innerHTML = `<div class="card dialog${wide ? ' wide' : ''}" role="dialog" aria-modal="true">
+    <div class="dialog-head"><h3>${esc(title)}</h3><button class="icon-btn" type="button" data-close aria-label="关闭">×</button></div>
+    <div class="dialog-body">${hint ? `<p class="hint">${esc(hint)}</p>` : ''}<div data-content></div></div>
+    <div class="dialog-foot"><button class="btn" data-close>关闭</button></div>
+  </div>`;
+  overlay.querySelectorAll('[data-close]').forEach(b => b.onclick = () => overlay.remove());
+  return overlay;
+}
+async function previewLyric(id) {
+  let d; try { d = await api('/api/admin/music/lyrics/' + encodeURIComponent(id) + '/text'); }
+  catch (e) { toast(e.message, 'err'); return; }
+  const overlay = lyricDialog(d.filename, '服务端解码后的 UTF-8 歌词正文，与设备显示的文案来源一致。', 10070, true);
+  const pre = document.createElement('pre');
+  pre.style.cssText = 'margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:60vh;overflow:auto';
+  pre.textContent = d.text;
+  overlay.querySelector('[data-content]').appendChild(pre);
+}
+// 给一份歌词挑一首歌绑定
+function pickLyricTrack(item, onDone) {
+  const tracks = (musicLibrary.tracks || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || '', 'zh-CN'));
+  const overlay = lyricDialog('绑定歌词到歌曲', `歌词文件：${item.filename}。若目标歌曲已有歌词，原歌词会解绑并回到未匹配池。`, 10060, true);
+  const content = overlay.querySelector('[data-content]');
+  const search = document.createElement('input'); search.placeholder = '搜索歌曲名 / 歌手'; search.style.cssText = 'width:100%;box-sizing:border-box';
+  const list = document.createElement('div'); list.style.cssText = 'display:grid;gap:6px;margin-top:8px;max-height:55vh;overflow:auto';
+  content.append(search, list);
+  const render = () => {
+    const q = search.value.trim().toLocaleLowerCase();
+    list.innerHTML = tracks.filter(t => [t.name, t.artist, t.album].filter(Boolean).join(' ').toLocaleLowerCase().includes(q))
+      .map(t => `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--line)"><span>${esc([t.name, t.artist].filter(Boolean).join(' · '))}${t.hasLyric ? ' <span class="hint">（当前已有歌词）</span>' : ''}</span><button class="btn small primary" data-bind="${esc(t.id)}">绑定到这首</button></div>`).join('') || '<p class="hint">没有匹配的歌曲</p>';
+    list.querySelectorAll('[data-bind]').forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api('/api/admin/music/lyrics/bind', { method: 'POST', body: JSON.stringify({ id: item.id, trackId: b.dataset.bind }) });
+        overlay.remove();
+        toast('歌词已绑定，歌曲列表会显示「♪ 歌词」', 'ok');
+        await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]);
+        if (onDone) await onDone();
+      } catch (e) { toast(e.message, 'err'); b.disabled = false; }
+    });
+  };
+  search.oninput = render; render(); search.focus();
+}
+// 给一首歌挑一份未绑定歌词（或从歌曲行点「绑定歌词」进入）
+async function pickTrackLyric(track) {
+  let d; try { d = await api('/api/admin/music/lyrics'); }
+  catch (e) { toast(e.message, 'err'); return; }
+  const boundItem = (d.items || []).find(it => it.trackId === track.id);
+  const overlay = lyricDialog(track.hasLyric ? `《${track.name}》的歌词` : `为《${track.name}》绑定歌词`,
+    track.hasLyric ? '这首歌已绑定歌词；可在下方改绑其他未匹配歌词，或先解绑。' : '选择一份未匹配的歌词绑定到这首歌；播放时屏上就会显示对应句子。', 10060, true);
+  const content = overlay.querySelector('[data-content]');
+  if (boundItem) {
+    const cur = document.createElement('div');
+    cur.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)';
+    cur.innerHTML = `<b>当前歌词：${esc(boundItem.filename)}</b> <span class="hint">${boundItem.lines} 行</span><button class="btn small" data-preview="${esc(boundItem.id)}">预览</button><button class="btn small" data-unbind="${esc(boundItem.id)}">解绑</button>`;
+    content.appendChild(cur);
+    cur.querySelector('[data-preview]').onclick = () => previewLyric(boundItem.id);
+    cur.querySelector('[data-unbind]').onclick = async () => {
+      try {
+        await api('/api/admin/music/lyrics/bind', { method: 'POST', body: JSON.stringify({ id: boundItem.id, trackId: null }) });
+        overlay.remove(); await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]); toast('已解绑，歌词仍保留在池中', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+  const search = document.createElement('input'); search.placeholder = '搜索未匹配歌词文件名 / 歌手 / 歌名'; search.style.cssText = 'width:100%;box-sizing:border-box;margin-top:8px';
+  const list = document.createElement('div'); list.style.cssText = 'display:grid;gap:6px;margin-top:8px;max-height:50vh;overflow:auto';
+  content.append(search, list);
+  const candidates = (d.items || []).filter(it => !it.trackId);
+  const render = () => {
+    const q = search.value.trim().toLocaleLowerCase();
+    const rows = candidates.filter(it => [it.filename, it.artist, it.title].filter(Boolean).join(' ').toLocaleLowerCase().includes(q));
+    list.innerHTML = rows.slice(0, 200).map(it => `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--line)"><span>${esc(it.filename)} <span class="hint">${it.lines} 行</span></span><span style="display:flex;gap:6px"><button class="btn small" data-preview="${esc(it.id)}">预览</button><button class="btn small primary" data-pick="${esc(it.id)}">绑定到这首</button></span></div>`).join('')
+      + (rows.length > 200 ? `<p class="hint">仅显示前 200 份，输入关键词缩小范围（共 ${rows.length} 份未匹配）</p>` : '')
+      || '<p class="hint">没有未匹配的歌词；可先在上方批量上传 .lrc</p>';
+    list.querySelectorAll('[data-preview]').forEach(b => b.onclick = () => previewLyric(b.dataset.preview));
+    list.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await api('/api/admin/music/lyrics/bind', { method: 'POST', body: JSON.stringify({ id: b.dataset.pick, trackId: track.id }) });
+        overlay.remove(); await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]); toast('歌词已绑定，播放时屏上显示', 'ok');
+      } catch (e) { toast(e.message, 'err'); b.disabled = false; }
+    });
+  };
+  search.oninput = render; render(); search.focus();
+}
+// 歌词池管理弹窗：查看匹配状态、预览、手动绑定、解绑、删除、重新自动匹配
+async function openLyricsManager() {
+  let data; try { data = await api('/api/admin/music/lyrics'); }
+  catch (e) { toast(e.message, 'err'); return; }
+  const overlay = lyricDialog('LRC 歌词池', '按「歌手 - 歌名」自动匹配；未匹配的歌词可手动选择目标歌曲，或等后续曲库新增同名歌曲时自动命中。', 10050, true);
+  overlay.querySelector('.dialog-foot').insertAdjacentHTML('afterbegin', '<button class="btn" type="button" data-auto-match>重新自动匹配</button>');
+  const content = overlay.querySelector('[data-content]');
+  const bar = document.createElement('div');
+  bar.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  const search = document.createElement('input'); search.placeholder = '搜索歌词文件名 / 歌手 / 歌名 / 已绑定歌曲'; search.style.cssText = 'flex:1 0 180px';
+  const filter = document.createElement('select');
+  filter.innerHTML = '<option value="all">全部</option><option value="unbound">未匹配</option><option value="bound">已绑定</option>';
+  const count = document.createElement('span'); count.className = 'hint';
+  const list = document.createElement('div'); list.style.cssText = 'margin-top:8px;max-height:52vh;overflow:auto';
+  bar.append(search, filter, count); content.append(bar, list);
+  const trackName = id => (data.tracks || []).find(t => t.id === id);
+  const render = () => {
+    const q = search.value.trim().toLocaleLowerCase();
+    const rows = (data.items || []).filter(it => {
+      if (filter.value === 'bound' && !it.trackId) return false;
+      if (filter.value === 'unbound' && it.trackId) return false;
+      const bound = it.trackId ? trackName(it.trackId) : null;
+      return [it.filename, it.artist, it.title, bound && bound.name, bound && bound.artist].filter(Boolean).join(' ').toLocaleLowerCase().includes(q);
+    });
+    count.textContent = `显示 ${rows.length} / 共 ${data.items.length} 份（已绑定 ${data.bound}，未匹配 ${data.unbound}）`;
+    list.innerHTML = rows.slice(0, 300).map(it => {
+      const bound = it.trackId ? trackName(it.trackId) : null;
+      return `<div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:6px 0;border-bottom:1px solid var(--line)">
+        <span>${esc(it.filename)} <span class="hint">${it.lines} 行</span> ${bound ? `<span style="color:var(--status-success)">→ ${esc([bound.name, bound.artist].filter(Boolean).join(' · '))}（${esc(it.match || 'auto')}）</span>` : '<span class="hint">未匹配</span>'}</span>
+        <span style="display:flex;gap:6px"><button class="btn small" data-preview="${esc(it.id)}">预览</button><button class="btn small" data-bind="${esc(it.id)}">${it.trackId ? '改绑' : '手动绑定'}</button>${it.trackId ? `<button class="btn small" data-unbind="${esc(it.id)}">解绑</button>` : ''}<button class="btn small" data-del="${esc(it.id)}">删除</button></span>
+      </div>`;
+    }).join('') + (rows.length > 300 ? `<p class="hint">仅显示前 300 份，输入关键词缩小范围</p>` : '') || '<p class="hint">暂无符合条件的歌词</p>';
+    list.querySelectorAll('[data-preview]').forEach(b => b.onclick = () => previewLyric(b.dataset.preview));
+    list.querySelectorAll('[data-bind]').forEach(b => b.onclick = () => {
+      const item = data.items.find(it => it.id === b.dataset.bind);
+      if (item) pickLyricTrack(item, async () => { data = await api('/api/admin/music/lyrics'); render(); });
+    });
+    list.querySelectorAll('[data-unbind]').forEach(b => b.onclick = async () => {
+      try {
+        await api('/api/admin/music/lyrics/bind', { method: 'POST', body: JSON.stringify({ id: b.dataset.unbind, trackId: null }) });
+        data = await api('/api/admin/music/lyrics'); render();
+        await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]); toast('已解绑', 'ok');
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    list.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+      const item = data.items.find(it => it.id === b.dataset.del);
+      if (!confirm(`确定删除歌词「${item.filename}」？`)) return;
+      try {
+        await api('/api/admin/music/lyrics/' + encodeURIComponent(b.dataset.del), { method: 'DELETE' });
+        data = await api('/api/admin/music/lyrics'); render();
+        await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+  };
+  search.oninput = render; filter.onchange = render;
+  overlay.querySelector('[data-auto-match]').onclick = async () => {
+    try {
+      const r = await api('/api/admin/music/lyrics/auto-match', { method: 'POST', body: JSON.stringify({}) });
+      data = await api('/api/admin/music/lyrics'); render();
+      await Promise.all([refreshMusicLibrary(), refreshLyricsSummary()]);
+      toast('已自动匹配 ' + r.matched + ' 首新歌', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  };
+  render(); search.focus();
+}
+document.getElementById('lyrics-manage')?.addEventListener('click', () => openLyricsManager());

@@ -921,6 +921,13 @@
         <form id="music-upload" style="display:flex;gap:8px;flex-wrap:wrap"><input name="file" type="file" accept="audio/*" multiple required><button class="btn primary" type="submit">开始批量上传</button></form>
         <div id="music-upload-queue" aria-live="polite"></div>
       </div>
+      <div class="card" style="margin-bottom:12px">
+        <h3>LRC 歌词池</h3>
+        <p class="hint">可先批量上传全部 .lrc，再慢慢往曲库加歌：歌手与歌名匹配上的会自动绑定，歌曲列表显示「有歌词」图标；未匹配的留在池里，后续新歌自动重试，也可手动选择歌曲绑定。播放时如当前曲目有歌词，屏上显示当前句及上下文，无需额外设置。</p>
+        <form id="lyrics-upload" style="display:flex;gap:8px;flex-wrap:wrap"><input name="files" type="file" accept=".lrc" multiple required><button class="btn primary" type="submit">批量上传歌词</button></form>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><button class="btn" id="lyrics-manage" type="button">管理歌词 / 手动绑定</button><span class="hint" id="lyrics-summary"></span></div>
+        <div id="lyrics-upload-queue" aria-live="polite"></div>
+      </div>
       <div class="card">
         <div style="margin:12px 0"><button class="btn" id="music-refresh" type="button">刷新音乐库</button> <button class="btn primary" id="music-new-list" type="button">新建播放列表</button></div>
         <div id="music-library-content"></div>
@@ -1311,7 +1318,7 @@
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261224fixedgain"></script>
   <script src="admin_js/15-ai-reply.js?v=20261229catalog"></script>
-  <script src="admin_js/16-music.js?v=20261229playtoggle2"></script>
+  <script src="admin_js/16-music.js?v=20261230lyrics1"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
   <script src="admin_js/19-radio.js?v=20261228subpreview"></script>
