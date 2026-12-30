@@ -11,6 +11,7 @@
 
 const crypto = require('crypto');
 const https = require('https');
+const express = require('express');
 
 const WECOM_API = 'qyapi.weixin.qq.com';
 // 回调验签默认凭证：后台未配置时用于解锁「企业可信 IP」，须与企微后台「接收消息服务器 URL」处填的一致。
@@ -59,6 +60,17 @@ function httpPostJson(url, data) {
     });
 }
 
+/** 极简 XML 字段提取（企微回调 XML 结构固定，不引入额外依赖）。 */
+function xmlField(xml, tag) {
+    const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(String(xml || ''));
+    if (!m) return '';
+    return m[1]
+        .replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, '$1')
+        .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&');
+}
+
 /** 企业微信回调消息解密（AES-256-CBC，PKCS7，16 字节随机前缀 + 4 字节长度 + 消息 + corpId）。 */
 function decryptEchostr(token, encodingAesKey, echostr, msgSignature, timestamp, nonce) {
     const sign = crypto.createHash('sha1')
@@ -90,6 +102,8 @@ function attachWecomPush(app, options = {}) {
     const linkFile = require('path').join(adminDir, 'wecom_links.json');
     const MAX_LOGS = 80;
     let tokenCache = { token: '', expiresAt: 0 };
+    let onMessage = null;
+    const seenMessages = new Map(); // MsgId -> 到达时间，企微重试去重
 
     function read() {
         const raw = readJson(configFile, {});
@@ -194,8 +208,80 @@ function attachWecomPush(app, options = {}) {
         }
     });
 
-    // 成员通过微信插件回复时的回调：本期单向推送，收下即可，不回内容。
-    app.post('/api/wecom/verify', (req, res) => res.type('text/plain').send(''));
+    /** 下载企微临时素材（语音 AMR 等），返回 { buffer, contentType }。 */
+    function downloadMedia(mediaId) {
+        return getAccessToken(false).then((token) => new Promise((resolve, reject) => {
+            const url = `https://${WECOM_API}/cgi-bin/media/get?access_token=${encodeURIComponent(token)}`
+                + `&media_id=${encodeURIComponent(mediaId)}`;
+            const req = https.get(url, { timeout: 15000 }, (res) => {
+                const chunks = [];
+                res.on('data', (c) => chunks.push(c));
+                res.on('end', () => {
+                    const buf = Buffer.concat(chunks);
+                    const ct = String(res.headers['content-type'] || '');
+                    if (/application\/json/i.test(ct)) {
+                        try {
+                            const j = JSON.parse(buf.toString('utf8'));
+                            return reject(new Error(`下载素材失败: ${j.errcode} ${j.errmsg || ''}`));
+                        } catch (_) { /* 落到下面 */ }
+                    }
+                    if (!buf.length) return reject(new Error('素材为空'));
+                    return resolve({ buffer: buf, contentType: ct });
+                });
+            });
+            req.on('timeout', () => req.destroy(new Error('下载素材超时')));
+            req.on('error', reject);
+        }));
+    }
+
+    // 成员通过微信插件回复时的回调：解密后异步交给 onMessage 转成设备留言，
+    // 必须 5 秒内回空串，否则企微会重试（用 MsgId 去重）。
+    app.post('/api/wecom/verify', express.text({ type: '*/*', limit: '1mb' }), (req, res) => {
+        const cfg = read();
+        const q = req.query || {};
+        try {
+            const body = String(req.body || '');
+            const enc = xmlField(body, 'Encrypt');
+            if (!enc) throw new Error('缺少 Encrypt 字段');
+            const out = decryptEchostr(cfg.token, cfg.encodingAesKey, enc,
+                String(q.msg_signature || ''), String(q.timestamp || ''), String(q.nonce || ''));
+            const xml = out.message;
+            const msgType = xmlField(xml, 'MsgType');
+            const msgId = xmlField(xml, 'MsgId') || `${xmlField(xml, 'FromUserName')}_${xmlField(xml, 'CreateTime')}`;
+            if (seenMessages.has(msgId)) {
+                return res.type('text/plain').send('');
+            }
+            seenMessages.set(msgId, Date.now());
+            if (seenMessages.size > 500) {
+                for (const [k, t] of seenMessages) if (Date.now() - t > 3600000) seenMessages.delete(k);
+            }
+            const fromUser = xmlField(xml, 'FromUserName');
+            const recipients = Array.isArray(cfg.recipients) ? cfg.recipients : [];
+            const recipient = recipients.find((r) => r.userId === fromUser);
+            const deviceIds = [];
+            if (recipient) {
+                for (const [deviceId, rid] of Object.entries(cfg.targets || {})) {
+                    if (rid === recipient.id) deviceIds.push(deviceId);
+                }
+            }
+            const text = xmlField(xml, 'Content').trim();
+            const mediaId = xmlField(xml, 'MediaId');
+            const format = xmlField(xml, 'Format') || 'amr';
+            logEvent('incoming', { msgType, fromUser, deviceIds: deviceIds.length, text: text.slice(0, 40), hasMedia: !!mediaId });
+            if (onMessage && deviceIds.length && (msgType === 'text' || msgType === 'voice')) {
+                Promise.resolve().then(() => onMessage({
+                    msgType, text, mediaId, format, fromUser, deviceIds,
+                    recipientName: recipient ? recipient.name : '',
+                })).catch((err) => {
+                    logEvent('error', { label: 'incoming', fromUser, error: err.message });
+                });
+            }
+            return res.type('text/plain').send('');
+        } catch (e) {
+            logEvent('verify', { ok: false, error: e.message });
+            return res.status(400).type('text/plain').send('verify failed');
+        }
+    });
 
     // 后台配置：Secret 只回显脱敏值，留空保存表示不改。
     app.get('/api/admin/wecom/config', requireAdmin, (req, res) => {
@@ -297,7 +383,10 @@ function attachWecomPush(app, options = {}) {
         return !!(recipientId && (cfg.recipients || []).some((r) => r.id === recipientId));
     }
 
-    return { notifyRecording, hasTarget, read, sendText, codeForDevice, deviceForCode };
+    return {
+        notifyRecording, hasTarget, read, sendText, codeForDevice, deviceForCode, downloadMedia,
+        setOnMessage(fn) { onMessage = fn; },
+    };
 }
 
 module.exports = { attachWecomPush, decryptEchostr };

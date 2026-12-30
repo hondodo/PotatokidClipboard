@@ -17,6 +17,7 @@ const path = require('path');
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
+const { execFile } = require('child_process');
 const multer = require('multer');
 const express = require('express');
 const definds = require('./definds');
@@ -2593,6 +2594,26 @@ function attachAdmin(app, options = {}) {
             cityById: (id) => espSys.cityById(id),
             readCities: () => espSys.readCities(),
         },
+    });
+
+    // 微信「留言通知」会话里的文字/语音回复 → 变成设备的一条未读留言：
+    // 文字走现有 Azure/百炼 TTS 合成 MP3；语音下载企微临时素材后 ffmpeg 转 24k 单声道 MP3。
+    wecomPush.setOnMessage(async (msg) => {
+        const label = msg.msgType === 'voice' ? '微信语音' : '微信文字';
+        for (const id of msg.deviceIds) {
+            let buf = null;
+            if (msg.msgType === 'text') {
+                const text = String(msg.text || '').slice(0, 500);
+                if (!text) continue;
+                buf = await aiReply.speak(text);
+            } else {
+                const media = await wecomPush.downloadMedia(msg.mediaId);
+                const fmt = String(msg.format || 'amr').toLowerCase().replace(/[^a-z0-9]/g, '') || 'amr';
+                buf = await convertAudioToMp3(media.buffer, fmt);
+            }
+            const out = appendWecomInboxMessage(id, buf, 'mp3', label, msg.fromUser || 'wechat');
+            console.log(`[wecom] ${label}已转设备留言 device=${id} msg=${out.id} size=${buf.length}`);
+        }
     });
 
     // 节目编辑：全局一份，仅 admin 可读写。数据目录沿用线上 screen/datas。
@@ -9446,6 +9467,81 @@ function attachAdmin(app, options = {}) {
             inbox,
         }, 'ok');
     });
+    /** 微信侧（留言板 H5 / 企微会话回复）统一写入设备持久收件箱。 */
+    function appendWecomInboxMessage(id, buf, ext, label, from, ms) {
+        const msgId = crypto.randomBytes(6).toString('hex');
+        const file = `inbox_${msgId}.${ext}`;
+        try { fs.writeFileSync(path.join(espInboxDir, file), buf); }
+        catch (error) { throw new Error(`保存失败：${error.message}`); }
+        // 24k 48kbps mono mp3 ≈ 6000 字节/秒；没传真实时长时按体积估算，避免列表显示 0 秒。
+        const durationMs = Number(ms) > 0 ? Number(ms)
+            : (ext === 'mp3' ? Math.round(buf.length * 1000 / 6000) : 0);
+        const map = readInbox();
+        const list = Array.isArray(map[id]) ? map[id] : [];
+        list.push({
+            id: msgId,
+            file,
+            fileUrl: '',
+            name: label,
+            from: from || 'wechat',
+            size: buf.length,
+            durationMs,
+            createdAt: nowMs(),
+            read: false,
+        });
+        while (list.length > ESP_INBOX_KEEP) {
+            const old = list.shift();
+            if (old && ESP_INBOX_FILE_RE.test(old.file || '')) {
+                try { fs.rmSync(path.join(espInboxDir, old.file), { force: true }); } catch (_) { /* 忽略 */ }
+            }
+        }
+        map[id] = list;
+        writeInbox(map);
+        notifyInboxChanged(id);
+        return { id: msgId, unread: list.filter((it) => !it.read).length };
+    }
+
+    /** 优先用独立目录的 ffmpeg-static，避免给生产机装 150 个 apt 依赖。 */
+    function ffmpegBinary() {
+        if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+        for (const mod of [
+            path.join(path.dirname(__dirname), 'ffmpeg-bin', 'node_modules', 'ffmpeg-static'),
+            'ffmpeg-static',
+        ]) {
+            try {
+                const bin = require(mod);
+                if (bin && fs.existsSync(bin)) return bin;
+            } catch (_) { /* 继续找 */ }
+        }
+        return 'ffmpeg';
+    }
+
+    /** 企微语音素材（AMR/SILK 等）转 24k 单声道 48kbps MP3，与设备播放链路一致。 */
+    function convertAudioToMp3(buf, ext) {
+        return new Promise((resolve, reject) => {
+            const tmp = require('os').tmpdir();
+            const src = path.join(tmp, `wecom_in_${crypto.randomBytes(6).toString('hex')}.${ext}`);
+            const dst = path.join(tmp, `wecom_out_${crypto.randomBytes(6).toString('hex')}.mp3`);
+            try { fs.writeFileSync(src, buf); }
+            catch (e) { return reject(e); }
+            execFile(ffmpegBinary(), ['-y', '-loglevel', 'error', '-i', src,
+                '-ac', '1', '-ar', '24000', '-b:a', '48k', dst],
+            { timeout: 30000 }, (err) => {
+                try { fs.rmSync(src, { force: true }); } catch (_) { /* 忽略 */ }
+                if (err) {
+                    try { fs.rmSync(dst, { force: true }); } catch (_) { /* 忽略 */ }
+                    return reject(new Error(`语音转码失败: ${err.message}`));
+                }
+                try {
+                    const out = fs.readFileSync(dst);
+                    fs.rmSync(dst, { force: true });
+                    if (out.length < 100) return reject(new Error('转码结果为空'));
+                    return resolve(out);
+                } catch (e) { return reject(e); }
+            });
+        });
+    }
+
     app.post('/api/m/:code/voice',
         express.raw({ type: ['audio/wav', 'application/octet-stream'], limit: '2mb' }),
         (req, res) => {
@@ -9460,34 +9556,13 @@ function attachAdmin(app, options = {}) {
                 || buf.slice(8, 12).toString('ascii') !== 'WAVE') {
                 return jsonFail(res, '只支持 PCM WAV');
             }
-            const msgId = crypto.randomBytes(6).toString('hex');
-            const file = `inbox_${msgId}.wav`;
-            try { fs.writeFileSync(path.join(espInboxDir, file), buf); }
-            catch (error) { return jsonFail(res, `保存失败：${error.message}`); }
             const ms = Math.min(60000, Math.max(0, Number(req.query.ms) || 0));
-            const map = readInbox();
-            const list = Array.isArray(map[id]) ? map[id] : [];
-            list.push({
-                id: msgId,
-                file,
-                fileUrl: '',
-                name: '微信留言',
-                from: 'wechat',
-                size: buf.length,
-                durationMs: ms,
-                createdAt: nowMs(),
-                read: false,
-            });
-            while (list.length > ESP_INBOX_KEEP) {
-                const old = list.shift();
-                if (old && ESP_INBOX_FILE_RE.test(old.file || '')) {
-                    try { fs.rmSync(path.join(espInboxDir, old.file), { force: true }); } catch (_) { /* 忽略 */ }
-                }
+            try {
+                const out = appendWecomInboxMessage(id, buf, 'wav', '微信留言', 'wechat', ms);
+                return jsonOk(res, { id: out.id, unread: out.unread }, '已发给设备');
+            } catch (error) {
+                return jsonFail(res, error.message);
             }
-            map[id] = list;
-            writeInbox(map);
-            notifyInboxChanged(id);
-            return jsonOk(res, { id: msgId, unread: list.filter((it) => !it.read).length }, '已发给设备');
         });
 
     // oled-9.23 现场配对页：8 位数字码手输（老人友好，无字母）。
