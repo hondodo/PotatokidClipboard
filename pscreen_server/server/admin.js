@@ -5814,9 +5814,9 @@ function attachAdmin(app, options = {}) {
     }
 
     /** 给 yuntu 文件签一个 7 天有效的免登录下载链接（HMAC 与服务端一致）。 */
-    function yuntuAudioUrl(fileId, force = false) {
+    function yuntuAudioUrl(fileId) {
         const { enabled, audioEnabled, baseUrl, serviceToken } = readYuntuConfig();
-        if (!enabled || (!force && !audioEnabled) || !baseUrl || !serviceToken || !fileId) return '';
+        if (!enabled || !audioEnabled || !baseUrl || !serviceToken || !fileId) return '';
         const exp = nowMs() + 7 * 24 * 3600 * 1000;
         const sig = crypto.createHmac('sha256', serviceToken)
             .update(`${fileId}.${exp}`).digest('hex').slice(0, 32);
@@ -6076,44 +6076,23 @@ function attachAdmin(app, options = {}) {
                 index[`${safeId}/${name}`] = Object.assign(prev, { ms, ts: nowMs() });
                 writeAudioIndex(index);
             }
-            // 转发到 yuntu，成功后删本地；失败保留本地兜底。
-            let fileUrl = '';
-            if (forward && readYuntuConfig().audioEnabled) {
-                try {
-                    const result = await forward.mirrorAndWait(
-                        path.join(espAudioDir, name), `esp_audio/${safeId}/${name}`);
-                    if (result && result.id) {
-                        fileUrl = yuntuAudioUrl(result.id);
-                        const index = readAudioIndex();
-                        const prev = index[`${safeId}/${name}`] || {};
-                        index[`${safeId}/${name}`] = Object.assign(prev, { id: result.id, ts: nowMs() });
-                        writeAudioIndex(index);
-                        try { fs.unlinkSync(path.join(espAudioDir, name)); } catch (_) { /* 已删 */ }
-                    }
-                } catch (error) {
-                    console.warn('[esp] 录音转发 yuntu 失败，保留本地文件:', error.message);
-                }
-            }
+            // 录音只落 aliyun 本地（datas/esp_audio/），不做任何 yuntu 镜像。
             console.log(`[esp] ${id} 录音已上传：${name}（${buf.length} 字节 / ${ms}ms）`);
-            // 企业微信推送：仅当该设备配置了接收人时，为微信侧单独镜像一份到 yuntu 拿公网签名直链，
-            // 本地文件保留、espAudioEnabled 保持 false，不改变「设备从 aliyun 下载录音」的现有链路。
-            // 异步执行，绝不阻塞设备 HTTP 响应。
-            if (fileUrl || (wecomPush && wecomPush.hasTarget && wecomPush.hasTarget(id))) {
+            // 企业微信推送：异步生成 7 天有效的 aliyun 签名收听直链，绝不阻塞设备 HTTP 响应。
+            if (wecomPush && wecomPush.hasTarget && wecomPush.hasTarget(id)) {
                 const machine = readMachines()[id];
-                Promise.resolve().then(async () => {
-                    let pushUrl = fileUrl;
-                    if (!pushUrl && forward) {
-                        const result = await forward.mirrorAndWait(
-                            path.join(espAudioDir, name), `wecom_push/${safeId}/${name}`);
-                        if (result && result.id) pushUrl = yuntuAudioUrl(result.id, true);
-                    }
-                    return wecomPush.notifyRecording({
-                        deviceId: id,
-                        ms,
-                        url: pushUrl,
-                        name: (machine && machine.name) || id,
-                    });
-                }).catch((err) => console.warn('[wecom] 推送异常:', err.message));
+                const exp = nowMs() + 7 * 24 * 3600 * 1000;
+                const sig = crypto.createHmac('sha256', secret)
+                    .update(`${id}.${name}.${exp}`).digest('hex').slice(0, 32);
+                const base = `${req.protocol}://${req.get('host') || '8.163.140.176:3000'}`;
+                const pushUrl = `${base}/api/device/esp/audio/file?deviceId=${encodeURIComponent(id)}`
+                    + `&name=${encodeURIComponent(name)}&exp=${exp}&sig=${sig}`;
+                Promise.resolve(wecomPush.notifyRecording({
+                    deviceId: id,
+                    ms,
+                    url: pushUrl,
+                    name: (machine && machine.name) || id,
+                })).catch((err) => console.warn('[wecom] 推送异常:', err.message));
             }
             return jsonOk(res, { name, size: buf.length, ms }, '录音已收到');
         });
@@ -6252,6 +6231,17 @@ function attachAdmin(app, options = {}) {
         const safeId = id.replace(/[^A-Za-z0-9_-]/g, '_');
         if (!id || !ESP_AUDIO_FILE_RE.test(name) || !name.startsWith(`${safeId}_`)) {
             return res.status(404).end();
+        }
+        // 微信推送链接带 7 天 HMAC 签名；设备原请求不带 exp/sig，行为保持不变。
+        const exp = Number(req.query.exp) || 0;
+        const sig = String(req.query.sig || '');
+        if (exp || sig) {
+            const expected = crypto.createHmac('sha256', secret)
+                .update(`${id}.${name}.${exp}`).digest('hex').slice(0, 32);
+            const a = Buffer.from(sig), b = Buffer.from(expected);
+            if (!exp || exp < Date.now() || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+                return res.status(403).end();
+            }
         }
         const file = path.join(espAudioDir, name);
         if (!fs.existsSync(file)) return res.status(404).end();
