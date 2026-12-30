@@ -637,6 +637,23 @@ function attachMusic(app, opts) {
         },
         fileExists: id => fs.existsSync(path.join(root, id + '.mp3')) });
     const wrap = fn => async (req, res) => { try { await fn(req, res); } catch (e) { jsonFail(res, e.message); } };
+    // 设备 pending 与后台歌词屏预览共用同一套 head|/sub| 构造与 500B 预算判断，保证预览即真机将收到的文本。
+    const PENDING_MAX_BYTES = 500;
+    function buildMusicLyricTail(body, s, query) {
+        const page = (opts.musicLyricPage || ((tid, pos) => pool.page(tid, pos)))(s.trackId, query.mpos);
+        if (!page || !page.text) return { body, added: [], subText: '', page: null };
+        let out = body, headLine = '', subLine = '', subText = '';
+        if (query.head === '1') {
+            headLine = 'head|' + String(s.name || '').replace(/[|\r\n]/g, ' ');
+            if (Buffer.byteLength(out) + 1 + Buffer.byteLength(headLine) <= PENDING_MAX_BYTES) out += '\n' + headLine;
+            else headLine = '';
+        }
+        subText = String(page.text).replace(/\|/g, ' ').replace(/\r?\n/g, '~');
+        subLine = 'sub|' + s.job + '|' + (Number(page.seq) || 0) + '|' + subText;
+        if (Buffer.byteLength(out) + 1 + Buffer.byteLength(subLine) <= PENDING_MAX_BYTES) out += '\n' + subLine;
+        else subLine = '';
+        return { body: out, added: [headLine, subLine].filter(Boolean), subText: subLine ? subText : '', page };
+    }
     const upload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 1 } }).single('file');
     let uploading = false;
     app.get('/api/admin/music', requireAdmin, (req, res) => {
@@ -724,6 +741,26 @@ function attachMusic(app, opts) {
     }));
     app.post('/api/admin/music/lyrics/auto-match', requireAdmin, wrap((req, res) => {
         jsonOk(res, { matched: pool.autoMatch(), ...pool.summary() });
+    }));
+    // 后台歌词屏预览：与设备 pending 同源的 head|/sub| 文本与字节预算，只读、不消费设备状态。
+    app.get('/api/admin/music/lyrics/preview', requireAdmin, wrap((req, res) => {
+        const trackId = String(req.query.trackId || '');
+        const t = read().tracks.find(v => v.id === trackId);
+        if (!t) return jsonFail(res, '歌曲不存在');
+        const posMs = Math.max(0, Number(req.query.posMs) || 0);
+        const cleanName = String(t.name || '').replace(/[|\r\n]/g, ' ');
+        const base = 'mupreview|play|/api/device/esp/music/file?deviceId=preview&job=mupreview|' + cleanName;
+        let result = { body: base, added: [], subText: '', page: null };
+        try { result = buildMusicLyricTail(base, { trackId, name: t.name, job: 'mupreview' }, { head: '1', sub: '1', mpos: posMs }); } catch (_) {}
+        jsonOk(res, {
+            trackId, name: t.name, posMs, durationMs: t.durationMs || 0,
+            hasLyric: !!(result.page && result.subText),
+            head: result.added.find(l => l.startsWith('head|')) || '',
+            sub: result.added.find(l => l.startsWith('sub|')) || '',
+            lines: result.subText ? result.subText.split('~') : [],
+            seq: result.page ? (Number(result.page.seq) || 0) : 0,
+            bytes: Buffer.byteLength(result.body), budget: PENDING_MAX_BYTES,
+        });
     }));
     app.get('/api/admin/music/lyrics/:id/text', requireAdmin, wrap((req, res) => {
         const out = pool.text(String(req.params.id || ''));
@@ -814,19 +851,8 @@ function attachMusic(app, opts) {
         }
         // 音乐歌词：复用电台字幕的 sub| 搭车协议。设备上报 mpos（真实播放位置），
         // 服务端按曲目的 LRC 查当前句 + 上下文；无歌词则保持原样四段命令。
-        if (body && !isRadio && req.query.sub === '1' && !s.paused && !s.resumePending && opts.musicLyricPage) {
-            try {
-                const page = opts.musicLyricPage(s.trackId, req.query.mpos);
-                if (page && page.text) {
-                    if (req.query.head === '1') {
-                        const headLine = 'head|' + String(s.name || '').replace(/[|\r\n]/g, ' ');
-                        if (Buffer.byteLength(body) + 1 + Buffer.byteLength(headLine) <= 500) body += '\n' + headLine;
-                    }
-                    const text = String(page.text).replace(/\|/g, ' ').replace(/\r?\n/g, '~');
-                    const line = 'sub|' + s.job + '|' + (Number(page.seq) || 0) + '|' + text;
-                    if (Buffer.byteLength(body) + 1 + Buffer.byteLength(line) <= 500) body += '\n' + line;
-                }
-            } catch (_) { /* 歌词失败不能影响音乐命令本身 */ }
+        if (body && !isRadio && req.query.sub === '1' && !s.paused && !s.resumePending) {
+            try { body = buildMusicLyricTail(body, s, req.query).body; } catch (_) { /* 歌词失败不能影响音乐命令本身 */ }
         }
         res.type('text/plain').send(body);
     }));

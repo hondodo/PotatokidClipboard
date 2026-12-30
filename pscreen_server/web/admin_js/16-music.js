@@ -127,7 +127,7 @@ async function editPlaybackSchedules(editId = '') {
 async function refreshMusicLibrary() {
   musicLibrary = await api('/api/admin/music');
   const box = document.getElementById('music-library-content'); if (!box) return;
-  box.innerHTML = `<button class="btn" id="music-schedules">管理定时播放</button><h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).some(w => w.includes('乱码')) ? '字段可能乱码，点编辑查看' : (t.metadataWarnings || []).length ? '有导入提示 · 点编辑查看' : '')}</span>${t.hasLyric ? '<span title="已绑定 LRC 歌词，播放时屏上显示" style="color:var(--status-success)">♪ 歌词</span>' : ''}<span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-track-lyric="${t.id}">${t.hasLyric ? '歌词' : '绑定歌词'}</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
+  box.innerHTML = `<button class="btn" id="music-schedules">管理定时播放</button><h4>歌曲</h4>${musicLibrary.tracks.map(t => `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0"><b>${esc(t.name)}</b><span>${esc(t.artist || '')}</span><span>${esc(t.album || '')}</span><span class="hint">${esc([...new Set(Object.values(t.metadataSources || {}).map(s => ({ tag: '音频标签', filename: '文件名推测', manual: '手动编辑', empty: '' }[s] || '')).filter(Boolean))].join(' / '))}</span><span>${esc((t.metadataWarnings || []).some(w => w.includes('乱码')) ? '字段可能乱码，点编辑查看' : (t.metadataWarnings || []).length ? '有导入提示 · 点编辑查看' : '')}</span>${t.hasLyric ? '<span title="已绑定 LRC 歌词，播放时屏上显示" style="color:var(--status-success)">♪ 歌词</span>' : ''}<span class="hint">${Math.round(t.durationMs / 1000)}秒</span><audio controls preload="none" src="/api/admin/music/audio/${t.id}" style="height:32px;max-width:260px"></audio><button class="btn small" data-track-screen="${t.id}">歌词屏预览</button><button class="btn small" data-track-edit="${t.id}">编辑</button><button class="btn small" data-track-lyric="${t.id}">${t.hasLyric ? '歌词' : '绑定歌词'}</button><button class="btn small" data-m-del="tracks/${t.id}">删除</button></div>`).join('') || '<p>尚未上传歌曲</p>'}
     <h4>播放列表</h4>${musicLibrary.playlists.map(p => `<div style="margin:8px 0"><b>${esc(p.name)}</b> · ${p.tracks.length}首 <button class="btn small" data-playlist-edit="${p.id}">编辑及排序</button> <button class="btn small" data-m-del="playlists/${p.id}">删除</button></div>`).join('') || '<p>尚无列表</p>'}`;
   box.querySelector('#music-schedules').onclick = () => editPlaybackSchedules();
   box.querySelectorAll('[data-m-del]').forEach(el => el.onclick = async () => {
@@ -142,6 +142,10 @@ async function refreshMusicLibrary() {
   box.querySelectorAll('[data-track-lyric]').forEach(el => el.onclick = () => {
     const t = musicLibrary.tracks.find(v => v.id === el.dataset.trackLyric);
     if (t) pickTrackLyric(t);
+  });
+  box.querySelectorAll('[data-track-screen]').forEach(el => el.onclick = () => {
+    const t = musicLibrary.tracks.find(v => v.id === el.dataset.trackScreen);
+    if (t) previewLyricScreen(t);
   });
   refreshLyricsSummary().catch(() => {});
 }
@@ -477,6 +481,60 @@ async function previewLyric(id) {
   pre.style.cssText = 'margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:60vh;overflow:auto';
   pre.textContent = d.text;
   overlay.querySelector('[data-content]').appendChild(pre);
+}
+// 歌词屏预览：本机播放同一首歌，按播放进度拉取与设备 pending 同源的 head|/sub| 页，模拟 OLED 显示。
+function previewLyricScreen(track) {
+  const overlay = lyricDialog('歌词屏预览 · ' + track.name,
+    '本机模拟 OLED 显示，不是设备屏幕实拍；歌词文本与设备收到的 head| / sub| 同源。', 10080, true);
+  const box = overlay.querySelector('[data-content]');
+  box.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
+    <div style="width:256px;flex:none">
+      <div data-screen style="width:256px;height:128px;box-sizing:border-box;background:#000;color:#fff;padding:6px 8px;font-size:16px;line-height:26px;font-family:monospace;overflow:hidden;border:1px solid var(--border)">
+        <div data-screen-head style="height:26px;white-space:nowrap;overflow:hidden"></div>
+        <div data-screen-lines style="height:96px;overflow:hidden;white-space:pre-line"></div>
+      </div>
+      <p class="hint" style="margin:6px 0 0">模拟 128×64 单色 OLED（2 倍显示），标题 + 最多 4 行；超长标题在设备上走跑马灯</p>
+    </div>
+    <div style="flex:1 0 260px">
+      <p data-status class="hint" style="margin:0 0 8px">正在准备预览…</p>
+      <audio controls preload="none" src="/api/admin/music/audio/${esc(track.id)}" style="width:100%"></audio>
+      <p data-meta class="hint" style="margin:8px 0 10px">seq — · — / 500 B · 位置 00:00</p>
+      <p class="hint" style="margin:0">曲库音频与设备同为 44100Hz 不变速，时间轴一致；可拖动进度条检查任意一句的换行与翻页。</p>
+    </div>
+  </div>`;
+  overlay.querySelector('.dialog-foot').insertAdjacentHTML('afterbegin', '<button class="btn" type="button" data-stop>停止预览</button>');
+  const audio = box.querySelector('audio'), status = box.querySelector('[data-status]');
+  const headEl = box.querySelector('[data-screen-head]'), linesEl = box.querySelector('[data-screen-lines]');
+  const meta = box.querySelector('[data-meta]');
+  headEl.textContent = track.name;
+  let timer = null, inFlight = false, active = true;
+  const fmt = ms => { const s = Math.floor(Math.max(0, ms) / 1000); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+  const refresh = async () => {
+    if (!active || inFlight) return;
+    inFlight = true;
+    try {
+      const posMs = Math.round((audio.currentTime || 0) * 1000);
+      const d = await api('/api/admin/music/lyrics/preview?trackId=' + encodeURIComponent(track.id) + '&posMs=' + posMs);
+      if (!active) return;
+      headEl.textContent = d.head ? d.head.slice(5) : track.name;
+      linesEl.textContent = d.hasLyric ? d.lines.join('\n') : '无歌词，设备显示原音乐屏';
+      meta.textContent = d.hasLyric ? `seq ${d.seq} · ${d.bytes} / ${d.budget} B · 位置 ${fmt(posMs)}` : `未绑定歌词 · 位置 ${fmt(posMs)}`;
+      status.textContent = d.hasLyric ? '与设备同源的歌词页' : '这首歌尚未绑定歌词，播放时不会出现歌词页';
+    } catch (e) { if (active) status.textContent = '预览获取失败：' + e.message; }
+    finally { inFlight = false; }
+  };
+  const startTimer = () => { if (!timer) timer = setInterval(refresh, 1200); };
+  const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const stop = () => { active = false; stopTimer(); audio.pause(); status.textContent = '预览已停止'; };
+  overlay.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', stop));
+  overlay.querySelector('[data-stop]').addEventListener('click', stop);
+  overlay.addEventListener('click', e => { if (e.target === overlay) stop(); });
+  audio.addEventListener('play', () => { if (!active) return; startTimer(); refresh(); });
+  audio.addEventListener('seeked', () => { if (active) refresh(); });
+  audio.addEventListener('pause', () => { stopTimer(); if (active) refresh(); });
+  audio.addEventListener('ended', () => { stopTimer(); if (active) { status.textContent = '播放结束'; refresh(); } });
+  audio.play().catch(e => { if (active && e.name !== 'AbortError') status.textContent = '未能自动开始播放，请点播放器播放：' + e.message; });
+  refresh();
 }
 // 给一份歌词挑一首歌绑定
 function pickLyricTrack(item, onDone) {
