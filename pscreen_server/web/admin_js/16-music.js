@@ -491,9 +491,9 @@ function previewLyricScreen(track) {
   const box = overlay.querySelector('[data-content]');
   box.innerHTML = `<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start">
     <div style="width:256px;flex:none">
-      <div data-screen style="width:256px;height:128px;box-sizing:border-box;background:#000;color:#fff;padding:6px 8px;font-size:16px;line-height:26px;font-family:monospace;overflow:hidden;border:1px solid var(--border)">
-        <div data-screen-head style="height:26px;white-space:nowrap;overflow:hidden"></div>
-        <div data-screen-lines style="height:96px;overflow:hidden;white-space:pre-line"></div>
+      <div data-screen style="width:256px;height:128px;position:relative;background:#000;color:#fff;font-size:24px;line-height:26px;font-family:monospace;overflow:hidden;outline:1px solid var(--border)">
+        <div data-screen-head style="position:absolute;left:6px;top:0;right:6px;height:24px;line-height:24px;white-space:nowrap;overflow:hidden"></div>
+        <div data-screen-lines style="position:absolute;left:6px;top:24px;right:6px;height:104px;overflow:hidden;white-space:pre-line"></div>
       </div>
       <p class="hint" style="margin:6px 0 0">模拟 128×64 单色 OLED（2 倍显示），标题 + 最多 4 行；超长标题在设备上走跑马灯</p>
     </div>

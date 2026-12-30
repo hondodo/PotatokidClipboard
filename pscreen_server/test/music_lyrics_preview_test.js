@@ -97,3 +97,18 @@ test('设备级独立音乐标题模板在 pending 与预览中同源生效', ()
     const other = call('get /api/admin/music/lyrics/preview', { trackId: tid, posMs: 1000, deviceId: 'other-dev' });
     assert.equal(other.head, 'head|一千零一个愿望');
 });
+
+test('后台歌词屏预览的 2× OLED 布局不裁剪第 4 行', () => {
+    const js = fs.readFileSync(path.join(__dirname, '../web/admin_js/16-music.js'), 'utf8');
+    const fw = fs.readFileSync(path.join(__dirname, '../../esp_devices/firmware/potatokid_esp/potatokid_esp.ino'), 'utf8');
+    assert.ok(/drawTextCN\(3, 24 \+ row \* 13, line\)/.test(fw), '固件正文行距须为 13px、起始 24');
+    const screen = js.match(/<div data-screen style="([^"]+)"/);
+    assert.ok(screen, '必须存在 data-screen 预览容器');
+    assert.ok(/width:256px;height:128px/.test(screen[1]), '预览须保持 128×64 的 2 倍尺寸');
+    assert.ok(!/padding:/.test(screen[1]), '预览容器不得用 padding 挤压 128px 内容高度');
+    assert.ok(/font-size:24px;line-height:26px/.test(screen[1]), '字号/行距须与固件 12px/13px 的 2 倍一致');
+    const head = js.match(/<div data-screen-head style="([^"]+)"/);
+    const lines = js.match(/<div data-screen-lines style="([^"]+)"/);
+    assert.ok(/top:0;right:6px;height:24px/.test(head[1]), '标题行 2× 高度 24px');
+    assert.ok(/top:24px;right:6px;height:104px/.test(lines[1]), '标题 24px + 正文 4×26px = 128px，不留溢出');
+});
