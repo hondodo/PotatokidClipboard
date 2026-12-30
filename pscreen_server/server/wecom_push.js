@@ -1,0 +1,258 @@
+// 企业微信自建应用推送（ESP 主机录音 -> 指定家人微信）。
+//
+// 配置落 datas/admin/wecom_push.json（不进 git）：
+//   enabled, corpId, agentId, secret, token, encodingAesKey,
+//   recipients: [{ id, name, userId }], targets: { <deviceId>: <recipientId> }
+//
+// 提供两件事：
+//   1. GET/POST /api/wecom/verify：企业微信「接收消息服务器 URL」验签回调。
+//      新应用解锁「企业可信 IP」前必须先通过此回调；未认证团队可直接用 IP，无需备案域名。
+//   2. notifyRecording()：录音上传成功后异步推送文字提醒 + 公网收听链接，不阻塞设备 HTTP 响应。
+
+const crypto = require('crypto');
+const https = require('https');
+
+const WECOM_API = 'qyapi.weixin.qq.com';
+// 回调验签默认凭证：后台未配置时用于解锁「企业可信 IP」，须与企微后台「接收消息服务器 URL」处填的一致。
+const DEFAULT_TOKEN = '65a11745f6e30d53c2e907aa';
+const DEFAULT_AES_KEY = 'okMtwVd5Cat7FjS4ynQ54xNOKxME0hNwviwLNHlmKNY';
+
+function httpGetJson(url) {
+    return new Promise((resolve, reject) => {
+        const req = https.get(url, { timeout: 8000 }, (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('end', () => {
+                try { resolve(JSON.parse(body)); }
+                catch (e) { reject(new Error(`响应不是 JSON: ${body.slice(0, 120)}`)); }
+            });
+        });
+        req.on('timeout', () => req.destroy(new Error('请求超时')));
+        req.on('error', reject);
+    });
+}
+
+function httpPostJson(url, data) {
+    return new Promise((resolve, reject) => {
+        const payload = Buffer.from(JSON.stringify(data), 'utf8');
+        const req = https.request(url, {
+            method: 'POST',
+            timeout: 8000,
+            headers: {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': payload.length,
+            },
+        }, (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => { body += chunk; });
+            res.on('end', () => {
+                try { resolve(JSON.parse(body)); }
+                catch (e) { reject(new Error(`响应不是 JSON: ${body.slice(0, 120)}`)); }
+            });
+        });
+        req.on('timeout', () => req.destroy(new Error('请求超时')));
+        req.on('error', reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
+/** 企业微信回调消息解密（AES-256-CBC，PKCS7，16 字节随机前缀 + 4 字节长度 + 消息 + corpId）。 */
+function decryptEchostr(token, encodingAesKey, echostr, msgSignature, timestamp, nonce) {
+    const sign = crypto.createHash('sha1')
+        .update([token, timestamp, nonce, echostr].sort().join('')).digest('hex');
+    if (sign !== msgSignature) throw new Error('msg_signature 校验失败');
+    const aesKey = Buffer.from(String(encodingAesKey || '') + '=', 'base64');
+    if (aesKey.length !== 32) throw new Error('EncodingAESKey 长度非法');
+    const decipher = crypto.createDecipheriv('aes-256-cbc', aesKey, aesKey.subarray(0, 16));
+    decipher.setAutoPadding(false);
+    let plain = Buffer.concat([
+        decipher.update(Buffer.from(echostr, 'base64')),
+        decipher.final(),
+    ]);
+    const pad = plain.length ? plain[plain.length - 1] : 0;
+    if (pad >= 1 && pad <= 32) plain = plain.subarray(0, plain.length - pad);
+    if (plain.length < 20) throw new Error('解密后数据过短');
+    const len = plain.readUInt32BE(16);
+    if (len > plain.length - 20) throw new Error('解密后消息长度非法');
+    return {
+        message: plain.subarray(20, 20 + len).toString('utf8'),
+        corpId: plain.subarray(20 + len).toString('utf8'),
+    };
+}
+
+function attachWecomPush(app, options = {}) {
+    const { adminDir, requireAdmin, readJson, writeJson, jsonOk, jsonFail, log = console.log } = options;
+    const configFile = require('path').join(adminDir, 'wecom_push.json');
+    const MAX_LOGS = 80;
+    let tokenCache = { token: '', expiresAt: 0 };
+
+    function read() {
+        const raw = readJson(configFile, {});
+        const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+        if (!cfg.token) cfg.token = DEFAULT_TOKEN;
+        if (!cfg.encodingAesKey) cfg.encodingAesKey = DEFAULT_AES_KEY;
+        return cfg;
+    }
+    function save(cfg) {
+        writeJson(configFile, cfg);
+        tokenCache = { token: '', expiresAt: 0 };
+    }
+    function logEvent(kind, detail) {
+        const cfg = read();
+        const list = Array.isArray(cfg.logs) ? cfg.logs : [];
+        list.unshift({ at: Date.now(), kind, ...detail });
+        cfg.logs = list.slice(0, MAX_LOGS);
+        writeJson(configFile, cfg);
+        log(`[wecom] ${kind} ${JSON.stringify(detail)}`);
+    }
+
+    async function getAccessToken(force) {
+        const cfg = read();
+        if (!cfg.corpId || !cfg.secret) throw new Error('未配置 CorpID 或 Secret');
+        if (!force && tokenCache.token && Date.now() < tokenCache.expiresAt) return tokenCache.token;
+        const res = await httpGetJson(
+            `https://${WECOM_API}/cgi-bin/gettoken?corpid=${encodeURIComponent(cfg.corpId)}`
+            + `&corpsecret=${encodeURIComponent(cfg.secret)}`);
+        if (res.errcode !== 0 || !res.access_token) {
+            throw new Error(`获取 access_token 失败: ${res.errcode} ${res.errmsg || ''}`);
+        }
+        tokenCache = { token: res.access_token, expiresAt: Date.now() + (Number(res.expires_in) || 7200) * 1000 - 300000 };
+        return tokenCache.token;
+    }
+
+    async function sendText(userId, content, label) {
+        const cfg = read();
+        if (!cfg.enabled) throw new Error('微信推送未启用');
+        if (!userId) throw new Error('未配置接收人 UserID');
+        const token = await getAccessToken(false);
+        const payload = {
+            touser: String(userId),
+            msgtype: 'text',
+            agentid: Number(cfg.agentId) || 0,
+            text: { content: String(content).slice(0, 2000) },
+            safe: 0,
+        };
+        let res = await httpPostJson(`https://${WECOM_API}/cgi-bin/message/send?access_token=${encodeURIComponent(token)}`, payload);
+        if (res.errcode === 40014 || res.errcode === 42001) {
+            tokenCache = { token: '', expiresAt: 0 };
+            const fresh = await getAccessToken(true);
+            res = await httpPostJson(`https://${WECOM_API}/cgi-bin/message/send?access_token=${encodeURIComponent(fresh)}`, payload);
+        }
+        if (res.errcode !== 0) throw new Error(`发送消息失败: ${res.errcode} ${res.errmsg || ''}`);
+        logEvent('sent', { label, userId, msgid: res.msgid || '' });
+        return res;
+    }
+
+    // 企业微信「设置接收消息服务器 URL」保存时的 GET 验签（必须 1 秒内回显明文 echostr）。
+    app.get('/api/wecom/verify', (req, res) => {
+        const cfg = read();
+        const q = req.query || {};
+        try {
+            const out = decryptEchostr(cfg.token, cfg.encodingAesKey,
+                String(q.echostr || ''), String(q.msg_signature || ''),
+                String(q.timestamp || ''), String(q.nonce || ''));
+            if (cfg.corpId && out.corpId && out.corpId !== cfg.corpId) {
+                throw new Error('corpId 不匹配');
+            }
+            logEvent('verify', { ok: true });
+            return res.type('text/plain').send(out.message);
+        } catch (e) {
+            logEvent('verify', { ok: false, error: e.message });
+            return res.status(400).type('text/plain').send('verify failed');
+        }
+    });
+
+    // 成员通过微信插件回复时的回调：本期单向推送，收下即可，不回内容。
+    app.post('/api/wecom/verify', (req, res) => res.type('text/plain').send(''));
+
+    // 后台配置：Secret 只回显脱敏值，留空保存表示不改。
+    app.get('/api/admin/wecom/config', requireAdmin, (req, res) => {
+        const cfg = read();
+        const secret = String(cfg.secret || '');
+        return jsonOk(res, {
+            enabled: cfg.enabled === true,
+            corpId: cfg.corpId || '',
+            agentId: cfg.agentId || '',
+            hasSecret: !!secret,
+            secretMasked: secret ? `${'*'.repeat(Math.max(0, secret.length - 4))}${secret.slice(-4)}` : '',
+            token: cfg.token || '',
+            encodingAesKey: cfg.encodingAesKey || '',
+            recipients: Array.isArray(cfg.recipients) ? cfg.recipients : [],
+            targets: cfg.targets || {},
+            logs: Array.isArray(cfg.logs) ? cfg.logs.slice(0, 30) : [],
+        });
+    });
+
+    app.post('/api/admin/wecom/config', requireAdmin, (req, res) => {
+        const body = req.body || {};
+        const cfg = read();
+        cfg.enabled = body.enabled === true;
+        cfg.corpId = String(body.corpId || '').trim();
+        cfg.agentId = String(body.agentId || '').trim();
+        const secret = String(body.secret || '').trim();
+        if (secret) cfg.secret = secret;
+        cfg.token = String(body.token || '').trim();
+        cfg.encodingAesKey = String(body.encodingAesKey || '').trim();
+        const recipients = Array.isArray(body.recipients) ? body.recipients : [];
+        cfg.recipients = recipients.slice(0, 50).map((r, i) => ({
+            id: String(r.id || `r${i + 1}`).slice(0, 40),
+            name: String(r.name || '').trim().slice(0, 40),
+            userId: String(r.userId || '').trim().slice(0, 64),
+        })).filter((r) => r.name && r.userId);
+        const targets = body.targets && typeof body.targets === 'object' ? body.targets : {};
+        cfg.targets = {};
+        for (const [k, v] of Object.entries(targets)) {
+            const id = String(k).replace(/[^A-Za-z0-9_-]/g, '');
+            if (id) cfg.targets[id] = String(v || '').slice(0, 40);
+        }
+        save(cfg);
+        return jsonOk(res, { saved: true, enabled: cfg.enabled }, '已保存');
+    });
+
+    app.post('/api/admin/wecom/test', requireAdmin, async (req, res) => {
+        const body = req.body || {};
+        const cfg = read();
+        const recipientId = String(body.recipientId || '');
+        const recipient = (cfg.recipients || []).find((r) => r.id === recipientId);
+        if (!recipient) return jsonFail(res, '请选择已配置的接收人');
+        try {
+            await sendText(recipient.userId,
+                `【留言提醒测试】${recipient.name}， ESP 主机微信推送已连通。`,
+                'test');
+            return jsonOk(res, { sent: true }, '已发送测试消息');
+        } catch (e) {
+            logEvent('error', { label: 'test', userId: recipient.userId, error: e.message });
+            return jsonFail(res, e.message);
+        }
+    });
+
+    /** 录音上传成功后调用：按设备配置的接收人推送文字提醒 + 公网收听链接。绝不抛错阻塞调用方。 */
+    async function notifyRecording({ deviceId, ms, url, name }) {
+        try {
+            const cfg = read();
+            if (cfg.enabled !== true) return { sent: false, reason: 'disabled' };
+            const recipientId = cfg.targets && cfg.targets[deviceId];
+            const recipient = (cfg.recipients || []).find((r) => r.id === recipientId);
+            if (!recipient) return { sent: false, reason: 'no-target' };
+            if (!url || !/^https?:\/\//i.test(url)) {
+                logEvent('error', { label: 'recording', userId: recipient.userId, error: '没有公网收听链接' });
+                return { sent: false, reason: 'no-public-url' };
+            }
+            const secs = Math.max(0, Math.round((Number(ms) || 0) / 1000));
+            const who = String(name || 'ESP 主机').slice(0, 40);
+            const content = `【新留言】${who} 有一条 ${secs} 秒语音留言\n点击收听：${url}`;
+            await sendText(recipient.userId, content, 'recording');
+            return { sent: true };
+        } catch (e) {
+            logEvent('error', { label: 'recording', error: e.message });
+            return { sent: false, reason: e.message };
+        }
+    }
+
+    return { notifyRecording, read, sendText };
+}
+
+module.exports = { attachWecomPush, decryptEchostr };

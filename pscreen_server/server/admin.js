@@ -37,6 +37,7 @@ const espMusicTitle = require('./esp_music_title');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
+const { attachWecomPush } = require('./wecom_push');
 
 /** 按文件魔数给下载响应设置正确 Content-Type（MP3 与存量 WAV 混用）。 */
 function setAudioContentType(res, file) {
@@ -2470,6 +2471,16 @@ function attachAdmin(app, options = {}) {
         log: msg => console.log(msg),
     });
     radioService = radio.service;
+    // 企业微信自建应用推送：回调验签（解锁企业可信 IP）+ 后台配置 + 录音上传后异步提醒。
+    const wecomPush = attachWecomPush(app, {
+        adminDir,
+        requireAdmin,
+        readJson,
+        writeJson,
+        jsonOk,
+        jsonFail,
+        log: (msg) => console.log(msg),
+    });
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
         playbackScheduler,
@@ -6082,6 +6093,16 @@ function attachAdmin(app, options = {}) {
                 }
             }
             console.log(`[esp] ${id} 录音已上传：${name}（${buf.length} 字节 / ${ms}ms）`);
+            // 企业微信推送：仅在镜像成功拿到公网签名直链时异步触发，绝不阻塞设备 HTTP 响应。
+            if (fileUrl) {
+                const machine = readMachines()[id];
+                Promise.resolve(wecomPush.notifyRecording({
+                    deviceId: id,
+                    ms,
+                    url: fileUrl,
+                    name: (machine && machine.name) || id,
+                })).catch((err) => console.warn('[wecom] 推送异常:', err.message));
+            }
             return jsonOk(res, { name, size: buf.length, ms }, '录音已收到');
         });
 
