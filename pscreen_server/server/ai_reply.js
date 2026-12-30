@@ -910,17 +910,32 @@ function bailianTtsUrl(cfg) {
 // OLED 4行×120px。ASCII按保守8px、其他字符12px预算，固件再按字库实际宽度复核。
 // 行换行不切音频；只有整页放不下才寻找自然停顿。数字/单位短词不跨行拆。
 function splitScreenPages(text, maxPages = 10) {
-    const tokens = String(text || '').trim().match(/[0-9]+(?:[.:][0-9]+)*(?:℃|°C|%|秒|分钟|度|年|月|日)?|[A-Za-z]+|[^\s]/gu) || [];
+    // 空格作为独立 token 保留：英文单词之间的空格丢失会把「We Wish You」挤成
+    // 「WeWishYou」，折行也会从单词中间劈开。行首/行尾的空格由 layout 去掉。
+    const tokens = String(text || '').trim().match(/[0-9]+(?:[.:][0-9]+)*(?:℃|°C|%|秒|分钟|度|年|月|日)?|[A-Za-z]+|[^\S\r\n]+|[^\s]/gu) || [];
     const width = s => Array.from(s).reduce((n, c) => n + (c.codePointAt(0) < 128 ? 8 : 12), 0);
     const units = tokens.flatMap(t => width(t) <= 120 ? [t] : Array.from(t));
     const layout = items => {
         const lines = []; let line = '', px = 0;
         for (const t of items) {
+            if (/^[^\S\r\n]+$/.test(t)) {
+                // 行首不缩进；行内保留空格并计入宽度预算。行尾若正好放不下这个空格，
+                // 把它留在上一行行尾（而不是删掉或挪到下一行行首）——发送时换行会被
+                // 固件删掉重组，留在行尾既保住英文单词间的间隔，又不会让下一行缩进。
+                if (!line) continue;
+                if (px + width(' ') > 120) { lines.push(line + ' '); line = ''; px = 0; }
+                else { line += ' '; px += width(' '); }
+                continue;
+            }
             const w = width(t);
-            if (px + w > 120 && line) { lines.push(line); line = ''; px = 0; }
+            if (px + w > 120 && line.trim()) {
+                // 行尾空格保留在本行末尾（见上）；只有整行是空白才丢弃。
+                lines.push(line);
+                line = ''; px = 0;
+            }
             line += t; px += w;
         }
-        if (line) lines.push(line);
+        if (line && line.trim()) lines.push(line.replace(/[^\S\r\n]+$/, ''));
         return lines;
     };
     const pages = [];
@@ -955,8 +970,12 @@ function splitScreenPages(text, maxPages = 10) {
 // 这就是「只合成前 5 页就开口」的前提：总页数/每页文字在合成前已确定。
 function planReplyPages(rawSentences, pageLimit) {
     const displayPages = (text, original) => {
-        const t = text.replace(/\s/g, '');
-        const pages = splitScreenPages(screenSafe(t));
+        // 输入可能是上一步已按行折好的页（行间以 \n 分隔）。先拼回单行再重排：
+        // layout 在行边界处不会凭空删掉真正的空格（空格总落在上一行行尾或下一行行首），
+        // 所以直接去掉 \n 即可还原原文，不能把 \n 换成空格（会凭空多出空格、挤爆一行）。
+        // 保留英文单词间空格，只把连续空白压成一个半角空格。
+        const t = screenSafe(String(text || '').replace(/\r?\n/g, '')).replace(/\s+/g, ' ').trim();
+        const pages = splitScreenPages(t);
         if (pages.length <= 1) return [{ t, d: pages[0] || '', original }];
         const chars = Array.from(t);
         let cut = Math.floor(chars.length / 2);
@@ -971,8 +990,8 @@ function planReplyPages(rawSentences, pageLimit) {
     const limited = paged.length > pageLimit
         ? paged.slice(0, pageLimit - 1).concat({ d: '回答较长，\n请继续追问剩余内容。', original: null }) : paged;
     return limited.map(({ d, t: spoken, original }) => {
-        const t = spoken || d.replace(/\n/g, '');
-        if (original && original.u && t === original.t.replace(/\s/g, '')) return { ...original, d };
+        const t = spoken || d.replace(/\n/g, ' ').replace(/\s+/g, ' ').trim();
+        if (original?.u && t.replace(/\s/g, '') === original.t.replace(/\s/g, '')) return { ...original, d };
         return { t, d };
     });
 }
