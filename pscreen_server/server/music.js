@@ -362,7 +362,9 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
     function radioStep(deviceId, op, origin) {
         if (!stations) return null;
         const s = sessions.get(deviceId);
-        if (s && !s.stopped && s.cmd.source !== 'radio') return null;
+        // 最近一次放的是音乐：哪怕已经停止，也归音乐的上一首/下一首管，
+        // 不能因为「停止＝空闲」就跳到电台（现场：音乐停止后按下一首直接开了电台）。
+        if (s && s.cmd.source !== 'radio') return null;
         let list = stations().filter(st => st && st.enabled !== false && st.url &&
             !(st.sourceType === 'linked' && st.linkState && st.linkState.status !== 'ok'));
         if (origin === 'voice') {
@@ -426,6 +428,13 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
                 ...(pre.excludePlaylists ? { excludePlaylists: pre.excludePlaylists } : {}) }, origin, prepared);
         }
         if (pre.op === 'next' || pre.op === 'previous') {
+            const cur = sessions.get(deviceId);
+            // 音乐已停止（常见于列表第一首按了上一首）：上一首/下一首都先把同一队列重新放起来，
+            // 不能因为会话已停止就被当成空闲去开电台。语音仍保持原有的报错，避免误开音乐。
+            if (cur && cur.stopped && cur.cmd.source !== 'radio' && origin !== 'voice') {
+                const { op: _ignored, ...target } = cur.cmd;
+                return execute(deviceId, { op: 'play', ...target }, origin);
+            }
             const step = radioStep(deviceId, pre.op, origin);
             if (step && step.same) {
                 return { ok: true, name: '', op: pre.op, count: 0, stopped: false, message: '只有一个可用电台',

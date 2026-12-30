@@ -751,8 +751,8 @@ test('按键「下一个/上一个电台」按电台列表循环切换', () => {
         { id: st2, name: 'B台', enabled: true, url: 'http://b' },
         { id: st3, name: 'C台', enabled: true, url: 'http://c' },
     ];
-    const make = stations => createMusicService({
-        read: () => ({ tracks: [], playlists: [], grants: {} }), write: () => {},
+    const make = (stations, db = { tracks: [], playlists: [], grants: {} }) => createMusicService({
+        read: () => db, write: () => {},
         machineOf: () => ({ role: 'master' }),
         stationOf: id => stations.find(x => x.id === id) || null,
         stations: () => stations,
@@ -780,4 +780,11 @@ test('按键「下一个/上一个电台」按电台列表循环切换', () => {
     const result = one.execute('esp1', { op: 'next' }, 'button');
     assert.equal(result.message, '只有一个可用电台');
     assert.equal(one.nowPlaying('esp1').title, 'A台');
+    // 最近放的是音乐（哪怕已停止）：上一首/下一首仍归音乐管，不能跳去开电台。
+    const music = make(list, { tracks: [{ id: a, name: '晴天' }], playlists: [], grants: {} });
+    music.execute('esp1', { op: 'play', source: 'track', id: a }, 'button');
+    music.execute('esp1', { op: 'stop' }, 'button');
+    const resumed = music.execute('esp1', { op: 'next' }, 'button');
+    assert.equal(resumed.stopped, false);
+    assert.equal(music.nowPlaying('esp1').title, '晴天', '音乐停止后按下一首应恢复音乐，而不是开电台');
 });
