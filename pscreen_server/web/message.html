@@ -39,7 +39,7 @@ audio{display:block;width:100%;margin-top:10px;height:40px}
 <div class="tabs"><button class="tab on" type="button" data-tab="rec">设备留言<span class="cnt" id="cnt-rec"></span></button><button class="tab" type="button" data-tab="inbox">发给设备<span class="cnt" id="cnt-inbox"></span></button></div>
 <div class="guide" id="guide">录音无法启动。如果你正在微信里打开，请点右上角「···」→「在浏览器中打开」，再按住说话。</div>
 <div class="card" id="list"><div class="empty">正在加载留言…</div></div>
-<div class="tip" id="tip">按住下方按钮录语音，松开发给设备；设备收到后会播放。</div>
+<div class="tip" id="tip">按住下方按钮录语音，松开发给设备。「待设备播放」指这条留言还没被设备播过，在手机上试听不会改变它。</div>
 <div class="dock"><button class="talkbtn" id="talk" disabled>加载中…</button></div>
 <div class="toast" id="toast"></div>
 <script src="/recorder.wav.min.js"></script>
@@ -72,7 +72,7 @@ audio{display:block;width:100%;margin-top:10px;height:40px}
     $('cnt-rec').textContent = data.recordings.length ? '(' + data.recordings.length + ')' : '';
     $('cnt-inbox').textContent = data.inbox.length ? '(' + data.inbox.length + ')' : '';
     var unread = data.inbox.filter(function(it){ return !it.read; }).length;
-    $('badge').textContent = unread ? unread + ' 条未读' : '已全部播放';
+    $('badge').textContent = unread ? '设备待播 ' + unread + ' 条' : '设备无待播';
     if (!items.length) {
       $('list').innerHTML = '<div class="empty">' + (tab === 'rec' ? '还没有设备发来的语音留言' : '还没有发给设备的留言') + '</div>';
       return;
@@ -80,7 +80,7 @@ audio{display:block;width:100%;margin-top:10px;height:40px}
     $('list').innerHTML = items.map(function(it, i){
       var tag;
       if (tab === 'rec') tag = i === 0 ? '<span class="tag new">最新</span>' : '<span class="tag">设备留言</span>';
-      else tag = it.read ? '<span class="tag read">已播</span>' : '<span class="tag unread">待播</span>';
+      else tag = it.read ? '<span class="tag read">设备已播</span>' : '<span class="tag unread">待设备播放</span>';
       var title = tab === 'rec' ? '设备发来的语音' : esc(it.name || '微信留言');
       return '<div class="item"><div class="item-top"><div class="item-title">' + title + tag + '</div>'
         + '<div class="item-meta">' + fmt(it.ts) + ' · ' + secs(it.ms) + '秒</div></div>'
