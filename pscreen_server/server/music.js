@@ -612,6 +612,7 @@ function attachMusic(app, opts) {
     const file = path.join(root, 'library.json');
     const read = () => readJson(file, { tracks: [], playlists: [], grants: {} });
     const write = d => writeJson(file, d);
+    const pool = require('./music_lyrics').createLyricPool({ root, readTracks: () => read().tracks });
     const sessionsFile = path.join(root, 'sessions.json');
     const service = createMusicService({ read, write, machineOf, stationOf, stations,
         onManualStop: opts.onManualStop,
@@ -626,7 +627,12 @@ function attachMusic(app, opts) {
     const upload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 1 } }).single('file');
     let uploading = false;
     app.get('/api/admin/music', requireAdmin, (req, res) => {
-        const d = read(); jsonOk(res, { tracks: d.tracks, playlists: d.playlists });
+        const d = read();
+        const bound = new Set((pool.summary().items || []).filter(it => it.trackId).map(it => it.trackId));
+        jsonOk(res, {
+            tracks: d.tracks.map(t => ({ ...t, hasLyric: bound.has(t.id) })),
+            playlists: d.playlists,
+        });
     });
     app.post('/api/admin/music/upload', requireAdmin, (req, res) => {
         if (uploading) return jsonFail(res, '已有音频正在处理，请稍后再试');
@@ -646,7 +652,10 @@ function attachMusic(app, opts) {
                 const id = uid(); fs.writeFileSync(path.join(root, id + '.mp3'), converted.buf);
                 const d = read();
                 const track = { ...detected, id, name, sourceHash, artist: String(req.body.artist || detected.artist).trim().slice(0, 80), album: String(req.body.album || detected.album).trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), durationMs: converted.durationMs, size: converted.buf.length };
-                d.tracks.push(track); write(d); jsonOk(res, track);
+                d.tracks.push(track); write(d);
+                // 新歌入库后自动从歌词池匹配（用户会先全量传歌词、再慢慢挑歌）
+                try { pool.autoMatch(); } catch (_) {}
+                jsonOk(res, track);
             } catch (e) { jsonFail(res, e.message); } finally { uploading = false; }
         });
     });
@@ -664,16 +673,52 @@ function attachMusic(app, opts) {
         if (!t) throw new Error('歌曲不存在');
         const name = String(req.body.name || '').trim().slice(0, 80); if (!name) throw new Error('歌曲名不能为空');
         Object.assign(t, { name, artist: String(req.body.artist || '').trim().slice(0, 80), album: String(req.body.album ?? t.album ?? '').trim().slice(0, 80), aliases: String(req.body.aliases || '').trim().slice(0, 200), metadataSources: { name: 'manual', artist: 'manual', album: 'manual' }, metadataWarnings: [] });
-        write(d); jsonOk(res, t);
+        write(d);
+        try { pool.autoMatch(); } catch (_) {}
+        jsonOk(res, t);
     }));
     app.delete('/api/admin/music/:kind/:id', requireAdmin, wrap((req, res) => {
         const { kind, id } = req.params;
         if (!['tracks', 'playlists'].includes(kind) || !ID.test(id)) throw new Error('删除目标无效');
         const d = read(); d[kind] = d[kind].filter(v => v.id !== id);
-        if (kind === 'tracks') d.playlists.forEach(p => p.tracks = p.tracks.filter(t => t !== id));
+        if (kind === 'tracks') {
+            d.playlists.forEach(p => p.tracks = p.tracks.filter(t => t !== id));
+            pool.unbindTrack(id); // 歌词文件留在池里，仅解除与已删歌曲的绑定
+        }
         Object.values(d.grants).forEach(g => g[kind] = g[kind].filter(v => v !== id));
         write(d); // Keep audio file for recovery; inaccessible once removed from the catalog.
         jsonOk(res, null);
+    }));
+
+    // 歌词池：全量导入 LRC、自动匹配、手动绑定/解绑、预览与删除。
+    const lrcUpload = require('multer')({ storage: require('multer').memoryStorage(), limits: { fileSize: 512 * 1024, files: 300 } }).array('files', 300);
+    app.get('/api/admin/music/lyrics', requireAdmin, (req, res) => {
+        const s = pool.summary();
+        // 列表带出曲库名称，便于未匹配歌词在后台直接选择目标歌曲
+        jsonOk(res, { ...s, tracks: (read().tracks || []).map(t => ({ id: t.id, name: t.name, artist: t.artist, hasLyric: s.items.some(it => it.trackId === t.id) })) });
+    });
+    app.post('/api/admin/music/lyrics/upload', requireAdmin, (req, res) => {
+        lrcUpload(req, res, error => {
+            try {
+                if (error) throw error;
+                if (!req.files || !req.files.length) throw new Error('请选择 LRC 文件');
+                jsonOk(res, pool.importFiles(req.files.map(f => ({ filename: f.originalname, buffer: f.buffer }))));
+            } catch (e) { jsonFail(res, e.message); }
+        });
+    });
+    app.post('/api/admin/music/lyrics/bind', requireAdmin, wrap((req, res) => {
+        jsonOk(res, pool.bind(String(req.body.id || ''), req.body.trackId || null));
+    }));
+    app.post('/api/admin/music/lyrics/auto-match', requireAdmin, wrap((req, res) => {
+        jsonOk(res, { matched: pool.autoMatch(), ...pool.summary() });
+    }));
+    app.get('/api/admin/music/lyrics/:id/text', requireAdmin, wrap((req, res) => {
+        const out = pool.text(String(req.params.id || ''));
+        if (!out) return jsonFail(res, '歌词不存在');
+        jsonOk(res, out);
+    }));
+    app.delete('/api/admin/music/lyrics/:id', requireAdmin, wrap((req, res) => {
+        jsonOk(res, { removed: pool.remove(String(req.params.id || '')) });
     }));
     app.get('/api/admin/music/grants/:deviceId', requireAdmin, wrap((req, res) => {
         service.catalog(req.params.deviceId);
@@ -754,6 +799,22 @@ function attachMusic(app, opts) {
                 }
             } catch (_) { /* 字幕失败不能影响音乐/电台命令本身 */ }
         }
+        // 音乐歌词：复用电台字幕的 sub| 搭车协议。设备上报 mpos（真实播放位置），
+        // 服务端按曲目的 LRC 查当前句 + 上下文；无歌词则保持原样四段命令。
+        if (body && !isRadio && req.query.sub === '1' && !s.paused && !s.resumePending && opts.musicLyricPage) {
+            try {
+                const page = opts.musicLyricPage(s.trackId, req.query.mpos);
+                if (page && page.text) {
+                    if (req.query.head === '1') {
+                        const headLine = 'head|' + String(s.name || '').replace(/[|\r\n]/g, ' ');
+                        if (Buffer.byteLength(body) + 1 + Buffer.byteLength(headLine) <= 500) body += '\n' + headLine;
+                    }
+                    const text = String(page.text).replace(/\|/g, ' ').replace(/\r?\n/g, '~');
+                    const line = 'sub|' + s.job + '|' + (Number(page.seq) || 0) + '|' + text;
+                    if (Buffer.byteLength(body) + 1 + Buffer.byteLength(line) <= 500) body += '\n' + line;
+                }
+            } catch (_) { /* 歌词失败不能影响音乐命令本身 */ }
+        }
         res.type('text/plain').send(body);
     }));
     app.post('/api/device/esp/music/schedule-ack', wrap((req, res) => {
@@ -811,6 +872,7 @@ function attachMusic(app, opts) {
     app.post('/api/device/esp/music/resumed', wrap((req, res) => {
         jsonOk(res, { accepted: service.resumed(String(req.body.deviceId || ''), String(req.body.job || req.body.id || '').replace(/^mu/, '')) });
     }));
+    service.lyricPage = (trackId, posMs) => pool.page(trackId, posMs);
     return service;
 }
 

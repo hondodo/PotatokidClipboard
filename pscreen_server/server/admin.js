@@ -2412,6 +2412,8 @@ function attachAdmin(app, options = {}) {
         stations: () => radioCatalog.list(),
         radioSubtitleEnabled: () => !!(radioService && radioService.subtitleEnabled && radioService.subtitleEnabled()),
         radioSubtitle: (id, bufms) => (radioService ? radioService.subtitleFor(id, bufms) : null),
+        // 音乐歌词：按设备上报的 mpos 从歌词池查当前页，复用 sub| 搭车下发
+        musicLyricPage: (trackId, posMs) => music.lyricPage(trackId, posMs),
         // 电台字幕页标题行：服务端按设备模板 + 服务时区渲染，固件只画收到的纯文本。
         radioTitleHead: (id, stationName) => {
             const machine = readMachines()[id] || {};
