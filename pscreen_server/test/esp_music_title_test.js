@@ -60,5 +60,5 @@ test('后台独立模板配置与按设备歌词屏预览', () => {
     assert.ok(/musicTitleTpl: String\(espDevDraft\.musicTitleTpl \|\| ''\)/.test(js), 'PUT 随页面配置提交设备级模板');
     assert.ok(/data-device/.test(musicJs) && /&deviceId=/.test(musicJs), '歌词屏预览按所选设备渲染首行');
     assert.ok(/11-esp\.js\?v=20261230musictitle1/.test(html), '11-esp.js 缓存版本已升');
-    assert.ok(/16-music\.js\?v=20261230lyrics4/.test(html), '16-music.js 缓存版本已升');
+    assert.ok(/16-music\.js\?v=20261230lyrics5/.test(html), '16-music.js 缓存版本已升');
 });

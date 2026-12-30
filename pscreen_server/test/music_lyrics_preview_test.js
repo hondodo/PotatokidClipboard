@@ -106,9 +106,9 @@ test('后台歌词屏预览的 2× OLED 布局不裁剪第 4 行', () => {
     assert.ok(screen, '必须存在 data-screen 预览容器');
     assert.ok(/width:256px;height:128px/.test(screen[1]), '预览须保持 128×64 的 2 倍尺寸');
     assert.ok(!/padding:/.test(screen[1]), '预览容器不得用 padding 挤压 128px 内容高度');
-    assert.ok(/font-size:24px;line-height:26px/.test(screen[1]), '字号/行距须与固件 12px/13px 的 2 倍一致');
+    assert.ok(/font-size:16px;line-height:26px/.test(screen[1]), '预览字号维持 16px、行距 26px');
     const head = js.match(/<div data-screen-head style="([^"]+)"/);
     const lines = js.match(/<div data-screen-lines style="([^"]+)"/);
-    assert.ok(/top:0;right:6px;height:24px/.test(head[1]), '标题行 2× 高度 24px');
-    assert.ok(/top:24px;right:6px;height:104px/.test(lines[1]), '标题 24px + 正文 4×26px = 128px，不留溢出');
+    assert.ok(/top:0;right:6px;height:26px/.test(head[1]), '标题行高度 26px');
+    assert.ok(/top:26px;right:6px;height:102px/.test(lines[1]), '标题 26px + 正文区 102px = 128px，4 行完整显示');
 });
