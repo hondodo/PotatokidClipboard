@@ -9,7 +9,7 @@ const { createLyricPool } = require('../server/music_lyrics');
 
 const DEV = 'esp32s3-previewtest';
 
-function fixture() {
+function fixture(extraOpts = {}) {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-lyrics-preview-'));
     const root = path.join(base, 'music');
     fs.mkdirSync(path.join(root, 'lyrics'), { recursive: true });
@@ -33,7 +33,7 @@ function fixture() {
         adminDir: base, requireAdmin: (req, res, next) => next(),
         readJson: (f, def) => fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : def,
         writeJson: (f, d) => fs.writeFileSync(f, JSON.stringify(d)),
-        jsonOk, jsonFail, machineOf: () => ({ id: DEV, role: 'master' }),
+        jsonOk, jsonFail, machineOf: () => ({ id: DEV, role: 'master' }), ...extraOpts,
     });
     const call = (route, query) => {
         let out = null;
@@ -81,4 +81,19 @@ test('歌词屏预览按 posMs 翻页；无歌词歌曲返回 hasLyric=false', (
     assert.equal(none.hasLyric, false);
     assert.equal(none.head, '');
     assert.deepEqual(none.lines, []);
+});
+
+test('设备级独立音乐标题模板在 pending 与预览中同源生效', () => {
+    const { service, call } = fixture({
+        musicTitleHead: (deviceId, track) => deviceId === DEV
+            ? `${track.name} · ${track.artist}` : track.name,
+    });
+    const tid = 'aaaaaaaaaaaaaaaaaaaaaaaa';
+    service.execute(DEV, { op: 'play', source: 'track', id: tid }, 'button');
+    const p = call('get /api/admin/music/lyrics/preview', { trackId: tid, posMs: 1000, deviceId: DEV });
+    const pend = call('get /api/device/esp/music/pending', { deviceId: DEV, sub: '1', head: '1', mpos: '1000' });
+    assert.equal(p.head, 'head|一千零一个愿望 · 4 In Love');
+    assert.ok(String(pend).includes('\n' + p.head));
+    const other = call('get /api/admin/music/lyrics/preview', { trackId: tid, posMs: 1000, deviceId: 'other-dev' });
+    assert.equal(other.head, 'head|一千零一个愿望');
 });
