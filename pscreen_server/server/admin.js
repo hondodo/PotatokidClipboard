@@ -4919,14 +4919,14 @@ function attachAdmin(app, options = {}) {
         return upsertMachine(req, body);
     }
 
-    function deviceConfigResponse(machine) {
+    function deviceConfigResponse(machine, opts = {}) {
         const usersByName = new Map(listUsers().map((user) => [user.name, user]));
         const config = resolveMachineConfig(machine, usersByName);
         const layouts = readLayouts();
         const layout = layouts[config.layoutKey] || null;
-        return {
-            machine,
-            config: {
+        // oled-12.07：lean=true 用于设备注册/心跳——去掉全量 machine（espPages 可达 30KB，
+        // 超过设备 WS 15KB 单帧上限；设备固件只解析 config 下的字段）。
+        const cfgOut = {
                 ...config,
                 layoutUpdatedAt: layout ? layout.updatedAt : 0,
                 // 远程更新标记：设备心跳里看到比本地记录更新的时间戳就强制升级。
@@ -4975,8 +4975,8 @@ function attachAdmin(app, options = {}) {
                 // oled-12.05：控制 WebSocket 握手令牌（HMAC 滚动签发，随心跳下发）
                 wsAuth: /^esp/i.test(String(machine.id || ''))
                     ? (app.locals.espControl?.issueToken?.(machine.id) || '') : '',
-            },
         };
+        return opts.lean ? { config: cfgOut } : { machine, config: cfgOut };
     }
 
     // ws 通道专用：设备上报 / 保活不再走 HTTP 心跳，直接操作设备表。
@@ -5113,7 +5113,7 @@ function attachAdmin(app, options = {}) {
     app.post('/api/device/register', (req, res) => {
         try {
             const machine = upsertMachine(req, req.body || {});
-            return jsonOk(res, deviceConfigResponse(machine), '设备已注册');
+            return jsonOk(res, deviceConfigResponse(machine, { lean: true }), '设备已注册');
         } catch (error) {
             return jsonFail(res, error.message);
         }
@@ -5127,7 +5127,7 @@ function attachAdmin(app, options = {}) {
     app.post('/api/device/heartbeat', (req, res) => {
         try {
             const machine = upsertMachine(req, req.body || {});
-            return jsonOk(res, deviceConfigResponse(machine), '心跳已记录');
+            return jsonOk(res, deviceConfigResponse(machine, { lean: true }), '心跳已记录');
         } catch (error) {
             return jsonFail(res, error.message);
         }
