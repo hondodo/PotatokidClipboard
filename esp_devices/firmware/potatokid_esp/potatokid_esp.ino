@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-10.02";
+static const char *APP_VER             = "oled-10.03";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9883,8 +9883,8 @@ static void callTalkNetService() {
   static WiFiClient down, up;
   static bool downOpen = false, downHdrPending = false, downHdrDone = false;
   static bool upOpen = false, upHdrPending = false;
-  static uint32_t downHeaderSent = 0, downRetryAt = 0, downLastData = 0, downStallStreak = 0;
-  static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0, upPaceAt = 0;
+  static uint32_t downHeaderSent = 0, downRetryAt = 0, downLastData = 0, downStallStreak = 0, downRetryGap = 800;
+  static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0, upPaceAt = 0, upRetryGap = 800;
   static uint32_t upStatAt = 0, upSentStat = 0, upEagainStat = 0, upErrStat = 0;
   static String downHeader, upHeader, downHdr, upResp;
   static uint8_t chunkBuf[1024];
@@ -9913,7 +9913,8 @@ static void callTalkNetService() {
     downOpen = downHdrPending = downHdrDone = false;
     downHeaderSent = 0; downHeader = ""; downHdr = "";
     chunkLeft = 0; chunkState = 0; chunkSizeLine = "";
-    downRetryAt = millis() + 800;
+    downRetryAt = millis() + downRetryGap;
+    downRetryGap = downRetryGap < 2000 ? downRetryGap + 500 : 2500;
   };
   auto closeUp = [&](const char *why) {
     if (upOpen) espEvent("[talk] up close %s frames=%u", why, (unsigned)callTalkUpFrames);
@@ -9922,7 +9923,8 @@ static void callTalkNetService() {
     upHeaderSent = 0; upHeader = ""; upResp = "";
     upFrameLen = upFrameSent = 0;
     upPaceAt = 0;
-    upRetryAt = millis() + 800;
+    upRetryAt = millis() + upRetryGap;
+    upRetryGap = upRetryGap < 2000 ? upRetryGap + 500 : 2500;
   };
 
   if (callTalkFailReason.length()) {
@@ -9999,6 +10001,7 @@ static void callTalkNetService() {
           downHdrDone = true;
           downLastData = millis();
           downStallStreak = 0;
+          downRetryGap = 800;
           espEvent("[talk] down open code=%d", code);
         }
       } else if (millis() - downLastData > 5000) closeDown("hdr-timeout");
@@ -10058,7 +10061,7 @@ static void callTalkNetService() {
     up.setTimeout(100);
     if (!ipOk || !up.connect(ip, port, 100)) {
       espEvent("[talk] up connect FAIL host=%s port=%u", hostname.c_str(), (unsigned)port);
-      upRetryAt = millis() + 1000;
+      upRetryAt = millis() + upRetryGap;
     } else {
       upHeader = "POST " + prefix + "/api/device/esp/talk/up?deviceId=" + deviceId
           + "&token=" + callTalkSeen + " HTTP/1.1\r\nHost: " + hostname
@@ -10083,6 +10086,7 @@ static void callTalkNetService() {
     }
     if (upOpen && upHeaderSent >= upHeader.length()) {
       upHdrPending = false;
+      upRetryGap = 800;
       espEvent("[talk] up open");
     }
   }

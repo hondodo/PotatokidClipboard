@@ -173,17 +173,20 @@ function attachEspTalk(app, opts) {
             if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
             if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
             // 链路拥塞/假连接自愈：设备仍往 lwIP 缓冲写但服务端收不到真实上行，
-            // 下行 TCP 同时背压（browserDrop 积压）。2s 无真实上行就主动切断双向流
-            // 触发设备 closeDown/closeUp 800ms 后重连，不等链路自然恢复几十秒。
+            // 下行 TCP 同时背压（browserDrop 积压）。1.2s 无真实上行就主动切断双向流
+            // 触发设备重连；连续失败按指数退避拉长间隔，避免公网黑洞时每 1.5s 反复
+            // destroy 形成重连风暴、把设备推入 send-err 循环。
             // 不刷新 lastEspUpAt，保证真断线仍由 LINK_LOST_MS 兜底挂断。
             if (s.startedAt && now - s.stats.lastEspUpAt > 1200
-                && now - (s.linkResetAt || 0) > 1500) resetEspLinks(s, now - s.stats.lastEspUpAt);
+                && now - (s.linkResetAt || 0) > (s.linkResetGap || 1200)) resetEspLinks(s, now - s.stats.lastEspUpAt);
         }
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
     }
     function resetEspLinks(s, stallMs) {
         s.linkResetAt = Date.now();
+        s.linkResetStreak = (s.linkResetStreak || 0) + 1;
+        s.linkResetGap = Math.min(8000, Math.round(1200 * Math.pow(1.6, s.linkResetStreak - 1)));
         s.stats.linkResets = (s.stats.linkResets || 0) + 1;
         const up = s.espUp, down = s.espDown;
         s.espUp = null; s.espDown = null;
@@ -193,7 +196,9 @@ function attachEspTalk(app, opts) {
         try { if (up) up.destroy(); } catch (_) {}
         try { if (down) down.destroy(); } catch (_) {}
         log('[esp-talk] link reset device=' + s.deviceId + ' id=' + s.id + ' stallMs=' + stallMs
-            + ' resets=' + s.stats.linkResets + ' downBytes=' + s.stats.downBytes
+            + ' resets=' + s.stats.linkResets + ' gapMs=' + s.linkResetGap
+            + ' up=' + !!up + ' down=' + !!down
+            + ' downBytes=' + s.stats.downBytes
             + ' realUpBytes=' + (s.stats.realUpBytes || 0));
     }
     function linkResetGrace(s) {
@@ -285,7 +290,7 @@ function attachEspTalk(app, opts) {
         const s = {
             id, token, deviceId: device, state: 'ringing', aec, delayMs,
             createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
-            reason: '', ended: false, linkResetAt: 0,
+            reason: '', ended: false, linkResetAt: 0, linkResetGap: 1200, linkResetStreak: 0,
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
             espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
@@ -471,6 +476,7 @@ function attachEspTalk(app, opts) {
             writePcm(s, 'esp', buf);
             s.stats.realUpBytes += buf.length;
             s.stats.lastEspUpAt = Date.now();
+            s.linkResetStreak = 0; s.linkResetGap = 1200;
         });
         const reply = () => {
             if (!res.headersSent && !res.writableEnded) {
