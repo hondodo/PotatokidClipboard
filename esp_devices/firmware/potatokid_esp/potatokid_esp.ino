@@ -522,7 +522,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.02";
+static const char *APP_VER             = "oled-12.03";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -9867,9 +9867,9 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
     callTalkFinish("amp-fail");
     return false;
   }
-  espEvent("[talk] start sid=%s delayMs=%u aec=%d ok=%d chunk=%u psram=%u",
+  espEvent("[talk] start sid=%s delayMs=%u aec=%d ok=%d chunk=%u psram=%u heap=%u",
            callTalkId, (unsigned)delayMs, useAec ? 1 : 0, callTalkAecOk ? 1 : 0,
-           (unsigned)callTestChunk, (unsigned)ESP.getFreePsram());
+           (unsigned)callTestChunk, (unsigned)ESP.getFreePsram(), (unsigned)ESP.getFreeHeap());
   return true;
 }
 
@@ -10239,7 +10239,7 @@ static void callTalkNetService() {
           downLastData = millis();
           downStallStreak = 0;
           downRetryGap = 800;
-          espEvent("[talk] down open code=%d", code);
+          espEvent("[talk] down open code=%d heap=%u", code, (unsigned)ESP.getFreeHeap());
         }
       } else if (millis() - downLastData > 5000) closeDown("hdr-timeout");
     }
@@ -10334,7 +10334,7 @@ static void callTalkNetService() {
     if (upOpen && upHeaderSent >= upHeader.length()) {
       upHdrPending = false;
       upRetryGap = 800;
-      espEvent("[talk] up open");
+      espEvent("[talk] up open heap=%u", (unsigned)ESP.getFreeHeap());
     }
   }
   if (upOpen && !upHdrPending) {
@@ -10400,9 +10400,10 @@ static void callTalkNetService() {
     }
     if (millis() - upStatAt >= 5000) {
       upStatAt = millis();
-      espEvent("[talk] up stat head=%u tail=%u sent=%u eagain=%u err=%u len=%u",
+      espEvent("[talk] up stat head=%u tail=%u sent=%u eagain=%u err=%u len=%u heap=%u",
                (unsigned)callTalkUpHead, (unsigned)callTalkUpTail,
-               (unsigned)upSentStat, (unsigned)upEagainStat, (unsigned)upErrStat, (unsigned)upFrameLen);
+               (unsigned)upSentStat, (unsigned)upEagainStat, (unsigned)upErrStat,
+               (unsigned)upFrameLen, (unsigned)ESP.getFreeHeap());
       upSentStat = upEagainStat = upErrStat = 0;
     }
     for (int n = 0; n < 64 && up.available(); n++) {
@@ -10448,7 +10449,7 @@ void netTask(void *) {
     callTalkNetService();   // oled-9.90：全双工对讲下行/上行 PCM 非阻塞分片收发
     // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
     // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
-    if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
+    if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress && !callTalkActive) {
       uint8_t pending = espLogPending();
       if (pending >= ESP_LOG_SEND_N ||
           (pending && millis() - espLogLastSend >= ESP_LOG_SEND_MS)) {
@@ -10458,12 +10459,12 @@ void netTask(void *) {
     // 语音播放：独立于 60 秒心跳，每 5 秒问一次，点播延迟更短。
     if (millis() - lastSpeechPoll >= AMP_POLL_MS) {
       lastSpeechPoll = millis();
-      if (netEnabled) pollSpeechPlayback();
+      if (netEnabled && !callTalkActive) pollSpeechPlayback();
     }
     if (speechPollNow) {
       // oled-9.10：主循环已暂停音乐/腾出通道，立刻重取语音任务，不用等 8s 轮询
       speechPollNow = false;
-      if (netEnabled) pollSpeechPlayback();
+      if (netEnabled && !callTalkActive) pollSpeechPlayback();
     }
     // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 500ms 问一次，
     // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
@@ -10471,7 +10472,7 @@ void netTask(void *) {
     const bool aiWake = aiWakeNow;
     aiWakeNow = false;
     if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
-        && !otaInProgress && (aiWake || millis() - lastAiPoll >= 500)) {
+        && !otaInProgress && !callTalkActive && (aiWake || millis() - lastAiPoll >= 500)) {
       static uint32_t tracePollSid = 0;
       uint32_t pollGap = tracePollSid == aiSid ? millis() - lastAiPoll : 0;
       tracePollSid = aiSid;
@@ -10493,7 +10494,8 @@ void netTask(void *) {
     const bool musicWake = musicWakeNow;
     musicWakeNow = false;
     if (netEnabled && !otaInProgress && !recBusy && !aiPendingUntil && !deviceId.isEmpty()
-        && WiFi.status() == WL_CONNECTED && (musicWake || millis() - lastMusicPoll >= 1200)) {
+        && WiFi.status() == WL_CONNECTED && !callTalkActive
+        && (musicWake || millis() - lastMusicPoll >= 1200)) {
       lastMusicPoll = millis();
       String musicBody;
       // oled-9.72 闭环字幕对齐：把环形缓冲里「已收到、还没播」的时长报给服务端，
@@ -10575,7 +10577,7 @@ void netTask(void *) {
       // 屏灭期间只保心跳（后台在线判定 90 秒），不拉页面：
       // 感应到人时 wakeScreen() 会排队一次立即刷新，醒来后内容照样是最新的。
       // 单纯上报感应状态时也不必拉页面。
-      if (!screenOff && (refresh || heartbeatDue)) snap.valid = fetchActionsInto(page, snap);
+      if (!screenOff && (refresh || heartbeatDue) && !callTalkActive) snap.valid = fetchActionsInto(page, snap);
       // 固件版本检查不影响显示，按 5 分钟自己走，不搭每次刷新的便车。
       if (millis() - lastFwCheck >= FW_CHECK_MS) {
         snap.fwKnown = readFirmwareInto(snap);
