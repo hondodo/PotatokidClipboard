@@ -521,7 +521,7 @@ function attachEspTalk(app, opts) {
         req.on('data', (chunk) => {
             upInBytes += chunk.length; upInChunks++;
             const nowLog = Date.now();
-            if (!upHdrLoggedAt || nowLog - upHdrLoggedAt >= 2000) {
+            if (!upHdrLoggedAt || nowLog - upHdrLoggedAt >= 10000) {
                 upHdrLoggedAt = nowLog;
                 log('[esp-talk] up data device=' + device + ' chunks=' + upInChunks + ' bytes=' + upInBytes);
             }
