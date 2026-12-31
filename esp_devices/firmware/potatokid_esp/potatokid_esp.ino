@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.86";
+static const char *APP_VER             = "oled-9.87";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -6554,7 +6554,7 @@ static bool ampStartStream(const AmpJob &j) {
         (unsigned)aiSid, (unsigned)aiBatchPos, (unsigned)(millis() - aiTraceReplyAt),
         (unsigned)(aiTraceUploadAt ? millis() - aiTraceUploadAt : 0));
     xSemaphoreGive(ampI2sGo);
-    if (callTestActive) espEvent("[call] ampstart rate=%u ch=%u used=%u active=%d ring=%d",
+    if (strcmp(j.id, "calltone") == 0) espEvent("[call] ampstart rate=%u ch=%u used=%u active=%d ring=%d",
                                  (unsigned)streamRate, (unsigned)streamCh,
                                  (unsigned)streamUsed(), (int)callTestActive, callRefRing ? 1 : 0);
   } else {
@@ -6805,6 +6805,8 @@ static void serviceAmpPlayback() {
     // ampStartStream 也不清 ring，不会破坏 7.56 的 bit reservoir「咕噜」修复。
     if (streamActive && !streamAbort && !streamFail &&
         (streamUsed() >= STREAM_PREFILL || (streamEof && streamUsed() > 0))) {
+      if (strcmp(streamId, "calltone") == 0) espEvent("[call] startplay used=%u active=%d busy=%d phase=%d eof=%d",
+                                 (unsigned)streamUsed(), (int)callTestActive, (int)recBusy, (int)recPhase, (int)streamEof);
       AmpJob j;
       j.kind = streamKind;
       j.type = AMPREQ_DOWNLOAD;
@@ -7324,6 +7326,8 @@ void ampStreamTask(void *) {
               break;
             }
             streamRate = rate; streamCh = channels;
+            if (strcmp(streamId, "calltone") == 0) espEvent("[call] wavhead rate=%u ch=%u dataOff=%u bits=%u",
+                                 (unsigned)rate, (unsigned)channels, (unsigned)dataOff, (unsigned)bits);
             hlen = wlen; // 已消费完整 WAV 头；否则下载总数永远比 Content-Length 少40字节
             if (wlen > dataOff) streamWrite(header + dataOff, wlen - dataOff);
           }
@@ -7546,9 +7550,9 @@ void ampI2sTask(void *) {
     if (ampI2sGo) xSemaphoreTake(ampI2sGo, portMAX_DELAY);
     else { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
 
-    if (callTestActive) espEvent("[call] i2s awake run=%d open=%d streaming=%d abort=%d busy=%d phase=%d ring=%d",
+    if (strcmp(streamId, "calltone") == 0) espEvent("[call] i2s awake run=%d open=%d streaming=%d abort=%d busy=%d phase=%d ring=%d active=%d",
                                  (int)ampI2sRun, (int)ampI2sOpen, (int)ampStreaming, (int)streamAbort,
-                                 (int)recBusy, (int)recPhase, callRefRing ? 1 : 0);
+                                 (int)recBusy, (int)recPhase, callRefRing ? 1 : 0, (int)callTestActive);
     // 本轮播放：持续写，直到流结束或外部中止（录音/切条会置 ampI2sRun=false）
     SCENE(P_AMP_PLAY);                        // 每次开始播放记一次，死在播放里能看出来
     uint32_t emptySince = millis();           // oled-7.61：缓冲连续空起点
