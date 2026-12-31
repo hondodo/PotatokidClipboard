@@ -522,7 +522,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.00";
+static const char *APP_VER             = "oled-12.01";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -10039,6 +10039,9 @@ static void controlWsStartIfDue() {
   controlWs.onEvent(controlWsEvent);
   controlWs.setReconnectInterval(0);
   controlWs.begin(host.c_str(), port, path.c_str());
+  // loop() 必须持续驱动握手：仅 begin 不会连接，必须由 controlWsService 每轮 loop。
+  controlWsStarted = true;
+  controlWsLastConnectAt = now;
   controlWsNextTryAt = now + controlWsRetryMs;
 }
 
@@ -10046,6 +10049,14 @@ static void controlWsService() {
   if (!controlWsStarted) return;
   controlWs.loop();
   uint32_t now = millis();
+  if (!controlWsConnected && controlWsLastConnectAt && now - controlWsLastConnectAt > 15000) {
+    controlWs.disconnect();
+    controlWsStarted = false;
+    controlWsNextTryAt = now + controlWsRetryMs;
+    if (controlWsRetryMs < 60000) controlWsRetryMs = min((uint32_t)60000, controlWsRetryMs * 2);
+    espEvent("[control-ws] connect timeout retry=%ums", (unsigned)controlWsRetryMs);
+    return;
+  }
   if (now - controlWsLastPingAt >= CONTROL_WS_PING_MS) {
     controlWsLastPingAt = now;
     controlWsSend(String("{\"t\":\"ping\",\"ts\":") + String(now) + "}" );
@@ -10215,6 +10226,9 @@ static void callTalkNetService() {
         int code = 0;
         if (sscanf(downHdr.c_str(), "HTTP/1.%*d %d", &code) != 1 || code < 200 || code >= 300) {
           espEvent("[talk] down http=%d", code);
+          // 403/404/410：服务端已结束/不存在该会话（上行中断、挂断或 token 失效）。
+          // 必须结束通话并回收堆，否则 callTalkActive 长期为真，设备卡通话界面且无限重试 403。
+          if (code == 403 || code == 404 || code == 410) { callTalkFinish("server-gone"); return; }
           closeDown("http-err");
         } else {
           downHdrDone = true;
