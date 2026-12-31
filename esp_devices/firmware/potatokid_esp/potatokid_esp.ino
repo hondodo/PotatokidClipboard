@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-10.00";
+static const char *APP_VER             = "oled-10.01";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9884,7 +9884,7 @@ static void callTalkNetService() {
   static bool downOpen = false, downHdrPending = false, downHdrDone = false;
   static bool upOpen = false, upHdrPending = false;
   static uint32_t downHeaderSent = 0, downRetryAt = 0, downLastData = 0;
-  static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0;
+  static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0, upPaceAt = 0;
   static uint32_t upStatAt = 0, upSentStat = 0, upEagainStat = 0, upErrStat = 0;
   static String downHeader, upHeader, downHdr, upResp;
   static uint8_t chunkBuf[1024];
@@ -9921,6 +9921,7 @@ static void callTalkNetService() {
     upOpen = upHdrPending = false;
     upHeaderSent = 0; upHeader = ""; upResp = "";
     upFrameLen = upFrameSent = 0;
+    upPaceAt = 0;
     upRetryAt = millis() + 800;
   };
 
@@ -10059,6 +10060,7 @@ static void callTalkNetService() {
       upOpen = true;
       upResp = "";
       upLastSend = millis();
+      upPaceAt = millis();
     }
   }
   if (upOpen && upHdrPending) {
@@ -10076,9 +10078,18 @@ static void callTalkNetService() {
     }
   }
   if (upOpen && !upHdrPending) {
+    // oled-10.01：按 16k/mono/16bit = 32B/ms 匀速发送上行，绝不在一轮 netTask 里突发 6144B。
+    // 旧版 netTask 每 200ms 才跑一次，一轮猛发 ~5.7KB 再静默 200ms；服务端 1x 匀速消费时
+    // 队列在块间排空补静音，网页听到「播一下停一下」。改为 20ms 节拍预算（至多补 100ms 欠账），
+    // 配合通话期间 netTask 20ms 轮询，让上行持续均匀到达。
+    const uint32_t paceNow = millis();
+    uint32_t budget = upPaceAt ? (paceNow - upPaceAt) * 32 : 640;
+    if (budget > 3200) budget = 3200;
+    if (budget >= 2) { upPaceAt = paceNow; budget &= ~1U; }
+    else budget = 0;
     uint32_t sentBytes = 0;
     const uint32_t sliceStart = micros();
-    for (int k = 0; k < 12 && sentBytes < 6144 && micros() - sliceStart < 4500; k++) {
+    for (int k = 0; k < 12 && sentBytes < budget && micros() - sliceStart < 4500; k++) {
       if (!upFrameLen) {
         // oled-10.00：与 core1 生产者同锁访问上行环，head/tail 与帧内容在同一临界区保持一致。
         uint32_t frames = 0;
@@ -10087,6 +10098,9 @@ static void callTalkNetService() {
         if (avail > CALL_TALK_UP_CAP) callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
         frames = callTalkUpHead - callTalkUpTail;
         if (frames) {
+          uint32_t maxFrames = (budget - sentBytes) / 2;
+          if (maxFrames < 1) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
+          if (frames > maxFrames) frames = maxFrames;
           if (frames > 640) frames = 640;   // 40ms PCM / 1280B
           const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
           uint32_t first = CALL_TALK_UP_CAP - idx;
@@ -10291,7 +10305,8 @@ void netTask(void *) {
       if (snap.valid || snap.fwKnown) publishSnapshot(snap);
       netBusy = false;
     }
-    vTaskDelay(pdMS_TO_TICKS(200));   // 轮询刷新请求的粒度
+    // oled-10.01：对讲期间 20ms 轮询（与上行 1x 节拍一致），平时仍 200ms 省电。
+    vTaskDelay(pdMS_TO_TICKS(callTalkActive ? 20 : 200));
   }
 }
 
