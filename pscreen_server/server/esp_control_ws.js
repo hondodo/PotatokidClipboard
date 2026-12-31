@@ -1,0 +1,99 @@
+'use strict';
+
+// ESP 主机控制面：短消息、ACK、断线补发。音频数据不走此通道。
+const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
+
+const MAX_PENDING = 128;
+const EVENT_TTL_MS = 10 * 60 * 1000;
+const DEVICE_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
+
+function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 });
+    const online = new Map();
+    const pending = new Map();
+
+    function send(ws, frame) {
+        if (!ws || ws.readyState !== ws.OPEN) return false;
+        try { ws.send(JSON.stringify(frame)); return true; } catch (_) { return false; }
+    }
+    function devicePending(id) {
+        let list = pending.get(id);
+        if (!list) { list = []; pending.set(id, list); }
+        return list;
+    }
+    function gc(id) {
+        const list = devicePending(id);
+        const now = Date.now();
+        while (list.length && (now - list[0].createdAt > EVENT_TTL_MS || list.length > MAX_PENDING)) list.shift();
+    }
+    function replay(ws, id, lastAck) {
+        const list = devicePending(id);
+        gc(id);
+        for (const item of list) {
+            if (lastAck && item.eventId <= lastAck) continue;
+            send(ws, { t: 'event', eventId: item.eventId, name: item.name, data: item.data, ts: item.createdAt });
+        }
+    }
+    function push(deviceId, name, data = {}) {
+        const id = String(deviceId || '').trim();
+        if (!DEVICE_ID_RE.test(id) || !/^[A-Za-z0-9_.:-]{1,64}$/.test(String(name || ''))) return '';
+        const eventId = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+        const item = { eventId, name: String(name), data: data && typeof data === 'object' ? data : {}, createdAt: Date.now() };
+        const list = devicePending(id); list.push(item); gc(id);
+        const ws = online.get(id);
+        if (ws) send(ws, { t: 'event', eventId, name: item.name, data: item.data, ts: item.createdAt });
+        return eventId;
+    }
+    function isOnline(deviceId) { return online.has(String(deviceId || '')); }
+
+    httpServer.on('upgrade', (request, socket, head) => {
+        let url;
+        try { url = new URL(request.url, 'http://localhost'); } catch (_) { return; }
+        if (url.pathname !== pathName) return;
+        const id = String(url.searchParams.get('deviceId') || '').trim();
+        if (!DEVICE_ID_RE.test(id)) {
+            socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+            socket.destroy(); return;
+        }
+        wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, id));
+    });
+    wss.on('connection', (ws, id) => {
+        ws.deviceId = id; ws.isAlive = true;
+        const old = online.get(id); if (old && old !== ws) { try { old.close(4001, 'replaced'); } catch (_) {} }
+        online.set(id, ws);
+        send(ws, { t: 'ready', deviceId: id, serverTime: Date.now() });
+        ws.on('pong', () => { ws.isAlive = true; });
+        ws.on('message', (raw) => {
+            let frame; try { frame = JSON.parse(raw.toString()); } catch (_) { return send(ws, { t: 'error', code: 400, msg: 'invalid json' }); }
+            if (!frame || typeof frame.t !== 'string') return;
+            if (frame.t === 'ping') return send(ws, { t: 'pong', ts: Date.now() });
+        if (frame.t === 'hello') {
+            return send(ws, { t: 'hello_ok', deviceId: id, serverTime: Date.now() });
+        }
+        if (frame.t === 'resume') return replay(ws, id, String(frame.lastAck || ''));
+        if (frame.t === 'ack') {
+                const eventId = String(frame.eventId || '');
+                const list = devicePending(id);
+                const i = list.findIndex((x) => x.eventId === eventId);
+                if (i >= 0) list.splice(i, 1);
+                return send(ws, { t: 'ack_ok', eventId });
+            }
+            if (frame.t === 'report') return send(ws, { t: 'result', id: frame.id || '', ok: true });
+            send(ws, { t: 'error', code: 400, msg: `unknown type: ${frame.t}` });
+        });
+        ws.on('close', () => { if (online.get(id) === ws) online.delete(id); });
+        ws.on('error', () => {});
+    });
+    const heartbeat = setInterval(() => {
+        for (const ws of wss.clients) {
+            if (!ws.isAlive) { try { ws.terminate(); } catch (_) {} } else { ws.isAlive = false; try { ws.ping(); } catch (_) {} }
+        }
+    }, 30000);
+    heartbeat.unref?.();
+    httpServer.on('close', () => { clearInterval(heartbeat); wss.close(); });
+    console.log(`[esp-control] WebSocket 已挂载: ${pathName}`);
+    return { push, isOnline, online, pending };
+}
+
+module.exports = { attachEspControlWs };

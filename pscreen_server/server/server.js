@@ -10,6 +10,7 @@ const config = require('./config');
 const definds = require('./definds');
 const { createAccountStore, ACCOUNT_PATTERN } = require('./accounts');
 const { attachRealtime } = require('./realtime');
+const { attachEspControlWs } = require('./esp_control_ws');
 const { attachAdmin } = require('./admin');
 const { buildFinalChannels } = require('./programs');
 const { attachAppUpdateProxy } = require('./app_update_proxy');
@@ -2203,6 +2204,9 @@ app.use((req, res) => {
 
 // 启动服务器（HTTP + WebSocket 共用同一端口）
 const httpServer = http.createServer(app);
+// ESP 控制面：AI/任务等实时事件走 WS；HTTP 接口继续保留作断线补偿。
+const espControl = attachEspControlWs(httpServer, '/api/device/esp/control');
+app.locals.espControl = espControl;
 // 畸形 HTTP 请求（含 ESP chunked 上行偶发 400）记录解析错误码，便于定位真实原因
 httpServer.on('clientError', (err, socket) => {
     try {

@@ -2421,6 +2421,9 @@ function attachAdmin(app, options = {}) {
         radioSubtitle: (id, bufms) => (radioService ? radioService.subtitleFor(id, bufms) : null),
         // 音乐歌词：按设备上报的 mpos 从歌词池查当前页，复用 sub| 搭车下发
         musicLyricPage: (trackId, posMs) => music.lyricPage(trackId, posMs),
+        onCommandReady: (deviceId, command, result) => app.locals.espControl?.push(deviceId, 'music_command', {
+            command, job: result && result.job ? result.job : '',
+        }),
         // 电台字幕页标题行：服务端按设备模板 + 服务时区渲染，固件只画收到的纯文本。
         radioTitleHead: (id, stationName) => {
             const machine = readMachines()[id] || {};
@@ -2502,6 +2505,9 @@ function attachAdmin(app, options = {}) {
         espMachineOrFail,
         fallbackUpload: aiReplyUpload.single('file'),
         log: (msg) => console.log(msg),
+        onReplyReady: (deviceId, reply) => app.locals.espControl?.push(deviceId, 'ai_reply', {
+            sid: Number(reply.sid) || 0, seq: Number(reply.seq) || 0,
+        }),
         // 语音指令控制只开放「手动控制」，执行前 ai_reply 还会按设备白名单再校验一次。
         // 用惰性函数包一层：sceneEngine 在本函数稍后才初始化，注册时不能直接调用。
         listManualScenes: () => sceneEngine.list()
@@ -2621,6 +2627,9 @@ function attachAdmin(app, options = {}) {
         safeDeviceId,
         machineOf: (id) => readMachines()[id] || null,
         adminOf: currentAdmin,
+        onTalkEnd: (deviceId, sessionId, reason, state) => app.locals.espControl?.push(deviceId, 'talk_end', {
+            sessionId, reason, state,
+        }),
         log: (msg) => console.log(msg),
     });
 

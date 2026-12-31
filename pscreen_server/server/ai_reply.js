@@ -1177,6 +1177,7 @@ function attachAiReply(app, opts) {
         // 当前环境注入（日期/农历/天气），由 admin.js 注入 espSys 能力；缺省时静默降级。
         weather: weatherProvider = null,
         log = () => {},
+        onReplyReady = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
         throw new Error('attachAiReply 缺少必要依赖');
@@ -3113,6 +3114,7 @@ mute_off｜取消静音
         log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' seq=' + reply.seq + ' ready');
         replies[deviceId] = reply;
         saveReplies(replies);
+        try { onReplyReady(deviceId, reply); } catch (error) { log('[ai] realtime notify failed: ' + error.message); }
     }
 
     // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。

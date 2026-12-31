@@ -148,7 +148,7 @@ async function identifyMusic(buffer, filename) {
 
 // Independent of transport: all playback targets are supplied by the trusted caller,
 // never by the model or an action's payload. Grants apply to live playlist membership.
-function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null, stations = null, readSessions = () => null, writeSessions = () => {}, onManualStop = () => {} }) {
+function createMusicService({ read, write, machineOf, fileExists = () => true, stationOf = null, stations = null, readSessions = () => null, writeSessions = () => {}, onManualStop = () => {}, onCommandReady = () => {} }) {
     const stored = readSessions();
     if (stored != null && (stored.version !== 1 || !Array.isArray(stored.sessions) || stored.sessions.some(row =>
         !Array.isArray(row) || row.length !== 2 || typeof row[0] !== 'string' || !row[1] ||
@@ -609,6 +609,7 @@ function createMusicService({ read, write, machineOf, fileExists = () => true, s
     return { catalog, lookup, normalize, plan, preview, scheduleState, scheduleConfirm: durable(scheduleConfirm), execute: (...args) => {
         const result = durable(execute)(...args);
         if (args[1]?.op === 'stop') onManualStop(args[0]);
+        try { onCommandReady(args[0], args[1], result); } catch (_) {}
         return result;
     }, current: durable(current), nowPlaying,
         done: durable(done), paused: durable(paused), resumed: durable(resumed),
@@ -638,6 +639,7 @@ function attachMusic(app, opts) {
     const sessionsFile = path.join(root, 'sessions.json');
     const service = createMusicService({ read, write, machineOf, stationOf, stations,
         onManualStop: opts.onManualStop,
+        onCommandReady: opts.onCommandReady,
         readSessions: () => fs.existsSync(sessionsFile) ? JSON.parse(fs.readFileSync(sessionsFile, 'utf8')) : null,
         writeSessions: value => {
             const temporary = sessionsFile + '.tmp';

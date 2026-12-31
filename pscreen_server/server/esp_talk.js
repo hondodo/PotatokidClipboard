@@ -24,6 +24,7 @@ const QUEUE_MAX = 64 * 1024;             // 2s 抖动缓冲
 const RES_HIGH_WATER = 96 * 1024;        // TCP 写背压阈值
 const CLAIM_TTL_MS = 90000;
 const LINK_LOST_MS = 15000;
+const TALK_MAX_MS = 10 * 60 * 1000;
 const HISTORY_MAX = 20;
 const SILENCE = Buffer.alloc(CHUNK_BYTES);
 const SILENCE_ADPCM_PCM = Buffer.alloc(ADPCM.FRAME_PCM_BYTES);   // 320B，坏帧静音替换
@@ -48,7 +49,8 @@ function wavHeader(dataBytes) {
 
 function attachEspTalk(app, opts) {
     const {
-        datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, adminOf, log = () => {},
+        datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, adminOf,
+        onTalkEnd = () => {}, log = () => {},
     } = opts;
     const root = path.join(datasDir, 'esp_talk');
     const historyFile = path.join(root, 'history.json');
@@ -156,6 +158,7 @@ function attachEspTalk(app, opts) {
         }
         if (s.fd) closeFds(s);
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
+        try { onTalkEnd(s.deviceId, s.id, s.reason, s.state); } catch (_) {}
         upsertHistory(s);
         log('[esp-talk] end device=' + s.deviceId + ' id=' + s.id + ' state=' + s.state
             + ' enc=' + (s.espAdpcm ? 'adpcm' : 'pcm')
@@ -171,7 +174,8 @@ function attachEspTalk(app, opts) {
             return endSession(s, '超时未接听', 'failed');
         }
         if (s.state === 'active') {
-            // 不限制通话时长，仅按链路存活判断（设备故障/主动挂断才结束）
+            if (s.startedAt && now - s.startedAt > TALK_MAX_MS)
+                return endSession(s, '通话达到最大时长', 'ended');
             if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
             if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
             // 链路黑洞时固件自行检测下行停滞并双向重连；服务端不再主动 destroy
