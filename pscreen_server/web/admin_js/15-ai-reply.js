@@ -1415,7 +1415,7 @@
             + '<span>' + esc(stateText[j.state] || j.state || '—') + '</span>'
             + '<span>时长 ' + esc(dur) + '</span>'
             + '<span>AEC ' + (j.aec ? '开' : '关') + ' / 延迟 ' + esc(j.delayMs || 0) + 'ms</span>'
-            + '<span>下行 ' + Math.round((st.downBytes || 0) / 640) + ' 帧 / 上行 ' + Math.round((st.upBytes || 0) / 640) + ' 帧</span>'
+            + '<span>下行 ' + Math.round((st.downBytes || 0) / 640) + ' 帧 / 上行 ' + Math.round((st.realUpBytes || st.upBytes || 0) / 640) + ' 帧</span>'
             + (j.reason ? '<span style="color:var(--danger)">' + esc(j.reason) + '</span>' : '')
             + '<button class="btn small" type="button" data-esp-talk-del="' + esc(j.id || '') + '">删除</button>'
             + '</div>'
@@ -1491,7 +1491,20 @@
         + '/api/admin/esp/talk/ws-up?sessionId=' + encodeURIComponent(sid));
       t.upWs = upWs;
       upWs.onerror = () => { if (talk === t) espTalkCleanup('麦克风流中断：WebSocket 连接失败'); };
-      upWs.onclose = (ev) => {
+      upWs.onclose = async (ev) => {
+        if (talk !== t) return;
+        // 4000 是服务端 endSession 主动关闭浏览器麦克风 WS 的信号，不是故障原因。
+        // 从通话历史取回真实结束原因（如「设备上行链路中断」），避免误报「麦克风流中断」。
+        if (ev && ev.code === 4000) {
+          try {
+            const res = await api('/api/admin/esp/talk/history');
+            if (talk !== t) return;
+            const items = Array.isArray(res && res.items) ? res.items : [];
+            const h = items.find((x) => x && x.id === (t.session && t.session.id));
+            espTalkCleanup('通话已结束：' + (h && h.reason ? h.reason : '远端断开'));
+            return;
+          } catch (_) {}
+        }
         if (talk === t) espTalkCleanup('麦克风流中断：连接已关闭' + (ev && ev.code ? ' (' + ev.code + ')' : ''));
       };
       t.srcNode = ctx.createMediaStreamSource(t.micStream);

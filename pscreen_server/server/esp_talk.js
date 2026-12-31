@@ -97,7 +97,10 @@ function attachEspTalk(app, opts) {
     function sessionOf(id) {
         if (!ID.test(String(id || ''))) return null;
         for (const s of sessions.values()) if (s.id === id) return s;
-        return history.find((h) => h && h.id === id) || null;
+        // 历史条目是 publicSession 的纯数据快照，没有 fd/pcmBytes/timer，不能当活跃会话再写入或结束，
+        // 否则 ws.on('message') 的 writePcm 与 ws.on('close') 的 endSession 会抛 TypeError。
+        const rec = history.find((h) => h && h.id === id);
+        return rec ? { ...rec, ended: true } : null;
     }
     function pushQueue(s, key, buf, statKey) {
         if (s.ended || !buf || buf.length < 2) return;
@@ -150,12 +153,13 @@ function attachEspTalk(app, opts) {
             try { s.adminUpWs.close(4000, 'ended'); } catch (_) {}
             s.adminUpWs = null;
         }
-        closeFds(s);
+        if (s.fd) closeFds(s);
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
         upsertHistory(s);
         log('[esp-talk] end device=' + s.deviceId + ' id=' + s.id + ' state=' + s.state
             + ' reason=' + s.reason + ' durationMs=' + s.durationMs
             + ' downBytes=' + s.stats.downBytes + ' upBytes=' + s.stats.upBytes
+            + ' realUpBytes=' + (s.stats.realUpBytes || 0)
             + ' espDrop=' + s.stats.espDrop + ' browserDrop=' + s.stats.browserDrop);
     }
     function tick(s) {
@@ -265,7 +269,7 @@ function attachEspTalk(app, opts) {
             padDebt: { down: 0, up: 0 }, clockAt: { down: 0, up: 0 },
             files: { admin: adminPath, esp: espPath },
             stats: {
-                downBytes: 0, upBytes: 0, downChunks: 0, upChunks: 0,
+                downBytes: 0, upBytes: 0, realUpBytes: 0, downChunks: 0, upChunks: 0,
                 espDrop: 0, browserDrop: 0, silenceChunks: 0,
                 lastEspDownAt: Date.now(), lastEspUpAt: Date.now(), lastAdminUpAt: Date.now(),
             },
@@ -442,6 +446,7 @@ function attachEspTalk(app, opts) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             pushQueue(s, 'toAdmin', buf, 'espDrop');
             writePcm(s, 'esp', buf);
+            s.stats.realUpBytes += buf.length;
             s.stats.lastEspUpAt = Date.now();
         });
         const reply = () => {

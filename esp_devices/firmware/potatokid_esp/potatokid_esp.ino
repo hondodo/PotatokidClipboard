@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.99";
+static const char *APP_VER             = "oled-10.00";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -746,8 +746,12 @@ uint32_t callTalkDelayMs = 95, callTalkStartMs = 0, callTalkMaxMs = 300000;
 bool callTalkUseAec = true, callTalkAecOk = false;
 char callTalkAecMode[32] = {0};
 char callTalkId[40] = {0};
-static const uint32_t CALL_TALK_UP_CAP = 32768;   // 2s @16k 上行 PCM 环（64KB PSRAM）
+// oled-10.00：上行环改为 core1 主循环写、core0 netTask 读的跨核共享缓冲。
+// 原先 64KB PSRAM 环无锁跨核读写，既因 PSRAM 双核 D-cache 不一致导致上行只发开头几块即停，
+// 又因 head/tail 撕裂造成满幅爆音。改为 0.5s/16KB 内部 DRAM + 自旋锁保护 head/tail/ring。
+static const uint32_t CALL_TALK_UP_CAP = 8192;    // 0.5s @16k 上行 PCM 环（16KB DRAM）
 int16_t * volatile callTalkUpRing = nullptr;
+portMUX_TYPE callTalkUpMux = portMUX_INITIALIZER_UNLOCKED;
 volatile uint32_t callTalkUpHead = 0, callTalkUpTail = 0;  // 单调帧计数，生产者主循环/消费者 netTask
 uint32_t callTalkUpFrames = 0, callTalkUpDropFrames = 0;
 uint32_t callTalkDownFrames = 0, callTalkDownBytes = 0;
@@ -9244,7 +9248,7 @@ static void callTestDone() {
 
 static void callTestCleanup() {
   callTestActive = false;
-  callRefRing = nullptr;
+  if (callRefRing) { free(callRefRing); callRefRing = nullptr; }
   callRefWritten = 0;
 #if HAVE_ESP_AEC
   if (callAecH) { aec_destroy(callAecH); callAecH = nullptr; }
@@ -9610,9 +9614,9 @@ static void callTestNetService() {
  */
 static void callTalkCleanup() {
   callTalkActive = false;
-  callRefRing = nullptr;
+  if (callRefRing) { free(callRefRing); callRefRing = nullptr; }
   callRefWritten = 0;
-  callTalkUpRing = nullptr;
+  if (callTalkUpRing) { free(callTalkUpRing); callTalkUpRing = nullptr; }
   callTalkUpHead = callTalkUpTail = 0;
 #if HAVE_ESP_AEC
   if (callAecH) { aec_destroy(callAecH); callAecH = nullptr; }
@@ -9671,10 +9675,10 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
   streamId[0] = 0;
   kwsCloseMic();
   callRefRing = (int16_t *)ps_malloc(CALL_REF_CAP * 2);
-  callTalkUpRing = (int16_t *)ps_malloc(CALL_TALK_UP_CAP * 2);
+  callTalkUpRing = (int16_t *)malloc(CALL_TALK_UP_CAP * 2);   // DRAM：core0/core1 共享一致
   if (!callRefRing || !callTalkUpRing) {
-    espEvent("[talk] alloc ring FAIL psram=%u", (unsigned)ESP.getFreePsram());
-    callTalkFailReason = "PSRAM 环形缓冲分配失败，已安全拒绝";
+    espEvent("[talk] alloc ring FAIL psram=%u heap=%u", (unsigned)ESP.getFreePsram(), (unsigned)ESP.getFreeHeap());
+    callTalkFailReason = "环形缓冲分配失败，已安全拒绝";
     callTalkCleanup();
     return false;
   }
@@ -9848,10 +9852,12 @@ static void callTalkStep() {
         // oled-9.97：tail 只由 netTask 消费者单向推进，生产者绝不改 tail。
         // 双核无锁同时写 tail 会撕裂/回退，使消费者读出错位 PCM 形成满幅刺耳爆音；
         // 环满时仅少写/丢弃新帧，由消费者自行按 head-CAP 跳过旧帧。
+        uint32_t take = 0;
+        taskENTER_CRITICAL(&callTalkUpMux);
         uint32_t used = callTalkUpHead - callTalkUpTail;
         uint32_t room = used < CALL_TALK_UP_CAP ? ((CALL_TALK_UP_CAP - used) & ~1U) : 0;
-        uint32_t take = callTestChunk < room ? callTestChunk : room;
-        if (take) {
+        take = callTestChunk < room ? callTestChunk : room;
+        if (take && callTalkUpRing) {
           // 生产者写入地址必须按 head（单调递增写指针），绝不能按 tail（消费者读指针）：
           // 按 tail 写会随消费者推进而不断错位、覆盖正在发送的 PCM，形成满幅高频爆音（oled-9.99 修复）。
           const uint32_t hidx = callTalkUpHead & (CALL_TALK_UP_CAP - 1);
@@ -9861,8 +9867,9 @@ static void callTalkStep() {
           memcpy(dst, callOutChunk, first * 2);
           if (take > first) memcpy(callTalkUpRing, callOutChunk + first, (take - first) * 2);
           callTalkUpHead += take;   // 主循环是生产者，推进 head；netTask 消费推进 tail
-          callTalkUpFrames += take;
         }
+        taskEXIT_CRITICAL(&callTalkUpMux);
+        callTalkUpFrames += take;
         callTalkUpDropFrames += callTestChunk - take;
         callTestBufLen = 0;
       }
@@ -9878,6 +9885,7 @@ static void callTalkNetService() {
   static bool upOpen = false, upHdrPending = false;
   static uint32_t downHeaderSent = 0, downRetryAt = 0, downLastData = 0;
   static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0;
+  static uint32_t upStatAt = 0, upSentStat = 0, upEagainStat = 0, upErrStat = 0;
   static String downHeader, upHeader, downHdr, upResp;
   static uint8_t chunkBuf[1024];
   static uint32_t chunkLeft = 0;
@@ -10072,34 +10080,51 @@ static void callTalkNetService() {
     const uint32_t sliceStart = micros();
     for (int k = 0; k < 12 && sentBytes < 6144 && micros() - sliceStart < 4500; k++) {
       if (!upFrameLen) {
+        // oled-10.00：与 core1 生产者同锁访问上行环，head/tail 与帧内容在同一临界区保持一致。
+        uint32_t frames = 0;
+        taskENTER_CRITICAL(&callTalkUpMux);
         uint32_t avail = callTalkUpHead - callTalkUpTail;
         if (avail > CALL_TALK_UP_CAP) callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
-        uint32_t frames = callTalkUpHead - callTalkUpTail;
+        frames = callTalkUpHead - callTalkUpTail;
+        if (frames) {
+          if (frames > 640) frames = 640;   // 40ms PCM / 1280B
+          const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
+          uint32_t first = CALL_TALK_UP_CAP - idx;
+          if (first > frames) first = frames;
+          int sizeLen = snprintf((char *)upFrameBuf, 12, "%x\r\n", (unsigned)(frames * 2));
+          if (callTalkUpRing) {
+            memcpy(upFrameBuf + sizeLen, callTalkUpRing + idx, first * 2);
+            if (frames > first) memcpy(upFrameBuf + sizeLen + first * 2, callTalkUpRing, (frames - first) * 2);
+          }
+          upFrameBuf[sizeLen + frames * 2] = '\r';
+          upFrameBuf[sizeLen + frames * 2 + 1] = '\n';
+          upFrameLen = (uint16_t)(sizeLen + frames * 2 + 2);
+          upFrameSent = 0;
+          callTalkUpTail += frames;
+        }
+        taskEXIT_CRITICAL(&callTalkUpMux);
         if (!frames) break;
-        if (frames > 640) frames = 640;   // 40ms PCM / 1280B
-        const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
-        uint32_t first = CALL_TALK_UP_CAP - idx;
-        if (first > frames) first = frames;
-        int sizeLen = snprintf((char *)upFrameBuf, 12, "%x\r\n", (unsigned)(frames * 2));
-        memcpy(upFrameBuf + sizeLen, callTalkUpRing + idx, first * 2);
-        if (frames > first) memcpy(upFrameBuf + sizeLen + first * 2, callTalkUpRing, (frames - first) * 2);
-        upFrameBuf[sizeLen + frames * 2] = '\r';
-        upFrameBuf[sizeLen + frames * 2 + 1] = '\n';
-        upFrameLen = (uint16_t)(sizeLen + frames * 2 + 2);
-        upFrameSent = 0;
-        callTalkUpTail += frames;
       }
       // 整帧缓冲持续发送，short write 留到下一轮 netTask，绝不重发已发部分破坏 chunk 流。
       int n = lwip_send(up.fd(), upFrameBuf + upFrameSent, upFrameLen - upFrameSent, MSG_DONTWAIT);
       if (n > 0) {
         upFrameSent += n;
         sentBytes += n;
+        upSentStat += n;
         upLastSend = millis();
         if (upFrameSent >= upFrameLen) upFrameLen = upFrameSent = 0;
       } else {
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closeUp("send-err");
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) upEagainStat++;
+        else if (n < 0) { upErrStat++; if (errno != EINTR) closeUp("send-err"); }
         break;
       }
+    }
+    if (millis() - upStatAt >= 5000) {
+      upStatAt = millis();
+      espEvent("[talk] up stat head=%u tail=%u sent=%u eagain=%u err=%u len=%u",
+               (unsigned)callTalkUpHead, (unsigned)callTalkUpTail,
+               (unsigned)upSentStat, (unsigned)upEagainStat, (unsigned)upErrStat, (unsigned)upFrameLen);
+      upSentStat = upEagainStat = upErrStat = 0;
     }
     for (int n = 0; n < 64 && up.available(); n++) {
       char c = (char)up.read();
