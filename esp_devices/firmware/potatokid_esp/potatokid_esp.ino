@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.94";
+static const char *APP_VER             = "oled-9.95";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -751,6 +751,7 @@ int16_t * volatile callTalkUpRing = nullptr;
 volatile uint32_t callTalkUpHead = 0, callTalkUpTail = 0;  // 单调帧计数，生产者主循环/消费者 netTask
 uint32_t callTalkUpFrames = 0, callTalkUpDropFrames = 0;
 uint32_t callTalkDownFrames = 0, callTalkDownBytes = 0;
+uint32_t callTalkSpikeBlocks = 0;   // oled-9.95：满幅高频爆音坏帧拦截计数
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
 uint32_t aiAnswerHoldUntil = 0;
@@ -9629,9 +9630,9 @@ static void callTalkFinish(const char *reason) {
   uint32_t upFrames = callTalkUpFrames, downFrames = callTalkDownFrames;
   uint32_t upDrops = callTalkUpDropFrames, downBytes = callTalkDownBytes;
   callTalkActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
-  espEvent("[talk] finish reason=%s ms=%u up=%u down=%u drops=%u db=%u heap=%u psram=%u",
+  espEvent("[talk] finish reason=%s ms=%u up=%u down=%u drops=%u db=%u spike=%u heap=%u psram=%u",
            reason, (unsigned)(millis() - callTalkStartMs), (unsigned)upFrames,
-           (unsigned)downFrames, (unsigned)upDrops, (unsigned)downBytes,
+           (unsigned)downFrames, (unsigned)upDrops, (unsigned)downBytes, (unsigned)callTalkSpikeBlocks,
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
   streamEpoch++;
@@ -9738,6 +9739,7 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
   callTalkUpHead = callTalkUpTail = 0;
   callTalkUpFrames = callTalkUpDropFrames = 0;
   callTalkDownFrames = callTalkDownBytes = 0;
+  callTalkSpikeBlocks = 0;
   callTestBufLen = 0;
   callTestHpInit = false;
   strncpy(callTalkId, sid, sizeof(callTalkId) - 1);
@@ -9819,6 +9821,23 @@ static void callTalkStep() {
 #else
         memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
 #endif
+        // oled-9.95：双 I2S 并发采集偶发满幅近 Nyquist 坏帧（peak≈32767、zcr≈0.5），
+        // 会在网页端形成一阵一阵刺耳爆音。语音/环境声 zcr 通常 <0.2，命中即整块静音。
+        {
+          uint32_t pk = 0, zc = 0;
+          int16_t prev = 0;
+          for (uint32_t i = 0; i < callTestChunk; i++) {
+            const int16_t v = callOutChunk[i];
+            const uint32_t av = v < 0 ? (uint32_t)(-v) : (uint32_t)v;
+            if (av > pk) pk = av;
+            if (i && ((v >= 0) !== (prev >= 0))) zc++;
+            prev = v;
+          }
+          if (pk > 18000 && callTestChunk > 1 && zc * 100 > (callTestChunk - 1) * 35) {
+            memset(callOutChunk, 0, callTestChunk * 2);
+            callTalkSpikeBlocks++;
+          }
+        }
         uint32_t used = callTalkUpHead - callTalkUpTail;
         if (used > CALL_TALK_UP_CAP) {
           callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;  // 消费者落后：丢弃最旧帧
