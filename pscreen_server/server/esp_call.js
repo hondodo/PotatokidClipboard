@@ -210,12 +210,12 @@ function attachEspCall(app, opts) {
                 return jsonFail(res, '请选择有效的 ESP 主机');
             const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
             if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 88))
-                return jsonFail(res, '请先等待设备升级至 oled-9.88 或更新版本');
+                return jsonFail(res, '请先等待设备升级至 oled-9.89 或更新版本');
             if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
                 return jsonFail(res, '设备近期未上报，请确认在线后再拨打');
             const sec = Number(body.sec) === 60 ? 60 : 30;
             const offsetSec = Math.max(0, Math.min(600, Number(body.offsetSec) || 0));
-            const delayMs = Math.max(0, Math.min(600, Number(body.delayMs) === 0 ? 0 : (Number(body.delayMs) || 170)));
+            const delayMs = Math.max(0, Math.min(600, Number(body.delayMs) === 0 ? 0 : (Number(body.delayMs) || 95)));
             const aec = body.aec !== false && body.aec !== 'false';
             const sourceType = ['music', 'radio', 'upload'].includes(body.sourceType) ? body.sourceType : 'music';
             const previous = jobs.get(device);
