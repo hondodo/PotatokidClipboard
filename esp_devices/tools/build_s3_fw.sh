@@ -49,6 +49,7 @@ arduino-cli compile \
   --fqbn "$FQBN" \
   --build-path "$BUILD_DIR" \
   --output-dir "$OUT_DIR" \
+  --libraries "$REPO/esp_devices/lib" \
   "$SKETCH"
 
 BIN="$OUT_DIR/potatokid_esp.ino.bin"
