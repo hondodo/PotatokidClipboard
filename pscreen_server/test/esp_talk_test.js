@@ -102,8 +102,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         if (c.includes(0x1f, 0x40)) admSawSignal = true;
     });
 
-    // 双向各推 200ms 的 8000 幅值 PCM（分块编码，模拟真实 chunked 分片）
-    for (let i = 0; i < 10; i++) {
+    // 双向各推 240ms 的 8000 幅值 PCM（分块编码，模拟真实 chunked 分片）
+    for (let i = 0; i < 12; i++) {
         admUp.req.write(chunkedFrame(pcmChunk(640)));
         devUp.req.write(chunkedFrame(pcmChunk(640)));
         await sleep(20);
@@ -170,7 +170,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const ws = new WebSocketClient('ws://127.0.0.1:' + port + '/api/admin/esp/talk/ws-up?sessionId=' + session2.id,
             { headers: { Cookie: 'pk_admin=ok' } });
         await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 12; i++) {
             ws.send(pcmChunk(640));
             devUp2.req.write(chunkedFrame(pcmChunk(640)));
             await sleep(20);

@@ -174,18 +174,32 @@ function attachEspTalk(app, opts) {
     function pump(res, q, s, dir) {
         if (!res || res.writableEnded || s.ended) return;
         try {
-            while (q.items.length && res.writableLength < RES_HIGH_WATER) {
+            const now = Date.now();
+            const prev = s.clockAt[dir] || now;
+            s.clockAt[dir] = now;
+            // 16k/mono/16bit = 32 B/ms；用欠账积分做 1x 时钟整形，
+            // 真实数据抵达略慢于 20ms 节拍时不再「真实/静音」交替插入造成断续。
+            let debt = s.padDebt[dir] + Math.min(100, now - prev) * 32;
+            let wrote = 0;
+            while (q.items.length && res.writableLength < RES_HIGH_WATER && wrote < debt) {
                 const chunk = q.items.shift();
                 q.bytes -= chunk.length;
                 res.write(chunk);
+                wrote += chunk.length;
                 s.stats[dir + 'Bytes'] += chunk.length;
                 s.stats[dir + 'Chunks']++;
             }
-            // 空档补静音：设备 I2S 必须连续写，浏览器播放也不能因网络抖动断流。
-            if (res.writableLength < RES_HIGH_WATER / 2) {
-                res.write(SILENCE);
+            debt -= wrote;
+            // 仅在欠账 >= 2 帧（≥40ms 无真实数据）时补静音，保证设备 I2S 不断供；
+            // 轻微抖动由下游 2s 缓冲吸收，不插静音，听感连续。
+            if (debt >= CHUNK_BYTES * 2 && res.writableLength < RES_HIGH_WATER / 2) {
+                const pad = Math.min(debt, CHUNK_BYTES) & ~1;
+                res.write(pad === CHUNK_BYTES ? SILENCE : SILENCE.subarray(0, pad));
                 s.stats.silenceChunks++;
+                debt -= pad;
             }
+            // 保留负盈余（真实数据略快时抵扣后续节拍），不能截断到 0，否则会持续高估欠账多补静音。
+            s.padDebt[dir] = Math.max(-CHUNK_BYTES * 2, Math.min(debt, CHUNK_BYTES * 10));
             if (dir === 'down') s.stats.lastEspDownAt = Date.now();
         } catch (_) {
             if (dir === 'down') endSession(s, '设备下行写入失败', 'failed');
@@ -235,6 +249,7 @@ function attachEspTalk(app, opts) {
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
             espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
+            padDebt: { down: 0, up: 0 }, clockAt: { down: 0, up: 0 },
             files: { admin: adminPath, esp: espPath },
             stats: {
                 downBytes: 0, upBytes: 0, downChunks: 0, upChunks: 0,
