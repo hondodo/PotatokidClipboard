@@ -172,9 +172,32 @@ function attachEspTalk(app, opts) {
             if (s.startedAt && now - s.startedAt > MAX_TALK_MS) return endSession(s, '达到最长通话时长 5 分钟');
             if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
             if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
+            // 链路拥塞/假连接自愈：设备仍往 lwIP 缓冲写但服务端收不到真实上行，
+            // 下行 TCP 同时背压（browserDrop 积压）。2s 无真实上行就主动切断双向流
+            // 触发设备 closeDown/closeUp 800ms 后重连，不等链路自然恢复几十秒。
+            // 不刷新 lastEspUpAt，保证真断线仍由 LINK_LOST_MS 兜底挂断。
+            if (s.startedAt && now - s.stats.lastEspUpAt > 2000
+                && now - (s.linkResetAt || 0) > 3000) resetEspLinks(s, now - s.stats.lastEspUpAt);
         }
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
+    }
+    function resetEspLinks(s, stallMs) {
+        s.linkResetAt = Date.now();
+        s.stats.linkResets = (s.stats.linkResets || 0) + 1;
+        const up = s.espUp, down = s.espDown;
+        s.espUp = null; s.espDown = null;
+        // 丢弃重连期间积压的旧浏览器音频，避免重连后一次性灌入数秒过期声音。
+        s.toEsp.items.length = 0; s.toEsp.bytes = 0;
+        s.padDebt.down = 0; s.clockAt.down = 0;
+        try { if (up) up.destroy(); } catch (_) {}
+        try { if (down) down.destroy(); } catch (_) {}
+        log('[esp-talk] link reset device=' + s.deviceId + ' id=' + s.id + ' stallMs=' + stallMs
+            + ' resets=' + s.stats.linkResets + ' downBytes=' + s.stats.downBytes
+            + ' realUpBytes=' + (s.stats.realUpBytes || 0));
+    }
+    function linkResetGrace(s) {
+        return !!(s.linkResetAt && Date.now() - s.linkResetAt < 3000);
     }
     function pump(res, q, s, dir) {
         if (!res || res.writableEnded || s.ended) return;
@@ -262,7 +285,7 @@ function attachEspTalk(app, opts) {
         const s = {
             id, token, deviceId: device, state: 'ringing', aec, delayMs,
             createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
-            reason: '', ended: false,
+            reason: '', ended: false, linkResetAt: 0,
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
             espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
@@ -270,7 +293,7 @@ function attachEspTalk(app, opts) {
             files: { admin: adminPath, esp: espPath },
             stats: {
                 downBytes: 0, upBytes: 0, realUpBytes: 0, downChunks: 0, upChunks: 0,
-                espDrop: 0, browserDrop: 0, silenceChunks: 0,
+                espDrop: 0, browserDrop: 0, silenceChunks: 0, linkResets: 0,
                 lastEspDownAt: Date.now(), lastEspUpAt: Date.now(), lastAdminUpAt: Date.now(),
             },
             timer: null, downTimer: null,
@@ -373,7 +396,6 @@ function attachEspTalk(app, opts) {
             'X-Accel-Buffering': 'no',
         });
         s.adminDown = res;
-        s.stats.lastEspUpAt = Date.now();
         res.on('close', () => {
             if (s.adminDown === res) s.adminDown = null;
             if (!s.ended) endSession(s, '后台监听已断开');
@@ -428,6 +450,7 @@ function attachEspTalk(app, opts) {
         s.stats.lastEspDownAt = Date.now();
         res.on('close', () => {
             if (s.espDown === res) s.espDown = null;
+            if (linkResetGrace(s)) return;   // 主动重连，不算链路故障
             if (!s.ended) endSession(s, '设备下行断开', 'failed');
         });
         pump(res, s.toEsp, s, 'down');
@@ -459,6 +482,7 @@ function attachEspTalk(app, opts) {
             req._talkDone = true;
             if (s.espUp === req) s.espUp = null;
             reply();
+            if (linkResetGrace(s)) return;   // 主动重连，不算上行结束
             if (!s.ended) endSession(s, '设备上行结束');
         });
         req.on('error', () => {
