@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.92";
+static const char *APP_VER             = "oled-9.93";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9812,11 +9812,12 @@ static void callTalkStep() {
 #else
         memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
 #endif
-        uint32_t room = callTalkUpHead - callTalkUpTail;
-        if (room > CALL_TALK_UP_CAP) {
-          callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
-          room = CALL_TALK_UP_CAP;
+        uint32_t used = callTalkUpHead - callTalkUpTail;
+        if (used > CALL_TALK_UP_CAP) {
+          callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;  // 消费者落后：丢弃最旧帧
+          used = CALL_TALK_UP_CAP;
         }
+        uint32_t room = CALL_TALK_UP_CAP - used;
         uint32_t take = callTestChunk < room ? callTestChunk : room;
         if (take) {
           int16_t *dst = callTalkUpRing + (callTalkUpTail & (CALL_TALK_UP_CAP - 1));
