@@ -1365,6 +1365,231 @@
       } catch (error) { toast('删除失败：' + error.message, 'err'); }
     });
     espCallSyncFields();
+
+    // ---- oled-9.90：全双工对讲（浏览器 16k PCM 收发，不经过 STT/LLM/TTS）----
+    let talk = null;
+    const espTalkStatus = (text) => { const el = $('esp-talk-status'); if (el) el.textContent = text || ''; };
+    const espTalkMeter = (id, rms) => {
+      const bar = $(id);
+      if (bar) bar.style.width = Math.min(100, Math.round(rms * 900)) + '%';
+    };
+    const espTalkCleanup = (statusText) => {
+      if (!talk) { espTalkStatus(statusText || ''); return; }
+      const t = talk; talk = null;
+      if (t.pollTimer) clearInterval(t.pollTimer);
+      if (t.uiTimer) clearInterval(t.uiTimer);
+      try { t.upWriter?.close(); } catch (_) {}
+      try { t.downReader?.cancel(); } catch (_) {}
+      try { t.micStream?.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
+      try { t.srcNode?.disconnect(); t.procNode?.disconnect(); t.sinkNode?.disconnect(); } catch (_) {}
+      try { t.ctx?.close(); } catch (_) {}
+      const live = $('esp-talk-live'); if (live) live.style.display = 'none';
+      espTalkMeter('esp-talk-bar-up', 0);
+      espTalkMeter('esp-talk-bar-down', 0);
+      const startBtn = $('esp-talk-start'); if (startBtn) startBtn.disabled = false;
+      espTalkStatus(statusText || '通话已结束');
+    };
+    const espTalkLoadHistory = async () => {
+      const box = $('esp-talk-history-list');
+      if (!box) return;
+      const status = $('esp-talk-history-status');
+      try {
+        const res = await api('/api/admin/esp/talk/history');
+        const items = Array.isArray(res && res.items) ? res.items : [];
+        if (status) status.textContent = '保留最近 20 条（含双向录音），重启服务后仍可查';
+        const stateText = { ringing: '等待接听', active: '通话中', ended: '已结束', failed: '失败' };
+        box.innerHTML = items.length ? items.map((j) => {
+          const st = j.stats || {};
+          const when = j.createdAt ? new Date(j.createdAt).toLocaleString('zh-CN', { hour12: false }) : '—';
+          const dur = j.durationMs ? (j.durationMs / 1000).toFixed(1) + 's' : '—';
+          const audios = [];
+          if (j.adminUrl) audios.push('<label style="display:flex;flex-direction:column;gap:3px">后台麦克风 / 下行<audio controls preload="none" src="' + esc(j.adminUrl) + '" style="width:230px;max-width:100%"></audio></label>');
+          if (j.espUrl) audios.push('<label style="display:flex;flex-direction:column;gap:3px">ESP 上行（AEC 后）<audio controls preload="none" src="' + esc(j.espUrl) + '" style="width:230px;max-width:100%"></audio></label>');
+          return '<div style="padding:8px 0;border-bottom:1px solid var(--border)">'
+            + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px">'
+            + '<strong>' + esc(when) + '</strong><span>设备 ' + esc(j.deviceId || '—') + '</span>'
+            + '<span>' + esc(stateText[j.state] || j.state || '—') + '</span>'
+            + '<span>时长 ' + esc(dur) + '</span>'
+            + '<span>AEC ' + (j.aec ? '开' : '关') + ' / 延迟 ' + esc(j.delayMs || 0) + 'ms</span>'
+            + '<span>下行 ' + Math.round((st.downBytes || 0) / 640) + ' 帧 / 上行 ' + Math.round((st.upBytes || 0) / 640) + ' 帧</span>'
+            + (j.reason ? '<span style="color:var(--danger)">' + esc(j.reason) + '</span>' : '')
+            + '<button class="btn small" type="button" data-esp-talk-del="' + esc(j.id || '') + '">删除</button>'
+            + '</div>'
+            + (audios.length ? '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:6px">' + audios.join('') + '</div>' : '')
+            + '</div>';
+        }).join('') : '暂无对讲记录';
+      } catch (error) {
+        if (status) status.textContent = '历史加载失败：' + error.message;
+      }
+    };
+    const espTalkStartAudio = async (t) => {
+      const ctx = t.ctx, sid = t.session.id;
+      const gain = ctx.createGain();
+      gain.gain.value = Number($('esp-talk-vol')?.value ?? 0.8);
+      gain.connect(ctx.destination);
+      // 下行：读 16k/mono/16bit PCM 分块，按采样时间无缝排入 AudioBufferSourceNode
+      const downRes = await fetch('/api/admin/esp/talk/admin-down?sessionId=' + encodeURIComponent(sid),
+        { credentials: 'same-origin', cache: 'no-store' });
+      if (!downRes.ok || !downRes.body) throw new Error('无法建立对讲监听流 (HTTP ' + downRes.status + ')');
+      t.downReader = downRes.body.getReader();
+      let playNextAt = ctx.currentTime + 0.06;
+      let carry = new Uint8Array(0);
+      (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await t.downReader.read();
+            if (done || talk !== t) break;
+            const buf = new Uint8Array(carry.length + value.length);
+            buf.set(carry); buf.set(value, carry.length);
+            const usable = buf.length - (buf.length % 2);
+            if (usable < 2) { carry = buf.slice(); continue; }
+            const frames = Math.floor(usable / 2);
+            const view = new DataView(buf.buffer, buf.byteOffset, usable);
+            const audio = ctx.createBuffer(1, frames, 16000);
+            const ch = audio.getChannelData(0);
+            let sum = 0;
+            for (let i = 0; i < frames; i++) {
+              const v = view.getInt16(i * 2, true) / 32768;
+              ch[i] = v; sum += v * v;
+            }
+            espTalkMeter('esp-talk-bar-down', Math.sqrt(sum / frames));
+            if (playNextAt < ctx.currentTime + 0.02) playNextAt = ctx.currentTime + 0.02;
+            const src = ctx.createBufferSource();
+            src.buffer = audio; src.connect(gain);
+            src.start(playNextAt);
+            playNextAt += frames / 16000;
+            carry = buf.slice(usable);
+          }
+        } catch (e) { if (talk === t) espTalkCleanup('监听中断：' + e.message); }
+      })();
+      // 上行：ScriptProcessor 采集麦克风 → 线性重采样到 16k → Int16LE 分块推流
+      const upStream = new ReadableStream({
+        start(controller) { t.upWriter = controller; },
+        cancel() { t.upWriter = null; },
+      });
+      const upFetch = fetch('/api/admin/esp/talk/admin-up?sessionId=' + encodeURIComponent(sid), {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: upStream, duplex: 'half',
+      });
+      upFetch.catch((e) => { if (talk === t) espTalkCleanup('麦克风流中断：' + e.message); });
+      t.srcNode = ctx.createMediaStreamSource(t.micStream);
+      t.procNode = ctx.createScriptProcessor(1024, 1, 1);
+      t.sinkNode = ctx.createGain();
+      t.sinkNode.gain.value = 0;
+      t.procNode.onaudioprocess = (ev) => {
+        if (talk !== t || !t.upWriter) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const ratio = ctx.sampleRate / 16000;
+        const outFrames = Math.max(1, Math.floor(input.length / ratio));
+        const bytes = new Uint8Array(outFrames * 2);
+        const view = new DataView(bytes.buffer);
+        let sum = 0;
+        const muted = $('esp-talk-mic')?.checked === false;
+        for (let i = 0; i < outFrames; i++) {
+          const pos = i * ratio;
+          const i0 = Math.floor(pos);
+          const frac = pos - i0;
+          const v = muted ? 0 : (input[i0] * (1 - frac) + (input[Math.min(i0 + 1, input.length - 1)] || 0) * frac);
+          const s = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+          view.setInt16(i * 2, s, true);
+          sum += v * v;
+        }
+        espTalkMeter('esp-talk-bar-up', Math.sqrt(sum / outFrames));
+        try { t.upWriter.enqueue(bytes); } catch (_) {}
+      };
+      t.srcNode.connect(t.procNode);
+      t.procNode.connect(t.sinkNode);
+      t.sinkNode.connect(ctx.destination);
+    };
+    $('esp-talk-start')?.addEventListener('click', async () => {
+      const device = $('ai-test-dev')?.value || '';
+      if (!device) { toast('请先选择要拨打的 ESP 主机', 'err'); return; }
+      if (talk) { toast('已有对讲进行中，请先挂断', 'err'); return; }
+      if (!confirm('将让所选 ESP 主机自动接听并开启实时双向 PCM 对讲（不经 STT/LLM/TTS），同时录制双方音频供回听。浏览器会请求麦克风权限，请确认有权录制现场声音并避免啸叫。是否继续？')) return;
+      const btn = $('esp-talk-start');
+      if (btn) btn.disabled = true;
+      espTalkLoadHistory();
+      espTalkStatus('准备音频权限…');
+      let t = null;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx || !navigator.mediaDevices?.getUserMedia || !window.ReadableStream)
+          throw new Error('当前浏览器不支持实时音频采集，请使用最新版 Chrome / Edge');
+        t = { session: null, ctx: new AudioCtx(), micStream: null, pollTimer: null, uiTimer: null,
+              upWriter: null, downReader: null, startedAt: 0 };
+        await t.ctx.resume();
+        t.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+        });
+        talk = t;
+        const body = {
+          deviceId: device, confirmed: true,
+          aec: $('esp-talk-aec')?.checked !== false,
+          delayMs: Number($('esp-talk-delay')?.value) || 0,
+        };
+        espTalkStatus('已发起拨打，等待主机自动接听…');
+        const session = await api('/api/admin/esp/talk/start', { method: 'POST', body: JSON.stringify(body) });
+        t.session = session;
+        t.startedAt = session.createdAt || Date.now();
+        const live = $('esp-talk-live'); if (live) live.style.display = '';
+        const deadline = Date.now() + 95000;
+        const poll = async () => {
+          if (talk !== t) return;
+          try {
+            const st = await api('/api/admin/esp/talk/status/' + encodeURIComponent(device));
+            if (talk !== t) return;
+            if (!st) { espTalkCleanup('通话已结束'); espTalkLoadHistory(); return; }
+            t.session = st;
+            if (st.state === 'active') {
+              if (t.pollTimer) { clearInterval(t.pollTimer); t.pollTimer = null; }
+              espTalkStatus('对讲已接通，双向 PCM 实时传输中…');
+              await espTalkStartAudio(t);
+              if (t.uiTimer) clearInterval(t.uiTimer);
+              t.uiTimer = setInterval(() => {
+                if (talk !== t) return;
+                const el = $('esp-talk-live-status');
+                if (el) el.textContent = '通话中 ' + Math.floor((Date.now() - (t.session.startedAt || t.startedAt)) / 1000) + 's · 设备 ' + device;
+              }, 1000);
+              espTalkLoadHistory();
+            } else if (st.state === 'failed' || st.state === 'ended') {
+              espTalkCleanup('对讲未接通：' + (st.reason || st.state));
+              espTalkLoadHistory();
+            } else if (Date.now() > deadline) {
+              espTalkCleanup('接听超时（90 秒）');
+            }
+          } catch (e) { espTalkCleanup('状态查询失败：' + e.message); }
+        };
+        t.pollTimer = setInterval(poll, 1200);
+        poll();
+      } catch (error) {
+        espTalkCleanup('拨打失败：' + error.message);
+        toast('拨打失败：' + error.message, 'err');
+      }
+    });
+    $('esp-talk-hangup')?.addEventListener('click', async () => {
+      const device = $('ai-test-dev')?.value || '';
+      const t = talk;
+      espTalkCleanup('正在挂断…');
+      if (!device) return;
+      try {
+        await api('/api/admin/esp/talk/hangup', { method: 'POST', body: JSON.stringify({ deviceId: device }) });
+        espTalkStatus('已挂断');
+        espTalkLoadHistory();
+      } catch (error) { espTalkStatus('挂断失败：' + error.message); }
+    });
+    $('esp-talk-history-reload')?.addEventListener('click', espTalkLoadHistory);
+    $('esp-talk-history-list')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-esp-talk-del]');
+      if (!btn) return;
+      const id = btn.dataset.espTalkDel;
+      if (!id || !window.confirm('删除这条对讲记录及其双向录音？')) return;
+      try {
+        await api('/api/admin/esp/talk/' + encodeURIComponent(id), { method: 'DELETE' });
+        espTalkLoadHistory();
+      } catch (error) { toast('删除失败：' + error.message, 'err'); }
+    });
+
     $('ai-dev-body')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-ai-clear]');
       if (!btn) return;

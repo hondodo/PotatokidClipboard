@@ -1234,6 +1234,36 @@
           </div>
           <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+              <strong style="font-size:13px">全双工对讲（oled-9.90+）</strong>
+              <button class="btn small primary" id="esp-talk-start" type="button">拨打 / 接听</button>
+              <button class="btn small" id="esp-talk-hangup" type="button">挂断</button>
+              <span class="hint" id="esp-talk-status"></span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <label><input type="checkbox" id="esp-talk-aec" checked> 启用 AEC</label>
+              <label>参考对齐延迟(ms) <input id="esp-talk-delay" type="number" min="0" max="600" value="95" style="width:70px"></label>
+              <label><input type="checkbox" id="esp-talk-mic" checked> 开启后台麦克风</label>
+              <label>播放音量 <input id="esp-talk-vol" type="range" min="0" max="1" step="0.05" value="0.8" style="width:90px"></label>
+            </div>
+            <p class="hint" style="margin:6px 0 0">后台与 ESP 主机实时双向传输 16k PCM（不经过 STT/LLM/TTS）；ESP 以喇叭实际播放 PCM 作参考，单麦跑 esp_aec 消除回声后上行。浏览器需允许麦克风权限，建议后台与 ESP 分处不同房间或用耳机避免啸叫。最长 5 分钟，双向录音随通话保存供回听。</p>
+            <div id="esp-talk-live" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px">
+              <div class="hint" id="esp-talk-live-status">通话中…</div>
+              <div style="display:flex;gap:8px;margin-top:6px;align-items:center;flex-wrap:wrap">
+                <span class="hint">上行电平</span><div style="width:150px;height:8px;background:rgba(128,128,128,.2);border-radius:4px;overflow:hidden"><div id="esp-talk-bar-up" style="height:100%;width:0;background:#34D399"></div></div>
+                <span class="hint">下行电平</span><div style="width:150px;height:8px;background:rgba(128,128,128,.2);border-radius:4px;overflow:hidden"><div id="esp-talk-bar-down" style="height:100%;width:0;background:#38BDF8"></div></div>
+              </div>
+            </div>
+            <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+                <strong style="font-size:13px">对讲历史记录</strong>
+                <button class="btn small" id="esp-talk-history-reload" type="button">刷新历史</button>
+                <span class="hint" id="esp-talk-history-status">进入「测试台」或点「刷新历史」加载；保留最近 20 条双向录音</span>
+              </div>
+              <div id="esp-talk-history-list" class="hint">暂无对讲记录</div>
+            </div>
+          </div>
+          <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
               <strong style="font-size:13px">测试历史记录</strong>
               <button class="btn small" id="esp-call-history-reload" type="button">刷新历史</button>
               <span class="hint" id="esp-call-history-status">进入「测试台」或点「刷新历史」加载；保留最近 30 条（含双轨录音与指标）</span>
@@ -1427,7 +1457,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261224fixedgain"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261231aecalign"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261231talk"></script>
   <script src="admin_js/16-music.js?v=20261230lyrics5"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
