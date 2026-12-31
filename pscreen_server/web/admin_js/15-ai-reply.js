@@ -1569,14 +1569,12 @@
     });
     $('esp-talk-hangup')?.addEventListener('click', async () => {
       const device = $('ai-test-dev')?.value || '';
-      const t = talk;
-      espTalkCleanup('正在挂断…');
       if (!device) return;
       try {
         await api('/api/admin/esp/talk/hangup', { method: 'POST', body: JSON.stringify({ deviceId: device }) });
-        espTalkStatus('已挂断');
+        espTalkCleanup('已挂断');
         espTalkLoadHistory();
-      } catch (error) { espTalkStatus('挂断失败：' + error.message); }
+      } catch (error) { espTalkCleanup('挂断失败：' + error.message); }
     });
     $('esp-talk-history-reload')?.addEventListener('click', espTalkLoadHistory);
     $('esp-talk-history-list')?.addEventListener('click', async (e) => {
