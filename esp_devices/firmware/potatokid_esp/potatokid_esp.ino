@@ -9986,7 +9986,8 @@ static bool controlWsParseEndpoint(String &host, uint16_t &port, String &path) {
 
 static void controlWsSend(const String &frame) {
   if (!controlWsConnected || frame.length() > 1800) return;
-  controlWs.sendTXT(frame);
+  String copy = frame;
+  controlWs.sendTXT(copy);
 }
 
 static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
