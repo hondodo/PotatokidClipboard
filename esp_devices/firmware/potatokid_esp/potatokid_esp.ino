@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.81";
+static const char *APP_VER             = "oled-9.82";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9459,7 +9459,7 @@ static void callTestNetService() {
     started = lastProgress = millis();
     return;
   }
-  if (millis() - started >= 30000) {
+  if (millis() - started >= 120000) {
     finish("total timeout");
     callTestFailReason = "录音上传超时";
     callTestDone();
@@ -9467,12 +9467,12 @@ static void callTestNetService() {
   }
   const uint8_t *body = track == 0 ? callRawBuf : callAecBuf;
   const uint32_t sliceStart = micros();
-  for (int chunk = 0; chunk < 4 && micros() - sliceStart < 2000
+  for (int chunk = 0; chunk < 24 && micros() - sliceStart < 4000
        && (headerSent < header.length() || sent < total); chunk++) {
     const uint8_t *data = headerSent < header.length()
         ? (const uint8_t *)header.c_str() + headerSent : body + sent;
     size_t left = headerSent < header.length() ? header.length() - headerSent : total - sent;
-    size_t amount = left < 1024 ? left : 1024;
+    size_t amount = left < 4096 ? left : 4096;
     int written = lwip_send(client.fd(), data, amount, MSG_DONTWAIT);
     if (written > 0) {
       if (headerSent < header.length()) headerSent += written; else sent += written;

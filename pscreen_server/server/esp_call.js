@@ -21,7 +21,7 @@ const FFMPEG_ENV = fs.existsSync(path.join(TOOL_ROOT, 'lib'))
     ? { ...process.env, LD_LIBRARY_PATH: [path.join(TOOL_ROOT, 'lib'), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') }
     : process.env;
 const CLAIM_TTL_MS = 90000;      // 设备领取窗口
-const UPLOAD_TTL_MS = 180000;    // 领取后回传窗口（含 60s 录音+上传）
+const UPLOAD_TTL_MS = 300000;    // 领取后回传窗口（含 60s 录音+双轨上传）
 const TONE_LIMIT_MS = 45000;     // 电台/上传源 ffmpeg 最长耗时
 const HISTORY_MAX = 30;          // 后台保留最近 30 次测试结果（含双轨 WAV）
 const ID = /^[a-f0-9]{24}$/;
@@ -209,8 +209,8 @@ function attachEspCall(app, opts) {
             if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
                 return jsonFail(res, '请选择有效的 ESP 主机');
             const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
-            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 81))
-                return jsonFail(res, '请先等待设备升级至 oled-9.81 或更新版本');
+            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 82))
+                return jsonFail(res, '请先等待设备升级至 oled-9.82 或更新版本');
             if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
                 return jsonFail(res, '设备近期未上报，请确认在线后再拨打');
             const sec = Number(body.sec) === 60 ? 60 : 30;
