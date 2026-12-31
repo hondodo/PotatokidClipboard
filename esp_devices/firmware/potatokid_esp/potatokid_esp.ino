@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-10.04";
+static const char *APP_VER             = "oled-10.05";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -10164,7 +10164,13 @@ static void callTalkNetService() {
       callTalkFinish("up-rejected");
       return;
     }
-    if (upOpen && millis() - upLastSend > 12000) closeUp("up-idle");
+    // oled-10.05：上行 TCP 零窗口（lwip_send 持续 EAGAIN）时 lwIP 发送缓冲填满，
+    // 上行环很快挤满、服务端 realUpBytes=0 只能补静音，15s 后被判上行中断挂断。
+    // 2.5s 无成功发送即主动重建上行（不影响正常下行），服务端 5s 宽限可接住重连。
+    if (upOpen && millis() - upLastSend > 2500) {
+      espEvent("[talk] up tx-stall eagain=%u", (unsigned)upEagainStat);
+      closeUp("up-tx-stall");
+    }
   }
 }
 
