@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.05";
+static const char *APP_VER             = "oled-12.06";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -588,6 +588,14 @@ uint32_t controlWsEventSeq = 0;
 String controlWsLastAck;
 volatile bool aiWakeNow = false;
 volatile bool musicWakeNow = false;
+// oled-12.06：对讲音频独立 WebSocket（双向 ADPCM 二进制帧）；失败/中断自动回退 HTTP 双流。
+WebSocketsClient talkWsClient;
+volatile bool talkWsConnected = false;
+volatile bool talkWsStarted = false;
+volatile uint8_t talkTransport = 2;      // 0=WS 尝试中 1=WS 生效 2=HTTP 双流
+uint32_t talkWsBeginAt = 0, talkWsRetryAt = 0, talkWsLastRxAt = 0;
+uint8_t talkWsDownBuf[83];
+uint8_t talkWsDownLen = 0;
 
 uint32_t lastRetry = 0;
 uint32_t lostSince = 0;
@@ -9901,6 +9909,14 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
   streamAbort = false;
   streamEof = false;
   streamFail = false;
+  // oled-12.06：每次通话优先尝试音频 WebSocket；握手超时/中断自动回退 HTTP 双流。
+  talkTransport = 0;
+  talkWsConnected = false;
+  talkWsStarted = false;
+  talkWsBeginAt = 0;
+  talkWsRetryAt = 0;
+  talkWsLastRxAt = 0;
+  talkWsDownLen = 0;
   callTalkActive = true;
   AmpJob j = {};
   j.kind = AMP_BEEP;   // 无 speech done / 留言已读 / 闹钟 / 连播副作用
@@ -10223,6 +10239,48 @@ static void controlWsConsumeEvent() {
   }
 }
 
+// oled-12.06：设备音频 WebSocket 回调（由 netTask 的 talkWsClient.loop() 驱动，同线程）。
+static void talkWsEvent(WStype_t type, uint8_t *payload, size_t length) {
+  if (type == WStype_CONNECTED) {
+    talkWsConnected = true;
+    talkWsStarted = true;
+    talkWsLastRxAt = millis();
+    if (callTalkActive) talkTransport = 1;
+    espEvent("[talk] ws open heap=%u", (unsigned)ESP.getFreeHeap());
+    return;
+  }
+  if (type == WStype_DISCONNECTED) {
+    talkWsConnected = false;
+    talkWsStarted = false;
+    if (callTalkActive && talkTransport != 2) {
+      talkTransport = 2;
+      espEvent("[talk] ws disconnected -> http fallback");
+    }
+    return;
+  }
+  if (type == WStype_TEXT) {
+    if (payload && length >= 9 && memcmp(payload, "{\"t\":\"end\"", 9) == 0) {
+      callTalkFinish("server-end");
+    }
+    return;
+  }
+  if (type != WStype_BIN || !payload || !length) return;
+  talkWsLastRxAt = millis();
+  for (size_t i = 0; i < length; i++) {
+    talkWsDownBuf[talkWsDownLen++] = payload[i];
+    if (talkWsDownLen >= 83) {
+      int16_t pcm[160];
+      callTalkAdpcmDecodeFrame(talkWsDownBuf, pcm);
+      if (callTalkActive) {
+        streamWrite((const uint8_t *)pcm, 320);
+        callTalkDownBytes += 320;
+        callTalkDownFrames += 160;
+      }
+      talkWsDownLen = 0;
+    }
+  }
+}
+
 // netTask 内非阻塞分片收发：下行 GET 解 chunked 写 streamRing，上行 POST 发 callTalkUpRing。
 static void callTalkNetService() {
   static WiFiClient down, up;
@@ -10243,6 +10301,10 @@ static void callTalkNetService() {
   static uint16_t upFrameLen = 0, upFrameSent = 0;
   static int16_t upPcmBuf[320];      // 从上行环取出的 640B PCM（2 帧 ADPCM 源）
   static int32_t upAdpcmPred = 0, upAdpcmIdx = 0;
+  static int16_t wsUpPcm[800];       // WS 上行单次最多 5 帧
+  static uint8_t wsUpBuf[420];
+  static uint32_t wsUpPaceAt = 0, wsUpLastSend = 0, wsUpSentStat = 0, wsUpEagainStat = 0, wsUpStatAt = 0;
+  static int32_t wsUpAdpcmPred = 0, wsUpAdpcmIdx = 0;
 
   auto parseHost = [&](String &hostname, uint16_t &port, String &prefix) -> bool {
     String base = serverBase;
@@ -10290,6 +10352,12 @@ static void callTalkNetService() {
   if (!callTalkActive) {
     if (downOpen) closeDown("inactive");
     if (upOpen) closeUp("inactive");
+    if (talkWsStarted || talkWsConnected) {
+      talkWsClient.disconnect();
+      talkWsStarted = false;
+      talkWsConnected = false;
+    }
+    talkWsDownLen = 0;
     return;
   }
   if (!netEnabled || WiFi.status() != WL_CONNECTED) {
@@ -10306,6 +10374,98 @@ static void callTalkNetService() {
   }
   IPAddress ip;
   bool ipOk = ip.fromString(hostname);
+
+  // ---- oled-12.06：音频 WebSocket 优先；连接超时/中断自动回退 HTTP 双流 ----
+  if (talkTransport != 2) {
+    if (!talkWsStarted && millis() >= talkWsRetryAt) {
+      talkWsClient.disconnect();
+      talkWsClient.onEvent(talkWsEvent);
+      talkWsClient.setReconnectInterval(0);
+      String wsPath = "/api/device/esp/talk/audio?deviceId=" + deviceId
+          + "&token=" + callTalkSeen + "&enc=adpcm";
+      talkWsClient.begin(hostname.c_str(), port, wsPath.c_str());
+      talkWsStarted = true;
+      talkWsBeginAt = millis();
+      talkWsLastRxAt = 0;
+      talkWsDownLen = 0;
+      wsUpPaceAt = 0; wsUpLastSend = 0; wsUpSentStat = wsUpEagainStat = 0; wsUpStatAt = 0;
+      wsUpAdpcmPred = 0; wsUpAdpcmIdx = 0;
+    }
+    if (talkWsStarted) talkWsClient.loop();
+    if (talkTransport == 1) {
+      if (talkWsConnected) {
+        const uint32_t nowWs = millis();
+        if (!wsUpPaceAt) wsUpPaceAt = nowWs;
+        uint32_t budget = (nowWs - wsUpPaceAt) * 83 / 10;
+        if (budget > 830) budget = 830;
+        uint32_t maxFrames = budget / 83;
+        if (maxFrames > 5) maxFrames = 5;
+        if (maxFrames) {
+          uint32_t frames = 0;
+          taskENTER_CRITICAL(&callTalkUpMux);
+          uint32_t avail = callTalkUpHead - callTalkUpTail;
+          if (avail > CALL_TALK_UP_CAP) callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
+          frames = callTalkUpHead - callTalkUpTail;
+          if (frames) {
+            frames = frames / 160;
+            if (frames > maxFrames) frames = maxFrames;
+            frames *= 160;
+            const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
+            uint32_t first = CALL_TALK_UP_CAP - idx;
+            if (first > frames) first = frames;
+            if (callTalkUpRing) {
+              memcpy(wsUpPcm, callTalkUpRing + idx, first * 2);
+              if (frames > first) memcpy(wsUpPcm + first, callTalkUpRing, (frames - first) * 2);
+            }
+            callTalkUpTail += frames;
+          }
+          taskEXIT_CRITICAL(&callTalkUpMux);
+          if (frames) {
+            uint32_t pos = 0;
+            for (uint32_t f = 0; f < frames; f += 160) {
+              callTalkAdpcmEncodeFrame(wsUpPcm + f, wsUpBuf + pos, wsUpAdpcmPred, wsUpAdpcmIdx);
+              pos += 83;
+            }
+            if (talkWsClient.sendBIN(wsUpBuf, pos)) {
+              wsUpPaceAt = nowWs;
+              wsUpLastSend = nowWs;
+              wsUpSentStat += pos;
+            } else {
+              wsUpEagainStat++;
+            }
+          }
+        }
+        if (millis() - wsUpStatAt >= 5000) {
+          wsUpStatAt = millis();
+          espEvent("[talk] ws stat sent=%u eagain=%u heap=%u",
+                   (unsigned)wsUpSentStat, (unsigned)wsUpEagainStat, (unsigned)ESP.getFreeHeap());
+          wsUpSentStat = wsUpEagainStat = 0;
+        }
+        const uint32_t lastOk = wsUpLastSend ? wsUpLastSend : talkWsBeginAt;
+        if (nowWs - lastOk > 2500) {
+          espEvent("[talk] ws tx-stall -> http fallback");
+          talkTransport = 2;
+        } else if (talkWsLastRxAt && nowWs - talkWsLastRxAt > 2500) {
+          espEvent("[talk] ws down-stall -> http fallback");
+          talkTransport = 2;
+        }
+      }
+      if (talkTransport == 1) return;
+    }
+    if (talkTransport == 0) {
+      if (!talkWsConnected && talkWsStarted && millis() - talkWsBeginAt > 2500) {
+        espEvent("[talk] ws connect timeout -> http fallback heap=%u", (unsigned)ESP.getFreeHeap());
+        talkTransport = 2;
+      } else return;
+    }
+    if (talkWsStarted || talkWsConnected) {
+      talkWsClient.disconnect();
+      talkWsStarted = false;
+      talkWsConnected = false;
+    }
+    downRetryAt = 0; upRetryAt = 0; upPaceAt = 0;
+    espEvent("[talk] http fallback heap=%u", (unsigned)ESP.getFreeHeap());
+  }
 
   // ---- 下行 GET ----
   if (!downOpen && millis() >= downRetryAt) {

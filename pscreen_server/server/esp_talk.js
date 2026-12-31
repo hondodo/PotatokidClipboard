@@ -156,6 +156,10 @@ function attachEspTalk(app, opts) {
             try { s.adminUpWs.close(4000, 'ended'); } catch (_) {}
             s.adminUpWs = null;
         }
+        if (s.espAudioWs) {
+            try { s.espAudioWs.close(4000, 'ended'); } catch (_) {}
+            s.espAudioWs = null;
+        }
         if (s.fd) closeFds(s);
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
         try { onTalkEnd(s.deviceId, s.id, s.reason, s.state); } catch (_) {}
@@ -268,6 +272,33 @@ function attachEspTalk(app, opts) {
         } catch (_) {
             if (dir === 'down') endSession(s, '设备下行写入失败', 'failed');
             else endSession(s, '后台下行写入失败', 'failed');
+        }
+    }
+    // oled-12.06：设备音频 WebSocket 上行解码（83B ADPCM 帧 → PCM 转发浏览器 + 落盘）。
+    function ingestUpAdpcm(s, all, offset, n) {
+        for (let i = 0; i < n; i++) {
+            const off = offset + i * ADPCM.FRAME_WIRE_BYTES;
+            let pcm = ADPCM.decodeFrame(all, undefined, off);
+            let pk = 0, sq = 0, dSq = 0, prev = 0;
+            for (let j = 0; j < 320; j += 2) {
+                const v = pcm.readInt16LE(j);
+                const av = Math.abs(v);
+                if (av > pk) pk = av;
+                sq += av * av; dSq += (v - prev) * (v - prev); prev = v;
+            }
+            const hf = sq ? Math.sqrt(dSq / 160) / Math.sqrt(sq / 160) : 0;
+            if (pk > 18000 && hf > 0.5) {
+                pcm = SILENCE_ADPCM_PCM;
+                s.stats.adpcmBurstFrames = (s.stats.adpcmBurstFrames || 0) + 1;
+                if (s.stats.adpcmBurstFrames <= 5) {
+                    log('[esp-talk] adpcm burst muted hdr pred=' + all.readInt16LE(off)
+                        + ' idx=' + all[off + 2] + ' ws=1 pk=' + pk + ' hf=' + hf.toFixed(2)
+                        + ' total=' + s.stats.adpcmBurstFrames);
+                }
+            }
+            pushQueue(s, 'toAdmin', pcm, 'espDrop');
+            writePcm(s, 'esp', pcm);
+            s.stats.realUpBytes += ADPCM.FRAME_WIRE_BYTES;
         }
     }
     function talkFor(deviceId) {
@@ -626,9 +657,90 @@ function attachEspTalk(app, opts) {
         if (!httpServer || !wsPath) return null;
         const { WebSocketServer } = require('ws');
         const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+        // oled-12.06：设备音频独立 WebSocket（双向二进制 ADPCM 帧），HTTP 双流保留作补偿。
+        const DEVICE_WS_PATH = '/api/device/esp/talk/audio';
+        const devWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+        devWss.on('connection', (ws, s) => {
+            if (!s || s.ended) { try { ws.close(4000, 'ended'); } catch (_) {} return; }
+            ws.binaryType = 'nodebuffer';
+            const old = s.espAudioWs;
+            if (old && old !== ws) { try { old.close(4001, 'replaced'); } catch (_) {} }
+            s.espAudioWs = ws;
+            s.espAdpcm = true;
+            s.downWire = { items: [], bytes: 0 };
+            s.downPcmCarry = Buffer.alloc(0);
+            s.downEncState = { pred: 0, idx: 0 };
+            s.clockAt.down = 0; s.clockDebt.down = 0;
+            s.espDownClosedAt = 0; s.espUpClosedAt = 0;
+            s.stats.lastEspDownAt = Date.now(); s.stats.lastEspUpAt = Date.now();
+            let outBuf = Buffer.alloc(0);
+            const sink = {
+                writableEnded: false,
+                get writableLength() { return ws.bufferedAmount || 0; },
+                write(buf) {
+                    if (ws.readyState !== ws.OPEN) return;
+                    outBuf = outBuf.length ? Buffer.concat([outBuf, buf]) : Buffer.from(buf);
+                    while (outBuf.length >= 166) {
+                        const chunk = outBuf.subarray(0, 166);
+                        outBuf = outBuf.subarray(166);
+                        try { ws.send(chunk, { binary: true }); } catch (_) {}
+                    }
+                },
+                end() {
+                    if (this.writableEnded) return;
+                    this.writableEnded = true;
+                    try { ws.send(JSON.stringify({ t: 'end' })); } catch (_) {}
+                    try { ws.close(4000, 'ended'); } catch (_) {}
+                },
+            };
+            s.espDown = sink;
+            s.espUp = ws;
+            let upCarry = Buffer.alloc(0);
+            let upBytes = 0, upChunks = 0, upLogAt = 0;
+            log('[esp-talk] audio ws open device=' + s.deviceId + ' id=' + s.id);
+            ws.on('message', (data, isBinary) => {
+                if (!isBinary || s.ended || s.espAudioWs !== ws) return;
+                const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                upBytes += buf.length; upChunks++;
+                const nowLog = Date.now();
+                if (!upLogAt || nowLog - upLogAt >= 10000) {
+                    upLogAt = nowLog;
+                    log('[esp-talk] up data device=' + s.deviceId + ' ws=1 chunks=' + upChunks + ' bytes=' + upBytes);
+                }
+                const all = upCarry.length ? Buffer.concat([upCarry, buf]) : buf;
+                const n = Math.floor(all.length / ADPCM.FRAME_WIRE_BYTES);
+                upCarry = n ? all.subarray(n * ADPCM.FRAME_WIRE_BYTES) : all;
+                if (!n) return;
+                ingestUpAdpcm(s, all, 0, n);
+                s.stats.lastEspUpAt = Date.now();
+                s.linkResetStreak = 0; s.linkResetGap = 1200;
+            });
+            ws.on('close', () => {
+                log('[esp-talk] audio ws close device=' + s.deviceId + ' id=' + s.id + ' bytes=' + upBytes + ' chunks=' + upChunks);
+                if (s.espAudioWs === ws) {
+                    s.espAudioWs = null;
+                    if (s.espDown === sink) { s.espDown = null; s.espDownClosedAt = Date.now(); }
+                    if (s.espUp === ws) { s.espUp = null; s.espUpClosedAt = Date.now(); }
+                }
+            });
+            ws.on('error', (err) => {
+                log('[esp-talk] audio ws error device=' + s.deviceId + ' msg=' + (err && err.message || err));
+            });
+        });
         httpServer.on('upgrade', (request, socket, head) => {
             let url;
             try { url = new URL(request.url, 'http://localhost'); } catch (_) { return; }
+            if (url.pathname === DEVICE_WS_PATH) {
+                const device = safeDeviceId(String(url.searchParams.get('deviceId') || ''));
+                const token = String(url.searchParams.get('token') || '');
+                const sess = sessions.get(device);
+                if (!sess || sess.ended || sess.state !== 'active' || sess.token !== token || !TOKEN.test(token)) {
+                    socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+                    socket.destroy(); return;
+                }
+                devWss.handleUpgrade(request, socket, head, (ws) => devWss.emit('connection', ws, sess));
+                return;
+            }
             if (url.pathname !== wsPath) return;
             const cookies = {};
             String(request.headers.cookie || '').split(';').forEach((pair) => {

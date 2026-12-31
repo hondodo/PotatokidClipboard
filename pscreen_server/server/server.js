@@ -2229,7 +2229,9 @@ if (typeof adminHandle.attachEspTalkWs === 'function') {
     adminHandle.attachEspTalkWs(httpServer, TALK_WS_PATH);
 }
 realtimeHandle = attachRealtime(httpServer, {
-    ignoreUpgradePath: (pathname) => pathname === TALK_WS_PATH || pathname === '/api/device/esp/control',
+    ignoreUpgradePath: (pathname) => pathname === TALK_WS_PATH
+        || pathname === '/api/device/esp/talk/audio'
+        || pathname === '/api/device/esp/control',
     path: config.realtime.path,
     accountStore,
     dataDir: path.join(__dirname, config.realtime.dataDir),
