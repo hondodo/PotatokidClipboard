@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.80";
+static const char *APP_VER             = "oled-9.81";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -11242,15 +11242,16 @@ void loop() {
     bool claimed = getText("/api/device/esp/call-test/claim?deviceId=" + deviceId
                            + "&token=" + callTestSeen, claim);
     if (claimed && claim.startsWith("calltest|") && millis() - claimAt < 10000) {
-      int p1 = claim.indexOf('|', 9);
+      // "calltest|" 长度 9，首个 '|' 在索引 8；从 9 开始找会漏掉第一个分隔符。
+      int p0 = claim.indexOf('|');
+      int p1 = p0 >= 0 ? claim.indexOf('|', p0 + 1) : -1;
       int p2 = p1 >= 0 ? claim.indexOf('|', p1 + 1) : -1;
       int p3 = p2 >= 0 ? claim.indexOf('|', p2 + 1) : -1;
-      int p4 = p3 >= 0 ? claim.indexOf('|', p3 + 1) : -1;
-      if (p1 >= 9 && p2 > p1 + 1 && p3 > p2 && p4 > p3) {
-        String tone = claim.substring(9, p1);
-        uint32_t sec = (uint32_t)strtoul(claim.substring(p2 + 1, p3).c_str(), nullptr, 10);
-        bool useAec = claim.substring(p3 + 1, p4) == "1";
-        uint32_t delayMs = (uint32_t)strtoul(claim.substring(p4 + 1).c_str(), nullptr, 10);
+      if (p0 == 8 && p1 > p0 + 1 && p2 > p1 && p3 > p2) {
+        String tone = claim.substring(p0 + 1, p1);
+        uint32_t sec = (uint32_t)strtoul(claim.substring(p1 + 1, p2).c_str(), nullptr, 10);
+        bool useAec = claim.substring(p2 + 1, p3) == "1";
+        uint32_t delayMs = (uint32_t)strtoul(claim.substring(p3 + 1).c_str(), nullptr, 10);
         if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
             || voiceListMode || ampUiState || streamActive || ampBusy() || otaInProgress
             || callTestActive || callTestUploading
@@ -11260,7 +11261,8 @@ void loop() {
         } else if (!callTestStart(tone, sec, useAec, delayMs)) {
           espEvent("[call] start rejected");
         }
-      } else espEvent("[call] claim malformed");
+      } else espEvent("[call] claim malformed len=%u head=%.80s",
+                      (unsigned)claim.length(), claim.c_str());
     } else espEvent("[call] claim expired-or-network");
   }
   // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。
