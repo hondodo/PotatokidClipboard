@@ -14,6 +14,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const ADPCM = require('./esp_adpcm');
 
 const ID = /^[a-f0-9]{24}$/;
 const TOKEN = /^[a-f0-9]{48}$/;
@@ -157,6 +158,7 @@ function attachEspTalk(app, opts) {
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
         upsertHistory(s);
         log('[esp-talk] end device=' + s.deviceId + ' id=' + s.id + ' state=' + s.state
+            + ' enc=' + (s.espAdpcm ? 'adpcm' : 'pcm')
             + ' reason=' + s.reason + ' durationMs=' + s.durationMs
             + ' downBytes=' + s.stats.downBytes + ' upBytes=' + s.stats.upBytes
             + ' realUpBytes=' + (s.stats.realUpBytes || 0)
@@ -183,42 +185,76 @@ function attachEspTalk(app, opts) {
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
     }
+    // 设备下行 enc=adpcm 时，把浏览器 PCM 队列按 83B/10ms 帧连续编码成 ADPCM 帧流。
+    // 每帧自带起始 predictor/stepIndex，解码端不依赖前一帧，重连/丢帧/补静音都安全。
+    function encodeDownToWire(s) {
+        let carry = s.downPcmCarry;
+        while (carry.length >= ADPCM.FRAME_PCM_BYTES
+            || (s.toEsp.items.length && carry.length + s.toEsp.items[0].length >= ADPCM.FRAME_PCM_BYTES)) {
+            let buf = carry;
+            carry = Buffer.alloc(0);
+            while (buf.length < ADPCM.FRAME_PCM_BYTES && s.toEsp.items.length) {
+                const head = s.toEsp.items.shift();
+                s.toEsp.bytes -= head.length;
+                buf = Buffer.concat([buf, head]);
+            }
+            const n = Math.floor(buf.length / ADPCM.FRAME_PCM_BYTES);
+            for (let i = 0; i < n; i++) {
+                const frame = ADPCM.encodeFrame(buf, i * ADPCM.FRAME_PCM_BYTES, s.downEncState);
+                if (s.downWire.bytes + frame.length > QUEUE_MAX && s.downWire.items.length) {
+                    const old = s.downWire.items.shift();
+                    s.downWire.bytes -= old.length;
+                    s.stats.espDrop++;
+                }
+                s.downWire.items.push(frame);
+                s.downWire.bytes += frame.length;
+            }
+            carry = buf.subarray(n * ADPCM.FRAME_PCM_BYTES);
+        }
+        s.downPcmCarry = carry;
+    }
     function pump(res, q, s, dir) {
         if (!res || res.writableEnded || s.ended) return;
         try {
             const now = Date.now();
             const prev = s.clockAt[dir] || now;
             s.clockAt[dir] = now;
-            // 恒定 1x 时钟输出：16k/mono/16bit = 32 B/ms，每 20ms 节拍恰好输出 640B。
-            // 真实 PCM 优先，队首超过本拍额度时切片留余量，绝不整块突发；
-            // 不足部分按差额补静音，保证对端收到均匀连续流，消除「脉冲感」。
-            let target = s.padDebt[dir] + Math.min(100, now - prev) * 32;
-            target = Math.max(0, Math.min(target, CHUNK_BYTES * 4));
-            target -= target % 2;
+            const adpcm = dir === 'down' && !!s.espAdpcm;
+            if (adpcm) encodeDownToWire(s);
+            const wireQ = adpcm ? s.downWire : q;
+            const rate = adpcm ? ADPCM.BYTES_PER_MS : 32;   // 8.3 B/ms 或 32 B/ms
+            const silence = adpcm ? ADPCM.SILENCE_FRAME : SILENCE;
+            // 恒定 1x 时钟输出：按 ms 浮点累积取整，每拍最多 80ms 额度，绝不整块突发；
+            // 不足部分按差额补静音（ADPCM 全零帧解码恒 0），保证对端收到均匀连续流。
+            const debt = (s.clockDebt[dir] || 0) + Math.min(100, now - prev) * rate;
+            let target = Math.floor(debt);
+            s.clockDebt[dir] = Math.max(0, debt - target);
+            target = Math.max(0, Math.min(target, adpcm ? 640 : CHUNK_BYTES * 4));
+            if (!adpcm) target -= target % 2;
             let wrote = 0;
-            while (wrote < target && q.items.length && res.writableLength < RES_HIGH_WATER) {
-                const head = q.items[0];
+            while (wrote < target && wireQ.items.length && res.writableLength < RES_HIGH_WATER) {
+                const head = wireQ.items[0];
                 const need = target - wrote;
                 let take;
                 if (head.length <= need) {
                     take = head.length;
-                    q.items.shift();
-                    q.bytes -= take;
+                    wireQ.items.shift();
+                    wireQ.bytes -= take;
                     res.write(head);
                 } else {
-                    take = need & ~1;
+                    take = adpcm ? need : (need & ~1);
                     if (take <= 0) break;
                     res.write(head.subarray(0, take));
-                    q.items[0] = head.subarray(take);
-                    q.bytes -= take;
+                    wireQ.items[0] = head.subarray(take);
+                    wireQ.bytes -= take;
                 }
                 wrote += take;
                 s.stats[dir + 'Bytes'] += take;
                 s.stats[dir + 'Chunks']++;
             }
             const pad = target - wrote;
-            if (pad >= 2 && res.writableLength < RES_HIGH_WATER / 2) {
-                res.write(pad <= SILENCE.length ? SILENCE.subarray(0, pad) : Buffer.alloc(pad));
+            if (pad >= 1 && res.writableLength < RES_HIGH_WATER / 2) {
+                res.write(pad <= silence.length ? silence.subarray(0, pad) : Buffer.alloc(pad));
                 s.stats.silenceChunks++;
                 s.stats[dir + 'Bytes'] += pad;
                 s.stats[dir + 'Chunks']++;
@@ -270,10 +306,13 @@ function attachEspTalk(app, opts) {
             id, token, deviceId: device, state: 'ringing', aec, delayMs,
             createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
             reason: '', ended: false, espDownClosedAt: 0, espUpClosedAt: 0,
+            espAdpcm: false,
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
+            downWire: { items: [], bytes: 0 }, downPcmCarry: Buffer.alloc(0),
+            downEncState: { pred: 0, idx: 0 }, upAdpcmCarry: Buffer.alloc(0),
             espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
-            padDebt: { down: 0, up: 0 }, clockAt: { down: 0, up: 0 },
+            padDebt: { down: 0, up: 0 }, clockAt: { down: 0, up: 0 }, clockDebt: { down: 0, up: 0 },
             files: { admin: adminPath, esp: espPath },
             stats: {
                 downBytes: 0, upBytes: 0, realUpBytes: 0, downChunks: 0, upChunks: 0,
@@ -419,7 +458,8 @@ function attachEspTalk(app, opts) {
         return res.end('calltalk|' + s.delayMs + '|' + (s.aec ? 1 : 0) + '|' + s.id);
     });
 
-    // 设备下行：分块 PCM（16k/mono/16bit），空档补静音。
+    // 设备下行：enc=adpcm 时发 83B/10ms 的 16k/4bit ADPCM 帧流（空档补全零帧），
+    // 旧固件不带 enc 参数则维持 16k/mono/16bit PCM，向下兼容。
     app.get('/api/device/esp/talk/down', (req, res) => {
         const device = safeDeviceId(String((req.query || {}).deviceId || ''));
         const token = String((req.query || {}).token || '');
@@ -429,6 +469,12 @@ function attachEspTalk(app, opts) {
                 + ' tokenMatch=' + (s && s.token === token));
             return res.status(403).end();
         }
+        const adpcm = String((req.query || {}).enc || '') === 'adpcm';
+        s.espAdpcm = adpcm;
+        s.downWire = { items: [], bytes: 0 };
+        s.downPcmCarry = Buffer.alloc(0);
+        s.downEncState = { pred: 0, idx: 0 };
+        s.clockAt.down = 0; s.clockDebt.down = 0;
         res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Cache-Control': 'no-store, no-transform',
@@ -446,7 +492,8 @@ function attachEspTalk(app, opts) {
         pump(res, s.toEsp, s, 'down');
     });
 
-    // 设备上行：AEC 后 PCM 分块流，直接转发给浏览器并落盘。
+    // 设备上行：enc=adpcm 时按 83B 帧解码成 PCM 转发给浏览器并落盘（浏览器侧仍 PCM，零改动）；
+    // 旧固件不带 enc 参数则维持 PCM 直转。
     app.post('/api/device/esp/talk/up', (req, res) => {
         const device = safeDeviceId(String((req.query || {}).deviceId || ''));
         const token = String((req.query || {}).token || '');
@@ -456,15 +503,31 @@ function attachEspTalk(app, opts) {
                 + ' tokenMatch=' + (s && s.token === token));
             return res.status(403).end();
         }
+        const adpcm = String((req.query || {}).enc || '') === 'adpcm';
+        s.espAdpcm = adpcm;
+        s.upAdpcmCarry = Buffer.alloc(0);
         req._talkDone = false;
         s.espUp = req;
         s.espUpClosedAt = 0;
         req.on('data', (chunk) => {
             if (s.ended || req._talkDone) return;
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            pushQueue(s, 'toAdmin', buf, 'espDrop');
-            writePcm(s, 'esp', buf);
-            s.stats.realUpBytes += buf.length;
+            if (adpcm) {
+                const all = Buffer.concat([s.upAdpcmCarry, buf]);
+                const n = Math.floor(all.length / ADPCM.FRAME_WIRE_BYTES);
+                s.upAdpcmCarry = n ? all.subarray(n * ADPCM.FRAME_WIRE_BYTES) : all;
+                for (let i = 0; i < n; i++) {
+                    const pcm = ADPCM.decodeFrame(all, undefined, i * ADPCM.FRAME_WIRE_BYTES);
+                    pushQueue(s, 'toAdmin', pcm, 'espDrop');
+                    writePcm(s, 'esp', pcm);
+                    s.stats.realUpBytes += ADPCM.FRAME_WIRE_BYTES;
+                }
+                if (!n) return;
+            } else {
+                pushQueue(s, 'toAdmin', buf, 'espDrop');
+                writePcm(s, 'esp', buf);
+                s.stats.realUpBytes += buf.length;
+            }
             s.stats.lastEspUpAt = Date.now();
             s.linkResetStreak = 0; s.linkResetGap = 1200;
         });

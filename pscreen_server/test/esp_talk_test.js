@@ -8,6 +8,7 @@ const path = require('path');
 const assert = require('node:assert/strict');
 const express = require('express');
 const { attachEspTalk } = require('../server/esp_talk');
+const ADPCM = require('../server/esp_adpcm');
 
 const datasDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pk-talk-'));
 const app = express();
@@ -189,6 +190,71 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.equal(del.status, 200, '结束后的历史记录应可删除');
         devDown2.req.destroy(); admDown2.req.destroy(); devUp2.req.destroy();
         console.log('PASS: esp_talk browser WS uplink, auth, WAV finalize, history audio/delete');
+    }
+
+    // 第三轮：16k ADPCM 压缩（enc=adpcm），设备下行 83B/10ms，上行解码后浏览器仍收 PCM
+    {
+        const started3 = await req('POST', '/api/admin/esp/talk/start',
+            JSON.stringify({ deviceId: 'esp32s3-test', aec: true, delayMs: 95, confirmed: true }),
+            { 'Content-Type': 'application/json' });
+        assert.equal(started3.status, 200);
+        const session3 = JSON.parse(started3.body.toString()).data;
+        const s3 = handle.sessions.get('esp32s3-test');
+        const claim3 = await req('GET', '/api/device/esp/talk/claim?deviceId=esp32s3-test&token=' + s3.token);
+        assert.equal(claim3.body.toString(), 'calltalk|95|1|' + session3.id);
+        const devDown3 = await new Promise((resolve, reject) => {
+            const r = http.get({ host: '127.0.0.1', port,
+                path: '/api/device/esp/talk/down?deviceId=esp32s3-test&token=' + s3.token + '&enc=adpcm' },
+                (res) => resolve({ req: r, res }));
+            r.on('error', reject);
+        });
+        const admDown3 = await new Promise((resolve, reject) => {
+            const r = http.get({ host: '127.0.0.1', port,
+                path: '/api/admin/esp/talk/admin-down?sessionId=' + session3.id },
+                (res) => resolve({ req: r, res }));
+            r.on('error', reject);
+        });
+        const devUp3 = streamReq('POST', '/api/device/esp/talk/up?deviceId=esp32s3-test&token=' + s3.token + '&enc=adpcm');
+        const admUp3 = streamReq('POST', '/api/admin/esp/talk/admin-up?sessionId=' + session3.id);
+
+        const devDownChunks = [];
+        let admDownBytes = 0, admSawSignal = false;
+        devDown3.res.on('data', (c) => devDownChunks.push(c));
+        admDown3.res.on('data', (c) => {
+            admDownBytes += c.length;
+            if (c.includes(0x1f, 0x40)) admSawSignal = true;
+        });
+        const encState = { pred: 0, idx: 0 };
+        for (let i = 0; i < 12; i++) {
+            admUp3.req.write(chunkedFrame(pcmChunk(640)));
+            const frames = ADPCM.encodeFrames(pcmChunk(640), encState);
+            devUp3.req.write(chunkedFrame(Buffer.concat(frames)));
+            await sleep(20);
+        }
+        await sleep(150);
+        const devWire = Buffer.concat(devDownChunks);
+        const nFrames = Math.floor(devWire.length / ADPCM.FRAME_WIRE_BYTES);
+        assert(nFrames >= 6, '设备应收到连续 ADPCM 帧流: ' + devWire.length);
+        let devSawSignal = false;
+        for (let i = 0; i < nFrames; i++) {
+            const pcm = ADPCM.decodeFrame(devWire, undefined, i * ADPCM.FRAME_WIRE_BYTES);
+            if (pcm.includes(0x1f, 0x40)) devSawSignal = true;
+        }
+        assert(devSawSignal, '设备下行 ADPCM 应解码出后台麦克风真实信号');
+        assert(admSawSignal, '浏览器下行应收到设备 ADPCM 解码后的 PCM 真实信号');
+        assert(admDownBytes > 6400, '浏览器下行仍是 16k PCM: ' + admDownBytes);
+        assert.equal(s3.espAdpcm, true);
+        assert(s3.stats.realUpBytes > 0 && s3.stats.downBytes > 0);
+        assert(s3.stats.downBytes < admDownBytes / 2, '设备下行压缩后应显著小于浏览器 PCM 速率');
+
+        devUp3.req.end('0\r\n\r\n');
+        await sleep(5200);
+        assert.equal(s3.ended, true, 'ADPCM 上行结束且超过宽限应收尾');
+        const espWav3 = fs.readFileSync(path.join(datasDir, 'esp_talk', session3.id + '_esp.wav'));
+        assert.equal(espWav3.readUInt32LE(40), espWav3.length - 44, 'ADPCM 上行录制的 WAV 长度应正确');
+        assert(espWav3.includes(0x1f, 0x40), 'ADPCM 上行录制的 WAV 应包含真实 PCM 信号');
+        devDown3.req.destroy(); admDown3.req.destroy(); admUp3.req.destroy();
+        console.log('PASS: esp_talk 16k ADPCM compressed uplink/downlink, PCM transcode, WAV finalize');
     }
     console.log('PASS: esp_talk full-duplex HTTP PCM streams, WAV finalize, history');
 })().catch((e) => { console.error(e); process.exitCode = 1; }).finally(() => {

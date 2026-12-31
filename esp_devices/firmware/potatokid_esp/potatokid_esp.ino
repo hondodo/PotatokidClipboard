@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-10.05";
+static const char *APP_VER             = "oled-11.00";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9604,6 +9604,69 @@ static void callTestNetService() {
   }
 }
 
+/* ---- oled-11.00：16k/4bit IMA ADPCM 帧编解码（与服务端 esp_adpcm.js 逐位一致） ----
+ * 每帧 160 样本 = 83B：头 3B(int16LE 起始 predictor + uint8 起始 stepIndex) + 80B nibble。
+ * 编码跨帧保持预测器/步长提升音质，帧头带起始状态使解码端不依赖前一帧：
+ * 链路重连、丢帧、服务端补静音全零帧都不会让解码状态错位产生爆音。
+ */
+static const int32_t callAdpcmStep[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
+    34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
+    157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
+    724, 796, 876, 963, 1059, 1165, 1281, 1409, 1550, 1705, 1876, 2063, 2269, 2496, 2744, 3019,
+    3321, 3653, 4018, 4420, 4862, 5349, 5885, 6474, 7122, 7834, 8617, 9480, 10430, 11474, 12622, 13884,
+    15272, 16800, 18480, 20328, 22362, 24602, 27062, 29768, 32748,
+};
+static const int8_t callAdpcmIndex[16] = {
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+};
+static inline int32_t callAdpcmClamp(int32_t v) {
+  return v > 32767 ? 32767 : (v < -32768 ? -32768 : v);
+}
+// pcm: 160 个 int16，out: 83 字节；pred/idx 跨帧连续更新
+static void callTalkAdpcmEncodeFrame(const int16_t *pcm, uint8_t *out, int32_t &pred, int32_t &idx) {
+  out[0] = (uint8_t)(pred & 0xff);
+  out[1] = (uint8_t)((pred >> 8) & 0xff);
+  out[2] = (uint8_t)idx;
+  for (int i = 0; i < 160; i++) {
+    int32_t step = callAdpcmStep[idx];
+    int32_t diff = (int32_t)pcm[i] - pred;
+    int nib = 0;
+    if (diff < 0) { nib = 8; diff = -diff; }
+    if (diff >= step) { nib |= 4; diff -= step; }
+    if (diff >= (step >> 1)) { nib |= 2; diff -= step >> 1; }
+    if (diff >= (step >> 2)) { nib |= 1; }
+    int32_t delta = step >> 3;
+    if (nib & 1) delta += step >> 2;
+    if (nib & 2) delta += step >> 1;
+    if (nib & 4) delta += step;
+    pred = callAdpcmClamp(pred + ((nib & 8) ? -delta : delta));
+    idx += callAdpcmIndex[nib];
+    if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+    uint8_t &b = out[3 + (i >> 1)];
+    if ((i & 1) == 0) b = (uint8_t)nib;
+    else b |= (uint8_t)(nib << 4);
+  }
+}
+// in: 83 字节，pcm: 160 个 int16；只依赖本帧头，不读任何跨帧状态
+static void callTalkAdpcmDecodeFrame(const uint8_t *in, int16_t *pcm) {
+  int32_t pred = (int16_t)(in[0] | (in[1] << 8));
+  int32_t idx = in[2];
+  if (idx > 88) idx = 88;
+  for (int i = 0; i < 160; i++) {
+    int nib = (i & 1) == 0 ? (in[3 + (i >> 1)] & 15) : (in[3 + (i >> 1)] >> 4);
+    int32_t step = callAdpcmStep[idx];
+    int32_t delta = step >> 3;
+    if (nib & 1) delta += step >> 2;
+    if (nib & 2) delta += step >> 1;
+    if (nib & 4) delta += step;
+    pred = callAdpcmClamp(pred + ((nib & 8) ? -delta : delta));
+    pcm[i] = (int16_t)pred;
+    idx += callAdpcmIndex[nib];
+    if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+  }
+}
+
 /* ---------------- oled-9.90：全双工对讲（单麦 + 喇叭 PCM 参考 AEC） ----------------
  * 复用 callRefRing / ampI2sTask / streamRing / netTask，不新增常驻任务：
  *   主循环 callTalkStep()：读单麦 → 40Hz HPF → 按 delayMs 对齐 callRefRing → esp_aec
@@ -9891,8 +9954,13 @@ static void callTalkNetService() {
   static uint32_t chunkLeft = 0;
   static uint8_t chunkState = 0;   // 0=size, 1=data, 2=CRLF
   static String chunkSizeLine;
-  static uint8_t upFrameBuf[1400];   // 单帧 chunked 上行缓冲（size+CRLF+1280B PCM+CRLF）
+  static uint8_t downAdpcmBuf[83];   // 下行 83B ADPCM 帧重组
+  static uint8_t downAdpcmLen = 0;
+  static int16_t downPcmBuf[160];    // 解码后 320B PCM 写 streamRing
+  static uint8_t upFrameBuf[1400];   // 单帧 chunked 上行缓冲（size+CRLF+332B ADPCM+CRLF）
   static uint16_t upFrameLen = 0, upFrameSent = 0;
+  static int16_t upPcmBuf[320];      // 从上行环取出的 640B PCM（2 帧 ADPCM 源）
+  static int32_t upAdpcmPred = 0, upAdpcmIdx = 0;
 
   auto parseHost = [&](String &hostname, uint16_t &port, String &prefix) -> bool {
     String base = serverBase;
@@ -9913,6 +9981,7 @@ static void callTalkNetService() {
     downOpen = downHdrPending = downHdrDone = false;
     downHeaderSent = 0; downHeader = ""; downHdr = "";
     chunkLeft = 0; chunkState = 0; chunkSizeLine = "";
+    downAdpcmLen = 0;
     downRetryAt = millis() + downRetryGap;
     downRetryGap = downRetryGap < 2000 ? downRetryGap + 500 : 2500;
   };
@@ -9922,6 +9991,7 @@ static void callTalkNetService() {
     upOpen = upHdrPending = false;
     upHeaderSent = 0; upHeader = ""; upResp = "";
     upFrameLen = upFrameSent = 0;
+    upAdpcmPred = 0; upAdpcmIdx = 0;
     upPaceAt = 0;
     upRetryAt = millis() + upRetryGap;
     upRetryGap = upRetryGap < 2000 ? upRetryGap + 500 : 2500;
@@ -9963,7 +10033,7 @@ static void callTalkNetService() {
       downRetryAt = millis() + 1000;
     } else {
       downHeader = "GET " + prefix + "/api/device/esp/talk/down?deviceId=" + deviceId
-          + "&token=" + callTalkSeen + " HTTP/1.1\r\nHost: " + hostname
+          + "&token=" + callTalkSeen + "&enc=adpcm HTTP/1.1\r\nHost: " + hostname
           + "\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n";
       downHeaderSent = 0;
       downHdrPending = true;
@@ -10033,9 +10103,17 @@ static void callTalkNetService() {
         int want = chunkLeft < sizeof(chunkBuf) ? (int)chunkLeft : (int)sizeof(chunkBuf);
         int n = down.read(chunkBuf, want);
         if (n <= 0) break;
-        streamWrite(chunkBuf, n);
-        callTalkDownBytes += n;
-        callTalkDownFrames += (uint32_t)(n / 2);
+        // oled-11.00：下行 83B/10ms ADPCM 帧，收满一帧解成 320B PCM 写 streamRing。
+        for (int q = 0; q < n; q++) {
+          downAdpcmBuf[downAdpcmLen++] = chunkBuf[q];
+          if (downAdpcmLen >= 83) {
+            callTalkAdpcmDecodeFrame(downAdpcmBuf, downPcmBuf);
+            streamWrite((const uint8_t *)downPcmBuf, 320);
+            downAdpcmLen = 0;
+            callTalkDownBytes += 320;
+            callTalkDownFrames += 160;
+          }
+        }
         processed += n;
         chunkLeft -= n;
         downLastData = millis();
@@ -10066,7 +10144,7 @@ static void callTalkNetService() {
       upRetryAt = millis() + upRetryGap;
     } else {
       upHeader = "POST " + prefix + "/api/device/esp/talk/up?deviceId=" + deviceId
-          + "&token=" + callTalkSeen + " HTTP/1.1\r\nHost: " + hostname
+          + "&token=" + callTalkSeen + "&enc=adpcm HTTP/1.1\r\nHost: " + hostname
           + "\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n"
           + "Connection: close\r\n\r\n";
       upHeaderSent = 0;
@@ -10093,14 +10171,12 @@ static void callTalkNetService() {
     }
   }
   if (upOpen && !upHdrPending) {
-    // oled-10.01：按 16k/mono/16bit = 32B/ms 匀速发送上行，绝不在一轮 netTask 里突发 6144B。
-    // 旧版 netTask 每 200ms 才跑一次，一轮猛发 ~5.7KB 再静默 200ms；服务端 1x 匀速消费时
-    // 队列在块间排空补静音，网页听到「播一下停一下」。改为 20ms 节拍预算（至多补 100ms 欠账），
-    // 配合通话期间 netTask 20ms 轮询，让上行持续均匀到达。
+    // oled-11.00：上行改 16k/4bit ADPCM = 8.3B/ms（83B/10ms），节拍预算按 20ms 匀速发送，
+    // 每个 HTTP chunk 打包 1~2 帧（166B=20ms PCM），杜绝 6KB 突发与 TCP 零窗口。
     const uint32_t paceNow = millis();
-    uint32_t budget = upPaceAt ? (paceNow - upPaceAt) * 32 : 640;
-    if (budget > 3200) budget = 3200;
-    if (budget >= 2) { upPaceAt = paceNow; budget &= ~1U; }
+    uint32_t budget = upPaceAt ? (paceNow - upPaceAt) * 83 / 10 : 166;
+    if (budget > 830) budget = 830;
+    if (budget >= 1) upPaceAt = paceNow;
     else budget = 0;
     uint32_t sentBytes = 0;
     const uint32_t sliceStart = micros();
@@ -10113,26 +10189,33 @@ static void callTalkNetService() {
         if (avail > CALL_TALK_UP_CAP) callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
         frames = callTalkUpHead - callTalkUpTail;
         if (frames) {
-          uint32_t maxFrames = (budget - sentBytes) / 2;
-          if (maxFrames < 1) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
-          if (frames > maxFrames) frames = maxFrames;
-          if (frames > 640) frames = 640;   // 40ms PCM / 1280B
+          uint32_t maxChunks = (budget - sentBytes) / 166;
+          if (maxChunks < 1) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
+          if (maxChunks > 2) maxChunks = 2;
+          if (frames > maxChunks * 320) frames = maxChunks * 320;
+          frames &= ~159U;   // 按 160 帧（1 个 ADPCM 帧）对齐，杜绝消费未发送的 PCM
+          if (!frames) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
           const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
           uint32_t first = CALL_TALK_UP_CAP - idx;
           if (first > frames) first = frames;
-          int sizeLen = snprintf((char *)upFrameBuf, 12, "%x\r\n", (unsigned)(frames * 2));
           if (callTalkUpRing) {
-            memcpy(upFrameBuf + sizeLen, callTalkUpRing + idx, first * 2);
-            if (frames > first) memcpy(upFrameBuf + sizeLen + first * 2, callTalkUpRing, (frames - first) * 2);
+            memcpy(upPcmBuf, callTalkUpRing + idx, first * 2);
+            if (frames > first) memcpy(upPcmBuf + first, callTalkUpRing, (frames - first) * 2);
           }
-          upFrameBuf[sizeLen + frames * 2] = '\r';
-          upFrameBuf[sizeLen + frames * 2 + 1] = '\n';
-          upFrameLen = (uint16_t)(sizeLen + frames * 2 + 2);
-          upFrameSent = 0;
           callTalkUpTail += frames;
         }
         taskEXIT_CRITICAL(&callTalkUpMux);
         if (!frames) break;
+        uint32_t pos = (uint32_t)snprintf((char *)upFrameBuf, 12, "%x\r\n",
+                                          (unsigned)(frames / 160 * 83));
+        for (uint32_t f = 0; f < frames; f += 160) {
+          callTalkAdpcmEncodeFrame(upPcmBuf + f, upFrameBuf + pos, upAdpcmPred, upAdpcmIdx);
+          pos += 83;
+        }
+        upFrameBuf[pos] = '\r';
+        upFrameBuf[pos + 1] = '\n';
+        upFrameLen = (uint16_t)(pos + 2);
+        upFrameSent = 0;
       }
       // 整帧缓冲持续发送，short write 留到下一轮 netTask，绝不重发已发部分破坏 chunk 流。
       int n = lwip_send(up.fd(), upFrameBuf + upFrameSent, upFrameLen - upFrameSent, MSG_DONTWAIT);
