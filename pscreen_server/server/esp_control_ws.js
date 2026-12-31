@@ -5,12 +5,37 @@
 const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 
 const MAX_PENDING = 128;
 const EVENT_TTL_MS = 10 * 60 * 1000;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
 const TOKEN_BUCKET_MS = 12 * 60 * 60 * 1000;
+
+// oled-12.07：控制 WS 承载全部设备信令（心跳/页面/配置/音乐/语音/领取/上报），
+// 服务端把设备的 req 帧回环到本机同一套 Express 路由执行，业务逻辑只有一份。
+function proxyToLocal(server, method, reqPath, body, cb) {
+    let done = false;
+    const finish = (status, text) => { if (done) return; done = true; cb(status, text); };
+    const addr = server && typeof server.address === 'function' ? server.address() : null;
+    const port = addr && typeof addr === 'object' ? addr.port : 0;
+    if (!port) return finish(0, '');
+    const headers = { Host: '127.0.0.1:' + port };
+    if (method === 'POST') {
+        headers['Content-Type'] = 'application/json';
+        headers['Content-Length'] = Buffer.byteLength(body || '');
+    }
+    const req = http.request({ host: '127.0.0.1', port, method, path: reqPath, headers, timeout: 8000 }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => finish(res.statusCode || 0, Buffer.concat(chunks).toString('utf8')));
+        res.on('error', () => finish(0, ''));
+    });
+    req.on('timeout', () => { try { req.destroy(); } catch (_) {} finish(0, ''); });
+    req.on('error', () => finish(0, ''));
+    if (method === 'POST') req.end(body || ''); else req.end();
+}
 
 function attachEspControlWs(httpServer, pathName = '/api/device/esp/control', options = {}) {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 });
@@ -113,7 +138,8 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control', op
             socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
             socket.destroy(); return;
         }
-        if (!verifyToken(id, token)) {
+        // oled-12.07：允许无令牌首连（设备首次无 wsAuth，心跳响应再下发）；带令牌则必须校验。
+        if (token && !verifyToken(id, token)) {
             console.log(`[esp-control] auth reject device=${id}`);
             socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
             socket.destroy(); return;
@@ -150,6 +176,28 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control', op
                 return send(ws, { t: 'ack_ok', eventId });
             }
             if (frame.t === 'report') return send(ws, { t: 'result', id: frame.id || '', ok: true });
+            if (frame.t === 'req') {
+                const rid = frame.id || 0;
+                const method = String(frame.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
+                const reqPath = String(frame.path || '');
+                const body = typeof frame.body === 'string' ? frame.body : '';
+                const allowed = reqPath.startsWith('/api/device/esp/')
+                    || reqPath === '/api/device/heartbeat'
+                    || reqPath === '/api/device/register';
+                if (!allowed || reqPath.length > 2048) {
+                    console.log(`[esp-control] req reject device=${id} path=${reqPath.slice(0, 80)}`);
+                    return send(ws, { t: 'resp', id: rid, status: 400, body: '' });
+                }
+                proxyToLocal(httpServer, method, reqPath, body, (status, text) => {
+                    // 单帧上限受固件 WS 15KB 限制；超长直接回空让设备按失败处理并打日志。
+                    if (Buffer.byteLength(text) > 15000) {
+                        console.log(`[esp-control] req too large device=${id} path=${reqPath.slice(0, 80)} len=${Buffer.byteLength(text)}`);
+                        return send(ws, { t: 'resp', id: rid, status: 413, body: '' });
+                    }
+                    send(ws, { t: 'resp', id: rid, status, body: text });
+                });
+                return;
+            }
             send(ws, { t: 'error', code: 400, msg: `unknown type: ${frame.t}` });
         });
         ws.on('close', (code) => {

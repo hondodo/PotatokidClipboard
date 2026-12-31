@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.06";
+static const char *APP_VER             = "oled-12.07";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -570,6 +570,10 @@ static const uint8_t CTRL_EV_SLOTS = 4;
 static const uint16_t CTRL_EV_LEN = 384;
 char controlEvBuf[CTRL_EV_SLOTS][CTRL_EV_LEN];
 uint8_t controlEvHead = 0, controlEvCount = 0;
+// oled-12.07：大事件（ai_reply 首帧，含首屏文本可达数 KB）走单槽 PSRAM 缓冲，不占内部 DRAM。
+static const uint16_t CTRL_BIG_EV_LEN = 8192;
+char *ctrlBigEvBuf = nullptr;
+volatile bool ctrlBigEvReady = false;
 // 控制 WS 握手令牌（心跳 wsAuth 下发，服务端 HMAC 校验）；为空时不发起连接。
 String controlWsAuth;
 // talk_start / call_test 的 token 由事件推送，经独立缓冲交给主循环领取（避免跨核 String 竞争）。
@@ -586,7 +590,30 @@ uint32_t controlWsRetryMs = CONTROL_WS_RETRY_MS;
 uint32_t controlWsLastPingAt = 0;
 uint32_t controlWsEventSeq = 0;
 String controlWsLastAck;
-volatile bool aiWakeNow = false;
+// oled-12.07：控制 WS 独立任务驱动 + 通用请求/响应通道；设备全部控制信令只走 WS，无 HTTP 轮询/兜底。
+static const uint32_t WS_CALL_TIMEOUT_MS = 8000;
+static const uint16_t WS_RESP_MAX = 16000;
+static TaskHandle_t wsTaskH = nullptr;
+static void wsTask(void *);
+static SemaphoreHandle_t wsCallMux = nullptr;
+volatile bool wsReqPending = false;
+volatile bool wsReqInflight = false;
+uint32_t wsReqSeq = 0;
+uint32_t wsReqId = 0;
+String wsReqMethod, wsReqPath, wsReqBody;
+char *wsRespRaw = nullptr;
+volatile bool wsRespReady = false;
+uint32_t wsRespId = 0;
+volatile int wsRespStatus = 0;
+String wsRespBody;
+volatile bool wsJustConnected = false;
+uint8_t wsConnectFails = 0;
+bool wsConnUp = false;
+// 事件 ack 由 netTask 入队、wsTask 发送（WebSocket 发送必须与 loop 同任务）。
+portMUX_TYPE wsAckMux = portMUX_INITIALIZER_UNLOCKED;
+static const uint8_t WS_ACK_Q = 8;
+char wsAckId[WS_ACK_Q][48];
+uint8_t wsAckHead = 0, wsAckTail = 0;
 volatile bool musicWakeNow = false;
 // oled-12.06：对讲音频独立 WebSocket（双向 ADPCM 二进制帧）；失败/中断自动回退 HTTP 双流。
 WebSocketsClient talkWsClient;
@@ -1518,16 +1545,8 @@ static void flushEspLog() {
   }
   body += "]}";
 
-  WiFiClient client;
-  HTTPClient http;
-  bool ok = false;
-  if (http.begin(client, serverBase + "/api/device/esp/log")) {
-    http.setTimeout(5000);
-    http.addHeader("Content-Type", "application/json");
-    int code = http.POST((uint8_t *)body.c_str(), body.length());
-    ok = (code == 200);
-    http.end();
-  }
+  String logResp;
+  bool ok = wsCall("POST", "/api/device/esp/log", body, logResp, 8000);
   if (ok) {
     taskENTER_CRITICAL(&espLogMux);
     espLogTail = (espLogTail + n) % ESP_LOG_CAP;
@@ -2631,26 +2650,11 @@ bool relayRequest(uint8_t method, const String &payload, String &out, bool needB
 
 // 主机：在 netTask 里同步转发从机请求（不能在 WiFi 回调里做 HTTP）。
 bool relayHttpGet(const String &path, String &out) {
-  WiFiClient client;
-  HTTPClient http;
-  if (!http.begin(client, serverBase + path)) return false;
-  http.setTimeout(6000);
-  int code = http.GET();
-  if (code == 200) out = http.getString();
-  http.end();
-  return code == 200;
+  return wsCall("GET", path, String(), out, 6000);
 }
 
 bool relayHttpPost(const String &path, const String &body, String &out) {
-  WiFiClient client;
-  HTTPClient http;
-  if (!http.begin(client, serverBase + path)) return false;
-  http.setTimeout(6000);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST((uint8_t *)body.c_str(), body.length());
-  if (code == 200) out = http.getString();
-  http.end();
-  return code == 200;
+  return wsCall("POST", path, body, out, 6000);
 }
 
 void processRelayRequests() {
@@ -2732,8 +2736,56 @@ bool startRadioOnly() {
 
 /* ---------------- pscreen_server 上报 ---------------- */
 
+// oled-12.07：所有控制信令经控制 WS 请求/响应（无 HTTP 轮询/兜底）。
+// 任意任务可调用；wsTask 独占 WS 的 send/loop，调用者等 resp（由 wsTask 回调写入）。
+static void jsonEscapeAppend(String &out, const String &s) {
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if (c == '\t') out += "\\t";
+    else if ((unsigned char)c >= 0x20) out += c;
+  }
+}
+
+static bool wsCall(const char *method, const String &path, const String &body, String &out, uint32_t timeoutMs) {
+  if (!wsCallMux || !wsTaskH) return false;
+  if (deviceRole == "slave") return false;   // 从机请求经主机 ESP-NOW 中继，由主机走 WS
+  if (xSemaphoreTake(wsCallMux, pdMS_TO_TICKS(timeoutMs + 1000)) != pdTRUE) return false;
+  bool ok = false;
+  if (controlWsConnected) {
+    wsRespReady = false;
+    wsReqMethod = method;
+    wsReqPath = path;
+    wsReqBody = body;
+    wsReqId = ++wsReqSeq;
+    wsReqPending = true;
+    uint32_t t0 = millis();
+    while (millis() - t0 < timeoutMs) {
+      if (wsRespReady && wsRespId == wsReqId) {
+        int st = wsRespStatus;
+        if (st == 200) { out = wsRespBody; ok = true; }
+        else espEvent("[ws-req] %s status=%d", path.c_str(), st);
+        break;
+      }
+      if (!controlWsConnected) break;
+      vTaskDelay(pdMS_TO_TICKS(4));
+    }
+    if (!ok && millis() - t0 >= timeoutMs) espEvent("[ws-req] timeout %s", path.c_str());
+  }
+  // 等 wsTask 结束本次请求再释放，避免下一请求与旧发送交叠
+  uint32_t w0 = millis();
+  while (wsReqInflight && millis() - w0 < 60) vTaskDelay(pdMS_TO_TICKS(2));
+  wsReqPending = false;
+  wsReqInflight = false;
+  wsRespReady = false;
+  xSemaphoreGive(wsCallMux);
+  return ok;
+}
+
 bool postJson(const String &path, const String &body) {
-  // 从机：注册/心跳经所属主机转发（主机在 netTask 里替它发 HTTP）。
+  // 从机：注册/心跳经所属主机转发（主机在 netTask 里替它走 WS）。
   if (deviceRole == "slave" && relayReady) {
     String resp;
     bool ok = relayRequest(1, path + "\n" + body, resp, true);
@@ -2744,35 +2796,14 @@ bool postJson(const String &path, const String &body) {
     Serial.println(pass ? " -> relay ok" : " -> relay fail");
     return pass;
   }
-  // 直连：复用同一条 TCP 连接（第一次失败时丢掉旧 socket 再试一次，
-  // 覆盖服务端/隧道把空闲连接关掉的情况）。
-  int code = -1;
   String resp;
-  if (httpMux) xSemaphoreTake(httpMux, portMAX_DELAY);
-  for (int attempt = 0; attempt < 2 && code <= 0; attempt++) {
-    if (attempt) httpReuseClient.stop();
-    HTTPClient http;
-    http.setReuse(true);
-    if (!http.begin(httpReuseClient, serverBase + path)) break;
-    http.setTimeout(6000);
-    http.addHeader("Content-Type", "application/json");
-    code = http.POST((uint8_t *)body.c_str(), body.length());
-    resp = code > 0 ? http.getString() : String();
-    http.end();
-  }
-  if (httpMux) xSemaphoreGive(httpMux);
-  bool ok = (code == 200 && resp.indexOf("\"code\":0") >= 0);
+  // 无 HTTP 兜底：控制 WS 未连接直接失败，等待重连后由调用方重试。
+  bool ok = wsCall("POST", path, body, resp, WS_CALL_TIMEOUT_MS) && resp.indexOf("\"code\":0") >= 0;
   if (ok) lastPostResp = resp;   // 供远程更新标记解析
   Serial.print("[srv] ");
   Serial.print(path);
-  Serial.print(" -> HTTP ");
-  Serial.print(code);
-  if (ok) {
-    Serial.println(" ok");
-  } else {
-    Serial.print(" fail: ");
-    Serial.println(resp.substring(0, 80));
-  }
+  Serial.print(" -> WS ");
+  Serial.println(ok ? "ok" : "fail");
   return ok;
 }
 
@@ -2781,14 +2812,7 @@ bool getText(const String &path, String &out) {
   if (deviceRole == "slave" && relayReady) {
     return relayRequest(0, path, out, true);
   }
-  WiFiClient client;
-  HTTPClient http;
-  if (!http.begin(client, serverBase + path)) return false;
-  http.setTimeout(5000);
-  int code = http.GET();
-  if (code == 200) out = http.getString();
-  http.end();
-  return code == 200;
+  return wsCall("GET", path, String(), out, WS_CALL_TIMEOUT_MS);
 }
 
 void buildDeviceId() {
@@ -3172,15 +3196,8 @@ static String kwsRemoteAction(const char *word, float conf) {
     out.trim();
     return out;
   }
-  WiFiClient client;
-  HTTPClient http;
   String out;
-  if (!http.begin(client, serverBase + "/api/device/esp/kws")) return out;
-  http.setTimeout(6000);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST((uint8_t *)body.c_str(), body.length());
-  if (code == 200) out = http.getString();
-  http.end();
+  wsCall("POST", "/api/device/esp/kws", body, out, 6000);
   out.trim();
   return out;
 }
@@ -3194,15 +3211,8 @@ String pressAction(const String &body) {
     relayRequest(1, String("/api/device/esp/press\n") + body, out, true);
     return out;
   }
-  WiFiClient client;
-  HTTPClient http;
   String out;
-  if (!http.begin(client, serverBase + "/api/device/esp/press")) return out;
-  http.setTimeout(6000);
-  http.addHeader("Content-Type", "application/json");
-  int code = http.POST((uint8_t *)body.c_str(), body.length());
-  if (code == 200) out = http.getString();
-  http.end();
+  wsCall("POST", "/api/device/esp/press", body, out, 6000);
   return out;
 }
 
@@ -4287,22 +4297,13 @@ static void rfBegin() {
 
 static bool postRfCode(const String &hex, String &out, const char *gesture = "") {
   if (WiFi.status() != WL_CONNECTED) return false;
-  WiFiClient client;
-  HTTPClient http;
   // 带上当前页：同一个遥控键在不同页面可以配置不同动作。
   String path = "/api/device/esp/rf?format=text&deviceId=" + deviceId + "&code=0x" + hex
                 + "&page=" + String(currentPage);
   if (gesture && gesture[0]) path += "&gesture=" + String(gesture);
-  if (!http.begin(client, serverBase + path)) return false;
   // oled-7.82：每次按键都在 pollRf 里同步发这个请求，5s 超时会把主循环钉死，
-  // 期间串口帧全积压，回来时时间戳挤在一起，手势边界彻底失真。
-  // 正常请求 <100ms，卡到 1.2s 就当网络不通，宁可提示失败也不能拖垮判定。
-  http.setTimeout(1200);
-  int status = http.POST((uint8_t *)"", 0);
-  bool ok = status == 200;
-  if (ok) out = http.getString();
-  http.end();
-  return ok;
+  // 期间串口帧全积压。正常请求 <100ms，卡到 1.2s 就当网络不通。走 WS 后同样限 1.2s。
+  return wsCall("POST", path, String(), out, 1200);
 }
 
 static void handleRfCode(uint32_t code, const char *gesture = "") {
@@ -7753,14 +7754,8 @@ void ampI2sTask(void *) {
 static void postSpeechState(const String &jobId, const char *state) {
   String req = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + jobId
       + "\",\"state\":\"" + state + "\"}";
-  WiFiClient client;
-  HTTPClient http;
-  if (http.begin(client, serverBase + "/api/device/esp/speech/status")) {
-    http.setTimeout(4000);
-    http.addHeader("Content-Type", "application/json");
-    http.POST((uint8_t *)req.c_str(), req.length());
-    http.end();
-  }
+  String resp;
+  wsCall("POST", "/api/device/esp/speech/status", req, resp, 4000);
 }
 
 // netTask：处理主循环投递的下载/回报请求。只做 HTTP，绝不碰 I2S。
@@ -7771,14 +7766,10 @@ static void serviceAmpRequests() {
       // 播放结束回报：失败任务若不回报，服务端会每 5 秒重播一次。
       String body = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + String(req.id)
           + "\",\"ok\":" + (req.jobOk ? "true" : "false") + "}";
-      WiFiClient client;
-      HTTPClient http;
-      if (http.begin(client, serverBase + (String(req.id).startsWith("iv") ? (req.type == AMPREQ_INBOX_INTERRUPT ? "/api/device/esp/inbox/voice-interrupt" : "/api/device/esp/inbox/voice-done") : String(req.id).startsWith("mu") ? "/api/device/esp/music/done" : "/api/device/esp/speech/done"))) {
-        http.setTimeout(6000);
-        http.addHeader("Content-Type", "application/json");
-        http.POST((uint8_t *)body.c_str(), body.length());
-        http.end();
-      }
+      String rpath = String(req.id).startsWith("iv") ? (req.type == AMPREQ_INBOX_INTERRUPT ? "/api/device/esp/inbox/voice-interrupt" : "/api/device/esp/inbox/voice-done")
+          : String(req.id).startsWith("mu") ? "/api/device/esp/music/done" : "/api/device/esp/speech/done";
+      String resp;
+      wsCall("POST", rpath, body, resp, 6000);
       continue;
     }
     // oled-9.10：音乐断点上报 / 续播确认（独立于播放完成回报；失败重试一次）
@@ -7791,16 +7782,8 @@ static void serviceAmpRequests() {
       body += "}";
       for (uint8_t attempt = 0; attempt < 2; attempt++) {
         if (deviceId.isEmpty() || WiFi.status() != WL_CONNECTED) break;
-        WiFiClient client;
-        HTTPClient http;
-        int code = -1;
-        if (http.begin(client, serverBase + path)) {
-          http.setTimeout(5000);
-          http.addHeader("Content-Type", "application/json");
-          code = http.POST((uint8_t *)body.c_str(), body.length());
-          http.end();
-        }
-        if (code == 200) break;
+        String resp;
+        if (wsCall("POST", path, body, resp, 5000)) break;
         vTaskDelay(pdMS_TO_TICKS(200));
       }
       continue;
@@ -8312,14 +8295,8 @@ void moveVoiceList(int dir) {
 static void markInboxRead(const String &msgId) {
   if (msgId.isEmpty() || WiFi.status() != WL_CONNECTED) return;
   String req = "{\"deviceId\":\"" + deviceId + "\",\"id\":\"" + msgId + "\"}";
-  WiFiClient client;
-  HTTPClient http;
-  if (http.begin(client, serverBase + "/api/device/esp/inbox/read")) {
-    http.setTimeout(5000);
-    http.addHeader("Content-Type", "application/json");
-    http.POST((uint8_t *)req.c_str(), req.length());
-    http.end();
-  }
+  String resp;
+  wsCall("POST", "/api/device/esp/inbox/read", req, resp, 5000);
 }
 
 // 语音类按键的本地动作：命中返回 true（不再发给服务端）。
@@ -10034,14 +10011,15 @@ static void callTalkStep() {
 
 // oled-12.00：控制 WebSocket 连接只由 netTask 拥有；禁止库自己无限重连。
 static bool controlWsParseEndpoint(String &host, uint16_t &port, String &path) {
-  if (!controlWsAuth.length()) return false;   // oled-12.05：令牌未下发前不握手
+  // oled-12.07：允许无令牌首连（连上后心跳响应下发 wsAuth）；有令牌时服务端校验。
   String base = serverBase;
   if (base.startsWith("http://")) { base.remove(0, 7); port = 80; }
   else if (base.startsWith("https://")) { base.remove(0, 8); port = 443; }
   else return false;
   int slash = base.indexOf('/');
   String authority = slash >= 0 ? base.substring(0, slash) : base;
-  path = "/api/device/esp/control?deviceId=" + deviceId + "&token=" + controlWsAuth;
+  path = "/api/device/esp/control?deviceId=" + deviceId;
+  if (controlWsAuth.length()) path += "&token=" + controlWsAuth;
   int colon = authority.lastIndexOf(':');
   if (colon > 0 && authority.indexOf(']') < 0) {
     port = (uint16_t)authority.substring(colon + 1).toInt();
@@ -10053,10 +10031,13 @@ static bool controlWsParseEndpoint(String &host, uint16_t &port, String &path) {
 }
 
 static void controlWsSend(const String &frame) {
-  if (!controlWsConnected || frame.length() > 1800) return;
+  if (!controlWsConnected || frame.length() > 24000) return;
   String copy = frame;
   controlWs.sendTXT(copy);
 }
+
+static uint32_t ctrlEvUint(const String &raw, const char *key, uint32_t def);
+static bool ctrlEvJsonString(const String &raw, const char *key, String &out, size_t maxLen);
 
 static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_CONNECTED) {
@@ -10065,6 +10046,11 @@ static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
     controlWsLastConnectAt = millis();
     controlWsRetryMs = CONTROL_WS_RETRY_MS;
     controlWsNextTryAt = 0;
+    wsReqInflight = false;
+    wsRespReady = false;
+    wsJustConnected = true;
+    wsConnUp = true;
+    wsConnectFails = 0;
     String hello = String("{\"t\":\"hello\",\"deviceId\":\"") + deviceId
         + "\",\"fw\":\"" + APP_VER + "\",\"role\":\""
         + deviceRole + "\"}";
@@ -10078,12 +10064,45 @@ static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
   if (type == WStype_DISCONNECTED) {
     controlWsStarted = false;
     controlWsConnected = false;
+    wsReqInflight = false;
+    wsReqPending = false;
+    if (wsConnUp) { wsConnUp = false; wsConnectFails = 0; }
+    else if (++wsConnectFails >= 3 && controlWsAuth.length()) {
+      // 令牌过期/轮换导致握手被拒：清掉旧令牌改无令牌首连，心跳响应会下发新 wsAuth。
+      controlWsAuth = "";
+      wsConnectFails = 0;
+      espEvent("[control-ws] stale token cleared");
+    }
     controlWsNextTryAt = millis() + controlWsRetryMs;
     if (controlWsRetryMs < 60000) controlWsRetryMs = min((uint32_t)60000, controlWsRetryMs * 2);
     espEvent("[control-ws] disconnected retry=%ums", (unsigned)controlWsRetryMs);
     return;
   }
   if (type != WStype_TEXT || !payload || !length) return;
+  // oled-12.07：wsCall 的响应帧（{"t":"resp"...}）走专用缓冲，不进事件队列、不计 ack。
+  if (length >= 12 && memcmp(payload, "{\"t\":\"resp\",", 12) == 0) {
+    if (!wsRespRaw) wsRespRaw = (char *)ps_malloc(WS_RESP_MAX);
+    if (!wsRespRaw || length >= WS_RESP_MAX) return;
+    memcpy(wsRespRaw, payload, length);
+    wsRespRaw[length] = 0;
+    String frame(wsRespRaw);
+    wsRespId = ctrlEvUint(frame, "id", 0);
+    wsRespStatus = (int)ctrlEvUint(frame, "status", 0);
+    String body;
+    ctrlEvJsonString(frame, "body", body, WS_RESP_MAX - 1);
+    wsRespBody = body;
+    wsRespReady = true;
+    return;
+  }
+  // oled-12.07：大事件（ai_reply 首帧）走 PSRAM 单槽缓冲；短事件仍入内部小队列。
+  if (length > CTRL_EV_LEN - 1) {
+    if (!ctrlBigEvBuf) ctrlBigEvBuf = (char *)ps_malloc(CTRL_BIG_EV_LEN);
+    if (!ctrlBigEvBuf || length >= CTRL_BIG_EV_LEN) return;
+    memcpy(ctrlBigEvBuf, payload, length);
+    ctrlBigEvBuf[length] = 0;
+    ctrlBigEvReady = true;
+    return;
+  }
   // oled-12.05：入环形队列（回调只拷贝，不解析/不做重活）。
   portENTER_CRITICAL(&controlWsMux);
   if (controlEvCount >= CTRL_EV_SLOTS) {
@@ -10100,7 +10119,7 @@ static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
 
 static void controlWsStartIfDue() {
   if (deviceRole == "slave") return; // 从机网络必须继续走主机 ESP-NOW 中继
-  if (!netEnabled || !deviceId.length() || !controlWsAuth.length()
+  if (!netEnabled || !deviceId.length()
       || WiFi.status() != WL_CONNECTED || otaInProgress) return;
   uint32_t now = millis();
   if (controlWsStarted || (controlWsNextTryAt && (int32_t)(now - controlWsNextTryAt) < 0)) return;
@@ -10150,32 +10169,99 @@ static bool ctrlEvToken(const String &raw, char out[49]) {
   return true;
 }
 
+// 从事件 JSON 读无符号整数（"sid":123 或 "sid":"123"）。
+static uint32_t ctrlEvUint(const String &raw, const char *key, uint32_t def) {
+  String pat = String("\"") + key + "\":";
+  int at = raw.indexOf(pat);
+  if (at < 0) return def;
+  int i = at + pat.length();
+  while (i < (int)raw.length() && (raw[i] == ' ' || raw[i] == '"')) i++;
+  uint32_t v = 0; bool any = false;
+  while (i < (int)raw.length() && raw[i] >= '0' && raw[i] <= '9') {
+    v = v * 10 + (uint32_t)(raw[i] - '0'); i++; any = true;
+  }
+  return any ? v : def;
+}
+
+// 从事件 JSON 读字符串字段并做 JSON 字符串解码（\n / \" / \\ / \uXXXX）。
+static bool ctrlEvJsonString(const String &raw, const char *key, String &out, size_t maxLen) {
+  String pat = String("\"") + key + "\":\"";
+  int at = raw.indexOf(pat);
+  if (at < 0) return false;
+  out = "";
+  out.reserve(512);
+  for (int i = at + pat.length(); i < (int)raw.length(); i++) {
+    char c = raw[i];
+    if (c == '"') return true;
+    if (c != '\\') { out += c; }
+    else {
+      if (++i >= (int)raw.length()) return false;
+      c = raw[i];
+      if (c == 'n') out += '\n';
+      else if (c == 'r') out += '\r';
+      else if (c == 't') out += '\t';
+      else if (c == 'b') out += '\b';
+      else if (c == 'f') out += '\f';
+      else if (c == '"' || c == '\\' || c == '/') out += c;
+      else if (c == 'u' && i + 4 < (int)raw.length()) {
+        uint16_t code = 0; bool valid = true;
+        for (int k = 0; k < 4; k++) {
+          char h = raw[++i];
+          int v = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
+          if (v < 0) { valid = false; break; }
+          code = (code << 4) | v;
+        }
+        if (!valid || (code >= 0xD800 && code <= 0xDFFF)) return false;
+        if (code < 0x80) out += (char)code;
+        else if (code < 0x800) { out += (char)(0xC0 | (code >> 6)); out += (char)(0x80 | (code & 63)); }
+        else { out += (char)(0xE0 | (code >> 12)); out += (char)(0x80 | ((code >> 6) & 63)); out += (char)(0x80 | (code & 63)); }
+      } else return false;
+    }
+    if (out.length() > maxLen) return false;
+  }
+  return false;
+}
+
 static void controlWsConsumeEvent() {
   for (;;) {
-    char frame[CTRL_EV_LEN] = {0};
-    bool ready = false;
-    portENTER_CRITICAL(&controlWsMux);
-    if (controlEvCount > 0) {
-      memcpy(frame, controlEvBuf[controlEvHead], CTRL_EV_LEN - 1);
-      controlEvHead = (uint8_t)((controlEvHead + 1) % CTRL_EV_SLOTS);
-      controlEvCount--;
-      ready = true;
+    String raw;
+    // oled-12.07：先取 PSRAM 大事件（ai_reply），再取内部小队列；两者都在 netTask 同线程写入/消费。
+    if (ctrlBigEvReady && ctrlBigEvBuf) {
+      raw = ctrlBigEvBuf;
+      ctrlBigEvReady = false;
+    } else {
+      char frame[CTRL_EV_LEN] = {0};
+      bool ready = false;
+      portENTER_CRITICAL(&controlWsMux);
+      if (controlEvCount > 0) {
+        memcpy(frame, controlEvBuf[controlEvHead], CTRL_EV_LEN - 1);
+        controlEvHead = (uint8_t)((controlEvHead + 1) % CTRL_EV_SLOTS);
+        controlEvCount--;
+        ready = true;
+      }
+      portEXIT_CRITICAL(&controlWsMux);
+      if (!ready) return;
+      raw = frame;
     }
-    portEXIT_CRITICAL(&controlWsMux);
-    if (!ready) return;
-    String raw(frame); raw.trim();
+    raw.trim();
     if (raw.indexOf("\"t\":\"event\"") < 0) continue;
     int eid = raw.indexOf("\"eventId\":\"");
     int eend = eid >= 0 ? raw.indexOf('"', eid + 11) : -1;
     String eventId = (eid >= 0 && eend > eid) ? raw.substring(eid + 11, eend) : String();
-    // 键名 `"name":"` 共 8 个字符（引号+n+a+m+e+引号+冒号+引号），偏移必须 +8；
-    // 之前用 +9 会吃掉首字符（talk_end → alk_end），导致事件名永远匹配不上。
+    // 键名 `"name":"` 共 8 个字符，偏移必须 +8（用 +9 会吃掉首字符）。
     int nameAt = raw.indexOf("\"name\":\"");
     int nameEnd = nameAt >= 0 ? raw.indexOf('"', nameAt + 8) : -1;
     String name = (nameAt >= 0 && nameEnd > nameAt) ? raw.substring(nameAt + 8, nameEnd) : String();
     bool duplicate = eventId.length() && eventId == controlWsLastAck;
     if (eventId.length()) {
-      controlWsSend(String("{\"t\":\"ack\",\"eventId\":\"") + eventId + "\"}");
+      // oled-12.07：ack 入队由 wsTask 发送（发送必须与 WS loop 同任务）。
+      portENTER_CRITICAL(&wsAckMux);
+      if ((uint8_t)((wsAckTail + 1) % WS_ACK_Q) != wsAckHead) {
+        strncpy(wsAckId[wsAckTail], eventId.c_str(), sizeof(wsAckId[0]) - 1);
+        wsAckId[wsAckTail][sizeof(wsAckId[0]) - 1] = 0;
+        wsAckTail = (uint8_t)((wsAckTail + 1) % WS_ACK_Q);
+      }
+      portEXIT_CRITICAL(&wsAckMux);
       if (!duplicate) {
         controlWsLastAck = eventId;
         prefs.begin("cfg", false);
@@ -10216,26 +10302,94 @@ static void controlWsConsumeEvent() {
       continue;
     }
     if (name == "inbox") {
-      int up = raw.indexOf("\"unread\":");
-      if (up >= 0) {
-        int n = raw.substring(up + 9).toInt();
-        if (n < 0) n = 0;
-        if (inboxSeenOnce && n > inboxUnread) {
-          inboxNotifyCount = n;
-          inboxNotifyPending = true;
-        }
-        inboxUnread = n;
-        inboxSeenOnce = true;
+      uint32_t n = ctrlEvUint(raw, "unread", 0);
+      if (inboxSeenOnce && (int)n > inboxUnread) {
+        inboxNotifyCount = (int)n;
+        inboxNotifyPending = true;
       }
+      inboxUnread = (int)n;
+      inboxSeenOnce = true;
       espEvent("[control-ws] inbox unread=%d", inboxUnread);
       continue;
     }
-    // 事件只唤醒既有 HTTP 补偿路径，避免回调/网络 WS 内做重活。
-    if (name == "ai_reply") aiWakeNow = true;
-    else if (name == "music" || name == "music_command" || name == "playback" || name == "task") musicWakeNow = true;
+    if (name == "ai_reply") {
+      // oled-12.07：应答首帧随事件直达，不再轮询 /ai-reply/pending。
+      String reply;
+      uint32_t evSid = ctrlEvUint(raw, "sid", 0);
+      bool ok = ctrlEvJsonString(raw, "reply", reply, 6000) && reply.length() > 0;
+      if (ok && evSid && evSid == aiSid) {
+        aiPollRaw = reply;   // 先写内容再置标志，主循环据此调 aiParseReply
+        aiPollHit = true;
+        espEvent("[control-ws] ai_reply sid=%u len=%u", (unsigned)evSid, (unsigned)reply.length());
+      } else {
+        espEvent("[control-ws] ai_reply drop sid=%u cur=%u ok=%d", (unsigned)evSid, (unsigned)aiSid, ok ? 1 : 0);
+      }
+      continue;
+    }
+    if (name == "talk_wake") {
+      // oled-12.07：远程提问经控制 WS 即时进入思考态，不再等音乐轮询搭车。
+      uint32_t wSid = ctrlEvUint(raw, "sid", 0);
+      if (wSid) {
+        talkWakeSid = wSid;
+        talkWakeHit = true;
+        espEvent("[control-ws] talk_wake sid=%u", (unsigned)wSid);
+      }
+      continue;
+    }
+    // 其余事件唤醒既有业务；音频/文件下载仍走各自数据面。
+    if (name == "music" || name == "music_command" || name == "playback" || name == "task") musicWakeNow = true;
     else if (name == "speech") speechPollNow = true;
     else if (name == "config" || name == "refresh") netRefreshAt = millis();
     espEvent("[control-ws] event name=%s ack=%s", name.c_str(), eventId.c_str());
+  }
+}
+
+// oled-12.07：控制 WS 独立任务：连接/重连/ping/收帧/发 ack/发本机请求帧。
+// 所有任务经 wsCall 阻塞等待这条 WS 的请求响应，不再有 HTTP 轮询兜底。
+static void wsTask(void *) {
+  for (;;) {
+    if (otaInProgress) {
+      if (controlWsStarted || controlWsConnected) {
+        controlWs.disconnect();
+        controlWsStarted = false;
+        controlWsConnected = false;
+        controlWsRetryMs = CONTROL_WS_RETRY_MS;
+        controlWsNextTryAt = millis() + 500;
+        espEvent("[ota] exclusive: control ws paused");
+      }
+      wsReqInflight = false;
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+    controlWsStartIfDue();
+    controlWsService();
+    // 发事件 ACK（netTask 入队）
+    if (controlWsConnected && wsAckHead != wsAckTail) {
+      char aid[48] = {0};
+      portENTER_CRITICAL(&wsAckMux);
+      if (wsAckHead != wsAckTail) {
+        memcpy(aid, wsAckId[wsAckHead], sizeof(aid) - 1);
+        wsAckHead = (uint8_t)((wsAckHead + 1) % WS_ACK_Q);
+      }
+      portEXIT_CRITICAL(&wsAckMux);
+      if (aid[0]) controlWsSend(String("{\"t\":\"ack\",\"eventId\":\"") + aid + "\"}");
+    }
+    // 发本机请求帧（wsCall 已写好路径/方法/体并置 wsReqPending）
+    if (controlWsConnected && wsReqPending && !wsReqInflight) {
+      wsReqInflight = true;
+      wsRespReady = false;
+      String frame;
+      frame.reserve(wsReqPath.length() + wsReqBody.length() + 96);
+      frame = String("{\"t\":\"req\",\"id\":") + String(wsReqId)
+          + ",\"method\":\"" + wsReqMethod + "\",\"path\":\"";
+      jsonEscapeAppend(frame, wsReqPath);
+      frame += "\",\"body\":\"";
+      jsonEscapeAppend(frame, wsReqBody);
+      frame += "\"}";
+      controlWsSend(frame);
+    }
+    if (wsReqInflight && (!controlWsConnected || !wsReqPending)) wsReqInflight = false;
+    vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
 
@@ -10707,24 +10861,22 @@ void netTask(void *) {
   uint32_t lastHeartbeat = 0;
   uint32_t lastFwCheck = 0;
   uint32_t lastSpeechPoll = 0;
-  uint32_t lastAiPoll = 0;
+  bool pendingRegister = false;
   uint32_t pirRetryAt = 0;
   static const uint32_t FW_CHECK_MS = 5UL * 60UL * 1000UL;  // OTA 检查 5 分钟一次
   for (;;) {
     beatNet++;   // Guard 拍子：netTask 活着（哪怕一直重连失败）就一直涨
     // oled-12.05：OTA 独占网络模式——下载期间暂停控制 WS、心跳、轮询、日志与转发，
-    // 避免与升级连接抢带宽/堆。失败后 otaInProgress 清零，下面自动恢复全部业务。
+    // 避免与升级连接抢带宽/堆。控制 WS 由 wsTask 按 otaInProgress 暂停；失败后自动恢复。
     if (otaInProgress) {
-      if (controlWsStarted || controlWsConnected) {
-        controlWs.disconnect();
-        controlWsStarted = false;
-        controlWsConnected = false;
-        controlWsRetryMs = CONTROL_WS_RETRY_MS;
-        controlWsNextTryAt = millis() + 500;
-        espEvent("[ota] exclusive: control ws paused");
-      }
       vTaskDelay(pdMS_TO_TICKS(50));
       continue;
+    }
+    // oled-12.07：控制 WS 连上后立刻补一次注册+心跳（首连无需等 20s 周期）。
+    if (wsJustConnected) {
+      wsJustConnected = false;
+      lastHeartbeat = 0;
+      pendingRegister = true;
     }
     // 主机：先把从机排队的请求转发完，再做自己的心跳/拉页面。
     processRelayRequests();
@@ -10733,9 +10885,7 @@ void netTask(void *) {
     serviceAmpRequests();
     aiSubtitleNet();
     kwsDiagNetService();
-    // oled-12.00：控制面先于所有补偿请求，事件只唤醒已有业务，不在回调里做重活。
-    controlWsStartIfDue();
-    controlWsService();
+    // oled-12.07：控制 WS 由独立 wsTask 驱动；netTask 只消费事件队列。
     controlWsConsumeEvent();
     callTestNetService();   // oled-9.79：回声消除测试双轨 WAV 非阻塞分片回传
     callTalkNetService();   // oled-9.90：全双工对讲下行/上行 PCM 非阻塞分片收发
@@ -10758,29 +10908,8 @@ void netTask(void *) {
       speechPollNow = false;
       if (netEnabled && !callTalkActive) pollSpeechPlayback();
     }
-    // 智能应答快速轮询：心跳 20s 才带 aiReply，这里思考中每 500ms 问一次，
-    // 应答一出来就取回（格式与心跳 aiReply 相同），交给主循环解析。
-    // oled-talk：操作类指令动作已做完、只差应答，1.2s 空等会被感知成「办完了没反应」，压到 500ms。
-    const bool aiWake = aiWakeNow;
-    aiWakeNow = false;
-    if (aiPendingUntil && !deviceId.isEmpty() && WiFi.status() == WL_CONNECTED
-        && !otaInProgress && !callTalkActive && (aiWake || millis() - lastAiPoll >= 500)) {
-      static uint32_t tracePollSid = 0;
-      uint32_t pollGap = tracePollSid == aiSid ? millis() - lastAiPoll : 0;
-      tracePollSid = aiSid;
-      lastAiPoll = millis();
-      uint32_t pollSid = aiSid;
-      String body;
-      bool pollOk = getText("/api/device/esp/ai-reply/pending?deviceId=" + deviceId
-                           + "&sid=" + String(pollSid), body);
-      body.trim();
-      espEvent("[ai-trace] sid=%u poll gapMs=%u httpMs=%u ok=%d hit=%d",
-          (unsigned)pollSid, (unsigned)pollGap, (unsigned)(millis() - lastAiPoll),
-          pollOk ? 1 : 0, body.length() ? 1 : 0);
-      if (pollOk && aiPendingUntil && pollSid == aiSid && body.length() && !aiPollHit) {
-        aiPollRaw = body; aiPollHit = true;
-      }
-    }
+    // oled-12.07：AI 应答由控制 WS ai_reply 事件直推（见 controlWsConsumeEvent），
+    // 已彻底移除 /ai-reply/pending 的 500ms 轮询；断线期间的事件靠重连 resume 补发。
     // Music control is polled even during music playback, so stop/next can interrupt.
     static uint32_t lastMusicPoll = 0;
     const bool musicWake = musicWakeNow;
@@ -10844,7 +10973,8 @@ void netTask(void *) {
       // 心跳按 60 秒节奏上报；翻页/按键后的即时刷新只拉页面，
       // 省掉穿透链路上每个请求几百毫秒的往返，状态显示更快。
       if (heartbeatDue || pirDue) {
-        reportToServer(false);
+        if (pendingRegister) { pendingRegister = false; reportToServer(true); }
+        else reportToServer(false);
         // oled-7.67：心跳成败计入连续失败数。路由器断电后 WiFi.status() 可能
         // 一直停在 WL_CONNECTED（假连接），只有后台回包才能证伪。
         if (srvOk) { hbFailStreak = 0; sceneHeartbeatOk(); }
@@ -11830,6 +11960,21 @@ void setup() {
   xTaskCreatePinnedToCore(netTask, "net", 40960, nullptr, 1, &netTaskH, 0);
 #endif
 
+  // oled-12.07：控制 WS 独立任务（连接/loop/收发/请求响应），与所有业务任务解耦。
+  wsCallMux = xSemaphoreCreateMutex();
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+  xTaskCreate(wsTask, "ws", 8192, nullptr, 1, &wsTaskH);
+#else
+  {
+    BaseType_t wsc = pdFAIL;
+#if defined(CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+    wsc = xTaskCreatePinnedToCoreWithCaps(wsTask, "ws", 8192, nullptr, 1, &wsTaskH, 0,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (wsc != pdPASS) xTaskCreatePinnedToCore(wsTask, "ws", 8192, nullptr, 1, &wsTaskH, 0);
+  }
+#endif
+
   // oled-7.66 OTA 停滞看门狗：4KB 栈、最低优先级，仅升级期间动作。
   xTaskCreate(otaWatchTask, "otawatch", 4096, nullptr, 0, &otaWatchTaskH);
 
@@ -12127,8 +12272,8 @@ void loop() {
     sleepScreen();
   }
 
-  // oled-talk 远程提问唤醒：把 aiSid 对齐到后端 sid，进入思考态，500ms 轮询接管取应答。
-  // 必须在 aiPollHit 消费之前——旧会话可能残留 in-flight 的轮询结果，醒来后一并丢弃。
+  // oled-12.07 远程提问唤醒（控制 WS talk_wake 事件）：把 aiSid 对齐到后端 sid，进入思考态。
+  // 必须在 aiPollHit 消费之前——旧会话可能残留 in-flight 的结果，醒来后一并丢弃。
   if (talkWakeHit) {
     talkWakeHit = false;
     uint32_t wSid = talkWakeSid;
@@ -12144,7 +12289,7 @@ void loop() {
     drawMain();                      // 立即画「思考中」
     espEvent("[talk-wake] enter thinking sid=%u", (unsigned)wSid);
   }
-  // 思考中快速轮询取回的应答：在主循环解析（netTask 不碰 NVS / voiceList / 播放链）。
+  // 控制 WS ai_reply 事件直推的应答：在主循环解析（netTask 不碰 NVS / voiceList / 播放链）。
   if (aiPollHit) {
     aiPollHit = false;
     String raw = aiPollRaw;

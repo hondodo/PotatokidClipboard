@@ -2505,8 +2505,11 @@ function attachAdmin(app, options = {}) {
         espMachineOrFail,
         fallbackUpload: aiReplyUpload.single('file'),
         log: (msg) => console.log(msg),
-        onReplyReady: (deviceId, reply) => app.locals.espControl?.push(deviceId, 'ai_reply', {
-            sid: Number(reply.sid) || 0, seq: Number(reply.seq) || 0,
+        onReplyReady: (deviceId, reply, text) => app.locals.espControl?.push(deviceId, 'ai_reply', {
+            sid: Number(reply.sid) || 0, seq: Number(reply.seq) || 0, reply: String(text || ''),
+        }),
+        onTalkWake: (deviceId, sid) => app.locals.espControl?.push(deviceId, 'talk_wake', {
+            sid: Number(sid) || 0,
         }),
         // 语音指令控制只开放「手动控制」，执行前 ai_reply 还会按设备白名单再校验一次。
         // 用惰性函数包一层：sceneEngine 在本函数稍后才初始化，注册时不能直接调用。

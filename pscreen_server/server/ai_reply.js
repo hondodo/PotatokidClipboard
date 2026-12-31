@@ -1178,6 +1178,7 @@ function attachAiReply(app, opts) {
         weather: weatherProvider = null,
         log = () => {},
         onReplyReady = () => {},
+        onTalkWake = () => {},
     } = opts || {};
     if (!adminDir || !requireAdmin || !readJson || !writeJson || !jsonOk || !jsonFail) {
         throw new Error('attachAiReply 缺少必要依赖');
@@ -3114,7 +3115,10 @@ mute_off｜取消静音
         log('[ai-trace] device=' + deviceId + ' sid=' + sid + ' seq=' + reply.seq + ' ready');
         replies[deviceId] = reply;
         saveReplies(replies);
-        try { onReplyReady(deviceId, reply); } catch (error) { log('[ai] realtime notify failed: ' + error.message); }
+        // oled-12.07：答复首帧直接随控制 WS 事件下发，设备不再轮询 pending 取结果。
+        let replyText = '';
+        try { replyText = replyFor(deviceId, ''); } catch (error) { log('[ai] reply text build failed: ' + error.message); }
+        try { onReplyReady(deviceId, reply, replyText); } catch (error) { log('[ai] realtime notify failed: ' + error.message); }
     }
 
     // 主流程：STT -> 会话 -> LLM -> 分句 -> 逐句 TTS -> 落库。
@@ -4118,10 +4122,9 @@ mute_off｜取消静音
         // 远程（HTTPS 网页）提问：设备不知情，挂唤醒标记，等它空闲拉 music/pending 时搭车带回。
         // 真机按键提问不传 src=web，不挂标记——设备自己已置思考态，无需唤醒。
         if (src === 'web') {
-            try {
-                require('./talk_wake').setWake(id, sidNum);
-                log('[talk-wake] 挂唤醒标记 device=' + id + ' sid=' + sidNum);
-            } catch (e) { log('[talk-wake] 写标记失败: ' + (e && e.message)); }
+            // oled-12.07：远程提问经控制 WS 立刻送唤醒事件，设备秒进思考态（不停留等音乐轮询搭车）。
+            try { onTalkWake(id, sidNum); } catch (e) { log('[talk-wake] 实时唤醒推送失败: ' + (e && e.message)); }
+            log('[talk-wake] 已实时唤醒 device=' + id + ' sid=' + sidNum);
         }
         // 异步执行，不阻塞上传响应；Promise 内已全量 try/catch。
         Promise.resolve(processQuestion(id, sidNum, reqBuf)).catch((e) => {
