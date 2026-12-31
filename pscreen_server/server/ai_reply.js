@@ -4162,6 +4162,8 @@ mute_off｜取消静音
         silent.writeUInt32LE(16000, 24); silent.writeUInt32LE(32000, 28);
         silent.writeUInt16LE(2, 32); silent.writeUInt16LE(16, 34); silent.write('data', 36); silent.writeUInt32LE(640, 40);
         // 异步执行，不阻塞响应；processQuestion 内部已全量 try/catch。
+        // oled-12.07：后台文本测试同样先经控制 WS 下发 talk_wake，让设备对齐 sid 接收事件直推的 ai_reply。
+        try { onTalkWake(id, sid); } catch (_) {}
         processQuestion(id, sid, silent, { text: question, lang }).catch((e) => log('[ai-ask] 未捕获异常: ' + e.message));
         log('[ai-ask] device=' + id + ' sid=' + sid + ' injected len=' + question.length);
         return jsonOk(res, { sid, device: id, lang,
