@@ -9344,7 +9344,9 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
     callTestDone();
     return false;
   }
+#if HAVE_ESP_AEC
   callAecH = nullptr;
+#endif
   if (useAec) {
 #if HAVE_ESP_AEC
     aec_config_t cfg = {};
@@ -9768,7 +9770,9 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
     callTalkCleanup();
     return false;
   }
+#if HAVE_ESP_AEC
   callAecH = nullptr;
+#endif
   callTalkUseAec = useAec;
   callTalkAecOk = false;
   if (useAec) {
