@@ -116,8 +116,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert(s.stats.downBytes > 0 && s.stats.upBytes > 0);
 
     devUp.req.end('0\r\n\r\n');
-    await sleep(120);
-    assert.equal(s.ended, true, '设备上行结束应触发通话收尾');
+    await sleep(5200);   // 设备链路黑洞会同时重连上下行，服务端留 5s 重连宽限
+    assert.equal(s.ended, true, '设备上行结束且超过重连宽限应触发通话收尾');
     assert.equal(s.state, 'ended');
     const adminWav = fs.readFileSync(path.join(datasDir, 'esp_talk', session.id + '_admin.wav'));
     const espWav = fs.readFileSync(path.join(datasDir, 'esp_talk', session.id + '_esp.wav'));
