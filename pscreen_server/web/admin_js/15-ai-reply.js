@@ -1467,7 +1467,7 @@
             // 命中即整块静音，避免网页播放刺耳伤耳。
             const zcr = frames > 1 ? zc / (frames - 1) : 0;
             const hf = sumRaw > 0 ? Math.sqrt(dSq / frames) / Math.sqrt(sumRaw / frames) : 0;
-            if (peak > 12000 && (hf > 0.8 || zcr > 0.35)) {
+            if (peak > 12000 && (hf > 0.5 || zcr > 0.35)) {
               ch.fill(0);
               espTalkMeter('esp-talk-bar-down', 0);
             } else {
