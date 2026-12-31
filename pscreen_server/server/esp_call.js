@@ -259,10 +259,14 @@ function attachEspCall(app, opts) {
                 sourceLabel = '上传：' + String(body.fileName || '音频').slice(0, 60);
             }
             // apad + -t 保证即使源片段 shorter 也补静音到固定 sec，便于麦克风/AEC 对齐比较。
+            // 固件 ampStreamTask 的 WAV 解析器只读前 44 字节找 data 段：
+            // 必须去掉 ffmpeg 默认写入的 LIST/INFO 元数据 chunk（否则头 184 字节 → bad wav，测试音不播）。
             await runFfmpeg([
                 '-hide_banner', '-loglevel', 'error', '-y', ...inputArg,
                 '-af', 'apad', '-t', String(sec),
-                '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', tonePath,
+                '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+                '-map_metadata', '-1', '-fflags', '+bitexact',
+                '-f', 'wav', tonePath,
             ], TONE_LIMIT_MS);
             if (uploadPath) { try { fs.unlinkSync(uploadPath); } catch (_) {} uploadPath = ''; }
             if (!fs.existsSync(tonePath) || fs.statSync(tonePath).size < 44 + 16000 * 2)
