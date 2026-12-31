@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.84";
+static const char *APP_VER             = "oled-9.85";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -720,6 +720,7 @@ static const uint32_t CALL_REF_CAP      = 32768;   // 2s @16k 的喇叭参考环
 volatile bool callTestActive = false;              // 采集+播放进行中（ampI2sTask / kwsService 读）
 volatile uint32_t callRefWritten = 0;              // 参考环写入单调帧数（先写数据+屏障，再自增）
 int16_t * volatile callRefRing = nullptr;          // PSRAM 环形参考，仅测试期间存在
+uint32_t callRefHitFrames = 0, callRefNonZeroFrames = 0;  // AEC 参考读取诊断
 bool     callTestUploading = false;
 String   callTestToken, callTestSeen, callTestFailReason;
 char     callTestToneUrl[384] = {0};
@@ -7587,6 +7588,15 @@ void ampI2sTask(void *) {
         if (refOn) ring[(refBase + k) & (CALL_REF_CAP - 1)] = (int16_t)v;
       }
       if (refOn) { __sync_synchronize(); callRefWritten = refBase + 256; }
+      if (callTestActive) {
+        static uint32_t refTick = 0;
+        if (++refTick >= 16000) {
+          refTick = 0;
+          espEvent("[call] ref tick active=%d ring=%d written=%u play=%u",
+                   callTestActive ? 1 : 0, callRefRing ? 1 : 0,
+                   (unsigned)callRefWritten, (unsigned)diagPlayFrames);
+        }
+      }
       xSemaphoreTake(ampI2sMux, portMAX_DELAY);
       if (!ampI2sRun || !ampI2sOpen) {        // 等锁期间被停止，放弃本次写入
         xSemaphoreGive(ampI2sMux);
@@ -9204,9 +9214,10 @@ static void callTestCleanup() {
 
 static void callTestFinish(const char *reason) {
   if (!callTestActive) return;
-  espEvent("[call] finish reason=%s frames=%u/%u ref=%u ms=%u heap=%u psram=%u",
+  espEvent("[call] finish reason=%s frames=%u/%u ref=%u hit=%u nz=%u ms=%u heap=%u psram=%u",
            reason, (unsigned)callCapFrames, (unsigned)callTargetFrames,
-           (unsigned)callRefWritten, (unsigned)(millis() - callTestStartMs),
+           (unsigned)callRefWritten, (unsigned)callRefHitFrames, (unsigned)callRefNonZeroFrames,
+           (unsigned)(millis() - callTestStartMs),
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   callTestActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
   if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
@@ -9303,6 +9314,7 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
   callTestUseAec = useAec;
   callTargetFrames = sec * 16000U;
   callRefWritten = 0;
+  callRefHitFrames = callRefNonZeroFrames = 0;
   callMicFrames = callCapFrames = callTestBufLen = 0;
   callRawLen = callAecLen = 44;
   callTestHpInit = false;
@@ -9363,6 +9375,8 @@ static void callTestStep() {
       int16_t refSample = 0;
       if (ring && refIdx >= 0 && (uint64_t)refIdx < written && (written - (uint64_t)refIdx) <= CALL_REF_CAP) {
         refSample = ring[refIdx & (CALL_REF_CAP - 1)];
+        callRefHitFrames++;
+        if (refSample != 0) callRefNonZeroFrames++;
       }
       callMicFrames++;
       callMicChunk[callTestBufLen] = micSample;
