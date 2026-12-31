@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.93";
+static const char *APP_VER             = "oled-9.94";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7582,6 +7582,13 @@ void ampI2sTask(void *) {
     while (ampI2sRun && ampI2sOpen && ampStreaming && !streamAbort
            && !recBusy && recPhase == REC_IDLE) {
       uint32_t used = streamUsed();
+      // oled-9.94：对讲下行由服务端 4ms/128B 细流供给，ampI2sTask 每轮写 256 帧。
+      // 必须攒满整块再写，否则半块开写时 streamRead() 会把不足部分补静音，
+      // 周期性形成「半块真声 + 半块静音」脉冲（playDiag underrun 偏高）。
+      if (callTalkActive && used < (uint32_t)ampCh * 256 * 2) {
+        vTaskDelay(1);
+        continue;
+      }
       if (used < (uint32_t)ampCh * 2) {
         if (streamEof && used) { streamFail = true; } // 截断 PCM 不当作成功
         if (streamEof && !streamFail) break;  // 下载收齐且缓冲空 → 正常播完

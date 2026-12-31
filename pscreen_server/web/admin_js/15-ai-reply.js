@@ -1436,7 +1436,7 @@
         { credentials: 'same-origin', cache: 'no-store' });
       if (!downRes.ok || !downRes.body) throw new Error('无法建立对讲监听流 (HTTP ' + downRes.status + ')');
       t.downReader = downRes.body.getReader();
-      let playNextAt = ctx.currentTime + 0.08;
+      let playNextAt = ctx.currentTime + 0.12;
       let carry = new Uint8Array(0);
       (async () => {
         try {
@@ -1459,7 +1459,7 @@
             espTalkMeter('esp-talk-bar-down', Math.sqrt(sum / frames));
             // 落后时最小空隙恢复（避免每帧 20ms 空白造成断续）；积压过大时拉回防延迟累积。
             if (playNextAt < ctx.currentTime + 0.01) playNextAt = ctx.currentTime + 0.01;
-            else if (playNextAt > ctx.currentTime + 0.35) playNextAt = ctx.currentTime + 0.08;
+            else if (playNextAt > ctx.currentTime + 0.4) playNextAt = ctx.currentTime + 0.12;
             const src = ctx.createBufferSource();
             src.buffer = audio; src.connect(gain);
             src.start(playNextAt);

@@ -138,6 +138,7 @@ function attachEspTalk(app, opts) {
         s.endedAt = Date.now();
         if (s.startedAt) s.durationMs = s.endedAt - s.startedAt;
         if (s.timer) { clearInterval(s.timer); s.timer = null; }
+        if (s.downTimer) { clearInterval(s.downTimer); s.downTimer = null; }
         for (const key of ['espDown', 'adminDown']) {
             const res = s[key];
             if (res && !res.writableEnded) { try { res.end(); } catch (_) {} }
@@ -168,7 +169,7 @@ function attachEspTalk(app, opts) {
             if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
             if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
         }
-        pump(s.espDown, s.toEsp, s, 'down');
+        // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
     }
     function pump(res, q, s, dir) {
@@ -177,29 +178,41 @@ function attachEspTalk(app, opts) {
             const now = Date.now();
             const prev = s.clockAt[dir] || now;
             s.clockAt[dir] = now;
-            // 16k/mono/16bit = 32 B/ms；用欠账积分做 1x 时钟整形，
-            // 真实数据抵达略慢于 20ms 节拍时不再「真实/静音」交替插入造成断续。
-            let debt = s.padDebt[dir] + Math.min(100, now - prev) * 32;
+            // 恒定 1x 时钟输出：16k/mono/16bit = 32 B/ms，每 20ms 节拍恰好输出 640B。
+            // 真实 PCM 优先，队首超过本拍额度时切片留余量，绝不整块突发；
+            // 不足部分按差额补静音，保证对端收到均匀连续流，消除「脉冲感」。
+            let target = s.padDebt[dir] + Math.min(100, now - prev) * 32;
+            target = Math.max(0, Math.min(target, CHUNK_BYTES * 4));
+            target -= target % 2;
             let wrote = 0;
-            while (q.items.length && res.writableLength < RES_HIGH_WATER && wrote < debt) {
-                const chunk = q.items.shift();
-                q.bytes -= chunk.length;
-                res.write(chunk);
-                wrote += chunk.length;
-                s.stats[dir + 'Bytes'] += chunk.length;
+            while (wrote < target && q.items.length && res.writableLength < RES_HIGH_WATER) {
+                const head = q.items[0];
+                const need = target - wrote;
+                let take;
+                if (head.length <= need) {
+                    take = head.length;
+                    q.items.shift();
+                    q.bytes -= take;
+                    res.write(head);
+                } else {
+                    take = need & ~1;
+                    if (take <= 0) break;
+                    res.write(head.subarray(0, take));
+                    q.items[0] = head.subarray(take);
+                    q.bytes -= take;
+                }
+                wrote += take;
+                s.stats[dir + 'Bytes'] += take;
                 s.stats[dir + 'Chunks']++;
             }
-            debt -= wrote;
-            // 仅在欠账 >= 2 帧（≥40ms 无真实数据）时补静音，保证设备 I2S 不断供；
-            // 轻微抖动由下游 2s 缓冲吸收，不插静音，听感连续。
-            if (debt >= CHUNK_BYTES * 2 && res.writableLength < RES_HIGH_WATER / 2) {
-                const pad = Math.min(debt, CHUNK_BYTES) & ~1;
-                res.write(pad === CHUNK_BYTES ? SILENCE : SILENCE.subarray(0, pad));
+            const pad = target - wrote;
+            if (pad >= 2 && res.writableLength < RES_HIGH_WATER / 2) {
+                res.write(pad <= SILENCE.length ? SILENCE.subarray(0, pad) : Buffer.alloc(pad));
                 s.stats.silenceChunks++;
-                debt -= pad;
+                s.stats[dir + 'Bytes'] += pad;
+                s.stats[dir + 'Chunks']++;
             }
-            // 保留负盈余（真实数据略快时抵扣后续节拍），不能截断到 0，否则会持续高估欠账多补静音。
-            s.padDebt[dir] = Math.max(-CHUNK_BYTES * 2, Math.min(debt, CHUNK_BYTES * 10));
+            s.padDebt[dir] = 0;   // 每拍已按 1x 输出完毕，不累积欠账造成下一拍突发
             if (dir === 'down') s.stats.lastEspDownAt = Date.now();
         } catch (_) {
             if (dir === 'down') endSession(s, '设备下行写入失败', 'failed');
@@ -256,7 +269,7 @@ function attachEspTalk(app, opts) {
                 espDrop: 0, browserDrop: 0, silenceChunks: 0,
                 lastEspDownAt: Date.now(), lastEspUpAt: Date.now(), lastAdminUpAt: Date.now(),
             },
-            timer: null,
+            timer: null, downTimer: null,
         };
         try {
             s.fd.admin = fs.openSync(adminPath, 'w');
@@ -268,7 +281,14 @@ function attachEspTalk(app, opts) {
             return jsonFail(res, '录音文件创建失败：' + e.message);
         }
         sessions.set(device, s);
-        s.timer = setInterval(() => tick(s), 20);   // 20ms 静音节拍，与 16k PCM 帧率一致
+        s.timer = setInterval(() => tick(s), 20);   // 20ms：状态检查 + 上行（设备→浏览器）1x 输出
+        // 下行（浏览器→设备）4ms 细水长流：128B/拍，严格 1x。
+        // 固件 ampI2sTask 每 16ms 读 512B，20ms 节拍会与其错相形成周期性断供（playDiag underrun 9056），
+        // 4ms 泵送让 streamRing 始终有水，无需固件 OTA 即可消除喇叭侧脉冲。
+        s.downTimer = setInterval(() => {
+            if (s.ended) return;
+            pump(s.espDown, s.toEsp, s, 'down');
+        }, 4);
         upsertHistory(s);
         log('[esp-talk] ringing device=' + device + ' id=' + id + ' aec=' + aec + ' delayMs=' + delayMs);
         return jsonOk(res, publicSession(s), '已发起对讲，等待设备自动接听（最多 90 秒）');
