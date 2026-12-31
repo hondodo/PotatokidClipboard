@@ -9830,7 +9830,7 @@ static void callTalkStep() {
             const int16_t v = callOutChunk[i];
             const uint32_t av = v < 0 ? (uint32_t)(-v) : (uint32_t)v;
             if (av > pk) pk = av;
-            if (i && ((v >= 0) !== (prev >= 0))) zc++;
+            if (i && ((v >= 0) != (prev >= 0))) zc++;
             prev = v;
           }
           if (pk > 18000 && callTestChunk > 1 && zc * 100 > (callTestChunk - 1) * 35) {
