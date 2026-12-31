@@ -1,0 +1,442 @@
+'use strict';
+// ESP 全双工对讲（oled-9.90+）：单麦 + 喇叭播放 PCM 参考做 esp_aec，
+// 浏览器与 ESP 主机之间经 HTTP 分块流实时双向传输 16k/mono/16bit PCM，不经 STT/LLM/TTS。
+//
+// 链路（全部复用现有 HTTP 端口，不动 WebSocket 网关、不新增固件常驻任务）：
+//   后台拨打 → 心跳 config.callTalk 下发 48 字符一次性 token
+//   → 固件领取 calltalk|<delayMs>|<aec>|<sessionId>
+//   → 固件 GET  /api/device/esp/talk/down  接收后台下行 PCM（空档补静音，保证 I2S 不断供）
+//   → 固件 POST /api/device/esp/talk/up    非阻塞回传 AEC 后上行 PCM
+//   → 浏览器 POST /api/admin/esp/talk/admin-up 发送麦克风 PCM
+//   → 浏览器 GET  /api/admin/esp/talk/admin-down 接收 ESP 上行 PCM 并播放
+// 双向 PCM 均落 16k/mono/16bit WAV 供通话结束后试听；内存队列有上限，满则丢最旧不阻塞。
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const ID = /^[a-f0-9]{24}$/;
+const TOKEN = /^[a-f0-9]{48}$/;
+const RATE = 16000;
+const CHUNK_BYTES = 640;                 // 20ms @16k mono 16bit
+const QUEUE_MAX = 64 * 1024;             // 2s 抖动缓冲
+const RES_HIGH_WATER = 96 * 1024;        // TCP 写背压阈值
+const CLAIM_TTL_MS = 90000;
+const MAX_TALK_MS = 5 * 60 * 1000;
+const LINK_LOST_MS = 15000;
+const HISTORY_MAX = 20;
+const SILENCE = Buffer.alloc(CHUNK_BYTES);
+
+function wavHeader(dataBytes) {
+    const buf = Buffer.alloc(44);
+    buf.write('RIFF', 0, 'ascii');
+    buf.writeUInt32LE(36 + dataBytes, 4);
+    buf.write('WAVE', 8, 'ascii');
+    buf.write('fmt ', 12, 'ascii');
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);            // PCM
+    buf.writeUInt16LE(1, 22);            // mono
+    buf.writeUInt32LE(RATE, 24);
+    buf.writeUInt32LE(RATE * 2, 28);
+    buf.writeUInt16LE(2, 32);
+    buf.writeUInt16LE(16, 34);
+    buf.write('data', 36, 'ascii');
+    buf.writeUInt32LE(dataBytes, 40);
+    return buf;
+}
+
+function attachEspTalk(app, opts) {
+    const {
+        datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, log = () => {},
+    } = opts;
+    const root = path.join(datasDir, 'esp_talk');
+    const historyFile = path.join(root, 'history.json');
+    const fsync = () => { try { fs.mkdirSync(root, { recursive: true }); } catch (_) {} };
+    const sessions = new Map();   // deviceId -> session（每台主机仅一条）
+    let history = [];
+
+    function loadHistory() {
+        fsync();
+        try {
+            const arr = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+            history = Array.isArray(arr) ? arr : [];
+        } catch (_) { history = []; }
+    }
+    function saveHistory() {
+        fsync();
+        while (history.length > HISTORY_MAX) {
+            const old = history.pop();
+            for (const key of ['admin', 'esp']) {
+                try { fs.unlinkSync(path.join(root, old.id + '_' + key + '.wav')); } catch (_) {}
+            }
+        }
+        try { fs.writeFileSync(historyFile, JSON.stringify(history, null, 2)); } catch (_) {}
+    }
+    function publicSession(s) {
+        if (!s) return null;
+        return {
+            id: s.id, deviceId: s.deviceId, state: s.state,
+            aec: s.aec, delayMs: s.delayMs,
+            createdAt: s.createdAt, claimedAt: s.claimedAt || 0, startedAt: s.startedAt || 0,
+            endedAt: s.endedAt || 0, durationMs: s.durationMs || 0, reason: s.reason || '',
+            stats: { ...s.stats },
+            adminUrl: s.files.admin ? '/api/admin/esp/talk/audio/' + s.id + '/admin' : '',
+            espUrl: s.files.esp ? '/api/admin/esp/talk/audio/' + s.id + '/esp' : '',
+        };
+    }
+    function upsertHistory(s) {
+        const rec = publicSession(s);
+        const idx = history.findIndex((h) => h && h.id === rec.id);
+        if (idx >= 0) history[idx] = rec;
+        else history.unshift(rec);
+        history.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        saveHistory();
+    }
+    loadHistory();
+
+    function sessionOf(id) {
+        if (!ID.test(String(id || ''))) return null;
+        for (const s of sessions.values()) if (s.id === id) return s;
+        return history.find((h) => h && h.id === id) || null;
+    }
+    function pushQueue(s, key, buf, statKey) {
+        if (s.ended || !buf || buf.length < 2) return;
+        const q = s[key];
+        while (q.bytes + buf.length > QUEUE_MAX && q.items.length) {
+            const old = q.items.shift();
+            q.bytes -= old.length;
+            s.stats[statKey]++;
+        }
+        q.items.push(buf);
+        q.bytes += buf.length;
+    }
+    function writePcm(s, key, buf) {
+        const fd = s.fd[key];
+        if (fd === undefined || fd === null) return;
+        // 显式按位置写：避免初始 44 字节头用了 position 参数后文件偏移仍在 0，把 PCM 覆盖到头上。
+        try { fs.writeSync(fd, buf, 0, buf.length, 44 + s.pcmBytes[key]); s.pcmBytes[key] += buf.length; }
+        catch (_) {}
+    }
+    function closeFds(s) {
+        for (const key of ['admin', 'esp']) {
+            const fd = s.fd[key];
+            if (fd === undefined || fd === null) continue;
+            try {
+                // 更新 RIFF 与 data 长度（文件头固定 44 字节）
+                const hdr = wavHeader(s.pcmBytes[key] || 0);
+                fs.writeSync(fd, hdr, 0, 44, 0);
+                fs.closeSync(fd);
+            } catch (_) {}
+            s.fd[key] = null;
+        }
+    }
+    function endSession(s, reason, state) {
+        if (!s || s.ended) return;
+        s.ended = true;
+        s.state = state || (s.state === 'ringing' ? 'failed' : 'ended');
+        s.reason = String(reason || '').slice(0, 200);
+        s.endedAt = Date.now();
+        if (s.startedAt) s.durationMs = s.endedAt - s.startedAt;
+        if (s.timer) { clearInterval(s.timer); s.timer = null; }
+        for (const key of ['espDown', 'adminDown']) {
+            const res = s[key];
+            if (res && !res.writableEnded) { try { res.end(); } catch (_) {} }
+            s[key] = null;
+        }
+        if (s.espUp) s.espUp._talkDone = true;
+        if (s.adminUp) s.adminUp._talkDone = true;
+        closeFds(s);
+        if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
+        upsertHistory(s);
+        log('[esp-talk] end device=' + s.deviceId + ' id=' + s.id + ' state=' + s.state
+            + ' reason=' + s.reason + ' durationMs=' + s.durationMs
+            + ' downBytes=' + s.stats.downBytes + ' upBytes=' + s.stats.upBytes
+            + ' espDrop=' + s.stats.espDrop + ' browserDrop=' + s.stats.browserDrop);
+    }
+    function tick(s) {
+        if (!s || s.ended) return;
+        const now = Date.now();
+        if (s.state === 'ringing' && now - s.createdAt > CLAIM_TTL_MS) {
+            return endSession(s, '超时未接听', 'failed');
+        }
+        if (s.state === 'active') {
+            if (s.startedAt && now - s.startedAt > MAX_TALK_MS) return endSession(s, '达到最长通话时长 5 分钟');
+            if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
+            if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
+        }
+        pump(s.espDown, s.toEsp, s, 'down');
+        pump(s.adminDown, s.toAdmin, s, 'up');
+    }
+    function pump(res, q, s, dir) {
+        if (!res || res.writableEnded || s.ended) return;
+        try {
+            while (q.items.length && res.writableLength < RES_HIGH_WATER) {
+                const chunk = q.items.shift();
+                q.bytes -= chunk.length;
+                res.write(chunk);
+                s.stats[dir + 'Bytes'] += chunk.length;
+                s.stats[dir + 'Chunks']++;
+            }
+            // 空档补静音：设备 I2S 必须连续写，浏览器播放也不能因网络抖动断流。
+            if (res.writableLength < RES_HIGH_WATER / 2) {
+                res.write(SILENCE);
+                s.stats.silenceChunks++;
+            }
+            if (dir === 'down') s.stats.lastEspDownAt = Date.now();
+        } catch (_) {
+            if (dir === 'down') endSession(s, '设备下行写入失败', 'failed');
+            else endSession(s, '后台下行写入失败', 'failed');
+        }
+    }
+    function talkFor(deviceId) {
+        const s = sessions.get(deviceId);
+        if (!s || s.ended) return '';
+        tick(s);
+        return s.state === 'ringing' && TOKEN.test(s.token) ? s.token : '';
+    }
+    function checkDevice(body, needConfirm) {
+        const device = safeDeviceId(String((body || {}).deviceId || ''));
+        const machine = machineOf(device);
+        if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
+            return { error: '请选择有效的 ESP 主机' };
+        if (needConfirm && body.confirmed !== true && body.confirmed !== 'true')
+            return { error: '请确认现场通话与麦克风授权' };
+        const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
+        if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 90))
+            return { error: '请先等待设备升级至 oled-9.90 或更新版本' };
+        if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
+            return { error: '设备近期未上报，请确认在线后再拨打' };
+        return { device, machine };
+    }
+
+    // ---- 后台接口 ----
+    app.post('/api/admin/esp/talk/start', requireAdmin, (req, res) => {
+        const body = req.body || {};
+        const chk = checkDevice(body, true);
+        if (chk.error) return jsonFail(res, chk.error);
+        const device = chk.device;
+        const old = sessions.get(device);
+        if (old && !old.ended) return jsonFail(res, '该主机已有对讲进行中，请先挂断');
+        fsync();
+        const id = crypto.randomBytes(12).toString('hex');
+        const token = crypto.randomBytes(24).toString('hex');
+        const aec = body.aec !== false && body.aec !== 'false';
+        const delayMs = Math.max(0, Math.min(600, Number(body.delayMs) === 0 ? 0 : (Number(body.delayMs) || 95)));
+        const adminPath = path.join(root, id + '_admin.wav');
+        const espPath = path.join(root, id + '_esp.wav');
+        const s = {
+            id, token, deviceId: device, state: 'ringing', aec, delayMs,
+            createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
+            reason: '', ended: false,
+            toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
+            espDown: null, adminDown: null, espUp: null, adminUp: null,
+            fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
+            files: { admin: adminPath, esp: espPath },
+            stats: {
+                downBytes: 0, upBytes: 0, downChunks: 0, upChunks: 0,
+                espDrop: 0, browserDrop: 0, silenceChunks: 0,
+                lastEspDownAt: Date.now(), lastEspUpAt: Date.now(), lastAdminUpAt: Date.now(),
+            },
+            timer: null,
+        };
+        try {
+            s.fd.admin = fs.openSync(adminPath, 'w');
+            fs.writeSync(s.fd.admin, wavHeader(0), 0, 44, 0);
+            s.fd.esp = fs.openSync(espPath, 'w');
+            fs.writeSync(s.fd.esp, wavHeader(0), 0, 44, 0);
+        } catch (e) {
+            closeFds(s);
+            return jsonFail(res, '录音文件创建失败：' + e.message);
+        }
+        sessions.set(device, s);
+        s.timer = setInterval(() => tick(s), 20);   // 20ms 静音节拍，与 16k PCM 帧率一致
+        upsertHistory(s);
+        log('[esp-talk] ringing device=' + device + ' id=' + id + ' aec=' + aec + ' delayMs=' + delayMs);
+        return jsonOk(res, publicSession(s), '已发起对讲，等待设备自动接听（最多 90 秒）');
+    });
+
+    app.post('/api/admin/esp/talk/hangup', requireAdmin, (req, res) => {
+        const body = req.body || {};
+        const device = safeDeviceId(String(body.deviceId || ''));
+        const s = sessions.get(device) || (ID.test(String(body.sessionId || '')) ? sessionOf(body.sessionId) : null);
+        if (!s || s.ended) return jsonOk(res, { ended: false });
+        endSession(s, '后台挂断');
+        return jsonOk(res, { ended: true, session: publicSession(s) });
+    });
+
+    app.get('/api/admin/esp/talk/status/:deviceId', requireAdmin, (req, res) => {
+        const s = sessions.get(safeDeviceId(req.params.deviceId));
+        if (s) tick(s);
+        return jsonOk(res, publicSession(s));
+    });
+
+    app.get('/api/admin/esp/talk/history', requireAdmin, (req, res) => {
+        for (const s of sessions.values()) tick(s);
+        return jsonOk(res, { items: history });
+    });
+
+    app.delete('/api/admin/esp/talk/:id', requireAdmin, (req, res) => {
+        const s = sessionOf(req.params.id);
+        if (!s) return jsonFail(res, '通话记录不存在');
+        if (!s.ended) endSession(s, '后台删除');
+        for (const key of ['admin', 'esp']) {
+            try { fs.unlinkSync(path.join(root, s.id + '_' + key + '.wav')); } catch (_) {}
+        }
+        history = history.filter((h) => h && h.id !== s.id);
+        saveHistory();
+        return jsonOk(res, { removed: true });
+    });
+
+    // 浏览器麦克风上行：分块 PCM（16k/mono/16bit）直接入队给设备，同时落盘。
+    app.post('/api/admin/esp/talk/admin-up', requireAdmin, (req, res) => {
+        const s = sessionOf((req.query || {}).sessionId);
+        if (!s || s.ended || s.state !== 'active') return jsonFail(res, '对讲会话无效或已结束', 403, 403);
+        req._talkDone = false;
+        s.adminUp = req;
+        req.on('data', (chunk) => {
+            if (s.ended || req._talkDone) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            pushQueue(s, 'toEsp', buf, 'browserDrop');
+            writePcm(s, 'admin', buf);
+            s.stats.lastAdminUpAt = Date.now();
+        });
+        const reply = () => {
+            if (!res.headersSent && !res.writableEnded) {
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+                res.end('{"ok":true}');
+            }
+        };
+        req.on('end', () => {
+            req._talkDone = true;
+            if (s.adminUp === req) s.adminUp = null;
+            reply();
+            if (!s.ended) endSession(s, '后台麦克风已停止');
+        });
+        req.on('error', () => {
+            req._talkDone = true;
+            if (s.adminUp === req) s.adminUp = null;
+            reply();
+        });
+    });
+
+    // 浏览器下行：ESP AEC 后上行 PCM，空档补静音保证流畅播放。
+    app.get('/api/admin/esp/talk/admin-down', requireAdmin, (req, res) => {
+        const s = sessionOf((req.query || {}).sessionId);
+        if (!s || s.ended || s.state !== 'active') return jsonFail(res, '对讲会话无效或已结束', 403, 403);
+        res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store, no-transform',
+            'X-Accel-Buffering': 'no',
+        });
+        s.adminDown = res;
+        s.stats.lastEspUpAt = Date.now();
+        res.on('close', () => {
+            if (s.adminDown === res) s.adminDown = null;
+            if (!s.ended) endSession(s, '后台监听已断开');
+        });
+        pump(res, s.toAdmin, s, 'up');
+    });
+
+    // 通话结束后试听双向录音
+    app.get('/api/admin/esp/talk/audio/:id/:track', requireAdmin, (req, res) => {
+        const s = sessionOf(req.params.id);
+        const track = String(req.params.track || '');
+        if (!s || !['admin', 'esp'].includes(track) || !s.files[track]
+            || !fs.existsSync(s.files[track])) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('audio/wav');
+        return res.sendFile(s.files[track]);
+    });
+
+    // ---- 设备接口 ----
+    // 一次性领取：返回 calltalk|<delayMs>|<aec>|<sessionId>
+    app.get('/api/device/esp/talk/claim', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        res.type('text/plain');
+        const device = safeDeviceId(String((req.query || {}).deviceId || ''));
+        const token = String((req.query || {}).token || '');
+        const s = sessions.get(device);
+        if (!s || s.ended || s.state !== 'ringing' || s.token !== token || !TOKEN.test(token)) return res.end('');
+        s.state = 'active';
+        s.claimedAt = Date.now();
+        s.startedAt = Date.now();
+        s.stats.lastEspDownAt = Date.now();
+        s.stats.lastEspUpAt = Date.now();
+        upsertHistory(s);
+        log('[esp-talk] claimed device=' + device + ' id=' + s.id + ' queueMs=' + (s.claimedAt - s.createdAt));
+        return res.end('calltalk|' + s.delayMs + '|' + (s.aec ? 1 : 0) + '|' + s.id);
+    });
+
+    // 设备下行：分块 PCM（16k/mono/16bit），空档补静音。
+    app.get('/api/device/esp/talk/down', (req, res) => {
+        const device = safeDeviceId(String((req.query || {}).deviceId || ''));
+        const token = String((req.query || {}).token || '');
+        const s = sessions.get(device);
+        if (!s || s.ended || s.state !== 'active' || s.token !== token) return res.status(403).end();
+        res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Cache-Control': 'no-store, no-transform',
+            'X-Accel-Buffering': 'no',
+        });
+        s.espDown = res;
+        s.stats.lastEspDownAt = Date.now();
+        res.on('close', () => {
+            if (s.espDown === res) s.espDown = null;
+            if (!s.ended) endSession(s, '设备下行断开', 'failed');
+        });
+        pump(res, s.toEsp, s, 'down');
+    });
+
+    // 设备上行：AEC 后 PCM 分块流，直接转发给浏览器并落盘。
+    app.post('/api/device/esp/talk/up', (req, res) => {
+        const device = safeDeviceId(String((req.query || {}).deviceId || ''));
+        const token = String((req.query || {}).token || '');
+        const s = sessions.get(device);
+        if (!s || s.ended || s.state !== 'active' || s.token !== token) return res.status(403).end();
+        req._talkDone = false;
+        s.espUp = req;
+        req.on('data', (chunk) => {
+            if (s.ended || req._talkDone) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            pushQueue(s, 'toAdmin', buf, 'espDrop');
+            writePcm(s, 'esp', buf);
+            s.stats.lastEspUpAt = Date.now();
+        });
+        const reply = () => {
+            if (!res.headersSent && !res.writableEnded) {
+                res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Connection: 'close' });
+                res.end('{"ok":true}');
+            }
+        };
+        req.on('end', () => {
+            req._talkDone = true;
+            if (s.espUp === req) s.espUp = null;
+            reply();
+            if (!s.ended) endSession(s, '设备上行结束');
+        });
+        req.on('error', () => {
+            req._talkDone = true;
+            if (s.espUp === req) s.espUp = null;
+            reply();
+        });
+    });
+
+    app.post('/api/device/esp/talk/fail', (req, res) => {
+        const body = req.body || {};
+        const s = sessions.get(safeDeviceId(String(body.deviceId || '')));
+        if (!s || s.ended || s.token !== String(body.token || '')) return jsonFail(res, '会话不匹配', 403, 403);
+        endSession(s, String(body.reason || '设备端异常').slice(0, 200), 'failed');
+        return jsonOk(res, { accepted: true });
+    });
+
+    app.post('/api/device/esp/talk/end', (req, res) => {
+        const body = req.body || {};
+        const s = sessions.get(safeDeviceId(String(body.deviceId || '')));
+        if (!s || s.ended || s.token !== String(body.token || '')) return jsonOk(res, { accepted: false });
+        endSession(s, String(body.reason || '设备结束通话').slice(0, 200));
+        return jsonOk(res, { accepted: true });
+    });
+
+    return { talkFor, sessions, endSession };
+}
+
+module.exports = { attachEspTalk };

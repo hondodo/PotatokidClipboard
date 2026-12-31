@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.89";
+static const char *APP_VER             = "oled-9.90";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -738,6 +738,19 @@ bool     callTestHpInit = false;
 #if HAVE_ESP_AEC
 aec_handle_t *callAecH = nullptr;
 #endif
+// ---- oled-9.90：全双工对讲（复用上方 callRefRing / ampI2sTask / streamRing / netTask）----
+// 不新增常驻任务；上行/下行 PCM 全部在 PSRAM 环形缓冲，内存不足直接安全拒绝并上报。
+volatile bool callTalkActive = false;
+String callTalkToken, callTalkSeen, callTalkFailReason;
+uint32_t callTalkDelayMs = 95, callTalkStartMs = 0, callTalkMaxMs = 300000;
+bool callTalkUseAec = true, callTalkAecOk = false;
+char callTalkAecMode[32] = {0};
+char callTalkId[40] = {0};
+static const uint32_t CALL_TALK_UP_CAP = 32768;   // 2s @16k 上行 PCM 环（64KB PSRAM）
+int16_t * volatile callTalkUpRing = nullptr;
+volatile uint32_t callTalkUpHead = 0, callTalkUpTail = 0;  // 单调帧计数，生产者主循环/消费者 netTask
+uint32_t callTalkUpFrames = 0, callTalkUpDropFrames = 0;
+uint32_t callTalkDownFrames = 0, callTalkDownBytes = 0;
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
 uint32_t aiAnswerHoldUntil = 0;
@@ -3596,6 +3609,14 @@ void handleServerVars() {
     int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
     if (cs >= 0 && ce - cs == 49) callTestToken = lastPostResp.substring(cs + 1, ce);
   }
+  // oled-9.90：全双工对讲 token（同样 48 字符，一次性领取）
+  int ckt = lastPostResp.indexOf("\"callTalk\"");
+  if (ckt >= 0) {
+    int cc = lastPostResp.indexOf(':', ckt);
+    int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
+    int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
+    if (cs >= 0 && ce - cs == 49) callTalkToken = lastPostResp.substring(cs + 1, ce);
+  }
   int ar = lastPostResp.indexOf("\"aiReply\"");
   if (ar >= 0) {
     int ac = lastPostResp.indexOf(':', ar);
@@ -4763,7 +4784,7 @@ static bool kwsInPaused() {
   return PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0
       || deviceRole == "slave"
       || recBusy || recPhase != REC_IDLE || recCapMicOpen
-      || callTestActive || callTestUploading
+      || callTestActive || callTestUploading || callTalkActive
       || otaInProgress || portal || peekMode
       // oled-7.87：播放/等待应答/试听期间暂停唤醒识别。喇叭声会被模型当成命中，
       // 触发词表动作（录音/开列表）→ ampStopPlay + voiceListMode=0，听感上就是
@@ -4957,8 +4978,8 @@ static void kwsInRun() {
 
 // 主循环每轮调用：按块读麦克风填环形缓冲；每 500ms 推理一次。
 void kwsService() {
-  // oled-9.79：回声消除测试独占 i2sMic，绝不能让 kwsInPaused() 把麦克风关掉。
-  if (callTestActive) return;
+  // oled-9.79/9.90：回声消除测试与全双工对讲独占 i2sMic，绝不能让 kwsInPaused() 把麦克风关掉。
+  if (callTestActive || callTalkActive) return;
   // 录音复用常驻 I2S 时，录音状态机独占 readBytes；不要让唤醒词服务再次读/关同一端口。
   if (recCapMicOpen) return;
   if (kwsInPaused()) { kwsCloseMic(); return; }
@@ -6796,6 +6817,8 @@ static void serviceAmpPlayback() {
   // 录音采集/试听/倒计时期间功放归录音会话独占：试听也写 i2sAmp，
   // 若旧回放状态还在，两路写同一 I2S 就会叠音。
   if (recBusy || recPhase != REC_IDLE) return;
+  // oled-9.90：对讲由 ampI2sTask 持续写 I2S、netTask 填 streamRing，不走常规播放收尾状态机。
+  if (callTalkActive) return;
   if (ampCur.kind == AMP_NONE) {
     // 流式就绪：streamTask 已解析头且预缓冲足够 → 启动流式播放
     // oled-8.02【短语音永不起播修复】：64KB 预缓冲是为吸收网络抖动（7.48），
@@ -7586,7 +7609,7 @@ void ampI2sTask(void *) {
       size_t validFrames = streamRead(mono, 256, ampCh);
       // oled-9.79：AEC 参考信号直接取「乘过 ampVolume、真正写入 I2S DMA」的这份 PCM，
       // 而不是第二颗麦克风（历史 oled-9.27 双麦 NLMS 失败根因：参考非因果、声学路径不同）。
-      const bool refOn = callTestActive && callRefRing;
+      const bool refOn = (callTestActive || callTalkActive) && callRefRing;
       int16_t *ring = callRefRing;
       const uint32_t refBase = callRefWritten;
       for (uint32_t k = 0; k < 256; k++) {
@@ -8454,6 +8477,19 @@ void drawMain() {
     drawTalkCode();
     return;
   }
+  // oled-9.90：全双工对讲期间固定显示通话状态，不被音乐/字幕/常规页盖掉。
+  if (callTalkActive) {
+    static uint32_t talkUiAt = 0;
+    if (millis() - talkUiAt >= 250) {
+      talkUiAt = millis();
+      uint32_t el = millis() - callTalkStartMs;
+      oledShow("全双工对讲",
+               String(callTalkUseAec ? (callTalkAecOk ? "AEC 工作中" : "AEC 降级直通") : "仅原始上行"),
+               "通话 " + String(el / 1000) + "s 上行 " + String(callTalkUpFrames / 16) + "s",
+               "下行 " + String(callTalkDownFrames / 16) + "s 堆 " + String(ESP.getFreeHeap()));
+    }
+    return;
+  }
   // oled-9.79：回声消除远程拨打测试期间固定显示测试进度，不被音乐/字幕/常规页盖掉。
   if (callTestActive) {
     static uint32_t callUiAt = 0;
@@ -9145,7 +9181,7 @@ static void guardTick() {
   lastN = n;
   if (loopMove || netMove) { stillSince = 0; return; }
   // 豁免窗口：这些长任务天生会长时间不回到主循环，不能当卡死。
-  if (otaInProgress || ampBusy() || recBusy || portal || callTestActive || callTestUploading) { stillSince = 0; return; }
+  if (otaInProgress || ampBusy() || recBusy || portal || callTestActive || callTestUploading || callTalkActive) { stillSince = 0; return; }
   if (runMode == MODE_RESCUE) return;   // 救援模式不再自动重启
   if (!stillSince) {
     stillSince = millis();
@@ -9556,6 +9592,483 @@ static void callTestNetService() {
   }
 }
 
+/* ---------------- oled-9.90：全双工对讲（单麦 + 喇叭 PCM 参考 AEC） ----------------
+ * 复用 callRefRing / ampI2sTask / streamRing / netTask，不新增常驻任务：
+ *   主循环 callTalkStep()：读单麦 → 40Hz HPF → 按 delayMs 对齐 callRefRing → esp_aec
+ *                          → AEC 后 PCM 写入 callTalkUpRing
+ *   ampI2sTask()：把乘过 ampVolume、真正写入 I2S DMA 的 PCM 写入 callRefRing
+ *   netTask callTalkNetService()：下行 GET 解 chunked 写 streamRing，上行 POST 从
+ *                          callTalkUpRing 非阻塞分片发出；全部 PSRAM，内存不足安全拒绝。
+ */
+static void callTalkCleanup() {
+  callTalkActive = false;
+  callRefRing = nullptr;
+  callRefWritten = 0;
+  callTalkUpRing = nullptr;
+  callTalkUpHead = callTalkUpTail = 0;
+#if HAVE_ESP_AEC
+  if (callAecH) { aec_destroy(callAecH); callAecH = nullptr; }
+#endif
+  if (callMicChunk) { free(callMicChunk); callMicChunk = nullptr; }
+  if (callRefChunk) { free(callRefChunk); callRefChunk = nullptr; }
+  if (callOutChunk) { free(callOutChunk); callOutChunk = nullptr; }
+  callTestChunk = callTestBufLen = 0;
+  callTestHpInit = false;
+  if (kwsInMicOpen) kwsCloseMic();
+}
+
+static void callTalkFinish(const char *reason) {
+  if (!callTalkActive) return;
+  uint32_t upFrames = callTalkUpFrames, downFrames = callTalkDownFrames;
+  uint32_t upDrops = callTalkUpDropFrames, downBytes = callTalkDownBytes;
+  callTalkActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
+  espEvent("[talk] finish reason=%s ms=%u up=%u down=%u drops=%u db=%u heap=%u psram=%u",
+           reason, (unsigned)(millis() - callTalkStartMs), (unsigned)upFrames,
+           (unsigned)downFrames, (unsigned)upDrops, (unsigned)downBytes,
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  streamEpoch++;
+  streamAbort = true;
+  streamActive = false;
+  streamEof = false;
+  streamFail = false;
+  streamId[0] = 0;
+  callTalkCleanup();
+  postJson("/api/device/esp/talk/end",
+           "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + callTalkSeen
+           + "\",\"reason\":\"" + String(reason) + "\",\"upFrames\":" + String(upFrames)
+           + ",\"downFrames\":" + String(downFrames) + ",\"upDrops\":" + String(upDrops) + "}");
+  callTalkSeen = "";
+  callTalkToken = "";
+  callTalkId[0] = 0;
+  callTalkAecOk = false;
+  callTalkAecMode[0] = 0;
+}
+
+static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
+  delayMs = constrain(delayMs, 0U, 600U);
+  // 参考环 64KB + 上行环 64KB + AEC 句柄/分块 + streamRing 已有，留 512KB 余量；不足安全拒绝。
+  uint32_t freePs = ESP.getFreePsram();
+  if (freePs < 512U * 1024U || ESP.getFreeHeap() < 30000) {
+    espEvent("[talk] nomem psram=%u heap=%u", (unsigned)freePs, (unsigned)ESP.getFreeHeap());
+    callTalkFailReason = "PSRAM/堆内存不足，已安全拒绝";
+    return false;
+  }
+  if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  streamEpoch++;
+  streamAbort = true;
+  streamActive = false;
+  streamEof = false;
+  streamFail = false;
+  streamId[0] = 0;
+  kwsCloseMic();
+  callRefRing = (int16_t *)ps_malloc(CALL_REF_CAP * 2);
+  callTalkUpRing = (int16_t *)ps_malloc(CALL_TALK_UP_CAP * 2);
+  if (!callRefRing || !callTalkUpRing) {
+    espEvent("[talk] alloc ring FAIL psram=%u", (unsigned)ESP.getFreePsram());
+    callTalkFailReason = "PSRAM 环形缓冲分配失败，已安全拒绝";
+    callTalkCleanup();
+    return false;
+  }
+  callAecH = nullptr;
+  callTalkUseAec = useAec;
+  callTalkAecOk = false;
+  if (useAec) {
+#if HAVE_ESP_AEC
+    aec_config_t cfg = {};
+    cfg.mic_num = 1;
+    cfg.ref_num = 1;
+    cfg.out_num = 1;
+    cfg.filter_length = 4;
+    cfg.sample_rate = 16000;
+    cfg.mode = AEC_MODE_FD_LOW_COST;
+    cfg.nlp_level = AEC_NLP_LEVEL_AGGR;
+    cfg.caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    callAecH = aec_create_from_config(&cfg);
+    if (callAecH) {
+      callTestChunk = (uint32_t)aec_get_chunksize(callAecH);
+      if (callTestChunk == 0 || callTestChunk > 2048) {
+        aec_destroy(callAecH); callAecH = nullptr; callTestChunk = 0;
+      }
+    }
+    callTalkAecOk = (callAecH != nullptr);
+    strncpy(callTalkAecMode, callTalkAecOk ? "FD_LOW_COST" : "fallback_passthrough",
+            sizeof(callTalkAecMode) - 1);
+    if (callTalkAecOk) {
+      const char *cfgStr = aec_get_config_string(callAecH);
+      espEvent("[talk] aec ok chunk=%u cfg=%s", (unsigned)callTestChunk, cfgStr ? cfgStr : "-");
+    } else {
+      espEvent("[talk] aec create FAIL -> passthrough heap=%u psram=%u",
+               (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    }
+#else
+    strncpy(callTalkAecMode, "no_esp_sr", sizeof(callTalkAecMode) - 1);
+#endif
+  } else {
+    strncpy(callTalkAecMode, "aec_off", sizeof(callTalkAecMode) - 1);
+  }
+  if (!callTestChunk) callTestChunk = 256;
+  callMicChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  callRefChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  callOutChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!callMicChunk || !callRefChunk || !callOutChunk) {
+    espEvent("[talk] chunk alloc FAIL heap=%u psram=%u",
+             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    callTalkFailReason = "AEC 分块缓冲分配失败，已安全拒绝";
+    callTalkCleanup();
+    return false;
+  }
+  if (!kwsOpenMic()) {
+    espEvent("[talk] mic begin FAIL");
+    callTalkFailReason = "麦克风打开失败";
+    callTalkCleanup();
+    return false;
+  }
+  callTalkDelayMs = delayMs;
+  callTalkStartMs = millis();
+  callRefWritten = 0;
+  callRefHitFrames = callRefNonZeroFrames = 0;
+  callTalkUpHead = callTalkUpTail = 0;
+  callTalkUpFrames = callTalkUpDropFrames = 0;
+  callTalkDownFrames = callTalkDownBytes = 0;
+  callTestBufLen = 0;
+  callTestHpInit = false;
+  strncpy(callTalkId, sid, sizeof(callTalkId) - 1);
+  callTalkId[sizeof(callTalkId) - 1] = 0;
+  // 下行 16k/mono/16bit PCM 直接写 streamRing，复用 ampI2sTask 写 I2S 与参考环。
+  if (!streamRing) {
+    callTalkFailReason = "音频环形缓冲不可用";
+    callTalkCleanup();
+    return false;
+  }
+  streamTail = streamHead;   // 清空旧播放残留
+  static const uint8_t silence[1280] = {0};
+  streamWrite(silence, sizeof(silence));   // 预填 40ms 静音避免起播瞬间 underrun
+  streamRate = 16000;
+  streamCh = 1;
+  strncpy(streamId, "calltalk", sizeof(streamId) - 1);
+  streamActive = true;
+  streamAbort = false;
+  streamEof = false;
+  streamFail = false;
+  callTalkActive = true;
+  AmpJob j = {};
+  j.kind = AMP_BEEP;   // 无 speech done / 留言已读 / 闹钟 / 连播副作用
+  j.type = AMPREQ_DOWNLOAD;
+  strncpy(j.id, "calltalk", sizeof(j.id) - 1);
+  if (!ampStartStream(j)) {
+    espEvent("[talk] ampStartStream FAIL");
+    callTalkFailReason = "喇叭 I2S 启动失败";
+    callTalkFinish("amp-fail");
+    return false;
+  }
+  espEvent("[talk] start sid=%s delayMs=%u aec=%d ok=%d chunk=%u psram=%u",
+           callTalkId, (unsigned)delayMs, useAec ? 1 : 0, callTalkAecOk ? 1 : 0,
+           (unsigned)callTestChunk, (unsigned)ESP.getFreePsram());
+  return true;
+}
+
+static void callTalkStep() {
+  if (!callTalkActive) return;
+  if (millis() - callTalkStartMs > callTalkMaxMs) { callTalkFinish("timeout"); return; }
+  if (!kwsInMicOpen || i2sMic.getPort() < 0) { callTalkFinish("mic-lost"); return; }
+  static int32_t raw[REC_READ_FRAMES * 2];
+  static uint32_t micEmpty = 0;
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  const int64_t delayFrames = (int64_t)callTalkDelayMs * 16;
+  for (int n = 0; n < 2 && callTalkActive; n++) {
+    size_t got = i2sMic.readBytes((char *)raw, sizeof(raw));
+    if (!got) { micEmpty++; if (micEmpty > 200) { callTalkFinish("mic-timeout"); return; } break; }
+    micEmpty = 0;
+    got -= got % 8;
+    size_t frames = got / 8;
+    if (!frames) break;
+    __sync_synchronize();
+    const uint32_t written = callRefWritten;
+    int16_t *ring = callRefRing;
+    const size_t blockTail = frames - 1;
+    for (size_t f = 0; f < frames && callTalkActive; f++) {
+      int32_t x = raw[f * 2] >> 16;
+      if (!callTestHpInit) { callTestHpInit = true; callTestHpX = x; callTestHpY = 0.0f; }
+      float y = hpA * (callTestHpY + (float)x - (float)callTestHpX);
+      callTestHpX = x;
+      callTestHpY = y;
+      int16_t micSample = audioProcessSample((int16_t)y);
+      // 逐帧回退块内偏移 + 声学/DMA 延迟，保证自适应滤波器参考因果对齐（oled-9.89 修复）。
+      int64_t refIdx = (int64_t)written - (int64_t)(blockTail - f) - delayFrames;
+      int16_t refSample = 0;
+      if (ring && refIdx >= 0 && (uint64_t)refIdx < written && (written - (uint64_t)refIdx) <= CALL_REF_CAP) {
+        refSample = ring[refIdx & (CALL_REF_CAP - 1)];
+        callRefHitFrames++;
+        if (refSample != 0) callRefNonZeroFrames++;
+      }
+      callMicChunk[callTestBufLen] = micSample;
+      callRefChunk[callTestBufLen] = refSample;
+      callTestBufLen++;
+      if (callTestBufLen >= callTestChunk) {
+#if HAVE_ESP_AEC
+        if (callAecH) aec_process(callAecH, callMicChunk, callRefChunk, callOutChunk);
+        else memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
+#else
+        memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
+#endif
+        uint32_t room = callTalkUpHead - callTalkUpTail;
+        if (room > CALL_TALK_UP_CAP) {
+          callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
+          room = CALL_TALK_UP_CAP;
+        }
+        uint32_t take = callTestChunk < room ? callTestChunk : room;
+        if (take) {
+          int16_t *dst = callTalkUpRing + (callTalkUpTail & (CALL_TALK_UP_CAP - 1));
+          uint32_t first = CALL_TALK_UP_CAP - (callTalkUpTail & (CALL_TALK_UP_CAP - 1));
+          if (first > take) first = take;
+          memcpy(dst, callOutChunk, first * 2);
+          if (take > first) memcpy(callTalkUpRing, callOutChunk + first, (take - first) * 2);
+          callTalkUpTail += take;
+          callTalkUpFrames += take;
+        }
+        callTalkUpDropFrames += callTestChunk - take;
+        callTestBufLen = 0;
+      }
+    }
+    if (frames < REC_READ_FRAMES) break;
+  }
+}
+
+// netTask 内非阻塞分片收发：下行 GET 解 chunked 写 streamRing，上行 POST 发 callTalkUpRing。
+static void callTalkNetService() {
+  static WiFiClient down, up;
+  static bool downOpen = false, downHdrPending = false, downHdrDone = false;
+  static bool upOpen = false, upHdrPending = false;
+  static uint32_t downHeaderSent = 0, downRetryAt = 0, downLastData = 0;
+  static uint32_t upHeaderSent = 0, upRetryAt = 0, upLastSend = 0;
+  static String downHeader, upHeader, downHdr, upResp;
+  static uint8_t chunkBuf[1024];
+  static uint32_t chunkLeft = 0;
+  static uint8_t chunkState = 0;   // 0=size, 1=data, 2=CRLF
+  static String chunkSizeLine;
+  static uint8_t upFrameBuf[1400];   // 单帧 chunked 上行缓冲（size+CRLF+1280B PCM+CRLF）
+  static uint16_t upFrameLen = 0, upFrameSent = 0;
+
+  auto parseHost = [&](String &hostname, uint16_t &port, String &prefix) -> bool {
+    String base = serverBase;
+    if (!base.startsWith("http://")) return false;
+    base.remove(0, 7);
+    int slash = base.indexOf('/');
+    prefix = slash >= 0 ? base.substring(slash) : String();
+    String host = slash >= 0 ? base.substring(0, slash) : base;
+    while (prefix.endsWith("/")) prefix.remove(prefix.length() - 1);
+    int colon = host.indexOf(':');
+    port = colon >= 0 ? (uint16_t)host.substring(colon + 1).toInt() : 80;
+    hostname = colon >= 0 ? host.substring(0, colon) : host;
+    return port > 0;
+  };
+  auto closeDown = [&](const char *why) {
+    if (downOpen) espEvent("[talk] down close %s frames=%u", why, (unsigned)callTalkDownFrames);
+    down.stop();
+    downOpen = downHdrPending = downHdrDone = false;
+    downHeaderSent = 0; downHeader = ""; downHdr = "";
+    chunkLeft = 0; chunkState = 0; chunkSizeLine = "";
+    downRetryAt = millis() + 800;
+  };
+  auto closeUp = [&](const char *why) {
+    if (upOpen) espEvent("[talk] up close %s frames=%u", why, (unsigned)callTalkUpFrames);
+    up.stop();
+    upOpen = upHdrPending = false;
+    upHeaderSent = 0; upHeader = ""; upResp = "";
+    upFrameLen = upFrameSent = 0;
+    upRetryAt = millis() + 800;
+  };
+
+  if (callTalkFailReason.length()) {
+    String reason = callTalkFailReason;
+    callTalkFailReason = "";
+    postJson("/api/device/esp/talk/fail",
+             "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + callTalkSeen
+             + "\",\"reason\":\"" + reason + "\"}");
+    return;
+  }
+  if (!callTalkActive) {
+    if (downOpen) closeDown("inactive");
+    if (upOpen) closeUp("inactive");
+    return;
+  }
+  if (!netEnabled || WiFi.status() != WL_CONNECTED) {
+    if (downOpen) closeDown("offline");
+    if (upOpen) closeUp("offline");
+    return;
+  }
+  String hostname, prefix;
+  uint16_t port = 0;
+  if (!parseHost(hostname, port, prefix)) {
+    callTalkFailReason = "服务器地址非 HTTP";
+    callTalkFinish("non-http");
+    return;
+  }
+  IPAddress ip;
+  bool ipOk = ip.fromString(hostname);
+
+  // ---- 下行 GET ----
+  if (!downOpen && millis() >= downRetryAt) {
+    down.setTimeout(100);
+    if (!ipOk || !down.connect(ip, port, 100)) {
+      espEvent("[talk] down connect FAIL host=%s port=%u", hostname.c_str(), (unsigned)port);
+      downRetryAt = millis() + 1000;
+    } else {
+      downHeader = "GET " + prefix + "/api/device/esp/talk/down?deviceId=" + deviceId
+          + "&token=" + callTalkSeen + " HTTP/1.1\r\nHost: " + hostname
+          + "\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n";
+      downHeaderSent = 0;
+      downHdrPending = true;
+      downHdrDone = false;
+      downOpen = true;
+      downHdr = "";
+      chunkLeft = 0; chunkState = 0; chunkSizeLine = "";
+      downLastData = millis();
+    }
+  }
+  if (downOpen && !downHdrDone) {
+    if (downHdrPending) {
+      const uint32_t sliceStart = micros();
+      for (int k = 0; k < 8 && downHeaderSent < downHeader.length() && micros() - sliceStart < 3000; k++) {
+        int n = lwip_send(down.fd(), (const void *)(downHeader.c_str() + downHeaderSent),
+                          downHeader.length() - downHeaderSent, MSG_DONTWAIT);
+        if (n > 0) downHeaderSent += n;
+        else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { closeDown("hdr-send-err"); break; }
+        else break;
+      }
+      if (downOpen && downHeaderSent >= downHeader.length()) downHdrPending = false;
+    }
+    if (downOpen && !downHdrPending) {
+      for (int k = 0; k < 128 && down.available(); k++) {
+        char c = (char)down.read();
+        if (downHdr.length() < 600) downHdr += c;
+        if (downHdr.endsWith("\r\n\r\n")) break;
+      }
+      if (downHdr.endsWith("\r\n\r\n")) {
+        int code = 0;
+        if (sscanf(downHdr.c_str(), "HTTP/1.%*d %d", &code) != 1 || code < 200 || code >= 300) {
+          espEvent("[talk] down http=%d", code);
+          closeDown("http-err");
+        } else {
+          downHdrDone = true;
+          downLastData = millis();
+          espEvent("[talk] down open code=%d", code);
+        }
+      } else if (millis() - downLastData > 5000) closeDown("hdr-timeout");
+    }
+  }
+  if (downOpen && downHdrDone) {
+    int processed = 0;
+    const uint32_t sliceStart = micros();
+    while (down.available() && processed < 6144 && micros() - sliceStart < 4500) {
+      if (chunkState == 0) {
+        char c = (char)down.read();
+        if (c == '\r') continue;
+        if (c == '\n') {
+          char *endp = nullptr;
+          const char *lineStart = chunkSizeLine.c_str();
+          long n = strtol(lineStart, &endp, 16);
+          bool bad = (n <= 0 || endp == lineStart);
+          chunkSizeLine = "";
+          if (bad) { closeDown("down-eof"); break; }
+          chunkLeft = (uint32_t)n;
+          chunkState = 1;
+        } else if (chunkSizeLine.length() < 16) chunkSizeLine += c;
+        else { closeDown("chunk-size"); break; }
+      } else if (chunkState == 1) {
+        int want = chunkLeft < sizeof(chunkBuf) ? (int)chunkLeft : (int)sizeof(chunkBuf);
+        int n = down.read(chunkBuf, want);
+        if (n <= 0) break;
+        streamWrite(chunkBuf, n);
+        callTalkDownBytes += n;
+        callTalkDownFrames += (uint32_t)(n / 2);
+        processed += n;
+        chunkLeft -= n;
+        downLastData = millis();
+        if (chunkLeft == 0) chunkState = 2;
+      } else {
+        char c = (char)down.read();
+        if (c == '\n') chunkState = 0;
+      }
+    }
+    if (downOpen && millis() - downLastData > 8000) callTalkFinish("down-stalled");
+  }
+
+  // ---- 上行 POST（chunked）----
+  if (!upOpen && millis() >= upRetryAt) {
+    up.setTimeout(100);
+    if (!ipOk || !up.connect(ip, port, 100)) {
+      espEvent("[talk] up connect FAIL host=%s port=%u", hostname.c_str(), (unsigned)port);
+      upRetryAt = millis() + 1000;
+    } else {
+      upHeader = "POST " + prefix + "/api/device/esp/talk/up?deviceId=" + deviceId
+          + "&token=" + callTalkSeen + " HTTP/1.1\r\nHost: " + hostname
+          + "\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n"
+          + "Connection: close\r\n\r\n";
+      upHeaderSent = 0;
+      upHdrPending = true;
+      upOpen = true;
+      upResp = "";
+      upLastSend = millis();
+    }
+  }
+  if (upOpen && upHdrPending) {
+    const uint32_t sliceStart = micros();
+    for (int k = 0; k < 8 && upHeaderSent < upHeader.length() && micros() - sliceStart < 3000; k++) {
+      int n = lwip_send(up.fd(), (const void *)(upHeader.c_str() + upHeaderSent),
+                        upHeader.length() - upHeaderSent, MSG_DONTWAIT);
+      if (n > 0) upHeaderSent += n;
+      else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { closeUp("hdr-send-err"); break; }
+      else break;
+    }
+    if (upOpen && upHeaderSent >= upHeader.length()) {
+      upHdrPending = false;
+      espEvent("[talk] up open");
+    }
+  }
+  if (upOpen && !upHdrPending) {
+    uint32_t sentBytes = 0;
+    const uint32_t sliceStart = micros();
+    for (int k = 0; k < 12 && sentBytes < 6144 && micros() - sliceStart < 4500; k++) {
+      if (!upFrameLen) {
+        uint32_t avail = callTalkUpHead - callTalkUpTail;
+        if (avail > CALL_TALK_UP_CAP) callTalkUpTail = callTalkUpHead - CALL_TALK_UP_CAP;
+        uint32_t frames = callTalkUpHead - callTalkUpTail;
+        if (!frames) break;
+        if (frames > 640) frames = 640;   // 40ms PCM / 1280B
+        const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
+        uint32_t first = CALL_TALK_UP_CAP - idx;
+        if (first > frames) first = frames;
+        int sizeLen = snprintf((char *)upFrameBuf, 12, "%x\r\n", (unsigned)(frames * 2));
+        memcpy(upFrameBuf + sizeLen, callTalkUpRing + idx, first * 2);
+        if (frames > first) memcpy(upFrameBuf + sizeLen + first * 2, callTalkUpRing, (frames - first) * 2);
+        upFrameBuf[sizeLen + frames * 2] = '\r';
+        upFrameBuf[sizeLen + frames * 2 + 1] = '\n';
+        upFrameLen = (uint16_t)(sizeLen + frames * 2 + 2);
+        upFrameSent = 0;
+        callTalkUpTail += frames;
+      }
+      // 整帧缓冲持续发送，short write 留到下一轮 netTask，绝不重发已发部分破坏 chunk 流。
+      int n = lwip_send(up.fd(), upFrameBuf + upFrameSent, upFrameLen - upFrameSent, MSG_DONTWAIT);
+      if (n > 0) {
+        upFrameSent += n;
+        sentBytes += n;
+        upLastSend = millis();
+        if (upFrameSent >= upFrameLen) upFrameLen = upFrameSent = 0;
+      } else {
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) closeUp("send-err");
+        break;
+      }
+    }
+    for (int n = 0; n < 64 && up.available(); n++) {
+      char c = (char)up.read();
+      if (upResp.length() < 100) upResp += c;
+    }
+    if (upOpen && millis() - upLastSend > 12000) closeUp("up-idle");
+  }
+}
+
 void netTask(void *) {
   uint32_t lastHeartbeat = 0;
   uint32_t lastFwCheck = 0;
@@ -9573,6 +10086,7 @@ void netTask(void *) {
     aiSubtitleNet();
     kwsDiagNetService();
     callTestNetService();   // oled-9.79：回声消除测试双轨 WAV 非阻塞分片回传
+    callTalkNetService();   // oled-9.90：全双工对讲下行/上行 PCM 非阻塞分片收发
     // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
     // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
     if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
@@ -10878,7 +11392,7 @@ void loop() {
   // 真断线（sta != CONNECTED）仍照常重连，那是必需的。
   // 用 ampBusy() 而非只看 streamActive：覆盖「播放请求已入队、流尚未启动」的窗口，
   // 否则 wifiDown 分支的 return 会挡住 serviceAmpPlayback → 流永远起不来（死锁）。
-  bool mediaBusy = streamActive || ampBusy() || callTestActive;
+  bool mediaBusy = streamActive || ampBusy() || callTestActive || callTalkActive;
   bool fakeOffline = (hbFailStreak >= HB_FAIL_OFFLINE) && !mediaBusy;
   bool wifiDown = (staNow != WL_CONNECTED) || fakeOffline;
   if (!radioOnly && wifiDown) {
@@ -10922,6 +11436,7 @@ void loop() {
   aiTick();               // 智能应答：纯文字句停留到点自动推进下一句
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
   callTestStep();         // oled-9.79：回声消除测试分片采麦 + AEC（未领取时零开销）
+  callTalkStep();         // oled-9.90：全双工对讲分片采麦 + AEC（未领取时零开销）
   kwsService();           // 常驻语音识别：分块读麦克风 + 每 500ms 推理一次
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。
   // 智能应答（mode=3）同理：aiBatchCount>0 表示还有句子没播完，不能被 30s 定时器打断。
@@ -11286,7 +11801,7 @@ void loop() {
         uint32_t delayMs = (uint32_t)strtoul(claim.substring(p3 + 1).c_str(), nullptr, 10);
         if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
             || voiceListMode || ampUiState || streamActive || ampBusy() || otaInProgress
-            || callTestActive || callTestUploading
+            || callTestActive || callTestUploading || callTalkActive
             || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0 || PIN_I2S_AMP_BCLK < 0) {
           espEvent("[call] rejected busy-or-no-audio sec=%u", (unsigned)sec);
           callTestFailReason = "设备正忙或音频硬件不可用";
@@ -11296,6 +11811,34 @@ void loop() {
       } else espEvent("[call] claim malformed len=%u head=%.80s",
                       (unsigned)claim.length(), claim.c_str());
     } else espEvent("[call] claim expired-or-network");
+  }
+  // oled-9.90：全双工对讲领取（与 call-test / ai_reply 完全独立）。
+  if (callTalkToken.length() && callTalkToken != callTalkSeen) {
+    callTalkSeen = callTalkToken;
+    callTalkToken = "";
+    String claim;
+    uint32_t claimAt = millis();
+    bool claimed = getText("/api/device/esp/talk/claim?deviceId=" + deviceId
+                           + "&token=" + callTalkSeen, claim);
+    if (claimed && claim.startsWith("calltalk|") && millis() - claimAt < 10000) {
+      int p0 = claim.indexOf('|');
+      int p1 = p0 >= 0 ? claim.indexOf('|', p0 + 1) : -1;
+      int p2 = p1 >= 0 ? claim.indexOf('|', p1 + 1) : -1;
+      if (p0 == 8 && p1 > p0 && p2 > p1) {
+        uint32_t delayMs = (uint32_t)strtoul(claim.substring(p0 + 1, p1).c_str(), nullptr, 10);
+        bool useAec = claim.substring(p1 + 1, p2) == "1";
+        String sid = claim.substring(p2 + 1);
+        if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
+            || voiceListMode || ampUiState || streamActive || ampBusy() || otaInProgress
+            || callTestActive || callTestUploading || callTalkActive
+            || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0 || PIN_I2S_AMP_BCLK < 0) {
+          espEvent("[talk] rejected busy-or-no-audio sid=%s", sid.c_str());
+          callTalkFailReason = "设备正忙或音频硬件不可用";
+        } else if (!callTalkStart(delayMs, useAec, sid.c_str())) {
+          espEvent("[talk] start rejected sid=%s", sid.c_str());
+        }
+      } else espEvent("[talk] claim malformed head=%.80s", claim.c_str());
+    } else espEvent("[talk] claim expired-or-network");
   }
   // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。
   if (inboxNotifyPending && recPhase == REC_IDLE) {

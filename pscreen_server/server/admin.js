@@ -38,6 +38,7 @@ const espMusicTitle = require('./esp_music_title');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
 const { attachEspCall } = require('./esp_call');
+const { attachEspTalk } = require('./esp_talk');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
 const { attachWecomPush } = require('./wecom_push');
 
@@ -2611,6 +2612,17 @@ function attachAdmin(app, options = {}) {
         log: (msg) => console.log(msg),
     });
 
+    // oled-9.90：ESP 全双工对讲（单麦 + 喇叭 PCM 参考 AEC，HTTP 分块流双向 PCM）。
+    const espTalk = attachEspTalk(app, {
+        datasDir,
+        requireAdmin,
+        jsonOk,
+        jsonFail,
+        safeDeviceId,
+        machineOf: (id) => readMachines()[id] || null,
+        log: (msg) => console.log(msg),
+    });
+
     // 微信「留言通知」会话里的文字/语音回复 → 变成设备的一条未读留言：
     // 文字走现有 Azure/百炼 TTS 合成 MP3；语音下载企微临时素材后 ffmpeg 转 24k 单声道 MP3。
     wecomPush.setOnMessage(async (msg) => {
@@ -4934,6 +4946,8 @@ function attachAdmin(app, options = {}) {
                 aiRemoteTest: aiReply.remoteTestFor(machine.id),
                 // oled-9.79：回声消除远程拨打测试 token（48 字符，一次性领取）
                 callTest: espCall.callTestFor(machine.id),
+                // oled-9.90：全双工对讲 token（48 字符，一次性领取）
+                callTalk: espTalk.talkFor(machine.id),
             },
         };
     }
