@@ -100,6 +100,9 @@
     // oled-9.39：留言录音测试与远程录音提问同在测试台，单独搬运整块。
     const msgRecGroup = $('ai-msg-rec-group');
     if (msgRecGroup) test.append(msgRecGroup);
+    // oled-9.79：回声消除远程拨打测试同在测试台，单独搬运整块（不新增 .card，保持四分区解构顺序）。
+    const callGroup = $('esp-call-test-group');
+    if (callGroup) test.append(callGroup);
     if (streamDetails) test.append(streamDetails);
     const testHint = textPanel.querySelector('p.hint');
     if (testHint) testHint.textContent = '使用所选测试主机已保存的授权；默认仅解析，不操作设备、不合成语音、不下发 ESP。真实执行需再次确认，测试结果 5 分钟有效且只能执行一次。';
@@ -1185,6 +1188,130 @@
         if (btn) btn.disabled = false;
       }
     });
+    // oled-9.79：回声消除远程拨打测试。懒加载音源，绝不在初始化时发请求。
+    let espCallLoaded = false;
+    let espCallTimer = null;
+    const espCallStopPoll = () => { if (espCallTimer) { clearInterval(espCallTimer); espCallTimer = null; } };
+    const espCallStatus = (text) => { const s = $('esp-call-status'); if (s) s.textContent = text; };
+    const espCallShow = (job) => {
+      const box = $('esp-call-result');
+      if (!box) return;
+      if (!job || !['done', 'failed', 'expired', 'cancelled'].includes(job.state)) { box.style.display = 'none'; return; }
+      box.style.display = '';
+      const m = job.metrics || {};
+      const db = (v, unit) => (typeof v === 'number' ? v + unit : '—');
+      const parts = [
+        '音源：' + (job.sourceLabel || '—'),
+        '时长：' + job.sec + ' 秒',
+        'AEC：' + (job.aec ? '开启' : '未开启（仅原始录音）'),
+        '参考延迟：' + job.delayMs + ' ms' + (m.aecMode ? '（' + m.aecMode + '）' : ''),
+        '原始 RMS：' + db(m.rawRmsDbfs, ' dBFS') + ' / 峰值 ' + db(m.rawPeakDbfs, ' dBFS'),
+        'AEC 后 RMS：' + db(m.aecRmsDbfs, ' dBFS') + ' / 峰值 ' + db(m.aecPeakDbfs, ' dBFS'),
+        '回声抑制：' + db(m.suppressionDb, ' dB'),
+      ];
+      if (job.reason) parts.push('原因：' + job.reason);
+      const met = $('esp-call-metrics');
+      if (met) met.textContent = parts.join('　|　');
+      const raw = $('esp-call-audio-raw'), aec = $('esp-call-audio-aec');
+      if (raw) { raw.src = job.rawUrl ? job.rawUrl + '?t=' + (job.finishedAt || Date.now()) : ''; raw.style.display = job.rawUrl ? '' : 'none'; }
+      if (aec) { aec.src = job.aecUrl ? job.aecUrl + '?t=' + (job.finishedAt || Date.now()) : ''; aec.style.display = job.aecUrl ? '' : 'none'; }
+    };
+    const espCallLoadSources = async () => {
+      try {
+        const res = await api('/api/admin/esp/call-test/sources');
+        const track = $('esp-call-track'), station = $('esp-call-station');
+        const curTrack = track ? track.value : '', curStation = station ? station.value : '';
+        if (track) track.innerHTML = (res.tracks || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('')
+          || '<option value="">曲库暂无音频</option>';
+        if (station) station.innerHTML = (res.stations || []).map(s => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join('')
+          || '<option value="">电台目录为空</option>';
+        if (track && curTrack && (res.tracks || []).some(t => t.id === curTrack)) track.value = curTrack;
+        if (station && curStation && (res.stations || []).some(s => s.id === curStation)) station.value = curStation;
+        espCallLoaded = true;
+      } catch (error) { espCallStatus('音源加载失败：' + error.message); }
+    };
+    const espCallPoll = async (device) => {
+      try {
+        const job = await api('/api/admin/esp/call-test/status/' + encodeURIComponent(device));
+        if (!job) { espCallStatus('暂无测试任务'); espCallStopPoll(); return; }
+        if (job.state === 'queued') espCallStatus('已下发，等待主机领取（最多 90 秒）…');
+        else if (job.state === 'claimed') espCallStatus('主机已接听，正在播放测试音并采集…');
+        else if (job.state === 'playing') espCallStatus('录音中，等待回传原始/AEC 双轨 WAV…');
+        else {
+          espCallStopPoll();
+          espCallStatus(job.state === 'done' ? '测试完成，可并列试听下方两条录音' : '测试未成功：' + (job.reason || job.state));
+          espCallShow(job);
+        }
+      } catch (error) { espCallStopPoll(); espCallStatus('状态查询失败：' + error.message); }
+    };
+    const espCallSyncFields = () => {
+      const type = $('esp-call-source-type')?.value || 'music';
+      const wrap = { music: $('esp-call-music-wrap'), radio: $('esp-call-radio-wrap'), upload: $('esp-call-upload-wrap') };
+      for (const [k, el] of Object.entries(wrap)) if (el) el.style.display = k === type ? '' : 'none';
+      const offset = $('esp-call-offset');
+      if (offset) offset.disabled = type === 'radio';
+    };
+    $('esp-call-source-type')?.addEventListener('change', espCallSyncFields);
+    $('esp-call-sources')?.addEventListener('click', espCallLoadSources);
+    $('esp-call-source-type')?.addEventListener('click', () => { if (!espCallLoaded) espCallLoadSources(); });
+    $('esp-call-track')?.addEventListener('click', () => { if (!espCallLoaded) espCallLoadSources(); });
+    $('esp-call-start')?.addEventListener('click', async () => {
+      const device = $('ai-test-dev')?.value || '';
+      if (!device) { toast('请先选择要测试的 ESP 主机', 'err'); return; }
+      const type = $('esp-call-source-type')?.value || 'music';
+      const btn = $('esp-call-start');
+      if (!espCallLoaded) await espCallLoadSources();
+      const body = {
+        deviceId: device, confirmed: true, sourceType: type,
+        offsetSec: Number($('esp-call-offset')?.value) || 0,
+        sec: Number($('esp-call-sec')?.value) === 60 ? 60 : 30,
+        aec: $('esp-call-aec')?.checked !== false,
+        delayMs: Number($('esp-call-delay')?.value) || 0,
+      };
+      if (type === 'music') {
+        body.trackId = $('esp-call-track')?.value || '';
+        if (!body.trackId) { toast('请选择曲库音乐片段', 'err'); return; }
+      } else if (type === 'radio') {
+        body.stationId = $('esp-call-station')?.value || '';
+        if (!body.stationId) { toast('请选择电台片段', 'err'); return; }
+      } else {
+        const file = $('esp-call-file')?.files?.[0];
+        if (!file) { toast('请选择要上传的音频文件', 'err'); return; }
+        if (file.size > 3 * 1024 * 1024) { toast('上传音频请控制在 3MB 以内', 'err'); return; }
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+          reader.onerror = () => reject(new Error('读取文件失败'));
+          reader.readAsDataURL(file);
+        });
+        body.fileName = file.name; body.fileBase64 = base64;
+      }
+      if (!confirm('将让所选 ESP 主机自动接听并播放 ' + body.sec + ' 秒测试音，同时用单颗麦克风采集做回声消除并回传两条录音。请确认主机旁无人需要避免录音，并有权录制现场声音。设备忙碌会拒绝；90 秒未领取自动取消。是否继续？')) return;
+      if (btn) btn.disabled = true;
+      const result = $('esp-call-result'); if (result) result.style.display = 'none';
+      espCallStatus('提交中…');
+      try {
+        await api('/api/admin/esp/call-test', { method: 'POST', body: JSON.stringify(body) });
+        espCallStopPoll();
+        espCallPoll(device);
+        espCallTimer = setInterval(() => espCallPoll(device), 2000);
+        toast('远程拨打请求已下发', 'ok');
+      } catch (error) {
+        espCallStatus('拨打失败：' + error.message);
+        toast('拨打失败：' + error.message, 'err');
+      } finally { if (btn) btn.disabled = false; }
+    });
+    $('esp-call-cancel')?.addEventListener('click', async () => {
+      const device = $('ai-test-dev')?.value || '';
+      if (!device) return;
+      espCallStopPoll();
+      try {
+        await api('/api/admin/esp/call-test/cancel', { method: 'POST', body: JSON.stringify({ deviceId: device, clear: true }) });
+        espCallStatus('已取消/清除');
+        const result = $('esp-call-result'); if (result) result.style.display = 'none';
+      } catch (error) { espCallStatus('取消失败：' + error.message); }
+    });
+    espCallSyncFields();
     $('ai-dev-body')?.addEventListener('click', async (e) => {
       const btn = e.target.closest('[data-ai-clear]');
       if (!btn) return;

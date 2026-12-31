@@ -37,6 +37,7 @@ const espRadioTitle = require('./esp_radio_title');
 const espMusicTitle = require('./esp_music_title');
 const { attachKwsDataset } = require('./kws_dataset');
 const { attachAiReply } = require('./ai_reply');
+const { attachEspCall } = require('./esp_call');
 const { prepareEspAudio, isEspPlayable, isMp3 } = require('./esp_audio_transcode');
 const { attachWecomPush } = require('./wecom_push');
 
@@ -2596,6 +2597,20 @@ function attachAdmin(app, options = {}) {
         },
     });
 
+    // oled-9.79：ESP 回声消除远程拨打测试（单麦 + 喇叭实际播放 PCM 作参考）。
+    // 独立的内存任务与音频目录，完全不占用 ai_reply 的远程测试队列和智能应答链路。
+    const espCall = attachEspCall(app, {
+        adminDir,
+        datasDir,
+        requireAdmin,
+        jsonOk,
+        jsonFail,
+        safeDeviceId,
+        machineOf: (id) => readMachines()[id] || null,
+        radioCatalog,
+        log: (msg) => console.log(msg),
+    });
+
     // 微信「留言通知」会话里的文字/语音回复 → 变成设备的一条未读留言：
     // 文字走现有 Azure/百炼 TTS 合成 MP3；语音下载企微临时素材后 ffmpeg 转 24k 单声道 MP3。
     wecomPush.setOnMessage(async (msg) => {
@@ -4917,6 +4932,8 @@ function attachAdmin(app, options = {}) {
                 // 只有开启智能应答且该设备有应答时才有值，否则空串。
                 aiReply: aiReply.replyFor(machine.id),
                 aiRemoteTest: aiReply.remoteTestFor(machine.id),
+                // oled-9.79：回声消除远程拨打测试 token（48 字符，一次性领取）
+                callTest: espCall.callTestFor(machine.id),
             },
         };
     }

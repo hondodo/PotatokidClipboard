@@ -1206,6 +1206,33 @@
           </div>
           <div id="ai-ask-result" style="overflow-wrap:anywhere"></div>
         </details>
+        <div id="esp-call-test-group" style="padding:10px;border:1px solid rgba(128,128,128,.28);border-radius:8px;margin-bottom:10px">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+            <strong style="font-size:13px">回声消除远程拨打测试（oled-9.79+）</strong>
+            <button class="btn small primary" id="esp-call-start" type="button">远程拨打</button>
+            <button class="btn small" id="esp-call-cancel" type="button">取消/清除</button>
+            <span class="hint" id="esp-call-status"></span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <label>音源 <select id="esp-call-source-type"><option value="music">曲库音乐片段</option><option value="radio">电台片段</option><option value="upload">上传音频</option></select></label>
+            <label id="esp-call-music-wrap">曲目 <select id="esp-call-track"><option value="">点「刷新音源」加载</option></select></label>
+            <label id="esp-call-radio-wrap" style="display:none">电台 <select id="esp-call-station"><option value="">点「刷新音源」加载</option></select></label>
+            <label id="esp-call-upload-wrap" style="display:none">音频文件 <input type="file" id="esp-call-file" accept="audio/*"></label>
+            <button class="btn small" id="esp-call-sources" type="button">刷新音源</button>
+            <label>起始偏移(秒) <input id="esp-call-offset" type="number" min="0" max="600" value="0" style="width:70px"></label>
+            <label>时长 <select id="esp-call-sec"><option value="30">30 秒</option><option value="60">60 秒</option></select></label>
+            <label><input type="checkbox" id="esp-call-aec" checked> 启用 AEC</label>
+            <label>参考对齐延迟(ms) <input id="esp-call-delay" type="number" min="0" max="600" value="170" style="width:70px"></label>
+          </div>
+          <p class="hint" style="margin:6px 0 0">用上方「测试主机」自动接听：喇叭播放真实音乐/电台片段，单颗麦克风采集并做回声消除，回传原始与 AEC 后两条 WAV 供并列试听。可在主机旁用电视播放环境声，验证非回声人声/环境声不被误消。测试音统一为 16k 单声道 PCM，30/60 秒可选；参考延迟按 DMA 缓冲默认 170ms，可按实测调整。设备忙碌会拒绝，90 秒未领取自动取消。</p>
+          <div id="esp-call-result" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px">
+            <div class="hint" id="esp-call-metrics"></div>
+            <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:8px">
+              <label style="display:flex;flex-direction:column;gap:4px">原始录音（含回声）<audio id="esp-call-audio-raw" controls preload="none" style="width:280px;max-width:100%"></audio></label>
+              <label style="display:flex;flex-direction:column;gap:4px">AEC 后录音<audio id="esp-call-audio-aec" controls preload="none" style="width:280px;max-width:100%"></audio></label>
+            </div>
+          </div>
+        </div>
         <div id="ai-history-list"></div>
         <audio id="ai-audio" style="display:none"></audio>
       </div>
@@ -1392,7 +1419,7 @@
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
   <script src="admin_js/14-kws.js?v=20261224fixedgain"></script>
-  <script src="admin_js/15-ai-reply.js?v=20261229catalog"></script>
+  <script src="admin_js/15-ai-reply.js?v=20261231calltest"></script>
   <script src="admin_js/16-music.js?v=20261230lyrics5"></script>
   <script src="admin_js/17-config.js?v=20261215reminders"></script>
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
