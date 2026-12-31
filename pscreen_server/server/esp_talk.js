@@ -178,7 +178,7 @@ function attachEspTalk(app, opts) {
             if (!s.espDown && s.espDownClosedAt && now - s.espDownClosedAt > 5000)
                 return endSession(s, '设备下行链路中断', 'failed');
             if (!s.espUp && s.espUpClosedAt && now - s.espUpClosedAt > 5000)
-                return endSession(s, '设备上行链路中断', 'failed');
+                return endSession(s, '设备上行结束');
         }
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
