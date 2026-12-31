@@ -209,8 +209,8 @@ function attachEspCall(app, opts) {
             if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
                 return jsonFail(res, '请选择有效的 ESP 主机');
             const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
-            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 87))
-                return jsonFail(res, '请先等待设备升级至 oled-9.87 或更新版本');
+            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 88))
+                return jsonFail(res, '请先等待设备升级至 oled-9.88 或更新版本');
             if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
                 return jsonFail(res, '设备近期未上报，请确认在线后再拨打');
             const sec = Number(body.sec) === 60 ? 60 : 30;

@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.87";
+static const char *APP_VER             = "oled-9.88";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -7598,15 +7598,6 @@ void ampI2sTask(void *) {
         if (refOn) ring[(refBase + k) & (CALL_REF_CAP - 1)] = (int16_t)v;
       }
       if (refOn) { __sync_synchronize(); callRefWritten = refBase + 256; }
-      if (callTestActive) {
-        static uint32_t refTick = 0;
-        if (++refTick >= 16000) {
-          refTick = 0;
-          espEvent("[call] ref tick active=%d ring=%d written=%u play=%u",
-                   callTestActive ? 1 : 0, callRefRing ? 1 : 0,
-                   (unsigned)callRefWritten, (unsigned)diagPlayFrames);
-        }
-      }
       xSemaphoreTake(ampI2sMux, portMAX_DELAY);
       if (!ampI2sRun || !ampI2sOpen) {        // 等锁期间被停止，放弃本次写入
         xSemaphoreGive(ampI2sMux);
@@ -9231,6 +9222,14 @@ static void callTestFinish(const char *reason) {
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   callTestActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
   if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  // ampStopPlay 只清 ampStreaming/ampI2sOpen，不清 streamActive；
+  // 若测试音从未开播（如 WAV 头失败），残留 streamActive=true 会让后续所有测试误判「设备正忙」。
+  streamEpoch++;
+  streamAbort = true;
+  streamActive = false;
+  streamEof = false;
+  streamFail = false;
+  streamId[0] = 0;
   callTestCleanup();
   if (callRawBuf && callRawLen > 44) {
     recWriteWavHeader(callRawBuf, callRawLen - 44);
@@ -9259,6 +9258,10 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
     return false;
   }
   if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  streamEpoch++;
+  streamAbort = true;
+  streamActive = false;
+  streamId[0] = 0;
   kwsCloseMic();
   callRawBuf = (uint8_t *)ps_malloc(44 + sec * 16000U * 2U);
   if (useAec) callAecBuf = (uint8_t *)ps_malloc(44 + sec * 16000U * 2U);
