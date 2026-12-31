@@ -62,28 +62,43 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
         ws.deviceId = id; ws.isAlive = true;
         const old = online.get(id); if (old && old !== ws) { try { old.close(4001, 'replaced'); } catch (_) {} }
         online.set(id, ws);
+        console.log(`[esp-control] connected device=${id}`);
         send(ws, { t: 'ready', deviceId: id, serverTime: Date.now() });
         ws.on('pong', () => { ws.isAlive = true; });
         ws.on('message', (raw) => {
             let frame; try { frame = JSON.parse(raw.toString()); } catch (_) { return send(ws, { t: 'error', code: 400, msg: 'invalid json' }); }
             if (!frame || typeof frame.t !== 'string') return;
             if (frame.t === 'ping') return send(ws, { t: 'pong', ts: Date.now() });
-        if (frame.t === 'hello') {
-            return send(ws, { t: 'hello_ok', deviceId: id, serverTime: Date.now() });
-        }
-        if (frame.t === 'resume') return replay(ws, id, String(frame.lastAck || ''));
-        if (frame.t === 'ack') {
+            if (frame.t === 'hello') {
+                console.log(`[esp-control] hello device=${id} fw=${frame.fw || '?'} role=${frame.role || '?'}`);
+                return send(ws, { t: 'hello_ok', deviceId: id, serverTime: Date.now() });
+            }
+            if (frame.t === 'resume') {
+                const lastAck = String(frame.lastAck || '');
+                const n = (devicePending(id) || []).length;
+                console.log(`[esp-control] resume device=${id} lastAck=${lastAck || '-'} pending=${n}`);
+                return replay(ws, id, lastAck);
+            }
+            if (frame.t === 'ack') {
                 const eventId = String(frame.eventId || '');
                 const list = devicePending(id);
                 const i = list.findIndex((x) => x.eventId === eventId);
                 if (i >= 0) list.splice(i, 1);
+                console.log(`[esp-control] ack device=${id} eventId=${eventId} hit=${i >= 0 ? 1 : 0}`);
                 return send(ws, { t: 'ack_ok', eventId });
             }
             if (frame.t === 'report') return send(ws, { t: 'result', id: frame.id || '', ok: true });
             send(ws, { t: 'error', code: 400, msg: `unknown type: ${frame.t}` });
         });
-        ws.on('close', () => { if (online.get(id) === ws) online.delete(id); });
-        ws.on('error', () => {});
+        ws.on('close', (code) => {
+            if (online.get(id) === ws) {
+                online.delete(id);
+                console.log(`[esp-control] closed device=${id} code=${code}`);
+            }
+        });
+        ws.on('error', (err) => {
+            console.log(`[esp-control] error device=${id} msg=${err && err.message || err}`);
+        });
     });
     const heartbeat = setInterval(() => {
         for (const ws of wss.clients) {

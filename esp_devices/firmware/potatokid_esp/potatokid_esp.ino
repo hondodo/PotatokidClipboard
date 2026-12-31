@@ -522,7 +522,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.01";
+static const char *APP_VER             = "oled-12.02";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -9747,9 +9747,11 @@ static void callTalkFinish(const char *reason) {
 
 static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
   delayMs = constrain(delayMs, 0U, 600U);
-  // 参考环 64KB + 上行环 64KB + AEC 句柄/分块 + streamRing 已有，留 512KB 余量；不足安全拒绝。
+  // oled-12.02：上行环移入 PSRAM（ps_malloc），不再占用 16KB DRAM 堆；
+  // 双核访问仍在 callTalkUpMux 临界区内，PSRAM 由同一 cache 访问安全。
+  // 堆阈值同步下调（空闲堆约 28~31KB，原 30000 会把正常空闲态误判为 nomem）。
   uint32_t freePs = ESP.getFreePsram();
-  if (freePs < 512U * 1024U || ESP.getFreeHeap() < 30000) {
+  if (freePs < 512U * 1024U || ESP.getFreeHeap() < 18000) {
     espEvent("[talk] nomem psram=%u heap=%u", (unsigned)freePs, (unsigned)ESP.getFreeHeap());
     callTalkFailReason = "PSRAM/堆内存不足，已安全拒绝";
     return false;
@@ -9763,7 +9765,7 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
   streamId[0] = 0;
   kwsCloseMic();
   callRefRing = (int16_t *)ps_malloc(CALL_REF_CAP * 2);
-  callTalkUpRing = (int16_t *)malloc(CALL_TALK_UP_CAP * 2);   // DRAM：core0/core1 共享一致
+  callTalkUpRing = (int16_t *)ps_malloc(CALL_TALK_UP_CAP * 2);   // PSRAM：避免占满 DRAM 堆
   if (!callRefRing || !callTalkUpRing) {
     espEvent("[talk] alloc ring FAIL psram=%u heap=%u", (unsigned)ESP.getFreePsram(), (unsigned)ESP.getFreeHeap());
     callTalkFailReason = "环形缓冲分配失败，已安全拒绝";
@@ -10079,9 +10081,11 @@ static void controlWsConsumeEvent() {
   int eid = raw.indexOf("\"eventId\":\"");
   int eend = eid >= 0 ? raw.indexOf('"', eid + 11) : -1;
   String eventId = (eid >= 0 && eend > eid) ? raw.substring(eid + 11, eend) : String();
+  // 键名 `"name":"` 共 8 个字符（引号+n+a+m+e+引号+冒号+引号），偏移必须 +8；
+  // 之前用 +9 会吃掉首字符（talk_end → alk_end），导致事件名永远匹配不上。
   int nameAt = raw.indexOf("\"name\":\"");
-  int nameEnd = nameAt >= 0 ? raw.indexOf('"', nameAt + 9) : -1;
-  String name = (nameAt >= 0 && nameEnd > nameAt) ? raw.substring(nameAt + 9, nameEnd) : String();
+  int nameEnd = nameAt >= 0 ? raw.indexOf('"', nameAt + 8) : -1;
+  String name = (nameAt >= 0 && nameEnd > nameAt) ? raw.substring(nameAt + 8, nameEnd) : String();
   if (eventId.length()) {
     controlWsSend(String("{\"t\":\"ack\",\"eventId\":\"") + eventId + "\"}");
     controlWsLastAck = eventId;
