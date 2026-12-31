@@ -182,6 +182,7 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control', op
                 const reqPath = String(frame.path || '');
                 const body = typeof frame.body === 'string' ? frame.body : '';
                 const allowed = reqPath.startsWith('/api/device/esp/')
+                    || reqPath.startsWith('/api/device/firmware/')
                     || reqPath === '/api/device/heartbeat'
                     || reqPath === '/api/device/register';
                 if (!allowed || reqPath.length > 2048) {
