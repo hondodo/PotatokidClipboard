@@ -19,10 +19,18 @@ const handle = attachEspTalk(app, {
     jsonFail: (res, msg) => { res.statusCode = 400; res.end(JSON.stringify({ code: 1, message: msg })); },
     safeDeviceId: (id) => String(id || '').replace(/[^a-zA-Z0-9_-]/g, ''),
     machineOf: (id) => id === 'esp32s3-test' ? { id, appVersion: 'oled-9.90', lastSeen: Date.now() } : null,
+    adminOf: (r) => (r.cookies && r.cookies.pk_admin === 'ok' ? { role: 'admin' } : null),
     log: () => {},
 });
 const server = http.createServer(app);
 let port = 0;
+let WebSocketClient = null;
+try { WebSocketClient = require('ws'); } catch (_) {
+    try { WebSocketClient = require(path.join(__dirname, '../server/node_modules/ws')); } catch (_) {}
+}
+if (WebSocketClient) {
+    handle.attachWs(server, '/api/admin/esp/talk/ws-up');
+}
 
 function req(method, url, body, headers = {}) {
     return new Promise((resolve, reject) => {
@@ -118,12 +126,70 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     assert.equal(adminWav.readUInt32LE(40), adminWav.length - 44);
     assert.equal(espWav.readUInt32LE(40), espWav.length - 44);
     assert(adminWav.length > 44 + 6400 && espWav.length > 44 + 6400);
+    const audioA = await req('GET', '/api/admin/esp/talk/audio/' + session.id + '/admin');
+    assert.equal(audioA.status, 200, '历史录音应可试听');
+    assert.equal(audioA.body.slice(0, 4).toString('ascii'), 'RIFF');
     const hist = await req('GET', '/api/admin/esp/talk/history');
     assert.equal(JSON.parse(hist.body.toString()).data.items.length, 1);
     const hangup = await req('POST', '/api/admin/esp/talk/hangup',
         JSON.stringify({ deviceId: 'esp32s3-test' }), { 'Content-Type': 'application/json' });
     assert.equal(JSON.parse(hangup.body.toString()).data.ended, false);
     devDownS.req.destroy(); admDownS.req.destroy(); admUp.req.destroy();
+
+    // 第二轮：浏览器上行 WS（HTTP/1.1 明文下 Chrome 不支持 ReadableStream POST）
+    if (WebSocketClient) {
+        const started2 = await req('POST', '/api/admin/esp/talk/start',
+            JSON.stringify({ deviceId: 'esp32s3-test', aec: true, delayMs: 95, confirmed: true }),
+            { 'Content-Type': 'application/json' });
+        assert.equal(started2.status, 200);
+        const session2 = JSON.parse(started2.body.toString()).data;
+        const s2 = handle.sessions.get('esp32s3-test');
+        const claim2 = await req('GET', '/api/device/esp/talk/claim?deviceId=esp32s3-test&token=' + s2.token);
+        assert.equal(claim2.body.toString(), 'calltalk|95|1|' + session2.id);
+        const devDown2 = await new Promise((resolve, reject) => {
+            const r = http.get({ host: '127.0.0.1', port, path: '/api/device/esp/talk/down?deviceId=esp32s3-test&token=' + s2.token }, (res) => resolve({ req: r, res }));
+            r.on('error', reject);
+        });
+        const admDown2 = await new Promise((resolve, reject) => {
+            const r = http.get({ host: '127.0.0.1', port, path: '/api/admin/esp/talk/admin-down?sessionId=' + session2.id }, (res) => resolve({ req: r, res }));
+            r.on('error', reject);
+        });
+        const devUp2 = streamReq('POST', '/api/device/esp/talk/up?deviceId=esp32s3-test&token=' + s2.token);
+        let devDown2Signal = false;
+        devDown2.res.on('data', (c) => { if (c.includes(0x1f, 0x40)) devDown2Signal = true; });
+        admDown2.res.resume();
+
+        // 未登录 WS 必须拒绝
+        const badWs = await new Promise((resolve) => {
+            const w = new WebSocketClient('ws://127.0.0.1:' + port + '/api/admin/esp/talk/ws-up?sessionId=' + session2.id);
+            w.on('open', () => { w.close(); resolve('open'); });
+            w.on('error', () => resolve('rejected'));
+        });
+        assert.equal(badWs, 'rejected', '未登录 WS 应被拒绝');
+
+        const ws = new WebSocketClient('ws://127.0.0.1:' + port + '/api/admin/esp/talk/ws-up?sessionId=' + session2.id,
+            { headers: { Cookie: 'pk_admin=ok' } });
+        await new Promise((resolve, reject) => { ws.once('open', resolve); ws.once('error', reject); });
+        for (let i = 0; i < 10; i++) {
+            ws.send(pcmChunk(640));
+            devUp2.req.write(chunkedFrame(pcmChunk(640)));
+            await sleep(20);
+        }
+        await sleep(150);
+        assert(devDown2Signal, 'WS 上行 PCM 应转发到设备下行');
+        assert(s2.stats.lastAdminUpAt > session2.createdAt, 'WS 上行应刷新时间戳');
+        ws.close();
+        await sleep(150);
+        assert.equal(s2.ended, true, 'WS 关闭应触发通话收尾');
+        assert.equal(s2.reason, '后台麦克风已停止');
+        const wav2 = fs.readFileSync(path.join(datasDir, 'esp_talk', session2.id + '_admin.wav'));
+        assert.equal(wav2.readUInt32LE(40), wav2.length - 44);
+        assert(wav2.length >= 44 + 6400);
+        const del = await req('DELETE', '/api/admin/esp/talk/' + session2.id);
+        assert.equal(del.status, 200, '结束后的历史记录应可删除');
+        devDown2.req.destroy(); admDown2.req.destroy(); devUp2.req.destroy();
+        console.log('PASS: esp_talk browser WS uplink, auth, WAV finalize, history audio/delete');
+    }
     console.log('PASS: esp_talk full-duplex HTTP PCM streams, WAV finalize, history');
 })().catch((e) => { console.error(e); process.exitCode = 1; }).finally(() => {
     try { for (const s of handle.sessions.values()) handle.endSession(s, 'test end'); } catch (_) {}

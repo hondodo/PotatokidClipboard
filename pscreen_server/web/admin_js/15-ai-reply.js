@@ -1378,6 +1378,10 @@
       const t = talk; talk = null;
       if (t.pollTimer) clearInterval(t.pollTimer);
       if (t.uiTimer) clearInterval(t.uiTimer);
+      if (t.upWs) {
+        try { t.upWs.onclose = null; t.upWs.onerror = null; t.upWs.close(1000, 'hangup'); } catch (_) {}
+        t.upWs = null;
+      }
       try { t.upWriter?.close(); } catch (_) {}
       try { t.downReader?.cancel(); } catch (_) {}
       try { t.micStream?.getTracks().forEach((tr) => tr.stop()); } catch (_) {}
@@ -1462,23 +1466,22 @@
           }
         } catch (e) { if (talk === t) espTalkCleanup('监听中断：' + e.message); }
       })();
-      // 上行：ScriptProcessor 采集麦克风 → 线性重采样到 16k → Int16LE 分块推流
-      const upStream = new ReadableStream({
-        start(controller) { t.upWriter = controller; },
-        cancel() { t.upWriter = null; },
-      });
-      const upFetch = fetch('/api/admin/esp/talk/admin-up?sessionId=' + encodeURIComponent(sid), {
-        method: 'POST', credentials: 'same-origin', cache: 'no-store',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        body: upStream, duplex: 'half',
-      });
-      upFetch.catch((e) => { if (talk === t) espTalkCleanup('麦克风流中断：' + e.message); });
+      // 上行：ScriptProcessor 采集麦克风 → 线性重采样到 16k → 同端口 WebSocket 二进制帧。
+      // 后台是 HTTP/1.1 明文，Chrome/Edge 会拒绝 ReadableStream fetch（Failed to fetch 且请求不发出）。
+      const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const upWs = new WebSocket(wsProto + '//' + location.host
+        + '/api/admin/esp/talk/ws-up?sessionId=' + encodeURIComponent(sid));
+      t.upWs = upWs;
+      upWs.onerror = () => { if (talk === t) espTalkCleanup('麦克风流中断：WebSocket 连接失败'); };
+      upWs.onclose = (ev) => {
+        if (talk === t) espTalkCleanup('麦克风流中断：连接已关闭' + (ev && ev.code ? ' (' + ev.code + ')' : ''));
+      };
       t.srcNode = ctx.createMediaStreamSource(t.micStream);
       t.procNode = ctx.createScriptProcessor(1024, 1, 1);
       t.sinkNode = ctx.createGain();
       t.sinkNode.gain.value = 0;
       t.procNode.onaudioprocess = (ev) => {
-        if (talk !== t || !t.upWriter) return;
+        if (talk !== t || t.upWs?.readyState !== WebSocket.OPEN) return;
         const input = ev.inputBuffer.getChannelData(0);
         const ratio = ctx.sampleRate / 16000;
         const outFrames = Math.max(1, Math.floor(input.length / ratio));
@@ -1496,7 +1499,7 @@
           sum += v * v;
         }
         espTalkMeter('esp-talk-bar-up', Math.sqrt(sum / outFrames));
-        try { t.upWriter.enqueue(bytes); } catch (_) {}
+        try { t.upWs.send(bytes); } catch (_) {}
       };
       t.srcNode.connect(t.procNode);
       t.procNode.connect(t.sinkNode);
@@ -1517,7 +1520,7 @@
         if (!AudioCtx || !navigator.mediaDevices?.getUserMedia || !window.ReadableStream)
           throw new Error('当前浏览器不支持实时音频采集，请使用最新版 Chrome / Edge');
         t = { session: null, ctx: new AudioCtx(), micStream: null, pollTimer: null, uiTimer: null,
-              upWriter: null, downReader: null, startedAt: 0 };
+              upWs: null, downReader: null, startedAt: 0 };
         await t.ctx.resume();
         t.micStream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },

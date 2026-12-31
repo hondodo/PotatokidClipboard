@@ -2208,7 +2208,13 @@ const httpServer = http.createServer(app);
 // Node 默认 5 秒就关，必须调大，否则设备拿到的是已关闭的套接字。
 httpServer.keepAliveTimeout = 90000;
 httpServer.headersTimeout = 95000;
+// oled-9.94：全双工对讲浏览器上行 WS（与 /ws 网关同端口、按路径分流，互不干扰）。
+const TALK_WS_PATH = '/api/admin/esp/talk/ws-up';
+if (typeof adminHandle.attachEspTalkWs === 'function') {
+    adminHandle.attachEspTalkWs(httpServer, TALK_WS_PATH);
+}
 realtimeHandle = attachRealtime(httpServer, {
+    ignoreUpgradePath: (pathname) => pathname === TALK_WS_PATH,
     path: config.realtime.path,
     accountStore,
     dataDir: path.join(__dirname, config.realtime.dataDir),

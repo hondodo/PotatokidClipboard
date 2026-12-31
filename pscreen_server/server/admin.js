@@ -2620,6 +2620,7 @@ function attachAdmin(app, options = {}) {
         jsonFail,
         safeDeviceId,
         machineOf: (id) => readMachines()[id] || null,
+        adminOf: currentAdmin,
         log: (msg) => console.log(msg),
     });
 
@@ -9728,6 +9729,8 @@ function attachAdmin(app, options = {}) {
         machineAccountsForParent,
         // parental_unlock 服务端发送者校验（绑定家长 / 管理员）
         canParentalUnlock,
+        // oled-9.94：浏览器上行 WS（HTTP/1.1 明文下 Chrome 不支持 ReadableStream POST）
+        attachEspTalkWs: espTalk.attachWs,
     };
 }
 

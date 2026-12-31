@@ -146,6 +146,9 @@ function writeJson(file, value) {
 
 function attachRealtime(httpServer, options = {}) {
     const wsPath = options.path || '/ws';
+    // 其他业务 WS 通道（如对讲上行）由各自的 upgrade 监听处理，realtime 网关不接管也不销毁。
+    const ignoreUpgradePath =
+        typeof options.ignoreUpgradePath === 'function' ? options.ignoreUpgradePath : () => false;
     // 剪贴板推送通道：与 GET /api/clipboards 同一 Cookie 身份，用推送替代客户端轮询。
     const clipboardPath = options.clipboardPath || '/ws/clipboard';
     const readClipboardList =
@@ -610,6 +613,7 @@ function attachRealtime(httpServer, options = {}) {
             socket.destroy();
             return;
         }
+        if (ignoreUpgradePath(url.pathname)) return;
         if (url.pathname !== wsPath && url.pathname !== clipboardPath) {
             log(`upgrade ignored path=${url.pathname} ip=${request.socket.remoteAddress}`);
             socket.destroy();

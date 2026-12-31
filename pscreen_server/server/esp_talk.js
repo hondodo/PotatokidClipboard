@@ -7,7 +7,8 @@
 //   → 固件领取 calltalk|<delayMs>|<aec>|<sessionId>
 //   → 固件 GET  /api/device/esp/talk/down  接收后台下行 PCM（空档补静音，保证 I2S 不断供）
 //   → 固件 POST /api/device/esp/talk/up    非阻塞回传 AEC 后上行 PCM
-//   → 浏览器 POST /api/admin/esp/talk/admin-up 发送麦克风 PCM
+//   → 浏览器 WS   /api/admin/esp/talk/ws-up 发送麦克风 PCM（HTTP/1.1 明文下 Chrome 拒绝
+//     ReadableStream 流式 POST，所以浏览器上行走 WebSocket；兼容的旧流式 POST 仍保留）
 //   → 浏览器 GET  /api/admin/esp/talk/admin-down 接收 ESP 上行 PCM 并播放
 // 双向 PCM 均落 16k/mono/16bit WAV 供通话结束后试听；内存队列有上限，满则丢最旧不阻塞。
 const crypto = require('crypto');
@@ -46,7 +47,7 @@ function wavHeader(dataBytes) {
 
 function attachEspTalk(app, opts) {
     const {
-        datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, log = () => {},
+        datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, adminOf, log = () => {},
     } = opts;
     const root = path.join(datasDir, 'esp_talk');
     const historyFile = path.join(root, 'history.json');
@@ -144,6 +145,10 @@ function attachEspTalk(app, opts) {
         }
         if (s.espUp) s.espUp._talkDone = true;
         if (s.adminUp) s.adminUp._talkDone = true;
+        if (s.adminUpWs) {
+            try { s.adminUpWs.close(4000, 'ended'); } catch (_) {}
+            s.adminUpWs = null;
+        }
         closeFds(s);
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
         upsertHistory(s);
@@ -228,7 +233,7 @@ function attachEspTalk(app, opts) {
             createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
             reason: '', ended: false,
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
-            espDown: null, adminDown: null, espUp: null, adminUp: null,
+            espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
             files: { admin: adminPath, esp: espPath },
             stats: {
@@ -275,13 +280,14 @@ function attachEspTalk(app, opts) {
     });
 
     app.delete('/api/admin/esp/talk/:id', requireAdmin, (req, res) => {
-        const s = sessionOf(req.params.id);
-        if (!s) return jsonFail(res, '通话记录不存在');
-        if (!s.ended) endSession(s, '后台删除');
+        const id = String(req.params.id || '');
+        if (!ID.test(id) || !sessionOf(id)) return jsonFail(res, '通话记录不存在');
+        const active = sessions.get(id);
+        if (active && !active.ended) endSession(active, '后台删除');
         for (const key of ['admin', 'esp']) {
-            try { fs.unlinkSync(path.join(root, s.id + '_' + key + '.wav')); } catch (_) {}
+            try { fs.unlinkSync(path.join(root, id + '_' + key + '.wav')); } catch (_) {}
         }
-        history = history.filter((h) => h && h.id !== s.id);
+        history = history.filter((h) => h && h.id !== id);
         saveHistory();
         return jsonOk(res, { removed: true });
     });
@@ -340,11 +346,13 @@ function attachEspTalk(app, opts) {
     app.get('/api/admin/esp/talk/audio/:id/:track', requireAdmin, (req, res) => {
         const s = sessionOf(req.params.id);
         const track = String(req.params.track || '');
-        if (!s || !['admin', 'esp'].includes(track) || !s.files[track]
-            || !fs.existsSync(s.files[track])) return res.status(404).end();
+        // 历史记录是 publicSession 的纯数据对象，没有 files 字段；按 id 与 track 还原文件路径。
+        const file = path.join(root, s ? s.id + '_' + track + '.wav' : '');
+        if (!s || !ID.test(s.id) || !['admin', 'esp'].includes(track) || !fs.existsSync(file))
+            return res.status(404).end();
         res.setHeader('Cache-Control', 'no-store');
         res.type('audio/wav');
-        return res.sendFile(s.files[track]);
+        return res.sendFile(file);
     });
 
     // ---- 设备接口 ----
@@ -436,7 +444,62 @@ function attachEspTalk(app, opts) {
         return jsonOk(res, { accepted: true });
     });
 
-    return { talkFor, sessions, endSession };
+    // 浏览器上行 WebSocket：后台目前是 HTTP/1.1 明文，Chrome/Edge 会直接拒绝
+    // body 为 ReadableStream 的 fetch（TypeError: Failed to fetch，请求甚至不会发出），
+    // 因此改用同端口 WS 二进制帧传输 16k/mono/16bit PCM，固件与现有 WS 网关均不动。
+    function attachWs(httpServer, wsPath) {
+        if (!httpServer || !wsPath) return null;
+        const { WebSocketServer } = require('ws');
+        const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+        httpServer.on('upgrade', (request, socket, head) => {
+            let url;
+            try { url = new URL(request.url, 'http://localhost'); } catch (_) { return; }
+            if (url.pathname !== wsPath) return;
+            const cookies = {};
+            String(request.headers.cookie || '').split(';').forEach((pair) => {
+                const i = pair.indexOf('=');
+                if (i > 0) {
+                    try { cookies[pair.slice(0, i).trim()] = decodeURIComponent(pair.slice(i + 1).trim()); }
+                    catch (_) {}
+                }
+            });
+            request.cookies = cookies;
+            const admin = typeof adminOf === 'function' ? adminOf(request) : null;
+            const s = sessionOf(String(url.searchParams.get('sessionId') || ''));
+            if (!admin || !s || s.ended || s.state !== 'active') {
+                socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+                return;
+            }
+            wss.handleUpgrade(request, socket, head, (ws) => {
+                wss.emit('connection', ws, request, s);
+            });
+        });
+        wss.on('connection', (ws, request, s) => {
+            ws.binaryType = 'nodebuffer';
+            if (s.adminUpWs && s.adminUpWs !== ws) {
+                try { s.adminUpWs.close(4001, 'replaced'); } catch (_) {}
+            }
+            s.adminUpWs = ws;
+            s.stats.lastAdminUpAt = Date.now();
+            log('[esp-talk] admin ws connected device=' + s.deviceId + ' id=' + s.id);
+            ws.on('message', (data, isBinary) => {
+                if (!isBinary || s.ended) return;
+                const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                pushQueue(s, 'toEsp', buf, 'browserDrop');
+                writePcm(s, 'admin', buf);
+                s.stats.lastAdminUpAt = Date.now();
+            });
+            ws.on('close', () => {
+                if (s.adminUpWs === ws) s.adminUpWs = null;
+                if (!s.ended) endSession(s, '后台麦克风已停止');
+            });
+            ws.on('error', () => {});
+        });
+        return wss;
+    }
+
+    return { talkFor, sessions, endSession, attachWs };
 }
 
 module.exports = { attachEspTalk };
