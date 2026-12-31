@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.07";
+static const char *APP_VER             = "oled-12.08";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -10458,6 +10458,7 @@ static void callTalkNetService() {
   static int16_t wsUpPcm[800];       // WS 上行单次最多 5 帧
   static uint8_t wsUpBuf[420];
   static uint32_t wsUpPaceAt = 0, wsUpLastSend = 0, wsUpSentStat = 0, wsUpEagainStat = 0, wsUpStatAt = 0;
+  static uint32_t wsUpCredit10 = 0, wsUpTickAt = 0;   // 上行节拍按 1/10 字节累积，避免整拍截断丢额度
   static int32_t wsUpAdpcmPred = 0, wsUpAdpcmIdx = 0;
 
   auto parseHost = [&](String &hostname, uint16_t &port, String &prefix) -> bool {
@@ -10543,16 +10544,20 @@ static void callTalkNetService() {
       talkWsLastRxAt = 0;
       talkWsDownLen = 0;
       wsUpPaceAt = 0; wsUpLastSend = 0; wsUpSentStat = wsUpEagainStat = 0; wsUpStatAt = 0;
+      wsUpCredit10 = 0; wsUpTickAt = 0;
       wsUpAdpcmPred = 0; wsUpAdpcmIdx = 0;
     }
     if (talkWsStarted) talkWsClient.loop();
     if (talkTransport == 1) {
       if (talkWsConnected) {
         const uint32_t nowWs = millis();
-        if (!wsUpPaceAt) wsUpPaceAt = nowWs;
-        uint32_t budget = (nowWs - wsUpPaceAt) * 83 / 10;
-        if (budget > 830) budget = 830;
-        uint32_t maxFrames = budget / 83;
+        if (!wsUpTickAt) { wsUpTickAt = nowWs; wsUpCredit10 = 0; }
+        uint32_t dt = nowWs - wsUpTickAt;
+        wsUpTickAt = nowWs;
+        if (dt > 200) dt = 200;
+        wsUpCredit10 += dt * 83;          // 8.3 B/ms，放大 10 倍按整数累积
+        if (wsUpCredit10 > 8300) wsUpCredit10 = 8300;   // 最多补 100ms
+        uint32_t maxFrames = wsUpCredit10 / 830;
         if (maxFrames > 5) maxFrames = 5;
         if (maxFrames) {
           uint32_t frames = 0;
@@ -10581,6 +10586,7 @@ static void callTalkNetService() {
               pos += 83;
             }
             if (talkWsClient.sendBIN(wsUpBuf, pos)) {
+              wsUpCredit10 -= (pos / 83) * 830;
               wsUpPaceAt = nowWs;
               wsUpLastSend = nowWs;
               wsUpSentStat += pos;

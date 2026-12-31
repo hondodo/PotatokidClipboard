@@ -235,37 +235,62 @@ function attachEspTalk(app, opts) {
             // 恒定 1x 时钟输出：按 ms 浮点累积取整，每拍最多 80ms 额度，绝不整块突发；
             // 不足部分按差额补静音（ADPCM 全零帧解码恒 0），保证对端收到均匀连续流。
             const debt = (s.clockDebt[dir] || 0) + Math.min(100, now - prev) * rate;
-            let target = Math.floor(debt);
-            s.clockDebt[dir] = Math.max(0, debt - target);
-            target = Math.max(0, Math.min(target, adpcm ? 640 : CHUNK_BYTES * 4));
-            if (!adpcm) target -= target % 2;
+            // ADPCM 下行必须整帧输出（83B/帧）：半帧或零散字节补静音会让设备端
+            // 后续所有 83B 帧永久错位，解码成满幅噪音。所以按整帧累积额度、整帧补静音。
+            let target;
+            if (adpcm) {
+                const frameBytes = ADPCM.FRAME_WIRE_BYTES;
+                let framesDue = Math.floor(debt / frameBytes);
+                if (framesDue > 7) framesDue = 7;
+                target = framesDue * frameBytes;
+                s.clockDebt[dir] = Math.max(0, debt - target);
+            } else {
+                target = Math.floor(debt);
+                s.clockDebt[dir] = Math.max(0, debt - target);
+                target = Math.max(0, Math.min(target, CHUNK_BYTES * 4));
+                target -= target % 2;
+            }
             let wrote = 0;
             while (wrote < target && wireQ.items.length && res.writableLength < RES_HIGH_WATER) {
                 const head = wireQ.items[0];
                 const need = target - wrote;
-                let take;
                 if (head.length <= need) {
-                    take = head.length;
+                    const take = head.length;
                     wireQ.items.shift();
                     wireQ.bytes -= take;
                     res.write(head);
+                    wrote += take;
+                    s.stats[dir + 'Bytes'] += take;
+                    s.stats[dir + 'Chunks']++;
+                } else if (adpcm) {
+                    break;   // ADPCM 绝不拆帧输出
                 } else {
-                    take = adpcm ? need : (need & ~1);
+                    const take = need & ~1;
                     if (take <= 0) break;
                     res.write(head.subarray(0, take));
                     wireQ.items[0] = head.subarray(take);
                     wireQ.bytes -= take;
+                    wrote += take;
+                    s.stats[dir + 'Bytes'] += take;
+                    s.stats[dir + 'Chunks']++;
                 }
-                wrote += take;
-                s.stats[dir + 'Bytes'] += take;
-                s.stats[dir + 'Chunks']++;
             }
-            const pad = target - wrote;
-            if (pad >= 1 && res.writableLength < RES_HIGH_WATER / 2) {
-                res.write(pad <= silence.length ? silence.subarray(0, pad) : Buffer.alloc(pad));
-                s.stats.silenceChunks++;
-                s.stats[dir + 'Bytes'] += pad;
-                s.stats[dir + 'Chunks']++;
+            if (adpcm) {
+                while (wrote < target && res.writableLength < RES_HIGH_WATER / 2) {
+                    res.write(silence);
+                    wrote += silence.length;
+                    s.stats.silenceChunks++;
+                    s.stats[dir + 'Bytes'] += silence.length;
+                    s.stats[dir + 'Chunks']++;
+                }
+            } else {
+                const pad = target - wrote;
+                if (pad >= 1 && res.writableLength < RES_HIGH_WATER / 2) {
+                    res.write(pad <= silence.length ? silence.subarray(0, pad) : Buffer.alloc(pad));
+                    s.stats.silenceChunks++;
+                    s.stats[dir + 'Bytes'] += pad;
+                    s.stats[dir + 'Chunks']++;
+                }
             }
             s.padDebt[dir] = 0;   // 每拍已按 1x 输出完毕，不累积欠账造成下一拍突发
             if (dir === 'down') s.stats.lastEspDownAt = Date.now();
