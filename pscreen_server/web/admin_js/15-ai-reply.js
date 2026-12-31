@@ -1451,20 +1451,23 @@
             const view = new DataView(buf.buffer, buf.byteOffset, usable);
             const audio = ctx.createBuffer(1, frames, 16000);
             const ch = audio.getChannelData(0);
-            let sum = 0, peak = 0, zc = 0, prev = 0;
+            let sum = 0, sumRaw = 0, dSq = 0, peak = 0, zc = 0, prev = 0;
             for (let i = 0; i < frames; i++) {
               const raw = view.getInt16(i * 2, true);
               const v = raw / 32768;
-              ch[i] = v; sum += v * v;
+              ch[i] = v; sum += v * v; sumRaw += raw * raw;
               const av = Math.abs(raw);
               if (av > peak) peak = av;
               if (i && ((raw >= 0) !== (prev >= 0))) zc++;
+              const d = raw - prev; dSq += d * d;
               prev = raw;
             }
-            // 刺耳高频爆音保护：ESP 双 I2S 并发采集偶发满幅近 Nyquist 坏帧（zcr≈0.5、peak≈32767），
-            // 语音/环境声 zcr 通常 <0.2，命中即整块静音，避免网页播放刺耳伤耳。
+            // 刺耳高频爆音保护：ESP 双 I2S 并发采集偶发满幅近 Nyquist 坏帧（hf≈1.4、peak≈32767）。
+            // 语音/440Hz 测试音 hf 通常 <0.3，用高频差分能量比 + 峰值判定，不受低频声音掩盖，
+            // 命中即整块静音，避免网页播放刺耳伤耳。
             const zcr = frames > 1 ? zc / (frames - 1) : 0;
-            if (peak > 12000 && zcr > 0.35) {
+            const hf = sumRaw > 0 ? Math.sqrt(dSq / frames) / Math.sqrt(sumRaw / frames) : 0;
+            if (peak > 12000 && (hf > 0.8 || zcr > 0.35)) {
               ch.fill(0);
               espTalkMeter('esp-talk-bar-down', 0);
             } else {

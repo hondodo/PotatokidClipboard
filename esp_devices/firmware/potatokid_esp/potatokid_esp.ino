@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.95";
+static const char *APP_VER             = "oled-9.96";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9825,15 +9825,22 @@ static void callTalkStep() {
         // 会在网页端形成一阵一阵刺耳爆音。语音/环境声 zcr 通常 <0.2，命中即整块静音。
         {
           uint32_t pk = 0, zc = 0;
+          uint64_t sq = 0, dSq = 0;
           int16_t prev = 0;
           for (uint32_t i = 0; i < callTestChunk; i++) {
             const int16_t v = callOutChunk[i];
             const uint32_t av = v < 0 ? (uint32_t)(-v) : (uint32_t)v;
             if (av > pk) pk = av;
             if (i && ((v >= 0) != (prev >= 0))) zc++;
+            const int32_t d = (int32_t)v - (int32_t)prev;
+            sq += (uint64_t)av * (uint64_t)av;
+            dSq += (uint64_t)d * d;
             prev = v;
           }
-          if (pk > 18000 && callTestChunk > 1 && zc * 100 > (callTestChunk - 1) * 35) {
+          // hf = 一阶差分能量 / 信号能量：440Hz 约 0.17、语音 <0.3、满幅爆音 >1.2；
+          // 用 hf 补足 zcr，避免下行有低频声音时把坏帧的过零率拉低而漏检。
+          const float hf = sq ? sqrtf((float)dSq / callTestChunk) / sqrtf((float)sq / callTestChunk) : 0.0f;
+          if (pk > 18000 && (hf > 0.8f || (callTestChunk > 1 && zc * 100 > (callTestChunk - 1) * 35))) {
             memset(callOutChunk, 0, callTestChunk * 2);
             callTalkSpikeBlocks++;
           }
