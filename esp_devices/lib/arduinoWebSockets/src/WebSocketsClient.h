@@ -113,6 +113,9 @@ class WebSocketsClient : protected WebSockets {
     void disableHeartbeat();
 
     bool isConnected(void);
+    // potatokid：返回底层 TCP 当前可读字节数，供上层在有积压时连续 loop() 追赶，
+    // 避免每轮只处理一帧 WS 消息（音频下行 20ms/帧）而消费慢于服务端产出。
+    int bufferedData(void);
     String getUrl(void);
 
   protected:

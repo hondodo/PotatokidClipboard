@@ -493,6 +493,13 @@ bool WebSocketsClient::isConnected(void) {
     return (_client.status == WSC_CONNECTED);
 }
 
+int WebSocketsClient::bufferedData(void) {
+    if(!_client.tcp) {
+        return 0;
+    }
+    return _client.tcp->available();
+}
+
 /**
  * RFC 6455
  * get the full URL/URI of the connection

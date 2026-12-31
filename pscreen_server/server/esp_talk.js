@@ -169,7 +169,8 @@ function attachEspTalk(app, opts) {
             + ' reason=' + s.reason + ' durationMs=' + s.durationMs
             + ' downBytes=' + s.stats.downBytes + ' upBytes=' + s.stats.upBytes
             + ' realUpBytes=' + (s.stats.realUpBytes || 0)
-            + ' espDrop=' + s.stats.espDrop + ' browserDrop=' + s.stats.browserDrop);
+            + ' espDrop=' + s.stats.espDrop + ' browserDrop=' + s.stats.browserDrop
+            + ' adminDrop=' + (s.stats.adminDrop || 0));
     }
     function tick(s) {
         if (!s || s.ended) return;
@@ -244,6 +245,13 @@ function attachEspTalk(app, opts) {
                 if (framesDue > 7) framesDue = 7;
                 target = framesDue * frameBytes;
                 s.clockDebt[dir] = Math.max(0, debt - target);
+                // 积压追赶：设备侧偶发阻塞（心跳 wsCall 等）会让 downWire 留下整帧积压；
+                // 只按 1x 输出会让延迟永久保留、设备 streamRing 补不满（欠载断音）。
+                // socket 有空间时允许每拍额外追赶（最多 100 帧 = 1s，设备 ring 8s 可吸收）。
+                if (s.downWire.bytes > target) {
+                    const extra = Math.min(s.downWire.bytes - target, frameBytes * 100);
+                    target += extra - (extra % frameBytes);
+                }
             } else {
                 target = Math.floor(debt);
                 s.clockDebt[dir] = Math.max(0, debt - target);
@@ -321,7 +329,7 @@ function attachEspTalk(app, opts) {
                         + ' total=' + s.stats.adpcmBurstFrames);
                 }
             }
-            pushQueue(s, 'toAdmin', pcm, 'espDrop');
+            pushQueue(s, 'toAdmin', pcm, 'adminDrop');
             writePcm(s, 'esp', pcm);
             s.stats.realUpBytes += ADPCM.FRAME_WIRE_BYTES;
         }
@@ -376,7 +384,7 @@ function attachEspTalk(app, opts) {
             files: { admin: adminPath, esp: espPath },
             stats: {
                 downBytes: 0, upBytes: 0, realUpBytes: 0, downChunks: 0, upChunks: 0,
-                espDrop: 0, browserDrop: 0, silenceChunks: 0, linkResets: 0,
+                espDrop: 0, browserDrop: 0, adminDrop: 0, silenceChunks: 0, linkResets: 0,
                 lastEspDownAt: Date.now(), lastEspUpAt: Date.now(), lastAdminUpAt: Date.now(),
             },
             timer: null, downTimer: null,
@@ -613,13 +621,13 @@ function attachEspTalk(app, opts) {
                                 + ' total=' + s.stats.adpcmBurstFrames);
                         }
                     }
-                    pushQueue(s, 'toAdmin', pcm, 'espDrop');
+                    pushQueue(s, 'toAdmin', pcm, 'adminDrop');
                     writePcm(s, 'esp', pcm);
                     s.stats.realUpBytes += ADPCM.FRAME_WIRE_BYTES;
                 }
                 if (!n) return;
             } else {
-                pushQueue(s, 'toAdmin', buf, 'espDrop');
+                pushQueue(s, 'toAdmin', buf, 'adminDrop');
                 writePcm(s, 'esp', buf);
                 s.stats.realUpBytes += buf.length;
             }

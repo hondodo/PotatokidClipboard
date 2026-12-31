@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.08";
+static const char *APP_VER             = "oled-12.09";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -10547,7 +10547,15 @@ static void callTalkNetService() {
       wsUpCredit10 = 0; wsUpTickAt = 0;
       wsUpAdpcmPred = 0; wsUpAdpcmIdx = 0;
     }
-    if (talkWsStarted) talkWsClient.loop();
+    if (talkWsStarted) {
+      // oled-12.09：下行 20ms/帧（166B=2 个 ADPCM 帧）。talkWsClient.loop() 无数据时会阻塞
+      // 等下一帧（锁步），有积压时则立即返回；这里把已到达的帧连续处理完，防止 netTask
+      // 每轮只消费一帧、慢于服务端产出导致 TCP 积压 + streamRing 欠载（听不清/断续）。
+      for (int guard = 0; guard < 24; guard++) {
+        talkWsClient.loop();
+        if (talkWsClient.bufferedData() <= 0) break;
+      }
+    }
     if (talkTransport == 1) {
       if (talkWsConnected) {
         const uint32_t nowWs = millis();
@@ -11014,8 +11022,10 @@ void netTask(void *) {
       if (snap.valid || snap.fwKnown) publishSnapshot(snap);
       netBusy = false;
     }
-    // oled-10.01：对讲期间 20ms 轮询（与上行 1x 节拍一致），平时仍 200ms 省电。
-    vTaskDelay(pdMS_TO_TICKS(callTalkActive ? 20 : 200));
+    // oled-12.09：对讲期间 4ms（原 20ms 与下行 20ms 帧间隔持平，加上每轮其它耗时会让
+    // 设备消费慢于服务端产出，TCP 积压、streamRing 欠载 13% 断音）；4ms 下 loop() 阻塞
+    // 等待下一帧保持锁步，积压时每轮立即返回快速追赶。平时仍 200ms 省电。
+    vTaskDelay(pdMS_TO_TICKS(callTalkActive ? 4 : 200));
   }
 }
 
