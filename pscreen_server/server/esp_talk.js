@@ -245,11 +245,13 @@ function attachEspTalk(app, opts) {
                 if (framesDue > 7) framesDue = 7;
                 target = framesDue * frameBytes;
                 s.clockDebt[dir] = Math.max(0, debt - target);
-                // 积压追赶：设备侧偶发阻塞（心跳 wsCall 等）会让 downWire 留下整帧积压；
+                // 积压追赶：设备侧偶发阻塞（心跳 wsCall 等）会在 downWire 留下整帧积压；
                 // 只按 1x 输出会让延迟永久保留、设备 streamRing 补不满（欠载断音）。
-                // socket 有空间时允许每拍额外追赶（最多 100 帧 = 1s，设备 ring 8s 可吸收）。
-                if (s.downWire.bytes > target) {
-                    const extra = Math.min(s.downWire.bytes - target, frameBytes * 100);
+                // 只在明显积压（> 24 帧 = 240ms）时把多余帧补发掉并保留 4 帧抖动余量：
+                // 绝不能把刚到的 20ms 成批帧立刻抽干，否则 1x 时钟下一拍无帧可发会插静音。
+                const keep = frameBytes * 4;
+                if (s.downWire.bytes > target + keep + frameBytes * 20) {
+                    const extra = Math.min(s.downWire.bytes - target - keep, frameBytes * 100);
                     target += extra - (extra % frameBytes);
                 }
             } else {
