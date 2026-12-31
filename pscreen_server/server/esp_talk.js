@@ -176,8 +176,8 @@ function attachEspTalk(app, opts) {
             // 下行 TCP 同时背压（browserDrop 积压）。2s 无真实上行就主动切断双向流
             // 触发设备 closeDown/closeUp 800ms 后重连，不等链路自然恢复几十秒。
             // 不刷新 lastEspUpAt，保证真断线仍由 LINK_LOST_MS 兜底挂断。
-            if (s.startedAt && now - s.stats.lastEspUpAt > 2000
-                && now - (s.linkResetAt || 0) > 3000) resetEspLinks(s, now - s.stats.lastEspUpAt);
+            if (s.startedAt && now - s.stats.lastEspUpAt > 1200
+                && now - (s.linkResetAt || 0) > 1500) resetEspLinks(s, now - s.stats.lastEspUpAt);
         }
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
@@ -197,7 +197,7 @@ function attachEspTalk(app, opts) {
             + ' realUpBytes=' + (s.stats.realUpBytes || 0));
     }
     function linkResetGrace(s) {
-        return !!(s.linkResetAt && Date.now() - s.linkResetAt < 3000);
+        return !!(s.linkResetAt && Date.now() - s.linkResetAt < 2000);
     }
     function pump(res, q, s, dir) {
         if (!res || res.writableEnded || s.ended) return;
