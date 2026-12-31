@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.83";
+static const char *APP_VER             = "oled-9.84";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9204,9 +9204,9 @@ static void callTestCleanup() {
 
 static void callTestFinish(const char *reason) {
   if (!callTestActive) return;
-  espEvent("[call] finish reason=%s frames=%u/%u ms=%u heap=%u psram=%u",
+  espEvent("[call] finish reason=%s frames=%u/%u ref=%u ms=%u heap=%u psram=%u",
            reason, (unsigned)callCapFrames, (unsigned)callTargetFrames,
-           (unsigned)(millis() - callTestStartMs),
+           (unsigned)callRefWritten, (unsigned)(millis() - callTestStartMs),
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   callTestActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
   if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
@@ -9356,9 +9356,10 @@ static void callTestStep() {
       callTestHpX = x;
       callTestHpY = y;
       int16_t micSample = audioProcessSample((int16_t)y);
-      // 用「已采帧总数 - 参考延迟」对齐：写 DMA 领先实际出声约 90ms，
-      // 麦克风 readBytes 又滞后约 90ms，故默认 170ms（后台可调 0~600ms）。
-      int64_t refIdx = (int64_t)callMicFrames - delayFrames;
+      // 参考环从「测试音开播」才计数，麦克风从「开麦」就计数，两者起点相差测试音下载时间；
+      // 必须以已写入参考帧数 written 为基准回退延迟：TX DMA 领先出声约 90ms，
+      // RX DMA 又滞后约 90ms，故默认 170ms（后台可调 0~600ms）。
+      int64_t refIdx = (int64_t)written - delayFrames;
       int16_t refSample = 0;
       if (ring && refIdx >= 0 && (uint64_t)refIdx < written && (written - (uint64_t)refIdx) <= CALL_REF_CAP) {
         refSample = ring[refIdx & (CALL_REF_CAP - 1)];
