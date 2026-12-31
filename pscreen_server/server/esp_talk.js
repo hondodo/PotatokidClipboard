@@ -172,37 +172,16 @@ function attachEspTalk(app, opts) {
             if (s.startedAt && now - s.startedAt > MAX_TALK_MS) return endSession(s, '达到最长通话时长 5 分钟');
             if (now - s.stats.lastEspDownAt > LINK_LOST_MS) return endSession(s, '设备下行链路中断', 'failed');
             if (now - s.stats.lastEspUpAt > LINK_LOST_MS) return endSession(s, '设备上行链路中断', 'failed');
-            // 链路拥塞/假连接自愈：设备仍往 lwIP 缓冲写但服务端收不到真实上行，
-            // 下行 TCP 同时背压（browserDrop 积压）。1.2s 无真实上行就主动切断双向流
-            // 触发设备重连；连续失败按指数退避拉长间隔，避免公网黑洞时每 1.5s 反复
-            // destroy 形成重连风暴、把设备推入 send-err 循环。
-            // 不刷新 lastEspUpAt，保证真断线仍由 LINK_LOST_MS 兜底挂断。
-            if (s.startedAt && now - s.stats.lastEspUpAt > 1200
-                && now - (s.linkResetAt || 0) > (s.linkResetGap || 1200)) resetEspLinks(s, now - s.stats.lastEspUpAt);
+            // 链路黑洞时固件自行检测下行停滞并双向重连；服务端不再主动 destroy
+            // 双向流（会与设备重连竞态、形成重连风暴）。这里只给断开的连接留 5s
+            // 重连宽限，超时或最后数据超过 LINK_LOST_MS 才判真断线。
+            if (!s.espDown && s.espDownClosedAt && now - s.espDownClosedAt > 5000)
+                return endSession(s, '设备下行链路中断', 'failed');
+            if (!s.espUp && s.espUpClosedAt && now - s.espUpClosedAt > 5000)
+                return endSession(s, '设备上行链路中断', 'failed');
         }
         // 上行（设备→浏览器）维持 20ms/640B；下行由 4ms 细节拍独立泵送，见 start。
         pump(s.adminDown, s.toAdmin, s, 'up');
-    }
-    function resetEspLinks(s, stallMs) {
-        s.linkResetAt = Date.now();
-        s.linkResetStreak = (s.linkResetStreak || 0) + 1;
-        s.linkResetGap = Math.min(8000, Math.round(1200 * Math.pow(1.6, s.linkResetStreak - 1)));
-        s.stats.linkResets = (s.stats.linkResets || 0) + 1;
-        const up = s.espUp, down = s.espDown;
-        s.espUp = null; s.espDown = null;
-        // 丢弃重连期间积压的旧浏览器音频，避免重连后一次性灌入数秒过期声音。
-        s.toEsp.items.length = 0; s.toEsp.bytes = 0;
-        s.padDebt.down = 0; s.clockAt.down = 0;
-        try { if (up) up.destroy(); } catch (_) {}
-        try { if (down) down.destroy(); } catch (_) {}
-        log('[esp-talk] link reset device=' + s.deviceId + ' id=' + s.id + ' stallMs=' + stallMs
-            + ' resets=' + s.stats.linkResets + ' gapMs=' + s.linkResetGap
-            + ' up=' + !!up + ' down=' + !!down
-            + ' downBytes=' + s.stats.downBytes
-            + ' realUpBytes=' + (s.stats.realUpBytes || 0));
-    }
-    function linkResetGrace(s) {
-        return !!(s.linkResetAt && Date.now() - s.linkResetAt < 2000);
     }
     function pump(res, q, s, dir) {
         if (!res || res.writableEnded || s.ended) return;
@@ -290,7 +269,7 @@ function attachEspTalk(app, opts) {
         const s = {
             id, token, deviceId: device, state: 'ringing', aec, delayMs,
             createdAt: Date.now(), claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
-            reason: '', ended: false, linkResetAt: 0, linkResetGap: 1200, linkResetStreak: 0,
+            reason: '', ended: false, espDownClosedAt: 0, espUpClosedAt: 0,
             toEsp: { items: [], bytes: 0 }, toAdmin: { items: [], bytes: 0 },
             espDown: null, adminDown: null, espUp: null, adminUp: null, adminUpWs: null,
             fd: { admin: null, esp: null }, pcmBytes: { admin: 0, esp: 0 },
@@ -445,18 +424,24 @@ function attachEspTalk(app, opts) {
         const device = safeDeviceId(String((req.query || {}).deviceId || ''));
         const token = String((req.query || {}).token || '');
         const s = sessions.get(device);
-        if (!s || s.ended || s.state !== 'active' || s.token !== token) return res.status(403).end();
+        if (!s || s.ended || s.state !== 'active' || s.token !== token) {
+            log('[esp-talk] down 403 device=' + device + ' active=' + !!s + '/' + (s && s.state)
+                + ' tokenMatch=' + (s && s.token === token));
+            return res.status(403).end();
+        }
         res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Cache-Control': 'no-store, no-transform',
             'X-Accel-Buffering': 'no',
         });
         s.espDown = res;
+        s.espDownClosedAt = 0;
         s.stats.lastEspDownAt = Date.now();
         res.on('close', () => {
-            if (s.espDown === res) s.espDown = null;
-            if (linkResetGrace(s)) return;   // 主动重连，不算链路故障
-            if (!s.ended) endSession(s, '设备下行断开', 'failed');
+            if (s.espDown === res) {
+                s.espDown = null;
+                s.espDownClosedAt = Date.now();   // 留 5s 给设备重连，不立即判故障
+            }
         });
         pump(res, s.toEsp, s, 'down');
     });
@@ -466,9 +451,14 @@ function attachEspTalk(app, opts) {
         const device = safeDeviceId(String((req.query || {}).deviceId || ''));
         const token = String((req.query || {}).token || '');
         const s = sessions.get(device);
-        if (!s || s.ended || s.state !== 'active' || s.token !== token) return res.status(403).end();
+        if (!s || s.ended || s.state !== 'active' || s.token !== token) {
+            log('[esp-talk] up 403 device=' + device + ' active=' + !!s + '/' + (s && s.state)
+                + ' tokenMatch=' + (s && s.token === token));
+            return res.status(403).end();
+        }
         req._talkDone = false;
         s.espUp = req;
+        s.espUpClosedAt = 0;
         req.on('data', (chunk) => {
             if (s.ended || req._talkDone) return;
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -486,14 +476,18 @@ function attachEspTalk(app, opts) {
         };
         req.on('end', () => {
             req._talkDone = true;
-            if (s.espUp === req) s.espUp = null;
+            if (s.espUp === req) {
+                s.espUp = null;
+                s.espUpClosedAt = Date.now();   // 留 5s 给设备重连，不立即判上行结束
+            }
             reply();
-            if (linkResetGrace(s)) return;   // 主动重连，不算上行结束
-            if (!s.ended) endSession(s, '设备上行结束');
         });
         req.on('error', () => {
             req._talkDone = true;
-            if (s.espUp === req) s.espUp = null;
+            if (s.espUp === req) {
+                s.espUp = null;
+                s.espUpClosedAt = Date.now();
+            }
             reply();
         });
     });

@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-10.03";
+static const char *APP_VER             = "oled-10.04";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -10045,13 +10045,15 @@ static void callTalkNetService() {
         if (c == '\n') chunkState = 0;
       }
     }
-    // oled-10.02：2.5s 无下行数据即主动重连（不再等 8s 才结束通话），
-    // 配合服务端链路自愈；连续 6 次重连仍无数据才判定真断线。
-    if (downOpen && millis() - downLastData > 2500) {
-      if (++downStallStreak >= 6) callTalkFinish("down-stalled");
+    // oled-10.04：1.5s 无下行数据即判定链路黑洞，同时重建上行+下行（两条 TCP
+    // 可能只有一条假死，只重连下行会让上行继续往死连接写）。连续 8 次仍无数据
+    // 才判定真断线。服务端不再主动 destroy，避免双向重连竞态。
+    if (downOpen && millis() - downLastData > 1500) {
+      if (++downStallStreak >= 8) callTalkFinish("down-stalled");
       else {
         espEvent("[talk] down stall streak=%u", (unsigned)downStallStreak);
         closeDown("down-stall");
+        closeUp("down-stall");
       }
     }
   }
