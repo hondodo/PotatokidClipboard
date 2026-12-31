@@ -26,6 +26,7 @@ const CLAIM_TTL_MS = 90000;
 const LINK_LOST_MS = 15000;
 const HISTORY_MAX = 20;
 const SILENCE = Buffer.alloc(CHUNK_BYTES);
+const SILENCE_ADPCM_PCM = Buffer.alloc(ADPCM.FRAME_PCM_BYTES);   // 320B，坏帧静音替换
 
 function wavHeader(dataBytes) {
     const buf = Buffer.alloc(44);
@@ -508,15 +509,39 @@ function attachEspTalk(app, opts) {
         req._talkDone = false;
         s.espUp = req;
         s.espUpClosedAt = 0;
+        // carry 绑定到单条 POST 连接：设备重连时旧 socket 的迟到 data 绝不污染新流的帧对齐
+        let upCarry = Buffer.alloc(0);
         req.on('data', (chunk) => {
-            if (s.ended || req._talkDone) return;
+            if (s.ended || req._talkDone || s.espUp !== req) return;
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             if (adpcm) {
-                const all = Buffer.concat([s.upAdpcmCarry, buf]);
+                const all = Buffer.concat([upCarry, buf]);
                 const n = Math.floor(all.length / ADPCM.FRAME_WIRE_BYTES);
-                s.upAdpcmCarry = n ? all.subarray(n * ADPCM.FRAME_WIRE_BYTES) : all;
+                upCarry = n ? all.subarray(n * ADPCM.FRAME_WIRE_BYTES) : all;
+                s.upAdpcmCarry = upCarry;
                 for (let i = 0; i < n; i++) {
-                    const pcm = ADPCM.decodeFrame(all, undefined, i * ADPCM.FRAME_WIRE_BYTES);
+                    const off = i * ADPCM.FRAME_WIRE_BYTES;
+                    let pcm = ADPCM.decodeFrame(all, undefined, off);
+                    // 与固件 oled-9.95 同标准的满幅近 Nyquist 坏帧保护：ADPCM 偶发帧内发散
+                    // 会产生 peak≈32768/hf>1.3 的刺耳爆音，按整帧静音，避免进入网页与录音。
+                    let pk = 0, sq = 0, dSq = 0, prev = 0;
+                    for (let j = 0; j < 320; j += 2) {
+                        const v = pcm.readInt16LE(j);
+                        const av = Math.abs(v);
+                        if (av > pk) pk = av;
+                        sq += av * av; dSq += (v - prev) * (v - prev); prev = v;
+                    }
+                    const hf = sq ? Math.sqrt(dSq / 160) / Math.sqrt(sq / 160) : 0;
+                    if (pk > 18000 && hf > 0.5) {
+                        pcm = SILENCE_ADPCM_PCM;
+                        s.stats.adpcmBurstFrames = (s.stats.adpcmBurstFrames || 0) + 1;
+                        if (s.stats.adpcmBurstFrames <= 5) {
+                            log('[esp-talk] adpcm burst muted hdr pred=' + all.readInt16LE(off)
+                                + ' idx=' + all[off + 2] + ' chunk=' + buf.length
+                                + ' pk=' + pk + ' hf=' + hf.toFixed(2)
+                                + ' total=' + s.stats.adpcmBurstFrames);
+                        }
+                    }
                     pushQueue(s, 'toAdmin', pcm, 'espDrop');
                     writePcm(s, 'esp', pcm);
                     s.stats.realUpBytes += ADPCM.FRAME_WIRE_BYTES;

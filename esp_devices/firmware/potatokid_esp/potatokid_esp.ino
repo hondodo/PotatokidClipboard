@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-11.01";
+static const char *APP_VER             = "oled-11.02";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -10191,7 +10191,7 @@ static void callTalkNetService() {
         if (frames) {
           uint32_t maxChunks = (budget - sentBytes) / 166;
           if (maxChunks < 1) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
-          if (maxChunks > 2) maxChunks = 2;
+          if (maxChunks > 5) maxChunks = 5;   // 允许追最多 100ms 欠账，避免 netTask 抖动让上行环长期接近满
           if (frames > maxChunks * 320) frames = maxChunks * 320;
           frames -= frames % 160;   // 按 160 帧（1 个 ADPCM 帧）对齐，杜绝消费未发送的 PCM
           if (!frames) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
