@@ -23,6 +23,7 @@ const FFMPEG_ENV = fs.existsSync(path.join(TOOL_ROOT, 'lib'))
 const CLAIM_TTL_MS = 90000;      // 设备领取窗口
 const UPLOAD_TTL_MS = 180000;    // 领取后回传窗口（含 60s 录音+上传）
 const TONE_LIMIT_MS = 45000;     // 电台/上传源 ffmpeg 最长耗时
+const HISTORY_MAX = 30;          // 后台保留最近 30 次测试结果（含双轨 WAV）
 const ID = /^[a-f0-9]{24}$/;
 const TOKEN = /^[a-f0-9]{48}$/;
 const TRACK_MAX_BYTES = 8 * 1024 * 1024;  // 60s 16k mono 16bit = 1.92MB + 44 头
@@ -103,8 +104,41 @@ function attachEspCall(app, opts) {
         machineOf, radioCatalog, log = () => {},
     } = opts;
     const root = path.join(datasDir, 'esp_call');
+    const historyFile = path.join(root, 'history.json');
     const fsync = () => { try { fs.mkdirSync(root, { recursive: true }); } catch (_) {} };
     const jobs = new Map();   // deviceId -> job（每台主机只保留最新一次）
+    let history = [];         // 后台历史记录（含已完成/失败/超时），重启后仍可查与试听
+
+    function deleteAudioFiles(id) {
+        for (const track of ['tone', 'upload', 'raw', 'aec']) {
+            try { fs.unlinkSync(path.join(root, id + '_' + track + '.wav')); } catch (_) {}
+            try { fs.unlinkSync(path.join(root, id + '_upload')); } catch (_) {}
+        }
+    }
+    function loadHistory() {
+        fsync();
+        try {
+            const arr = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
+            history = Array.isArray(arr) ? arr : [];
+        } catch (_) { history = []; }
+    }
+    function saveHistory() {
+        fsync();
+        while (history.length > HISTORY_MAX) {
+            const old = history.pop();
+            if (old && old.id && ID.test(String(old.id))) deleteAudioFiles(old.id);
+        }
+        try { fs.writeFileSync(historyFile, JSON.stringify(history, null, 2)); } catch (_) {}
+    }
+    function upsertHistory(job) {
+        const rec = publicJob(job);
+        const idx = history.findIndex((h) => h && h.id === rec.id);
+        if (idx >= 0) history[idx] = rec;
+        else history.unshift(rec);
+        history.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        saveHistory();
+    }
+    loadHistory();
 
     function jobById(id) {
         if (!ID.test(String(id || ''))) return null;
@@ -119,6 +153,7 @@ function attachEspCall(app, opts) {
                 job.state = 'expired';
                 job.reason = '超时未完成';
                 cleanupTone(job);
+                upsertHistory(job);
             }
         }
     }
@@ -135,6 +170,8 @@ function attachEspCall(app, opts) {
             if (job.files[key]) { try { fs.unlinkSync(job.files[key]); } catch (_) {} }
         }
         if (jobs.get(job.deviceId) === job) jobs.delete(job.deviceId);
+        history = history.filter((h) => h && h.id !== job.id);
+        saveHistory();
     }
     function callTestFor(deviceId) {
         const job = jobs.get(deviceId);
@@ -172,8 +209,8 @@ function attachEspCall(app, opts) {
             if (!machine || !/^esp/i.test(device) || (machine.role || (machine.espCfg || {}).role) === 'slave')
                 return jsonFail(res, '请选择有效的 ESP 主机');
             const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
-            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 79))
-                return jsonFail(res, '请先等待设备升级至 oled-9.79 或更新版本');
+            if (!ver || Number(ver[1]) < 9 || (Number(ver[1]) === 9 && Number(ver[2]) < 80))
+                return jsonFail(res, '请先等待设备升级至 oled-9.80 或更新版本');
             if (!machine.lastSeen || Date.now() - Number(machine.lastSeen) > 90000)
                 return jsonFail(res, '设备近期未上报，请确认在线后再拨打');
             const sec = Number(body.sec) === 60 ? 60 : 30;
@@ -238,6 +275,7 @@ function attachEspCall(app, opts) {
                 metrics: {}, tracks: {},
             };
             jobs.set(device, job);
+            upsertHistory(job);
             log('[esp-call] queued device=' + device + ' id=' + id + ' sec=' + sec + ' aec=' + aec
                 + ' delayMs=' + delayMs + ' source=' + sourceLabel);
             return jsonOk(res, publicJob(job), '已下发拨打请求，等待设备接听（最多 90 秒）');
@@ -252,6 +290,12 @@ function attachEspCall(app, opts) {
         return jsonOk(res, publicJob(job));
     });
 
+    // 后台历史记录（含已完成/失败/超时/取消，按时间倒序，重启后仍可查与并列试听）。
+    app.get('/api/admin/esp/call-test/history', requireAdmin, (req, res) => {
+        for (const job of jobs.values()) expire(job);
+        return jsonOk(res, { items: history });
+    });
+
     app.post('/api/admin/esp/call-test/cancel', requireAdmin, (req, res) => {
         const job = jobs.get(safeDeviceId(String((req.body || {}).deviceId || '')));
         if (!job) return jsonOk(res, { cancelled: false });
@@ -261,6 +305,7 @@ function attachEspCall(app, opts) {
             job.reason = '后台取消';
             cleanupTone(job);
         }
+        if (active) upsertHistory(job);
         if (!active || (req.body || {}).clear === true) removeJob(job);
         return jsonOk(res, { cancelled: active });
     });
@@ -284,6 +329,7 @@ function attachEspCall(app, opts) {
         if (job.state !== 'queued' || !job.files.tone || !fs.existsSync(job.files.tone)) return res.end('');
         job.state = 'claimed';
         job.claimedAt = Date.now();
+        upsertHistory(job);
         const tone = '/api/device/esp/call-test/tone/' + job.id + '.wav?token=' + token;
         log('[esp-call] claimed device=' + device + ' id=' + job.id + ' queueMs=' + (job.claimedAt - job.createdAt));
         return res.end('calltest|' + tone + '|' + job.sec + '|' + (job.aec ? 1 : 0) + '|' + job.delayMs);
@@ -338,9 +384,10 @@ function attachEspCall(app, opts) {
                     aecMode: String(req.query.aecMode || ''),
                     aecMs: Number(req.query.aecMs) || 0,
                 };
-                delete r._rms;
+                if (r) delete r._rms;
                 if (a) delete a._rms;
             }
+            upsertHistory(job);
             log('[esp-call] upload device=' + device + ' id=' + job.id + ' track=' + track
                 + ' bytes=' + buf.length + ' rms=' + st.rmsDbfs + 'dBFS state=' + job.state);
             return jsonOk(res, { accepted: true, state: job.state, metrics: job.metrics });
@@ -358,6 +405,7 @@ function attachEspCall(app, opts) {
             job.finishedAt = Date.now();
             job.reason = String((req.body || {}).reason || '设备端异常').slice(0, 200);
             cleanupTone(job);
+            upsertHistory(job);
             log('[esp-call] failed device=' + job.deviceId + ' id=' + job.id + ' reason=' + job.reason);
         }
         return jsonOk(res, { accepted: true });

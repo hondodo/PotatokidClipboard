@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.79";
+static const char *APP_VER             = "oled-9.80";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -9268,17 +9268,6 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
         aec_destroy(callAecH); callAecH = nullptr; callTestChunk = 0;
       }
     }
-    if (callAecH) {
-      callMicChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-      callRefChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-      callOutChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-      if (!callMicChunk || !callRefChunk || !callOutChunk) {
-        aec_destroy(callAecH); callAecH = nullptr;
-        free(callMicChunk); callMicChunk = nullptr;
-        free(callRefChunk); callRefChunk = nullptr;
-        free(callOutChunk); callOutChunk = nullptr;
-      }
-    }
     callTestAecOk = (callAecH != nullptr);
     strncpy(callTestAecMode, callTestAecOk ? "FD_LOW_COST" : "fallback_passthrough",
             sizeof(callTestAecMode) - 1);
@@ -9296,6 +9285,18 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
     strncpy(callTestAecMode, "aec_off", sizeof(callTestAecMode) - 1);
   }
   if (!callTestChunk) callTestChunk = 256;
+  // 分块缓冲无论 AEC 开关都必须分配：callTestStep 始终经分块写双轨 WAV。
+  callMicChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  callRefChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  callOutChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!callMicChunk || !callRefChunk || !callOutChunk) {
+    espEvent("[call] chunk alloc fail heap=%u psram=%u",
+             (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    callTestFailReason = "AEC 分块缓冲分配失败，已安全拒绝";
+    callTestCleanup();
+    callTestDone();
+    return false;
+  }
   strncpy(callTestToneUrl, url.c_str(), sizeof(callTestToneUrl) - 1);
   callTestSec = sec;
   callTestDelayMs = delayMs;
@@ -9313,7 +9314,7 @@ static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t
     callTestFinish("mic-fail");
     return false;
   }
-  AmpJob j;
+  AmpJob j = {};
   j.kind = AMP_BEEP;   // 不触发 speech done / 留言已读 / 应答连播等收尾副作用
   j.type = AMPREQ_DOWNLOAD;
   strncpy(j.id, "calltone", sizeof(j.id) - 1);
@@ -11245,7 +11246,7 @@ void loop() {
       int p2 = p1 >= 0 ? claim.indexOf('|', p1 + 1) : -1;
       int p3 = p2 >= 0 ? claim.indexOf('|', p2 + 1) : -1;
       int p4 = p3 >= 0 ? claim.indexOf('|', p3 + 1) : -1;
-      if (p1 > 9 && p2 > p1 + 1 && p3 > p2 && p4 > p3) {
+      if (p1 >= 9 && p2 > p1 + 1 && p3 > p2 && p4 > p3) {
         String tone = claim.substring(9, p1);
         uint32_t sec = (uint32_t)strtoul(claim.substring(p2 + 1, p3).c_str(), nullptr, 10);
         bool useAec = claim.substring(p3 + 1, p4) == "1";

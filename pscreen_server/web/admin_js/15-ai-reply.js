@@ -1216,6 +1216,44 @@
       if (raw) { raw.src = job.rawUrl ? job.rawUrl + '?t=' + (job.finishedAt || Date.now()) : ''; raw.style.display = job.rawUrl ? '' : 'none'; }
       if (aec) { aec.src = job.aecUrl ? job.aecUrl + '?t=' + (job.finishedAt || Date.now()) : ''; aec.style.display = job.aecUrl ? '' : 'none'; }
     };
+    const espCallLoadHistory = async () => {
+      const box = $('esp-call-history-list');
+      if (!box) return;
+      const status = $('esp-call-history-status');
+      try {
+        const res = await api('/api/admin/esp/call-test/history');
+        const items = Array.isArray(res && res.items) ? res.items : [];
+        if (status) status.textContent = '保留最近 30 条（含双轨录音与指标），重启服务后仍可查';
+        const stateText = { queued: '等待接听', claimed: '已接听', playing: '回传中',
+          done: '完成', failed: '失败', expired: '超时未完成', cancelled: '已取消' };
+        const db = (v, unit) => (typeof v === 'number' ? v + unit : '—');
+        box.innerHTML = items.length ? items.map((j) => {
+          const m = j.metrics || {};
+          const when = j.createdAt ? new Date(j.createdAt).toLocaleString('zh-CN', { hour12: false }) : '—';
+          const audios = [];
+          if (j.rawUrl) audios.push('<label style="display:flex;flex-direction:column;gap:3px">原始录音<audio controls preload="none" src="' + esc(j.rawUrl) + '" style="width:230px;max-width:100%"></audio></label>');
+          if (j.aecUrl) audios.push('<label style="display:flex;flex-direction:column;gap:3px">AEC 后<audio controls preload="none" src="' + esc(j.aecUrl) + '" style="width:230px;max-width:100%"></audio></label>');
+          return '<div style="padding:8px 0;border-bottom:1px solid var(--border)">'
+            + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;font-size:12px">'
+            + '<strong>' + esc(when) + '</strong>'
+            + '<span>设备 ' + esc(j.deviceId || '—') + '</span>'
+            + '<span>' + esc(stateText[j.state] || j.state || '—') + '</span>'
+            + '<span>' + esc(j.sourceLabel || '—') + '</span>'
+            + '<span>' + esc(j.sec || 0) + ' 秒</span>'
+            + '<span>AEC ' + (j.aec ? '开' : '关') + ' / 延迟 ' + esc(j.delayMs || 0) + 'ms</span>'
+            + '<span>抑制 ' + db(m.suppressionDb, ' dB') + '（原始 ' + db(m.rawRmsDbfs, ' dBFS')
+            + ' → AEC ' + db(m.aecRmsDbfs, ' dBFS') + '）</span>'
+            + (m.aecMode ? '<span>' + esc(m.aecMode) + '</span>' : '')
+            + (j.reason ? '<span style="color:var(--danger)">' + esc(j.reason) + '</span>' : '')
+            + '<button class="btn small" type="button" data-esp-call-del="' + esc(j.id || '') + '">删除</button>'
+            + '</div>'
+            + (audios.length ? '<div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:6px">' + audios.join('') + '</div>' : '')
+            + '</div>';
+        }).join('') : '暂无历史记录';
+      } catch (error) {
+        if (status) status.textContent = '历史加载失败：' + error.message;
+      }
+    };
     const espCallLoadSources = async () => {
       try {
         const res = await api('/api/admin/esp/call-test/sources');
@@ -1241,6 +1279,7 @@
           espCallStopPoll();
           espCallStatus(job.state === 'done' ? '测试完成，可并列试听下方两条录音' : '测试未成功：' + (job.reason || job.state));
           espCallShow(job);
+          espCallLoadHistory();
         }
       } catch (error) { espCallStopPoll(); espCallStatus('状态查询失败：' + error.message); }
     };
@@ -1295,6 +1334,7 @@
         espCallStopPoll();
         espCallPoll(device);
         espCallTimer = setInterval(() => espCallPoll(device), 2000);
+        espCallLoadHistory();
         toast('远程拨打请求已下发', 'ok');
       } catch (error) {
         espCallStatus('拨打失败：' + error.message);
@@ -1309,7 +1349,20 @@
         await api('/api/admin/esp/call-test/cancel', { method: 'POST', body: JSON.stringify({ deviceId: device, clear: true }) });
         espCallStatus('已取消/清除');
         const result = $('esp-call-result'); if (result) result.style.display = 'none';
+        espCallLoadHistory();
       } catch (error) { espCallStatus('取消失败：' + error.message); }
+    });
+    $('esp-call-history-reload')?.addEventListener('click', espCallLoadHistory);
+    document.querySelector('.ai-work-nav [data-ai-work="test"]')?.addEventListener('click', () => espCallLoadHistory());
+    $('esp-call-history-list')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-esp-call-del]');
+      if (!btn) return;
+      const id = btn.dataset.espCallDel;
+      if (!id || !window.confirm('删除这条测试记录及其录音文件？')) return;
+      try {
+        await api('/api/admin/esp/call-test/' + encodeURIComponent(id), { method: 'DELETE' });
+        espCallLoadHistory();
+      } catch (error) { toast('删除失败：' + error.message, 'err'); }
     });
     espCallSyncFields();
     $('ai-dev-body')?.addEventListener('click', async (e) => {
