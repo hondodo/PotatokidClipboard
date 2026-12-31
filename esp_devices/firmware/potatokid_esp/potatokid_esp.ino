@@ -31,6 +31,9 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/semphr.h>
+#if __has_include(<freertos/idf_additions.h>)
+#include <freertos/idf_additions.h>   // xTaskCreatePinnedToCoreWithCaps：streamTask 栈放 PSRAM
+#endif
 #include <new>          // placement new：PSRAM 上的对象要显式构造
 #include "minimp3.h"   // MP3 软解（实现在 minimp3_impl.cpp，公共领域库）
 // 乐鑫官方语音前端（esp-sr，随 esp32 core 3.3.12 预编译提供，无需额外装库）
@@ -522,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.03";
+static const char *APP_VER             = "oled-12.04";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -11582,7 +11585,19 @@ void setup() {
 #if defined(CONFIG_IDF_TARGET_ESP32C6)
       created = xTaskCreate(ampStreamTask, "stream", streamStack, nullptr, 1, &streamTaskH);
 #else
+      // oled-12.04：streamTask 栈移入 PSRAM，释放 48KB 内部 DRAM 堆。
+      // 对讲时 heap 从 ~7KB 提升到 ~50KB，避免低堆导致 TCP EAGAIN/tx-stall 与 WS 掉线。
+      // streamTask 只做 HTTP 下载/解码，不碰 NVS/OTA 等 flash 操作，PSRAM 栈安全。
+#if defined(CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+      created = xTaskCreatePinnedToCoreWithCaps(ampStreamTask, "stream", streamStack, nullptr, 1,
+                                                &streamTaskH, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
       created = xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, &streamTaskH, 0);
+#endif
+      if (created != pdPASS) {
+        // PSRAM 栈创建失败时退回内部 RAM 栈，保证播放链路可用
+        created = xTaskCreatePinnedToCore(ampStreamTask, "stream", streamStack, nullptr, 1, &streamTaskH, 0);
+      }
 #endif
       if (created == pdPASS) {
         Serial.printf("[stream] ring %uKB ready, stack %uB\n",

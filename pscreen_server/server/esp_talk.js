@@ -515,7 +515,16 @@ function attachEspTalk(app, opts) {
         s.espUpClosedAt = 0;
         // carry 绑定到单条 POST 连接：设备重连时旧 socket 的迟到 data 绝不污染新流的帧对齐
         let upCarry = Buffer.alloc(0);
+        let upInBytes = 0, upInChunks = 0, upHdrLoggedAt = 0;
+        log('[esp-talk] up open device=' + device + ' id=' + s.id + ' enc=' + (adpcm ? 'adpcm' : 'pcm')
+            + ' ce=' + req.headers['content-length'] + ' te=' + req.headers['transfer-encoding']);
         req.on('data', (chunk) => {
+            upInBytes += chunk.length; upInChunks++;
+            const nowLog = Date.now();
+            if (!upHdrLoggedAt || nowLog - upHdrLoggedAt >= 2000) {
+                upHdrLoggedAt = nowLog;
+                log('[esp-talk] up data device=' + device + ' chunks=' + upInChunks + ' bytes=' + upInBytes);
+            }
             if (s.ended || req._talkDone || s.espUp !== req) return;
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             if (adpcm) {
@@ -567,13 +576,22 @@ function attachEspTalk(app, opts) {
         };
         req.on('end', () => {
             req._talkDone = true;
+            log('[esp-talk] up end device=' + device + ' bytes=' + upInBytes + ' chunks=' + upInChunks);
             if (s.espUp === req) {
                 s.espUp = null;
                 s.espUpClosedAt = Date.now();   // 留 5s 给设备重连，不立即判上行结束
             }
             reply();
         });
-        req.on('error', () => {
+        req.on('aborted', () => {
+            log('[esp-talk] up aborted device=' + device + ' bytes=' + upInBytes + ' chunks=' + upInChunks);
+        });
+        req.on('close', () => {
+            log('[esp-talk] up close device=' + device + ' bytes=' + upInBytes + ' chunks=' + upInChunks
+                + ' done=' + req._talkDone + ' same=' + (s.espUp === req));
+        });
+        req.on('error', (err) => {
+            log('[esp-talk] up error device=' + device + ' msg=' + (err && err.message || err) + ' bytes=' + upInBytes);
             req._talkDone = true;
             if (s.espUp === req) {
                 s.espUp = null;
