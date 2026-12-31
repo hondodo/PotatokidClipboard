@@ -521,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-11.00";
+static const char *APP_VER             = "oled-11.01";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -742,7 +742,7 @@ aec_handle_t *callAecH = nullptr;
 // 不新增常驻任务；上行/下行 PCM 全部在 PSRAM 环形缓冲，内存不足直接安全拒绝并上报。
 volatile bool callTalkActive = false;
 String callTalkToken, callTalkSeen, callTalkFailReason;
-uint32_t callTalkDelayMs = 95, callTalkStartMs = 0, callTalkMaxMs = 300000;
+uint32_t callTalkDelayMs = 95, callTalkStartMs = 0;
 bool callTalkUseAec = true, callTalkAecOk = false;
 char callTalkAecMode[32] = {0};
 char callTalkId[40] = {0};
@@ -9846,7 +9846,7 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
 
 static void callTalkStep() {
   if (!callTalkActive) return;
-  if (millis() - callTalkStartMs > callTalkMaxMs) { callTalkFinish("timeout"); return; }
+  // 不限制通话时长，仅检查麦克风与链路存活
   if (!kwsInMicOpen || i2sMic.getPort() < 0) { callTalkFinish("mic-lost"); return; }
   static int32_t raw[REC_READ_FRAMES * 2];
   static uint32_t micEmpty = 0;
@@ -10193,7 +10193,7 @@ static void callTalkNetService() {
           if (maxChunks < 1) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
           if (maxChunks > 2) maxChunks = 2;
           if (frames > maxChunks * 320) frames = maxChunks * 320;
-          frames &= ~159U;   // 按 160 帧（1 个 ADPCM 帧）对齐，杜绝消费未发送的 PCM
+          frames -= frames % 160;   // 按 160 帧（1 个 ADPCM 帧）对齐，杜绝消费未发送的 PCM
           if (!frames) { taskEXIT_CRITICAL(&callTalkUpMux); break; }
           const uint32_t idx = callTalkUpTail & (CALL_TALK_UP_CAP - 1);
           uint32_t first = CALL_TALK_UP_CAP - idx;

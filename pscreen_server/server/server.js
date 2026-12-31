@@ -2203,6 +2203,15 @@ app.use((req, res) => {
 
 // 启动服务器（HTTP + WebSocket 共用同一端口）
 const httpServer = http.createServer(app);
+// 畸形 HTTP 请求（含 ESP chunked 上行偶发 400）记录解析错误码，便于定位真实原因
+httpServer.on('clientError', (err, socket) => {
+    try {
+        console.error('[http] clientError code=' + (err && err.code || 'parse')
+            + ' msg=' + (err && err.message || '')
+            + ' remote=' + (socket && socket.remoteAddress || ''));
+        if (socket && socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    } catch (_) {}
+});
 // ESP 设备跨城市经隧道访问，每次新建 TCP 要 ~190ms。设备侧改成复用连接后，
 // 60 秒一次的心跳正好落在 keep-alive 窗口内，后续请求（按键/中继）直接复用。
 // Node 默认 5 秒就关，必须调大，否则设备拿到的是已关闭的套接字。
