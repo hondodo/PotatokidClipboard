@@ -101,7 +101,7 @@ function publicJob(job) {
 function attachEspCall(app, opts) {
     const {
         adminDir, datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId,
-        machineOf, radioCatalog, log = () => {},
+        machineOf, radioCatalog, log = () => {}, onStart = () => {},
     } = opts;
     const root = path.join(datasDir, 'esp_call');
     const historyFile = path.join(root, 'history.json');
@@ -280,6 +280,8 @@ function attachEspCall(app, opts) {
             };
             jobs.set(device, job);
             upsertHistory(job);
+            // oled-12.05：控制 WS 立刻唤醒设备领取测试任务；离线时仍靠心跳 config.callTest 补偿。
+            try { onStart(device, { token, taskId: id }); } catch (_) {}
             log('[esp-call] queued device=' + device + ' id=' + id + ' sec=' + sec + ' aec=' + aec
                 + ' delayMs=' + delayMs + ' source=' + sourceLabel);
             return jsonOk(res, publicJob(job), '已下发拨打请求，等待设备接听（最多 90 秒）');

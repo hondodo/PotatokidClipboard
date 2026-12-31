@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.04";
+static const char *APP_VER             = "oled-12.05";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -565,8 +565,19 @@ String deviceId;
 // 所有回调只写固定邮箱，不在 WebSocket 回调里做 HTTP、NVS、I2C 或播放。
 WebSocketsClient controlWs;
 portMUX_TYPE controlWsMux = portMUX_INITIALIZER_UNLOCKED;
-char controlEventMailbox[1024] = {0};
-volatile bool controlEventPending = false;
+// oled-12.05：事件环形队列（4 槽×384B），避免同一轮 loop 多帧事件互相覆盖；满时丢最旧。
+static const uint8_t CTRL_EV_SLOTS = 4;
+static const uint16_t CTRL_EV_LEN = 384;
+char controlEvBuf[CTRL_EV_SLOTS][CTRL_EV_LEN];
+uint8_t controlEvHead = 0, controlEvCount = 0;
+// 控制 WS 握手令牌（心跳 wsAuth 下发，服务端 HMAC 校验）；为空时不发起连接。
+String controlWsAuth;
+// talk_start / call_test 的 token 由事件推送，经独立缓冲交给主循环领取（避免跨核 String 竞争）。
+portMUX_TYPE ctrlWakeMux = portMUX_INITIALIZER_UNLOCKED;
+char callTalkWakeToken[49] = {0};
+volatile bool callTalkWakePending = false;
+char callTestWakeToken[49] = {0};
+volatile bool callTestWakePending = false;
 volatile bool controlWsConnected = false;
 volatile bool controlWsStarted = false;
 uint32_t controlWsLastConnectAt = 0;
@@ -3273,7 +3284,13 @@ void otaDeferRetry(bool busy, const String &why) {
 
 // 下载并写入另一个 OTA 槽；成功自动重启，失败保留旧固件
 void runOta() {
-  if (!fwAvailable) return;
+  if (!fwAvailable || otaInProgress) return;
+  // oled-12.05：OTA 独占模式——通话/回声测试/录音/等待应答期间不打断现场，等 60 秒重试。
+  if (callTalkActive || callTestActive || callTestUploading || recBusy || recPhase != REC_IDLE
+      || aiPendingUntil) {
+    otaDeferRetry(false, "audio busy");
+    return;
+  }
   // oled-7.83：开下前确认租约还在自己手上（见 otaAskServer 注释）。
   // 强推（后台点「远程更新」）跳过这步——那条路径服务端已经清过租约。
   if (!fwPushForced) {
@@ -3285,7 +3302,18 @@ void runOta() {
   otaInProgress = true;
   SCENE(P_OTA_DL);
   wakeScreen();
-  Serial.printf("[ota] start download %s\n", fwVersion.c_str());
+  // oled-12.05：独占网络/音频——停掉音乐/语音/留言/闹钟播放，清空待播状态；
+  // netTask 看到 otaInProgress 后会断开控制 WS 并暂停全部 HTTP 业务，把带宽与堆让给下载。
+  if (ampBusy() || streamActive || musicOwnsAmp || alarmRinging) {
+    uint8_t keepSilent = musicFlags & MF_SILENT;
+    musicFlags |= MF_SILENT;
+    ampStopPlay();
+    musicFlags = (uint8_t)((musicFlags & ~MF_SILENT) | keepSilent);
+    voiceListMode = 0; aiBatchCount = 0; aiLastCount = 0;
+    espEvent("[ota] exclusive: stopped playback");
+    delay(150);
+  }
+  Serial.printf("[ota] start download %s (exclusive heap=%u)\n", fwVersion.c_str(), (unsigned)ESP.getFreeHeap());
   oledShow("Updating", "connecting...");
   WiFiClient client;
   otaWatchClient = &client;
@@ -3647,6 +3675,20 @@ void handleServerVars() {
     int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
     int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
     if (cs >= 0 && ce - cs == 49) callTalkToken = lastPostResp.substring(cs + 1, ce);
+  }
+  // oled-12.05：控制 WebSocket 握手令牌（变量长度，HMAC 滚动签发）。
+  int wat = lastPostResp.indexOf("\"wsAuth\"");
+  if (wat >= 0) {
+    int wc = lastPostResp.indexOf(':', wat);
+    int ws = wc >= 0 ? lastPostResp.indexOf('"', wc + 1) : -1;
+    int we = ws >= 0 ? lastPostResp.indexOf('"', ws + 1) : -1;
+    if (ws >= 0 && we > ws && we - ws < 80) {
+      String tok = lastPostResp.substring(ws + 1, we);
+      if (tok != controlWsAuth) {
+        controlWsAuth = tok;
+        if (!controlWsConnected) { controlWsRetryMs = CONTROL_WS_RETRY_MS; controlWsNextTryAt = 0; }
+      }
+    }
   }
   int ar = lastPostResp.indexOf("\"aiReply\"");
   if (ar >= 0) {
@@ -9976,13 +10018,14 @@ static void callTalkStep() {
 
 // oled-12.00：控制 WebSocket 连接只由 netTask 拥有；禁止库自己无限重连。
 static bool controlWsParseEndpoint(String &host, uint16_t &port, String &path) {
+  if (!controlWsAuth.length()) return false;   // oled-12.05：令牌未下发前不握手
   String base = serverBase;
   if (base.startsWith("http://")) { base.remove(0, 7); port = 80; }
   else if (base.startsWith("https://")) { base.remove(0, 8); port = 443; }
   else return false;
   int slash = base.indexOf('/');
   String authority = slash >= 0 ? base.substring(0, slash) : base;
-  path = "/api/device/esp/control?deviceId=" + deviceId;
+  path = "/api/device/esp/control?deviceId=" + deviceId + "&token=" + controlWsAuth;
   int colon = authority.lastIndexOf(':');
   if (colon > 0 && authority.indexOf(']') < 0) {
     port = (uint16_t)authority.substring(colon + 1).toInt();
@@ -10025,17 +10068,24 @@ static void controlWsEvent(WStype_t type, uint8_t *payload, size_t length) {
     return;
   }
   if (type != WStype_TEXT || !payload || !length) return;
-  size_t n = length < sizeof(controlEventMailbox) - 1 ? length : sizeof(controlEventMailbox) - 1;
+  // oled-12.05：入环形队列（回调只拷贝，不解析/不做重活）。
   portENTER_CRITICAL(&controlWsMux);
-  memcpy(controlEventMailbox, payload, n);
-  controlEventMailbox[n] = 0;
-  controlEventPending = true;
+  if (controlEvCount >= CTRL_EV_SLOTS) {
+    controlEvHead = (uint8_t)((controlEvHead + 1) % CTRL_EV_SLOTS);   // 满时丢最旧
+    controlEvCount--;
+  }
+  uint8_t slot = (uint8_t)((controlEvHead + controlEvCount) % CTRL_EV_SLOTS);
+  size_t n = length < CTRL_EV_LEN - 1 ? length : (size_t)(CTRL_EV_LEN - 1);
+  memcpy(controlEvBuf[slot], payload, n);
+  controlEvBuf[slot][n] = 0;
+  controlEvCount++;
   portEXIT_CRITICAL(&controlWsMux);
 }
 
 static void controlWsStartIfDue() {
   if (deviceRole == "slave") return; // 从机网络必须继续走主机 ESP-NOW 中继
-  if (!netEnabled || !deviceId.length() || WiFi.status() != WL_CONNECTED || otaInProgress) return;
+  if (!netEnabled || !deviceId.length() || !controlWsAuth.length()
+      || WiFi.status() != WL_CONNECTED || otaInProgress) return;
   uint32_t now = millis();
   if (controlWsStarted || (controlWsNextTryAt && (int32_t)(now - controlWsNextTryAt) < 0)) return;
   String host, path; uint16_t port = 0;
@@ -10068,44 +10118,109 @@ static void controlWsService() {
   }
 }
 
+// 从事件 JSON 读 48 位 hex token（talk_start / call_test 共用）。
+static bool ctrlEvToken(const String &raw, char out[49]) {
+  int tk = raw.indexOf("\"token\":\"");
+  if (tk < 0) return false;
+  int ts = tk + 9, te = raw.indexOf('"', ts);
+  if (te - ts != 48) return false;
+  for (int i = 0; i < 48; i++) {
+    char c = raw[ts + i];
+    bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!ok) return false;
+    out[i] = c;
+  }
+  out[48] = 0;
+  return true;
+}
+
 static void controlWsConsumeEvent() {
-  char frame[sizeof(controlEventMailbox)] = {0};
-  bool ready = false;
-  portENTER_CRITICAL(&controlWsMux);
-  if (controlEventPending) {
-    strncpy(frame, controlEventMailbox, sizeof(frame) - 1);
-    controlEventPending = false;
-    ready = true;
+  for (;;) {
+    char frame[CTRL_EV_LEN] = {0};
+    bool ready = false;
+    portENTER_CRITICAL(&controlWsMux);
+    if (controlEvCount > 0) {
+      memcpy(frame, controlEvBuf[controlEvHead], CTRL_EV_LEN - 1);
+      controlEvHead = (uint8_t)((controlEvHead + 1) % CTRL_EV_SLOTS);
+      controlEvCount--;
+      ready = true;
+    }
+    portEXIT_CRITICAL(&controlWsMux);
+    if (!ready) return;
+    String raw(frame); raw.trim();
+    if (raw.indexOf("\"t\":\"event\"") < 0) continue;
+    int eid = raw.indexOf("\"eventId\":\"");
+    int eend = eid >= 0 ? raw.indexOf('"', eid + 11) : -1;
+    String eventId = (eid >= 0 && eend > eid) ? raw.substring(eid + 11, eend) : String();
+    // 键名 `"name":"` 共 8 个字符（引号+n+a+m+e+引号+冒号+引号），偏移必须 +8；
+    // 之前用 +9 会吃掉首字符（talk_end → alk_end），导致事件名永远匹配不上。
+    int nameAt = raw.indexOf("\"name\":\"");
+    int nameEnd = nameAt >= 0 ? raw.indexOf('"', nameAt + 8) : -1;
+    String name = (nameAt >= 0 && nameEnd > nameAt) ? raw.substring(nameAt + 8, nameEnd) : String();
+    bool duplicate = eventId.length() && eventId == controlWsLastAck;
+    if (eventId.length()) {
+      controlWsSend(String("{\"t\":\"ack\",\"eventId\":\"") + eventId + "\"}");
+      if (!duplicate) {
+        controlWsLastAck = eventId;
+        prefs.begin("cfg", false);
+        prefs.putString("wsack", controlWsLastAck);
+        prefs.end();
+      }
+    }
+    if (duplicate) {
+      espEvent("[control-ws] dup skip name=%s id=%s", name.c_str(), eventId.c_str());
+      continue;
+    }
+    if (name == "talk_end") {
+      callTalkFinish("server-end");
+      continue;
+    }
+    if (name == "talk_start") {
+      char tok[49] = {0};
+      bool ok = ctrlEvToken(raw, tok);
+      if (ok) {
+        portENTER_CRITICAL(&ctrlWakeMux);
+        memcpy(callTalkWakeToken, tok, 49);
+        callTalkWakePending = true;
+        portEXIT_CRITICAL(&ctrlWakeMux);
+      }
+      espEvent("[control-ws] talk_start token=%d", ok ? 1 : 0);
+      continue;
+    }
+    if (name == "call_test") {
+      char tok[49] = {0};
+      bool ok = ctrlEvToken(raw, tok);
+      if (ok) {
+        portENTER_CRITICAL(&ctrlWakeMux);
+        memcpy(callTestWakeToken, tok, 49);
+        callTestWakePending = true;
+        portEXIT_CRITICAL(&ctrlWakeMux);
+      }
+      espEvent("[control-ws] call_test token=%d", ok ? 1 : 0);
+      continue;
+    }
+    if (name == "inbox") {
+      int up = raw.indexOf("\"unread\":");
+      if (up >= 0) {
+        int n = raw.substring(up + 9).toInt();
+        if (n < 0) n = 0;
+        if (inboxSeenOnce && n > inboxUnread) {
+          inboxNotifyCount = n;
+          inboxNotifyPending = true;
+        }
+        inboxUnread = n;
+        inboxSeenOnce = true;
+      }
+      espEvent("[control-ws] inbox unread=%d", inboxUnread);
+      continue;
+    }
+    // 事件只唤醒既有 HTTP 补偿路径，避免回调/网络 WS 内做重活。
+    if (name == "ai_reply") aiWakeNow = true;
+    else if (name == "music" || name == "music_command" || name == "playback" || name == "task") musicWakeNow = true;
+    else if (name == "speech") speechPollNow = true;
+    else if (name == "config" || name == "refresh") netRefreshAt = millis();
+    espEvent("[control-ws] event name=%s ack=%s", name.c_str(), eventId.c_str());
   }
-  portEXIT_CRITICAL(&controlWsMux);
-  if (!ready) return;
-  String raw(frame); raw.trim();
-  if (raw.indexOf("\"t\":\"event\"") < 0) return;
-  int eid = raw.indexOf("\"eventId\":\"");
-  int eend = eid >= 0 ? raw.indexOf('"', eid + 11) : -1;
-  String eventId = (eid >= 0 && eend > eid) ? raw.substring(eid + 11, eend) : String();
-  // 键名 `"name":"` 共 8 个字符（引号+n+a+m+e+引号+冒号+引号），偏移必须 +8；
-  // 之前用 +9 会吃掉首字符（talk_end → alk_end），导致事件名永远匹配不上。
-  int nameAt = raw.indexOf("\"name\":\"");
-  int nameEnd = nameAt >= 0 ? raw.indexOf('"', nameAt + 8) : -1;
-  String name = (nameAt >= 0 && nameEnd > nameAt) ? raw.substring(nameAt + 8, nameEnd) : String();
-  if (eventId.length()) {
-    controlWsSend(String("{\"t\":\"ack\",\"eventId\":\"") + eventId + "\"}");
-    controlWsLastAck = eventId;
-    prefs.begin("cfg", false);
-    prefs.putString("wsack", controlWsLastAck);
-    prefs.end();
-  }
-  if (name == "talk_end") {
-    callTalkFinish("server-end");
-    return;
-  }
-  // 事件只唤醒既有 HTTP 补偿路径，避免回调/网络 WS 内做重活。
-  if (name == "ai_reply") aiWakeNow = true;
-  else if (name == "music" || name == "music_command" || name == "playback" || name == "task") musicWakeNow = true;
-  else if (name == "speech" || name == "inbox") speechPollNow = true;
-  else if (name == "config" || name == "refresh") netRefreshAt = millis();
-  espEvent("[control-ws] event name=%s ack=%s", name.c_str(), eventId.c_str());
 }
 
 // netTask 内非阻塞分片收发：下行 GET 解 chunked 写 streamRing，上行 POST 发 callTalkUpRing。
@@ -10437,6 +10552,20 @@ void netTask(void *) {
   static const uint32_t FW_CHECK_MS = 5UL * 60UL * 1000UL;  // OTA 检查 5 分钟一次
   for (;;) {
     beatNet++;   // Guard 拍子：netTask 活着（哪怕一直重连失败）就一直涨
+    // oled-12.05：OTA 独占网络模式——下载期间暂停控制 WS、心跳、轮询、日志与转发，
+    // 避免与升级连接抢带宽/堆。失败后 otaInProgress 清零，下面自动恢复全部业务。
+    if (otaInProgress) {
+      if (controlWsStarted || controlWsConnected) {
+        controlWs.disconnect();
+        controlWsStarted = false;
+        controlWsConnected = false;
+        controlWsRetryMs = CONTROL_WS_RETRY_MS;
+        controlWsNextTryAt = millis() + 500;
+        espEvent("[ota] exclusive: control ws paused");
+      }
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
     // 主机：先把从机排队的请求转发完，再做自己的心跳/拉页面。
     processRelayRequests();
     // 功放请求：处理主循环投递的下载/回报（列表播放、预取、speech done）。
@@ -12162,6 +12291,15 @@ void loop() {
     } else espEvent("[ai-remote] cancelled expired-consumed-or-network");
   }
   // oled-9.79：回声消除远程拨打测试领取（与 ai_reply 远程测试完全独立）。
+  if (callTestWakePending) {
+    char t[49] = {0};
+    portENTER_CRITICAL(&ctrlWakeMux);
+    memcpy(t, callTestWakeToken, 49);
+    callTestWakeToken[0] = 0;
+    callTestWakePending = false;
+    portEXIT_CRITICAL(&ctrlWakeMux);
+    if (t[0] && callTestSeen != t) callTestToken = t;
+  }
   if (callTestToken.length() && callTestToken != callTestSeen) {
     callTestSeen = callTestToken;
     callTestToken = "";
@@ -12194,6 +12332,15 @@ void loop() {
     } else espEvent("[call] claim expired-or-network");
   }
   // oled-9.90：全双工对讲领取（与 call-test / ai_reply 完全独立）。
+  if (callTalkWakePending) {
+    char t[49] = {0};
+    portENTER_CRITICAL(&ctrlWakeMux);
+    memcpy(t, callTalkWakeToken, 49);
+    callTalkWakeToken[0] = 0;
+    callTalkWakePending = false;
+    portEXIT_CRITICAL(&ctrlWakeMux);
+    if (t[0] && callTalkSeen != t) callTalkToken = t;
+  }
   if (callTalkToken.length() && callTalkToken != callTalkSeen) {
     callTalkSeen = callTalkToken;
     callTalkToken = "";

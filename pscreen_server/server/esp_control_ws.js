@@ -1,17 +1,66 @@
 'use strict';
 
 // ESP 主机控制面：短消息、ACK、断线补发。音频数据不走此通道。
+// oled-12.05：升级握手必须带设备令牌（服务端 HMAC 签发，心跳下发，12 小时滚动窗口）。
 const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 
 const MAX_PENDING = 128;
 const EVENT_TTL_MS = 10 * 60 * 1000;
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{3,64}$/;
+const TOKEN_BUCKET_MS = 12 * 60 * 60 * 1000;
 
-function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
+function attachEspControlWs(httpServer, pathName = '/api/device/esp/control', options = {}) {
     const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 });
     const online = new Map();
     const pending = new Map();
+
+    // 令牌密钥落盘到 datas，服务重启/多实例保持一致；不放进仓库。
+    let secret = null;
+    function loadSecret() {
+        if (secret) return secret;
+        const file = options.dataFile ? String(options.dataFile) : '';
+        try {
+            if (file && fs.existsSync(file)) {
+                const raw = fs.readFileSync(file, 'utf8').trim();
+                if (/^[a-f0-9]{32,128}$/i.test(raw)) { secret = Buffer.from(raw, 'hex'); return secret; }
+            }
+        } catch (_) {}
+        secret = crypto.randomBytes(32);
+        if (file) {
+            try {
+                fs.mkdirSync(path.dirname(file), { recursive: true });
+                fs.writeFileSync(file, secret.toString('hex') + '\n', { mode: 0o600 });
+            } catch (e) {
+                console.error('[esp-control] 令牌密钥写盘失败:', e && e.message || e);
+            }
+        }
+        return secret;
+    }
+    loadSecret();
+
+    const bucketNow = (ms = Date.now()) => Math.floor(ms / TOKEN_BUCKET_MS);
+    const sign = (id, bucket) => crypto.createHmac('sha256', loadSecret())
+        .update(String(id) + '|' + String(bucket)).digest('hex').slice(0, 24);
+    function issueToken(deviceId) {
+        const id = String(deviceId || '').trim();
+        if (!DEVICE_ID_RE.test(id)) return '';
+        const b = bucketNow();
+        return b.toString(36) + '.' + sign(id, b);
+    }
+    function verifyToken(deviceId, token) {
+        const parts = String(token || '').split('.');
+        if (parts.length !== 2) return false;
+        const b = parseInt(parts[0], 36);
+        if (!Number.isFinite(b)) return false;
+        const now = bucketNow();
+        if (b !== now && b !== now - 1) return false;
+        const want = Buffer.from(sign(deviceId, b));
+        const got = Buffer.from(parts[1]);
+        return want.length === got.length && crypto.timingSafeEqual(want, got);
+    }
 
     function send(ws, frame) {
         if (!ws || ws.readyState !== ws.OPEN) return false;
@@ -30,10 +79,17 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
     function replay(ws, id, lastAck) {
         const list = devicePending(id);
         gc(id);
-        for (const item of list) {
-            if (lastAck && item.eventId <= lastAck) continue;
-            send(ws, { t: 'event', eventId: item.eventId, name: item.name, data: item.data, ts: item.createdAt });
+        if (!list.length) return 0;
+        // 以设备已确认的 eventId 为锚点：找到就只补它之后的事件；找不到（ACK 已消费/服务重启）
+        // 说明 lastAck 不是待补队列里的项，全部补发，由设备按 lastAck 去重。
+        const idx = lastAck ? list.findIndex((item) => item.eventId === lastAck) : -1;
+        const from = idx >= 0 ? idx + 1 : 0;
+        let n = 0;
+        for (let i = from; i < list.length; i++) {
+            const item = list[i];
+            if (send(ws, { t: 'event', eventId: item.eventId, name: item.name, data: item.data, ts: item.createdAt })) n++;
         }
+        return n;
     }
     function push(deviceId, name, data = {}) {
         const id = String(deviceId || '').trim();
@@ -52,8 +108,14 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
         try { url = new URL(request.url, 'http://localhost'); } catch (_) { return; }
         if (url.pathname !== pathName) return;
         const id = String(url.searchParams.get('deviceId') || '').trim();
+        const token = String(url.searchParams.get('token') || '');
         if (!DEVICE_ID_RE.test(id)) {
             socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+            socket.destroy(); return;
+        }
+        if (!verifyToken(id, token)) {
+            console.log(`[esp-control] auth reject device=${id}`);
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
             socket.destroy(); return;
         }
         wss.handleUpgrade(request, socket, head, (ws) => wss.emit('connection', ws, id));
@@ -75,9 +137,9 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
             }
             if (frame.t === 'resume') {
                 const lastAck = String(frame.lastAck || '');
-                const n = (devicePending(id) || []).length;
-                console.log(`[esp-control] resume device=${id} lastAck=${lastAck || '-'} pending=${n}`);
-                return replay(ws, id, lastAck);
+                const n = replay(ws, id, lastAck);
+                console.log(`[esp-control] resume device=${id} lastAck=${lastAck || '-'} replayed=${n}`);
+                return;
             }
             if (frame.t === 'ack') {
                 const eventId = String(frame.eventId || '');
@@ -108,7 +170,7 @@ function attachEspControlWs(httpServer, pathName = '/api/device/esp/control') {
     heartbeat.unref?.();
     httpServer.on('close', () => { clearInterval(heartbeat); wss.close(); });
     console.log(`[esp-control] WebSocket 已挂载: ${pathName}`);
-    return { push, isOnline, online, pending };
+    return { push, isOnline, online, pending, issueToken, verifyToken };
 }
 
 module.exports = { attachEspControlWs };

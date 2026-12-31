@@ -50,7 +50,7 @@ function wavHeader(dataBytes) {
 function attachEspTalk(app, opts) {
     const {
         datasDir, requireAdmin, jsonOk, jsonFail, safeDeviceId, machineOf, adminOf,
-        onTalkEnd = () => {}, log = () => {},
+        onTalkEnd = () => {}, onTalkStart = () => {}, log = () => {},
     } = opts;
     const root = path.join(datasDir, 'esp_talk');
     const historyFile = path.join(root, 'history.json');
@@ -344,6 +344,8 @@ function attachEspTalk(app, opts) {
             pump(s.espDown, s.toEsp, s, 'down');
         }, 4);
         upsertHistory(s);
+        // oled-12.05：控制 WS 立刻推送来电 token，设备秒接听；离线时仍靠心跳 config.callTalk 补偿。
+        try { onTalkStart(device, { token, sessionId: id, aec, delayMs }); } catch (_) {}
         log('[esp-talk] ringing device=' + device + ' id=' + id + ' aec=' + aec + ' delayMs=' + delayMs);
         return jsonOk(res, publicSession(s), '已发起对讲，等待设备自动接听（最多 90 秒）');
     });

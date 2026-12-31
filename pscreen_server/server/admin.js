@@ -2616,6 +2616,10 @@ function attachAdmin(app, options = {}) {
         machineOf: (id) => readMachines()[id] || null,
         radioCatalog,
         log: (msg) => console.log(msg),
+        onStart: (deviceId, info) => app.locals.espControl?.push(deviceId, 'call_test', {
+            token: info && info.token ? info.token : '',
+            taskId: info && info.taskId ? info.taskId : '',
+        }),
     });
 
     // oled-9.90：ESP 全双工对讲（单麦 + 喇叭 PCM 参考 AEC，HTTP 分块流双向 PCM）。
@@ -2629,6 +2633,13 @@ function attachAdmin(app, options = {}) {
         adminOf: currentAdmin,
         onTalkEnd: (deviceId, sessionId, reason, state) => app.locals.espControl?.push(deviceId, 'talk_end', {
             sessionId, reason, state,
+        }),
+        // oled-12.05：来电立刻经控制 WS 推送 token，设备秒接听（不再等 20 秒一次的心跳）
+        onTalkStart: (deviceId, info) => app.locals.espControl?.push(deviceId, 'talk_start', {
+            token: info && info.token ? info.token : '',
+            sessionId: info && info.sessionId ? info.sessionId : '',
+            aec: !!(info && info.aec),
+            delayMs: Number(info && info.delayMs) || 0,
         }),
         log: (msg) => console.log(msg),
     });
@@ -4958,6 +4969,9 @@ function attachAdmin(app, options = {}) {
                 callTest: espCall.callTestFor(machine.id),
                 // oled-9.90：全双工对讲 token（48 字符，一次性领取）
                 callTalk: espTalk.talkFor(machine.id),
+                // oled-12.05：控制 WebSocket 握手令牌（HMAC 滚动签发，随心跳下发）
+                wsAuth: /^esp/i.test(String(machine.id || ''))
+                    ? (app.locals.espControl?.issueToken?.(machine.id) || '') : '',
             },
         };
     }
@@ -5087,6 +5101,8 @@ function attachAdmin(app, options = {}) {
         deviceTypeService.touch();
         const unread = espInboxUnreadCount(id);
         const sent = pushConfigForDeviceTypes({ reason: 'inbox', deviceId: id, unread });
+        // oled-12.05：ESP 主机经控制 WS 立刻收到未读数变化（心跳仍作补偿）；设备只在未读增加时提示。
+        app.locals.espControl?.push(id, 'inbox', { unread });
         console.log(`[esp] 留言未读数变更 ${id} -> ${unread}，config 推送 ${sent} 台`);
         return sent;
     }
