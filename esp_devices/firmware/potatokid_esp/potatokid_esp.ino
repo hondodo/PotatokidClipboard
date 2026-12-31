@@ -35,13 +35,17 @@
 // 乐鑫官方语音前端（esp-sr，随 esp32 core 3.3.12 预编译提供，无需额外装库）
 #if !defined(CONFIG_IDF_TARGET_ESP32C6)
 #define HAVE_ESP_SR 1
+#define HAVE_ESP_AEC 1
 extern "C" {
 #include "esp_vadn_iface.h"
 #include "esp_vadn_models.h"
 #include "model_path.h"
+#include "esp_aec.h"
 }
+#include <esp_heap_caps.h>
 #else
 #define HAVE_ESP_SR 0
+#define HAVE_ESP_AEC 0
 #endif
 #include "secrets.h"  // WiFi 默认账号 / 网页口令（本地文件，不入库）
 // Edge Impulse 关键词模型（本地 Arduino 库，离线推理）。
@@ -517,7 +521,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-9.78";
+static const char *APP_VER             = "oled-9.79";
 static const uint32_t REPORT_MS        = 20000;  // 心跳间隔（兼作隧道保活）
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
@@ -707,6 +711,32 @@ uint32_t aiTraceUploadAt = 0;
 uint32_t aiTraceReplyAt = 0;
 String aiRemoteToken;         // 主循环处理心跳快照；不新增跨任务 String
 String aiRemoteSeen;          // 领取前标记；服务端领取一次即消费，重启也不重录
+
+// ---- oled-9.79：回声消除（AEC）远程拨打测试 ----
+// 铁律：不新增常驻任务、不设 recBusy/recPhase（否则 ampI2sTask 会立刻停播）；
+// 全部缓冲按需从 PSRAM 分配，内存不足直接拒绝并上报，绝不重启循环；
+// 未领取新指令时零开销，旧固件也完全忽略 callTest 字段。
+static const uint32_t CALL_REF_CAP      = 32768;   // 2s @16k 的喇叭参考环（64KB PSRAM）
+volatile bool callTestActive = false;              // 采集+播放进行中（ampI2sTask / kwsService 读）
+volatile uint32_t callRefWritten = 0;              // 参考环写入单调帧数（先写数据+屏障，再自增）
+int16_t * volatile callRefRing = nullptr;          // PSRAM 环形参考，仅测试期间存在
+bool     callTestUploading = false;
+String   callTestToken, callTestSeen, callTestFailReason;
+char     callTestToneUrl[384] = {0};
+uint32_t callTestSec = 30, callTestDelayMs = 170;
+bool     callTestUseAec = true, callTestAecOk = false;
+char     callTestAecMode[32] = {0};
+int16_t *callMicChunk = nullptr, *callRefChunk = nullptr, *callOutChunk = nullptr;
+uint32_t callTestChunk = 0, callTestBufLen = 0;
+uint32_t callMicFrames = 0, callCapFrames = 0, callTargetFrames = 0;
+uint8_t *callRawBuf = nullptr, *callAecBuf = nullptr;  // 各含 44 字节 WAV 头
+uint32_t callRawLen = 0, callAecLen = 0;
+uint32_t callTestStartMs = 0;
+float    callTestHpX = 0, callTestHpY = 0;
+bool     callTestHpInit = false;
+#if HAVE_ESP_AEC
+aec_handle_t *callAecH = nullptr;
+#endif
 String musicSeenJob;
 // Main-loop ownership covers queued/download-in-flight music before ampCur is set.
 uint32_t aiAnswerHoldUntil = 0;
@@ -3557,6 +3587,14 @@ void handleServerVars() {
     int re = rs >= 0 ? lastPostResp.indexOf('"', rs + 1) : -1;
     if (rs >= 0 && re - rs == 49) aiRemoteToken = lastPostResp.substring(rs + 1, re);
   }
+  // oled-9.79：回声消除远程拨打测试 token（同样 48 字符，一次性领取）
+  int ct = lastPostResp.indexOf("\"callTest\"");
+  if (ct >= 0) {
+    int cc = lastPostResp.indexOf(':', ct);
+    int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
+    int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
+    if (cs >= 0 && ce - cs == 49) callTestToken = lastPostResp.substring(cs + 1, ce);
+  }
   int ar = lastPostResp.indexOf("\"aiReply\"");
   if (ar >= 0) {
     int ac = lastPostResp.indexOf(':', ar);
@@ -4724,6 +4762,7 @@ static bool kwsInPaused() {
   return PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0
       || deviceRole == "slave"
       || recBusy || recPhase != REC_IDLE || recCapMicOpen
+      || callTestActive || callTestUploading
       || otaInProgress || portal || peekMode
       // oled-7.87：播放/等待应答/试听期间暂停唤醒识别。喇叭声会被模型当成命中，
       // 触发词表动作（录音/开列表）→ ampStopPlay + voiceListMode=0，听感上就是
@@ -4917,6 +4956,8 @@ static void kwsInRun() {
 
 // 主循环每轮调用：按块读麦克风填环形缓冲；每 500ms 推理一次。
 void kwsService() {
+  // oled-9.79：回声消除测试独占 i2sMic，绝不能让 kwsInPaused() 把麦克风关掉。
+  if (callTestActive) return;
   // 录音复用常驻 I2S 时，录音状态机独占 readBytes；不要让唤醒词服务再次读/关同一端口。
   if (recCapMicOpen) return;
   if (kwsInPaused()) { kwsCloseMic(); return; }
@@ -7532,13 +7573,20 @@ void ampI2sTask(void *) {
       }
       emptySince = millis();                  // 有数据，重置空等计时
       size_t validFrames = streamRead(mono, 256, ampCh);
+      // oled-9.79：AEC 参考信号直接取「乘过 ampVolume、真正写入 I2S DMA」的这份 PCM，
+      // 而不是第二颗麦克风（历史 oled-9.27 双麦 NLMS 失败根因：参考非因果、声学路径不同）。
+      const bool refOn = callTestActive && callRefRing;
+      int16_t *ring = callRefRing;
+      const uint32_t refBase = callRefWritten;
       for (uint32_t k = 0; k < 256; k++) {
         int32_t v = (int32_t)mono[k] * ampVolume / 100;
         if (v > 32767) v = 32767;
         else if (v < -32768) v = -32768;
         out[k * 2] = (int16_t)v;
         out[k * 2 + 1] = (int16_t)v;
+        if (refOn) ring[(refBase + k) & (CALL_REF_CAP - 1)] = (int16_t)v;
       }
+      if (refOn) { __sync_synchronize(); callRefWritten = refBase + 256; }
       xSemaphoreTake(ampI2sMux, portMAX_DELAY);
       if (!ampI2sRun || !ampI2sOpen) {        // 等锁期间被停止，放弃本次写入
         xSemaphoreGive(ampI2sMux);
@@ -8395,6 +8443,19 @@ void drawMain() {
     drawTalkCode();
     return;
   }
+  // oled-9.79：回声消除远程拨打测试期间固定显示测试进度，不被音乐/字幕/常规页盖掉。
+  if (callTestActive) {
+    static uint32_t callUiAt = 0;
+    if (millis() - callUiAt >= 250) {
+      callUiAt = millis();
+      uint32_t el = millis() - callTestStartMs;
+      oledShow("回声消除测试",
+               String(callTestUseAec ? (callTestAecOk ? "AEC 工作中" : "AEC 降级直通") : "仅原始录音"),
+               "进度 " + String(el / 1000) + "/" + String(callTestSec) + "s",
+               "帧 " + String(callCapFrames) + " 堆 " + String(ESP.getFreeHeap()));
+    }
+    return;
+  }
   SCENE(P_DRAW);           // 刷屏是 I2C 阻塞点：屏幕定格但心跳还在时，看这里
   // oled-9.75：按键反馈（音量）占屏期间不做常规重绘，否则采集屏/应答屏/页面
   // 会在 250ms 内把它盖掉，音量看不见。到期后主循环的 toastUntil 分支会补一次重绘。
@@ -9073,7 +9134,7 @@ static void guardTick() {
   lastN = n;
   if (loopMove || netMove) { stillSince = 0; return; }
   // 豁免窗口：这些长任务天生会长时间不回到主循环，不能当卡死。
-  if (otaInProgress || ampBusy() || recBusy || portal) { stillSince = 0; return; }
+  if (otaInProgress || ampBusy() || recBusy || portal || callTestActive || callTestUploading) { stillSince = 0; return; }
   if (runMode == MODE_RESCUE) return;   // 救援模式不再自动重启
   if (!stillSince) {
     stillSince = millis();
@@ -9108,6 +9169,360 @@ static void guardTick() {
   PTK_RESTART(__LINE__);
 }
 
+/* ---------------- oled-9.79：回声消除（AEC）远程拨打测试 ----------------
+ * 只在后台点击「远程拨打」且设备领取一次性 token 后启用；其余时间零开销。
+ * 参考信号 = ampI2sTask 写入 I2S DMA 前的 PCM（已乘 ampVolume），
+ * 麦克风 = 单颗 INMP441，由主循环分片读、按 delayMs 对齐后送 esp_aec。
+ * 两条 16k/mono/16bit WAV 在 netTask 内非阻塞分片回传，绝不新建常驻任务。
+ */
+static void callTestDone() {
+  if (callRawBuf) { free(callRawBuf); callRawBuf = nullptr; }
+  if (callAecBuf) { free(callAecBuf); callAecBuf = nullptr; }
+  callRawLen = callAecLen = 0;
+  callTestUploading = false;
+  callTestSeen = "";
+  callTestToken = "";
+  callTestAecOk = false;
+  callTestAecMode[0] = 0;
+  callTestToneUrl[0] = 0;
+}
+
+static void callTestCleanup() {
+  callTestActive = false;
+  callRefRing = nullptr;
+  callRefWritten = 0;
+#if HAVE_ESP_AEC
+  if (callAecH) { aec_destroy(callAecH); callAecH = nullptr; }
+#endif
+  if (callMicChunk) { free(callMicChunk); callMicChunk = nullptr; }
+  if (callRefChunk) { free(callRefChunk); callRefChunk = nullptr; }
+  if (callOutChunk) { free(callOutChunk); callOutChunk = nullptr; }
+  callTestChunk = callTestBufLen = 0;
+  callTestHpInit = false;
+  if (kwsInMicOpen) kwsCloseMic();
+}
+
+static void callTestFinish(const char *reason) {
+  if (!callTestActive) return;
+  espEvent("[call] finish reason=%s frames=%u/%u ms=%u heap=%u psram=%u",
+           reason, (unsigned)callCapFrames, (unsigned)callTargetFrames,
+           (unsigned)(millis() - callTestStartMs),
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  callTestActive = false;         // 先停参考环写入，再停 ampI2sTask（等锁确保写完当前 256 帧）
+  if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  callTestCleanup();
+  if (callRawBuf && callRawLen > 44) {
+    recWriteWavHeader(callRawBuf, callRawLen - 44);
+    if (callAecBuf && callAecLen > 44) recWriteWavHeader(callAecBuf, callAecLen - 44);
+    bool needAec = callTestUseAec && callAecBuf && callAecLen > 44;
+    if (callTestUseAec && !needAec) {   // 降级直通：AEC 轨复制原始轨，后台仍能试听/对比
+      memcpy(callAecBuf, callRawBuf, callRawLen);
+      callAecLen = callRawLen;
+    }
+    callTestUploading = true;
+  } else {
+    callTestFailReason = "未采集到有效音频";
+    callTestDone();
+  }
+}
+
+static bool callTestStart(const String &url, uint32_t sec, bool useAec, uint32_t delayMs) {
+  sec = constrain(sec, 30U, 60U);
+  delayMs = constrain(delayMs, 0U, 600U);
+  // 30s 双轨 1.92MB / 60s 双轨 3.84MB，多留 512KB 给 AEC 句柄与协议栈，不够就安全拒绝。
+  uint32_t need = sec * 16000U * 2U * (useAec ? 2U : 1U) + 512U * 1024U;
+  uint32_t freePs = ESP.getFreePsram();
+  if (freePs < need) {
+    espEvent("[call] nomem need=%u free=%u sec=%u", (unsigned)need, (unsigned)freePs, (unsigned)sec);
+    callTestFailReason = "PSRAM 不足，已安全拒绝";
+    return false;
+  }
+  if (ampI2sNeedEnd || ampStreaming) ampStopPlay();
+  kwsCloseMic();
+  callRawBuf = (uint8_t *)ps_malloc(44 + sec * 16000U * 2U);
+  if (useAec) callAecBuf = (uint8_t *)ps_malloc(44 + sec * 16000U * 2U);
+  callRefRing = (int16_t *)ps_malloc(CALL_REF_CAP * 2);
+  if (!callRawBuf || (useAec && !callAecBuf) || !callRefRing) {
+    espEvent("[call] alloc fail heap=%u psram=%u", (unsigned)ESP.getFreeHeap(), (unsigned)freePs);
+    callTestFailReason = "PSRAM 分配失败，已安全拒绝";
+    callTestCleanup();
+    callTestDone();
+    return false;
+  }
+  callAecH = nullptr;
+  if (useAec) {
+#if HAVE_ESP_AEC
+    aec_config_t cfg = {};
+    cfg.mic_num = 1;
+    cfg.ref_num = 1;
+    cfg.out_num = 1;
+    cfg.filter_length = 4;
+    cfg.sample_rate = 16000;
+    cfg.mode = AEC_MODE_FD_LOW_COST;
+    cfg.nlp_level = AEC_NLP_LEVEL_AGGR;
+    cfg.caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    callAecH = aec_create_from_config(&cfg);
+    if (callAecH) {
+      callTestChunk = (uint32_t)aec_get_chunksize(callAecH);
+      if (callTestChunk == 0 || callTestChunk > 2048) {
+        aec_destroy(callAecH); callAecH = nullptr; callTestChunk = 0;
+      }
+    }
+    if (callAecH) {
+      callMicChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      callRefChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      callOutChunk = (int16_t *)heap_caps_aligned_alloc(16, callTestChunk * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if (!callMicChunk || !callRefChunk || !callOutChunk) {
+        aec_destroy(callAecH); callAecH = nullptr;
+        free(callMicChunk); callMicChunk = nullptr;
+        free(callRefChunk); callRefChunk = nullptr;
+        free(callOutChunk); callOutChunk = nullptr;
+      }
+    }
+    callTestAecOk = (callAecH != nullptr);
+    strncpy(callTestAecMode, callTestAecOk ? "FD_LOW_COST" : "fallback_passthrough",
+            sizeof(callTestAecMode) - 1);
+    if (callTestAecOk) {
+      const char *cfgStr = aec_get_config_string(callAecH);
+      espEvent("[call] aec ok chunk=%u cfg=%s", (unsigned)callTestChunk, cfgStr ? cfgStr : "-");
+    } else {
+      espEvent("[call] aec create FAIL -> passthrough heap=%u psram=%u",
+               (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    }
+#else
+    strncpy(callTestAecMode, "no_esp_sr", sizeof(callTestAecMode) - 1);
+#endif
+  } else {
+    strncpy(callTestAecMode, "aec_off", sizeof(callTestAecMode) - 1);
+  }
+  if (!callTestChunk) callTestChunk = 256;
+  strncpy(callTestToneUrl, url.c_str(), sizeof(callTestToneUrl) - 1);
+  callTestSec = sec;
+  callTestDelayMs = delayMs;
+  callTestUseAec = useAec;
+  callTargetFrames = sec * 16000U;
+  callRefWritten = 0;
+  callMicFrames = callCapFrames = callTestBufLen = 0;
+  callRawLen = callAecLen = 44;
+  callTestHpInit = false;
+  callTestStartMs = millis();
+  callTestActive = true;
+  if (!kwsOpenMic()) {
+    espEvent("[call] mic begin FAIL");
+    callTestFailReason = "麦克风打开失败";
+    callTestFinish("mic-fail");
+    return false;
+  }
+  AmpJob j;
+  j.kind = AMP_BEEP;   // 不触发 speech done / 留言已读 / 应答连播等收尾副作用
+  j.type = AMPREQ_DOWNLOAD;
+  strncpy(j.id, "calltone", sizeof(j.id) - 1);
+  strncpy(j.url, callTestToneUrl, sizeof(j.url) - 1);
+  ampReqPush(j);
+  espEvent("[call] start sec=%u aec=%d ok=%d delayMs=%u chunk=%u psram=%u url=%.100s",
+           (unsigned)sec, useAec ? 1 : 0, callTestAecOk ? 1 : 0, (unsigned)delayMs,
+           (unsigned)callTestChunk, (unsigned)ESP.getFreePsram(), callTestToneUrl);
+  return true;
+}
+
+// 主循环每轮调用：分片读单麦、按延迟对齐参考环、跑 esp_aec，分别写 raw/aec WAV。
+static void callTestStep() {
+  if (!callTestActive) return;
+  if (millis() - callTestStartMs > callTestSec * 1000UL + 20000UL) {
+    callTestFinish("timeout"); return;
+  }
+  if (!kwsInMicOpen || i2sMic.getPort() < 0) {
+    callTestFinish("mic-lost"); return;
+  }
+  static int32_t raw[REC_READ_FRAMES * 2];   // 32bit stereo：每帧 8 字节，取左声道 >>16
+  static uint32_t micEmpty = 0;
+  const float hpA = 1.0f / (1.0f + 2.0f * PI * 40.0f / (float)REC_RATE);
+  const int64_t delayFrames = (int64_t)callTestDelayMs * 16;
+  for (int n = 0; n < 2 && callTestActive; n++) {
+    size_t got = i2sMic.readBytes((char *)raw, sizeof(raw));
+    if (!got) { micEmpty++; if (micEmpty > 200) { callTestFinish("mic-timeout"); return; } break; }
+    micEmpty = 0;
+    got -= got % 8;
+    size_t frames = got / 8;
+    if (!frames) break;
+    __sync_synchronize();
+    const uint32_t written = callRefWritten;
+    int16_t *ring = callRefRing;
+    for (size_t f = 0; f < frames && callTestActive; f++) {
+      int32_t x = raw[f * 2] >> 16;
+      if (!callTestHpInit) { callTestHpInit = true; callTestHpX = x; callTestHpY = 0.0f; }
+      float y = hpA * (callTestHpY + (float)x - (float)callTestHpX);
+      callTestHpX = x;
+      callTestHpY = y;
+      int16_t micSample = audioProcessSample((int16_t)y);
+      // 用「已采帧总数 - 参考延迟」对齐：写 DMA 领先实际出声约 90ms，
+      // 麦克风 readBytes 又滞后约 90ms，故默认 170ms（后台可调 0~600ms）。
+      int64_t refIdx = (int64_t)callMicFrames - delayFrames;
+      int16_t refSample = 0;
+      if (ring && refIdx >= 0 && (uint64_t)refIdx < written && (written - (uint64_t)refIdx) <= CALL_REF_CAP) {
+        refSample = ring[refIdx & (CALL_REF_CAP - 1)];
+      }
+      callMicFrames++;
+      callMicChunk[callTestBufLen] = micSample;
+      callRefChunk[callTestBufLen] = refSample;
+      callTestBufLen++;
+      if (callTestBufLen >= callTestChunk) {
+#if HAVE_ESP_AEC
+        if (callAecH) aec_process(callAecH, callMicChunk, callRefChunk, callOutChunk);
+        else memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
+#else
+        memcpy(callOutChunk, callMicChunk, callTestChunk * 2);
+#endif
+        uint32_t room = callTargetFrames - callCapFrames;
+        uint32_t take = callTestChunk < room ? callTestChunk : room;
+        uint16_t *pRaw = (uint16_t *)(callRawBuf + callRawLen);
+        uint16_t *pAec = callAecBuf ? (uint16_t *)(callAecBuf + callAecLen) : nullptr;
+        for (uint32_t i = 0; i < take; i++) {
+          pRaw[i] = (uint16_t)callMicChunk[i];
+          if (pAec) pAec[i] = (uint16_t)callOutChunk[i];
+        }
+        callRawLen += take * 2;
+        if (pAec) callAecLen += take * 2;
+        callCapFrames += take;
+        callTestBufLen = 0;
+        if (callCapFrames >= callTargetFrames) { callTestFinish("captured"); return; }
+      }
+    }
+    if (frames < REC_READ_FRAMES) break;
+  }
+}
+
+// netTask 内非阻塞分片上传：每轮 ≤4×1KB/2ms，不阻塞 200ms 心跳节拍。
+static void callTestNetService() {
+  static WiFiClient client;
+  static int track = -1;      // 0=raw，1=aec
+  static size_t sent = 0, headerSent = 0, total = 0;
+  static uint32_t started = 0, lastProgress = 0;
+  static String header, statusLine;
+  auto finish = [&](const char *reason, int code = 0) {
+    espEvent("[call] upload %s track=%s bytes=%u/%u ms=%u code=%d",
+             reason, track == 0 ? "raw" : "aec", (unsigned)sent, (unsigned)total,
+             (unsigned)(millis() - started), code);
+    client.stop();
+    track = -1; sent = headerSent = total = 0;
+    header = ""; statusLine = "";
+  };
+  if (callTestFailReason.length() && track < 0) {
+    String reason = callTestFailReason;
+    callTestFailReason = "";
+    postJson("/api/device/esp/call-test/fail",
+             "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + callTestSeen
+             + "\",\"reason\":\"" + reason + "\"}");
+    return;
+  }
+  if (!callTestUploading || !netEnabled || WiFi.status() != WL_CONNECTED) {
+    if (track >= 0) finish("cancel offline");
+    return;
+  }
+  if (track < 0) {
+    if (callRawBuf && callRawLen > 44) track = 0;
+    else if (callTestUseAec && callAecBuf && callAecLen > 44) track = 1;
+    else { callTestDone(); return; }
+    total = track == 0 ? callRawLen : callAecLen;
+    String base = serverBase;
+    if (!base.startsWith("http://")) {
+      espEvent("[call] upload skip non-http serverBase");
+      callTestFailReason = "服务器地址非 HTTP";
+      callTestDone();
+      return;
+    }
+    base.remove(0, 7);
+    int slash = base.indexOf('/');
+    String prefix = slash >= 0 ? base.substring(slash) : String();
+    String host = slash >= 0 ? base.substring(0, slash) : base;
+    while (prefix.endsWith("/")) prefix.remove(prefix.length() - 1);
+    int colon = host.indexOf(':');
+    uint16_t port = colon >= 0 ? (uint16_t)host.substring(colon + 1).toInt() : 80;
+    String hostname = colon >= 0 ? host.substring(0, colon) : host;
+    IPAddress ip;
+    client.setTimeout(100);
+    bool ok = ip.fromString(hostname) && port > 0 && client.connect(ip, port, 100);
+    if (!ok) {
+      espEvent("[call] upload connect FAIL host=%s port=%u", hostname.c_str(), (unsigned)port);
+      callTestFailReason = "上传连接失败";
+      callTestDone();
+      return;
+    }
+    header = "POST " + prefix + "/api/device/esp/call-test/upload?deviceId=" + deviceId
+        + "&token=" + callTestSeen + "&track=" + (track == 0 ? "raw" : "aec")
+        + "&aecMode=" + String(callTestAecMode) + "&frames=" + String(callCapFrames)
+        + " HTTP/1.1\r\nHost: " + host
+        + "\r\nContent-Type: audio/wav\r\nContent-Length: " + String(total)
+        + "\r\nConnection: close\r\n\r\n";
+    sent = headerSent = 0; statusLine = "";
+    started = lastProgress = millis();
+    return;
+  }
+  if (millis() - started >= 30000) {
+    finish("total timeout");
+    callTestFailReason = "录音上传超时";
+    callTestDone();
+    return;
+  }
+  const uint8_t *body = track == 0 ? callRawBuf : callAecBuf;
+  const uint32_t sliceStart = micros();
+  for (int chunk = 0; chunk < 4 && micros() - sliceStart < 2000
+       && (headerSent < header.length() || sent < total); chunk++) {
+    const uint8_t *data = headerSent < header.length()
+        ? (const uint8_t *)header.c_str() + headerSent : body + sent;
+    size_t left = headerSent < header.length() ? header.length() - headerSent : total - sent;
+    size_t amount = left < 1024 ? left : 1024;
+    int written = lwip_send(client.fd(), data, amount, MSG_DONTWAIT);
+    if (written > 0) {
+      if (headerSent < header.length()) headerSent += written; else sent += written;
+      lastProgress = millis();
+    } else {
+      if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        finish("send error", errno);
+        callTestFailReason = "录音上传失败";
+        callTestDone();
+        return;
+      }
+      break;
+    }
+  }
+  for (int n = 0; n < 128 && client.available(); n++) {
+    char c = (char)client.read();
+    lastProgress = millis();
+    if (c == '\n') {
+      int code = 0;
+      if (sscanf(statusLine.c_str(), "HTTP/1.%*d %d", &code) != 1) {
+        finish("invalid response");
+        callTestFailReason = "录音上传响应异常";
+        callTestDone();
+        return;
+      }
+      bool ok = code >= 200 && code < 300 && sent == total;
+      finish(ok ? "upload ok" : "http error", code);
+      if (!ok) {
+        callTestFailReason = "录音上传被服务端拒绝";
+        callTestDone();
+      } else if (track == 0) {
+        if (callRawBuf) { free(callRawBuf); callRawBuf = nullptr; }
+        callRawLen = 0;
+        // 还有 aec 轨待传：下一轮 netTask 继续，不阻塞心跳。
+      } else {
+        if (callAecBuf) { free(callAecBuf); callAecBuf = nullptr; }
+        callAecLen = 0;
+        callTestDone();
+      }
+      return;
+    } else if (statusLine.length() < 100) statusLine += c;
+    else { finish("response too long"); callTestFailReason = "录音上传响应异常"; callTestDone(); return; }
+  }
+  if (!client.connected() && !client.available()) {
+    finish("peer closed"); callTestFailReason = "录音上传连接中断"; callTestDone(); return;
+  }
+  if (millis() - lastProgress >= 6000) {
+    finish("idle timeout"); callTestFailReason = "录音上传超时"; callTestDone(); return;
+  }
+}
+
 void netTask(void *) {
   uint32_t lastHeartbeat = 0;
   uint32_t lastFwCheck = 0;
@@ -9124,6 +9539,7 @@ void netTask(void *) {
     serviceAmpRequests();
     aiSubtitleNet();
     kwsDiagNetService();
+    callTestNetService();   // oled-9.79：回声消除测试双轨 WAV 非阻塞分片回传
     // oled-7.60 事件日志：定量(>=12条)或定时(60s)上报，成功后清空；
     // 从机休眠期间攒在 PSRAM 环形缓冲，唤醒后 netTask 恢复即随心跳上报。
     if (netEnabled && WiFi.status() == WL_CONNECTED && !otaInProgress) {
@@ -10429,7 +10845,7 @@ void loop() {
   // 真断线（sta != CONNECTED）仍照常重连，那是必需的。
   // 用 ampBusy() 而非只看 streamActive：覆盖「播放请求已入队、流尚未启动」的窗口，
   // 否则 wifiDown 分支的 return 会挡住 serviceAmpPlayback → 流永远起不来（死锁）。
-  bool mediaBusy = streamActive || ampBusy();
+  bool mediaBusy = streamActive || ampBusy() || callTestActive;
   bool fakeOffline = (hbFailStreak >= HB_FAIL_OFFLINE) && !mediaBusy;
   bool wifiDown = (staNow != WL_CONNECTED) || fakeOffline;
   if (!radioOnly && wifiDown) {
@@ -10472,6 +10888,7 @@ void loop() {
   serviceRecSession();
   aiTick();               // 智能应答：纯文字句停留到点自动推进下一句
   serviceAmpPlayback();   // 非阻塞功放：每轮最多写 256 帧，不冻结按键/OLED/心跳
+  callTestStep();         // oled-9.79：回声消除测试分片采麦 + AEC（未领取时零开销）
   kwsService();           // 常驻语音识别：分块读麦克风 + 每 500ms 推理一次
   // 语音列表 30 秒无操作自动退出；未读连播期间不退出，避免播到一半列表消失。
   // 智能应答（mode=3）同理：aiBatchCount>0 表示还有句子没播完，不能被 30s 定时器打断。
@@ -10814,6 +11231,36 @@ void loop() {
         }
       }
     } else espEvent("[ai-remote] cancelled expired-consumed-or-network");
+  }
+  // oled-9.79：回声消除远程拨打测试领取（与 ai_reply 远程测试完全独立）。
+  if (callTestToken.length() && callTestToken != callTestSeen) {
+    callTestSeen = callTestToken;
+    callTestToken = "";
+    String claim;
+    uint32_t claimAt = millis();
+    bool claimed = getText("/api/device/esp/call-test/claim?deviceId=" + deviceId
+                           + "&token=" + callTestSeen, claim);
+    if (claimed && claim.startsWith("calltest|") && millis() - claimAt < 10000) {
+      int p1 = claim.indexOf('|', 9);
+      int p2 = p1 >= 0 ? claim.indexOf('|', p1 + 1) : -1;
+      int p3 = p2 >= 0 ? claim.indexOf('|', p2 + 1) : -1;
+      int p4 = p3 >= 0 ? claim.indexOf('|', p3 + 1) : -1;
+      if (p1 > 9 && p2 > p1 + 1 && p3 > p2 && p4 > p3) {
+        String tone = claim.substring(9, p1);
+        uint32_t sec = (uint32_t)strtoul(claim.substring(p2 + 1, p3).c_str(), nullptr, 10);
+        bool useAec = claim.substring(p3 + 1, p4) == "1";
+        uint32_t delayMs = (uint32_t)strtoul(claim.substring(p4 + 1).c_str(), nullptr, 10);
+        if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
+            || voiceListMode || ampUiState || streamActive || ampBusy() || otaInProgress
+            || callTestActive || callTestUploading
+            || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0 || PIN_I2S_AMP_BCLK < 0) {
+          espEvent("[call] rejected busy-or-no-audio sec=%u", (unsigned)sec);
+          callTestFailReason = "设备正忙或音频硬件不可用";
+        } else if (!callTestStart(tone, sec, useAec, delayMs)) {
+          espEvent("[call] start rejected");
+        }
+      } else espEvent("[call] claim malformed");
+    } else espEvent("[call] claim expired-or-network");
   }
   // 新留言提示：录音/试听期间先不打断，等这轮结束再提示。
   if (inboxNotifyPending && recPhase == REC_IDLE) {
