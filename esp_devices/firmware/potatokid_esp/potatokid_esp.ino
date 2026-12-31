@@ -525,11 +525,10 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.09";
+static const char *APP_VER             = "oled-12.10";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
-static const uint32_t CALL_TALK_MAX_MS = 10UL * 60UL * 1000UL;
 
 // NVS 快照结构：必须定义在文件最前部（第一个函数定义之前）。Arduino 会把所有
 // 函数原型插到最前面，原型里一旦用到这个类型而它还没定义，就会报
@@ -9913,8 +9912,7 @@ static bool callTalkStart(uint32_t delayMs, bool useAec, const char *sid) {
 
 static void callTalkStep() {
   if (!callTalkActive) return;
-  // 通话必须有硬上限，避免服务端结束事件丢失时旧 HTTP 链路永久占用 netTask。
-  if (millis() - callTalkStartMs >= CALL_TALK_MAX_MS) { callTalkFinish("max-duration"); return; }
+  // 不限制通话时长：结束由服务端事件/挂断或本机链路存活判断决定。
   if (!kwsInMicOpen || i2sMic.getPort() < 0) { callTalkFinish("mic-lost"); return; }
   static int32_t raw[REC_READ_FRAMES * 2];
   static uint32_t micEmpty = 0;
