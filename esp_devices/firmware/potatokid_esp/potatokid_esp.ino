@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.11";
+static const char *APP_VER             = "oled-12.12";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -589,8 +589,10 @@ char callEvNumber[16] = {0};
 char callEvName[32] = {0};
 char callEvRingUrl[256] = {0};
 char callEvNotice[160] = {0};
+char callEvEndToken[49] = {0};
 volatile bool callEvStartPending = false;
 volatile bool callEvNoticePending = false;
+volatile bool callEvEndPending = false;
 static const uint8_t CALL_NONE     = 0;
 static const uint8_t CALL_INCOMING = 1;
 static const uint8_t CALL_DIAL     = 2;
@@ -8812,9 +8814,14 @@ void drawTalkCode() {
 // 与后台页面编辑同构；实时值由 resolveLocalSys 替换。
 void drawCallSpecial(int idx) {
   static uint32_t spUiAt = 0;
-  if (millis() - spUiAt < 250) return;
-  spUiAt = millis();
+  static String spUiKey = "";
+  // oled-12.12：内容变化立即重绘，同内容按 250ms 节流，避免进入特殊页时残留旧节流窗口。
+  String key = String((char)('0' + callMode));
   CallSpecialPage &sp = callSp[idx];
+  for (int i = 0; i < 4; i++) key += sp.rows[i] + String((char)'|');
+  if (key == spUiKey && millis() - spUiAt < 250) return;
+  spUiKey = key;
+  spUiAt = millis();
   const uint8_t savedBar = curStatusBar;
   const String savedTime = barTime;
   if (sp.valid) {
@@ -8843,7 +8850,8 @@ void drawCallSpecial(int idx) {
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
   // oled-12.11：通话忙提示（主叫听到忙音、被叫看到拒绝提示），短暂占屏
-  if (callNoticeUntil && (int32_t)(callNoticeUntil - millis()) > 0) {
+  // oled-12.12：来电/拨号页优先，忙提示不盖掉来电页
+  if (callMode == CALL_NONE && callNoticeUntil && (int32_t)(callNoticeUntil - millis()) > 0) {
     static uint32_t noticeUiAt = 0;
     if (millis() - noticeUiAt >= 250) {
       noticeUiAt = millis();
@@ -10599,6 +10607,13 @@ static void controlWsConsumeEvent() {
       continue;
     }
     if (name == "talk_end") {
+      char endTok[49] = {0};
+      ctrlEvToken(raw, endTok);
+      // oled-12.12：主叫在响铃期挂断时设备还没进通话态，交主循环凭 token 退出来电页/停铃声。
+      portENTER_CRITICAL(&callEvMux);
+      memcpy(callEvEndToken, endTok, 49);
+      callEvEndPending = true;
+      portEXIT_CRITICAL(&callEvMux);
       callTalkFinish("server-end");
       continue;
     }
@@ -13060,6 +13075,22 @@ void loop() {
       }
     }
   }
+  // oled-12.12：先处理 start 再处理 end（与控制 WS 事件顺序一致），凭 token 匹配，
+  // 避免旧会话的 talk_end 误清新来电。
+  if (callEvEndPending) {
+    char endTok[49] = {0};
+    portENTER_CRITICAL(&callEvMux);
+    memcpy(endTok, callEvEndToken, 49);
+    callEvEndToken[0] = 0;
+    callEvEndPending = false;
+    portEXIT_CRITICAL(&callEvMux);
+    if (endTok[0] && ((callMode == CALL_INCOMING && callIncomingToken == endTok)
+                      || (callTalkActive && callTalkToken == endTok))) {
+      if (callMode) callExit(true);
+      drawMain();
+      espEvent("[call] end-by-server tok=%.12s", endTok);
+    }
+  }
   // 来电 60 秒超时 / 铃声循环（按设备独立铃声）
   if (callMode == CALL_INCOMING) {
     if (millis() >= callRingUntil) {
@@ -13230,7 +13261,13 @@ void loop() {
   if (ampUiSeq != ampUiSeen) {
     ampUiSeen = ampUiSeq;
     uint8_t st = ampUiState;
-    if (voiceListMode == 3) {
+    // oled-12.12：来电/拨号/通话/忙提示期间，铃声与忙音的 ampUiState 变化
+    // 不得弹「语音 播放中」覆盖特殊页（否则两屏互抢、一直闪）。
+    if (callMode != CALL_NONE || callTalkActive || callNoticeUntil) {
+      toastUntil = 0;
+      drawMain();
+    }
+    else if (voiceListMode == 3) {
       // 智能应答：主角是「当前句文字」，不能被通用「语音/播放中」盖掉。
       // 每次状态变化重画当前句；播完(st=0)交由 ampFinishPlay 推进/回主界面。
       toastUntil = 0;

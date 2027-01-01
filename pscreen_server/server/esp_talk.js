@@ -237,7 +237,7 @@ function attachEspTalk(app, opts) {
         }
         if (s.fd) closeFds(s);
         if (sessions.get(s.deviceId) === s) sessions.delete(s.deviceId);
-        try { onTalkEnd(s.deviceId, s.id, s.reason, s.state); } catch (_) {}
+        try { onTalkEnd(s.deviceId, s.id, s.reason, s.state, s.token); } catch (_) {}
         upsertHistory(s);
         log('[esp-talk] end device=' + s.deviceId + ' id=' + s.id + ' state=' + s.state
             + ' origin=' + (s.origin || '-') + ' target=' + (s.target || '-')

@@ -2758,8 +2758,8 @@ function attachAdmin(app, options = {}) {
         safeDeviceId,
         machineOf: (id) => readMachines()[id] || null,
         adminOf: currentAdmin,
-        onTalkEnd: (deviceId, sessionId, reason, state) => app.locals.espControl?.push(deviceId, 'talk_end', {
-            sessionId, reason, state,
+        onTalkEnd: (deviceId, sessionId, reason, state, token) => app.locals.espControl?.push(deviceId, 'talk_end', {
+            sessionId, reason, state, token: token || '',
         }),
         // 通话中收到新来电被拒（忙）：推给被叫设备显示「有来电但被拒绝（通话中忙）」。
         onCallNotice: (deviceId, text) => app.locals.espControl?.push(deviceId, 'call_notice', {
