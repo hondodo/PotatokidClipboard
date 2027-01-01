@@ -432,6 +432,10 @@ function attachEspTalk(app, opts) {
         if (!s || s.ended) return '';
         tick(s);
         if (!s || s.ended) return '';
+        // oled-12.14：来电页必须等设备按「接听」键才领取 token；心跳不得把未接听来电
+        // 的 token 直接塞给设备自动接听（否则约 10 秒后自动接通、且来电页不退出）。
+        // 只有测试台自动接听(autoAnswer)或已接听(active)才走心跳补偿。
+        if (s.state === 'ringing' && !s.autoAnswer) return '';
         return s.allowClaim && !s.claimedAt && (s.state === 'ringing' || s.state === 'active') && TOKEN.test(s.token)
             ? s.token : '';
     }
@@ -463,7 +467,8 @@ function attachEspTalk(app, opts) {
             id, token, deviceId: device, state: 'ringing', aec, delayMs,
             origin: fields.origin || 'admin', target: fields.target || 'device', role: fields.role || '',
             caller: fields.caller || {}, callee: fields.callee || {},
-            peerId: fields.peerId || '', allowClaim: fields.allowClaim === true, answeredBy: '',
+            peerId: fields.peerId || '', allowClaim: fields.allowClaim === true,
+            autoAnswer: fields.autoAnswer === true, answeredBy: '',
             createdAt: now, claimedAt: 0, startedAt: 0, endedAt: 0, durationMs: 0,
             reason: '', ended: false, espDownClosedAt: 0, espUpClosedAt: 0,
             espAdpcm: false,
@@ -532,13 +537,15 @@ function attachEspTalk(app, opts) {
         try {
             s = makeSession({
                 deviceId: device, origin: 'admin', target: 'device', role: '', allowClaim: true,
+                autoAnswer: true,   // 后台测试台远程拨打：保持自动接听（测试用途），与 H5/主机来电区分
                 caller: { kind: 'admin', number: '后台', name: '后台对讲' },
                 callee: { kind: 'device', deviceId: device },
                 aec, delayMs,
             });
         } catch (e) { return jsonFail(res, e.message); }
-        // oled-12.05：控制 WS 立刻推送来电 token，设备进入来电页并响铃；离线时仍靠心跳 config.callTalk 补偿。
-        notifyTalkStart(s, 'incoming');
+        // oled-12.14：mode=auto 仅测试台自动接听用；普通来电一律 mode=incoming，
+        // 设备进来电页并等按「接听」键，心跳不再下发 token。
+        notifyTalkStart(s, 'auto');
         log('[esp-talk] ringing device=' + device + ' id=' + s.id + ' origin=admin aec=' + aec + ' delayMs=' + delayMs);
         return jsonOk(res, publicSession(s), '已发起呼叫，等待设备接听（最多 60 秒）');
     });

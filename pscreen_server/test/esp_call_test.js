@@ -264,7 +264,19 @@ const lastEnd = (deviceId) => [...events].reverse().find((e) => e.type === 'talk
         assert.ok(badNumber.text.startsWith('fail|'), badNumber.text);
     }
 
-    console.log('PASS: esp_call H5 呼叫/忙音/接听/WS 鉴权/挂断、拨微信号、拨主机桥接/拒接');
+    // 5) 测试台自动接听与 H5 来电页区分：mode=auto vs mode=incoming
+    {
+        const auto = j(await post('/api/admin/esp/talk/start', { deviceId: 'esp-a', confirmed: true }));
+        assert.equal(auto.code, 0, auto.message);
+        assert.equal(lastStart('esp-a').mode, 'auto');
+        await post('/api/admin/esp/talk/hangup', { deviceId: 'esp-a' });
+        const h5 = j(await post('/api/m/abcd1234/call/start', {}));
+        assert.equal(h5.code, 0, h5.message);
+        assert.equal(lastStart('esp-a').mode, 'incoming');
+        await post('/api/m/abcd1234/call/hangup', { callId: h5.data.callId });
+    }
+
+    console.log('PASS: esp_call H5 呼叫/忙音/接听/WS 鉴权/挂断、拨微信号、拨主机桥接/拒接、测试台自动接听区分');
 })().catch((e) => { console.error(e); process.exitCode = 1; }).finally(() => {
     try { server.close(); } catch (_) {}
     setTimeout(() => process.exit(process.exitCode || 0), 100);

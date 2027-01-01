@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.13";
+static const char *APP_VER             = "oled-12.14";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -3745,7 +3745,11 @@ void handleServerVars() {
     int cc = lastPostResp.indexOf(':', ckt);
     int cs = cc >= 0 ? lastPostResp.indexOf('"', cc + 1) : -1;
     int ce = cs >= 0 ? lastPostResp.indexOf('"', cs + 1) : -1;
-    if (cs >= 0 && ce - cs == 49) callTalkToken = lastPostResp.substring(cs + 1, ce);
+    // oled-12.14：来电页期间不得用心跳里的 callTalk token 自动领取，
+    // 必须等按「接听」键（或控制 WS 明确推 mode=outgoing 表示对端已接听）。
+    if (cs >= 0 && ce - cs == 49 && callMode != CALL_INCOMING) {
+      callTalkToken = lastPostResp.substring(cs + 1, ce);
+    }
   }
   // oled-12.05：控制 WebSocket 握手令牌（变量长度，HMAC 滚动签发）。
   int wat = lastPostResp.indexOf("\"wsAuth\"");
@@ -13202,6 +13206,9 @@ void loop() {
         } else {
           callPreemptAudio();
           if (recBusy || recPhase != REC_IDLE) recDiscard(true);
+          // oled-12.14：接通即退出来电页/拨号页并停铃声，否则来电页会一直盖住通话页，
+          // 且来电 60 秒超时分支会在通话中误掐断。
+          if (callMode) callExit(false);
           if (!callTalkStart(delayMs, useAec, sid.c_str())) {
             espEvent("[talk] start rejected sid=%s", sid.c_str());
           }
