@@ -2765,14 +2765,13 @@ function attachAdmin(app, options = {}) {
         onCallNotice: (deviceId, text) => app.locals.espControl?.push(deviceId, 'call_notice', {
             text: String(text || ''),
         }),
-        // oled-12.05/12.11：来电/外呼立刻经控制 WS 推送；mode=incoming 进来电页响铃，
-        // mode=outgoing 表示对方已接听、设备直接领取 token 开播。
+        // oled-12.14：透传服务端 mode（incoming=来电页等按键 / auto=测试台自动接听 / outgoing=对端已接听）
         onTalkStart: (deviceId, info) => app.locals.espControl?.push(deviceId, 'talk_start', {
             token: info && info.token ? info.token : '',
             sessionId: info && info.sessionId ? info.sessionId : '',
             aec: !!(info && info.aec),
             delayMs: Number(info && info.delayMs) || 0,
-            mode: info && info.mode === 'outgoing' ? 'outgoing' : 'incoming',
+            mode: info && info.mode ? String(info.mode) : 'incoming',
             number: info && info.number ? String(info.number) : '',
             name: info && info.name ? String(info.name) : '',
             ringUrl: info && info.ringUrl ? String(info.ringUrl) : '',

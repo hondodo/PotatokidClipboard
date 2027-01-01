@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.14";
+static const char *APP_VER             = "oled-12.15";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -10629,6 +10629,7 @@ static void controlWsConsumeEvent() {
       memcpy(callEvEndToken, endTok, 49);
       callEvEndPending = true;
       portEXIT_CRITICAL(&callEvMux);
+      espEvent("[control-ws] talk_end tok=%.12s callMode=%d", endTok, (int)callMode);
       callTalkFinish("server-end");
       continue;
     }
@@ -10661,7 +10662,7 @@ static void controlWsConsumeEvent() {
         memcpy(callTalkWakeToken, tok, 49);
         callTalkWakePending = true;
         portEXIT_CRITICAL(&ctrlWakeMux);
-        espEvent("[control-ws] talk_start outgoing token=1");
+        espEvent("[control-ws] talk_start mode=%s token=1", mode.c_str());
       } else {
         espEvent("[control-ws] talk_start token=0 mode=%s", mode.c_str());
       }
@@ -13099,8 +13100,9 @@ void loop() {
     callEvEndToken[0] = 0;
     callEvEndPending = false;
     portEXIT_CRITICAL(&callEvMux);
-    if (endTok[0] && ((callMode == CALL_INCOMING && callIncomingToken == endTok)
-                      || (callTalkActive && callTalkToken == endTok))) {
+    // oled-12.15：token 解析不到时也退出来电页（服务端每设备只有一个当前会话，
+    // talk_end 即表示本会话结束，避免邮箱解析异常导致来电页卡住/继续响铃）。
+    if (callMode == CALL_INCOMING && (!endTok[0] || callIncomingToken == endTok)) {
       if (callMode) callExit(true);
       drawMain();
       espEvent("[call] end-by-server tok=%.12s", endTok);
