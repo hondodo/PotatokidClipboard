@@ -591,7 +591,10 @@ char callEvRingUrl[256] = {0};
 char callEvNotice[160] = {0};
 volatile bool callEvStartPending = false;
 volatile bool callEvNoticePending = false;
-uint8_t callMode = 0;              // 0=空闲 1=来电页 2=拨号页
+static const uint8_t CALL_NONE     = 0;
+static const uint8_t CALL_INCOMING = 1;
+static const uint8_t CALL_DIAL     = 2;
+uint8_t callMode = CALL_NONE;              // 0=空闲 1=来电页 2=拨号页
 String callIncomingToken, callIncomingNumber, callIncomingName, callRingUrl;
 uint32_t callRingUntil = 0;
 String callDialBuf, callDialStatus;
@@ -11288,7 +11291,7 @@ void netTask(void *) {
         sp.valid = true;
         sp.fetchedAt = millis();
       } else {
-        sp.fetchedAt = millis() + 1000;
+        callSp[spIdx].fetchedAt = millis() + 1000;
       }
     }
     // oled-12.07：控制 WS 由独立 wsTask 驱动；netTask 只消费事件队列。
