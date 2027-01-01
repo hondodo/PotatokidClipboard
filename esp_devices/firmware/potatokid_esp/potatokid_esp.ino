@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.12";
+static const char *APP_VER             = "oled-12.13";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -4211,6 +4211,9 @@ static uint8_t *callToneWav(int freq, uint32_t onMs, uint32_t offMs, int cycles,
   if (!wav) return nullptr;
   recWriteWavHeader(wav, frames * 2);
   int16_t *pcm = (int16_t *)(wav + 44);
+  // oled-12.13：off 段（以及尾部）必须显式清零，否则 ps_malloc 的 PSRAM 随机字节
+  // 会被当成音频输出，形成「嘟嘟之间」的杂音爆音（铃声与忙音共用本函数）。
+  memset(pcm, 0, frames * sizeof(int16_t));
   for (int c = 0; c < cycles; c++) {
     for (uint32_t i = 0; i < onFrames; i++) {
       float env = 1.0f;
