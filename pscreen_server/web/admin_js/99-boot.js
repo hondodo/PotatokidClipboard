@@ -7,7 +7,7 @@
     document.querySelectorAll('[data-tab]').forEach((item) => {
       item.classList.toggle('active', item.dataset.tab === tab);
     });
-    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'reminders', 'kws', 'ai-reply', 'music', 'radio', 'config', 'wecom'].forEach((name) => {
+    ['machines', 'users', 'layouts', 'parental', 'traffic', 'programs', 'ha-entities', 'ha-devices', 'device-rules', 'esp-devices', 'device-placements', 'smart', 'reminders', 'kws', 'ai-reply', 'music', 'radio', 'config', 'wecom', 'contacts'].forEach((name) => {
       const section = $('tab-' + name);
       if (section) section.hidden = state.tab !== name;
     });
@@ -94,6 +94,10 @@
     if (tab === 'wecom') {
       bindWecomOnce();
       loadWecom();
+    }
+    // 通讯录：每次进入刷新号码表与企微接收人/主机候选。
+    if (tab === 'contacts') {
+      loadContacts();
     }
   }
 

@@ -63,6 +63,7 @@
       <button class="tab" type="button" data-tab="radio">广播电台</button>
       <button class="tab" type="button" data-tab="config">配置</button>
       <button class="tab" type="button" data-tab="wecom">微信推送</button>
+      <button class="tab" type="button" data-tab="contacts">通讯录</button>
     </nav>
 
     <section id="tab-machines" class="panel">
@@ -1435,6 +1436,38 @@
         <div id="wc-logs"></div>
       </div>
     </section>
+
+    <section id="tab-contacts" class="panel" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>通讯录</h2>
+          <p>ESP 语音通话的 3 位号码表。来电页显示的昵称来自这里；设备拨号时也按号码查目标。</p>
+          <p class="hint">目标两类：<b>微信号</b>＝通过企业微信推送「留言板」来电链接，家人点开 H5 接听；<b>主机</b>＝ESP 主机之间互拨。号码必须 3 位且不重复，最多 100 条。</p>
+        </div>
+        <div class="panel-actions">
+          <button class="btn small" id="contacts-reload" type="button">重新加载</button>
+          <button class="btn small primary" id="contacts-add" type="button">＋ 新增号码</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table style="min-width:820px">
+            <thead><tr>
+              <th style="width:110px">号码（3 位）</th>
+              <th style="width:180px">昵称</th>
+              <th style="width:150px">目标类型</th>
+              <th>目标</th>
+              <th style="width:90px">操作</th>
+            </tr></thead>
+            <tbody id="contacts-rows"></tbody>
+          </table>
+        </div>
+        <div style="margin-top:12px;display:flex;gap:8px;align-items:center">
+          <button class="btn small primary" id="contacts-save" type="button">保存通讯录</button>
+          <span class="hint" id="contacts-status">—</span>
+        </div>
+      </div>
+    </section>
   </main>
 </div>
 
@@ -1452,7 +1485,7 @@
   <script src="admin_js/08-traffic.js?v=20261212branchcount"></script>
   <script src="admin_js/09-programs.js?v=20261212branchcount"></script>
   <script src="admin_js/10-device-types.js?v=20261212branchcount"></script>
-  <script src="admin_js/11-esp.js?v=20261230musictitle2"></script>
+  <script src="admin_js/11-esp.js?v=20270101call1"></script>
   <script src="admin_js/12-smart.js?v=20261217presence"></script>
   <script src="admin_js/12b-wrappers.js?v=20261212branchcount"></script>
   <script src="admin_js/13-device-placements.js?v=20261212branchcount"></script>
@@ -1463,8 +1496,9 @@
   <script src="admin_js/18-reminders.js?v=20261218sort"></script>
   <script src="admin_js/19-radio.js?v=20261228subpreview"></script>
   <script src="admin_js/20-wecom.js?v=20261230wecom4"></script>
-  <script src="admin_js/98-navigation.js?v=20261230wecomnav"></script>
-  <script src="admin_js/99-boot.js?v=20261230wecom1"></script>
+  <script src="admin_js/21-contacts.js?v=20270101call1"></script>
+  <script src="admin_js/98-navigation.js?v=20270101call1"></script>
+  <script src="admin_js/99-boot.js?v=20270101call1"></script>
   <div style="position:fixed;left:0;right:0;bottom:0;text-align:center;font-size:12px;line-height:20px;color:#8a8a8a;background:rgba(255,255,255,.88);z-index:99999;pointer-events:none">
     <a href="https://beian.miit.gov.cn/" target="_blank" rel="noreferrer" style="color:inherit;text-decoration:none;pointer-events:auto">粤ICP备2026202265号</a>
   </div>

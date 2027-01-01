@@ -166,6 +166,21 @@ const ESP_REC_NAME = {
     ai_abort: '中断应答',
     ai_replay: '重播应答',
 };
+// 语音通话按键动作：来电页 / 拨号页与普通页「拨号」键共用。
+// 下发固件统一带 talk_ 前缀（talk_answer / talk_dial / talk_0 …），固件本地拦截执行。
+const ESP_TALK_ACTIONS = new Set([
+    'answer', 'hangup', 'dial', 'backspace', 'confirm',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+]);
+const ESP_TALK_NAME = {
+    answer: '接听', hangup: '挂断', dial: '拨号', backspace: '删除', confirm: '确定拨号',
+    0: '数字0', 1: '数字1', 2: '数字2', 3: '数字3', 4: '数字4',
+    5: '数字5', 6: '数字6', 7: '数字7', 8: '数字8', 9: '数字9',
+};
+function espTalkActionText(action) {
+    const act = String(action || '');
+    return ESP_TALK_ACTIONS.has(act) ? 'talk_' + act : '';
+}
 
 // 433 遥控（接收板串口模式）：每个按键一个 24bit 编码（20 位地址 + 4 位按键码），
 // 后台按「编码 → 动作」维护映射；最近编码只留在内存里，供「学习」时取码。
@@ -647,6 +662,10 @@ function normalizeEspActionPart(raw, fallbackAction) {
     const isRec = raw.kind === 'rec';
     // 现场配对码键：按下由服务端生成 8 位数字码随 press 回包下发到 OLED。
     const isTalkCode = raw.kind === 'talkcode';
+    // 语音通话键：接听/挂断/拨号/删除/确定拨号 + 数字 0~9，不带实体。
+    const isTalk = raw.kind === 'talk';
+    const talkAction = isTalk ? String(raw.action || '').trim() : '';
+    if (isTalk && !ESP_TALK_ACTIONS.has(talkAction)) return null;
     const recModeRaw = isRec ? String(raw.recMode || 'record').trim() : '';
     const recMode = isRec
         ? (ESP_REC_MODES.has(recModeRaw) ? recModeRaw
@@ -659,8 +678,8 @@ function normalizeEspActionPart(raw, fallbackAction) {
     const isRemote = raw.kind === 'remote';
     const remoteSpec = isRemote ? REMOTE_CMD_MAP.get(rawAction) : null;
     if (isRemote && !remoteSpec) return null;
-    const entityId = isRemote || isScene || isRec || isTalkCode ? '' : String(raw.entityId || '').trim().slice(0, 128);
-    if (!isSys && !isRemote && !isScene && !isRec && !isTalkCode && !ESP_ENTITY_RE.test(entityId)) return null;
+    const entityId = isRemote || isScene || isRec || isTalkCode || isTalk ? '' : String(raw.entityId || '').trim().slice(0, 128);
+    if (!isSys && !isRemote && !isScene && !isRec && !isTalkCode && !isTalk && !ESP_ENTITY_RE.test(entityId)) return null;
     // 动作可能是带参写法 `set_temperature(+0.5)` / `select_option(制冷)`；
     // 拆成 {action, param}，只按动作名做白名单校验，参数原样留给 callHaService。
     const m = rawAction.match(/^([a-z_]+)(?:\(([^)]*)\))?$/i);
@@ -669,16 +688,18 @@ function normalizeEspActionPart(raw, fallbackAction) {
             : isSys ? rawAction
                 : isScene ? 'run'
                     : isTalkCode ? 'talkcode'
-                        : (m && ESP_ACTION_KINDS.has(m[1]) ? m[1] : 'toggle');
+                        : isTalk ? talkAction
+                            : (m && ESP_ACTION_KINDS.has(m[1]) ? m[1] : 'toggle');
     const param = isRec ? ''
         : isRemote ? normalizeRemoteParam(remoteSpec, raw.param)
-            : (isSys || isScene || isTalkCode) ? ''
+            : (isSys || isScene || isTalkCode || isTalk) ? ''
                 // 优先用动作串里的 `(+0.5)`；没有括号时回落到独立 param 字段，
                 // 兼容「动作选 set_temperature、参数单独填」的配置。
                 : ((m && m[2] != null ? m[2].slice(0, 40) : '')
                     || String(raw.param || '').trim().slice(0, 40));
     return {
-        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene' : (isTalkCode ? 'talkcode' : 'ha')))),
+        kind: isRec ? 'rec' : (isRemote ? 'remote' : (isSys ? 'sys' : (isScene ? 'scene'
+            : (isTalkCode ? 'talkcode' : (isTalk ? 'talk' : 'ha'))))),
         // 只有手动控制按键带该字段；切到别的类型时自然清空，不留脏引用。
         sceneId,
         // 录音键细分模式（非录音键为空）。
@@ -689,7 +710,7 @@ function normalizeEspActionPart(raw, fallbackAction) {
         action,
         // 文本协议用 | 分隔，参数里的 | 会串段，统一换成空格。
         param: String(param || '').replace(/[|\r\n]/g, ' ').trim(),
-        entityId: isSys || isRemote || isScene || isRec || isTalkCode ? '' : entityId,
+        entityId: isSys || isRemote || isScene || isRec || isTalkCode || isTalk ? '' : entityId,
     };
 }
 
@@ -746,7 +767,7 @@ function normalizeEspButton(raw, index, usedSlots, rfIds) {
     const top = gestures.single;
     let id = String(raw.id || '').trim();
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) id = `b${index + 1}`;
-    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || top.entityId || (top.kind === 'scene' ? '手动控制' : (top.kind === 'rec' ? ESP_REC_NAME[top.recMode] || '录音' : top.action));
+    const name = normalizeEspOnscreenText(String(raw.name || raw.label || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 40)) || top.entityId || (top.kind === 'scene' ? '手动控制' : (top.kind === 'rec' ? ESP_REC_NAME[top.recMode] || '录音' : (top.kind === 'talk' ? ESP_TALK_NAME[top.action] || '语音通话' : top.action)));
     // 名称就是屏幕上显示的文字，不再另存「短标签」：底部提示行本来就会按
     // 自己的节拍滚动，放不下时自动走马灯，不需要提前缩成两个字。
     // 旧数据里的 label 可能是被截断的短名，这里统一以完整 name 为准。
@@ -910,10 +931,14 @@ function normalizeEspPage(raw, index, rfIds) {
     }
     const idleRaw = Number(raw.idle);
     const idle = Number.isFinite(idleRaw) && idleRaw > 0 ? Math.min(Math.round(idleRaw), 3600) : 0;
+    // 特殊页：来电页 incoming / 拨号页 dial。普通状态下不可进入，只由通话状态自动跳转。
+    const specialRaw = String(raw.special || '').trim();
+    const special = specialRaw === 'incoming' || specialRaw === 'dial' ? specialRaw : '';
     return {
         id,
         name,
         icon,
+        special,
         deviceType: normalizeEspTypeKey(raw.deviceType),
         bindings: normalizeEspBindings(raw.bindings),
         // 自定义显示模板与值替换：留空则完全走设备类型字典。
@@ -1070,16 +1095,31 @@ function normalizeEspPages(value, legacyActions, legacyDisplay, deviceName, rfId
         rawPages = migrateEspActionsToPages(legacyActions, legacyDisplay, deviceName);
     }
     const pages = [];
+    const specials = [];
     const seenIds = new Set();
+    const seenSpecial = new Set();
     for (const raw of rawPages) {
-        if (pages.length >= MAX_ESP_PAGES) break;
+        const wantSpecial = raw && typeof raw === 'object'
+            && (raw.special === 'incoming' || raw.special === 'dial') ? raw.special : '';
+        if (wantSpecial) {
+            if (seenSpecial.has(wantSpecial)) continue;
+            const page = normalizeEspPage(raw, pages.length + specials.length, rfIds);
+            if (!page) continue;
+            while (seenIds.has(page.id)) page.id = `${page.id}x`;
+            seenIds.add(page.id);
+            seenSpecial.add(wantSpecial);
+            specials.push(page);
+            continue;
+        }
+        if (pages.length >= MAX_ESP_PAGES) continue;
         const page = normalizeEspPage(raw, pages.length, rfIds);
         if (!page) continue;
         while (seenIds.has(page.id)) page.id = `${page.id}x`;
         seenIds.add(page.id);
         pages.push(page);
     }
-    return pages;
+    // 普通页在前（下标 0..n-1 与固件页码一致），特殊页固定追加在末尾。
+    return pages.concat(specials);
 }
 
 /**
@@ -1745,6 +1785,9 @@ function attachAdmin(app, options = {}) {
             espRadioTitleTpl: espRadioTitle.normalizeRadioTitleTemplate(machine.espRadioTitleTpl),
             // 音乐歌词页标题行模板（设备级覆盖，与电台独立；空串 = 全局兜底 {name}）。
             espMusicTitleTpl: espMusicTitle.normalizeMusicTitleTemplate(machine.espMusicTitleTpl),
+            // 来电铃声：后台音乐库曲目 id（设备级；空 = 固件本地提示音）。
+            espRingtone: /^[A-Za-z0-9_-]{1,40}$/.test(String(machine.espRingtone || ''))
+                ? String(machine.espRingtone) : '',
             // 智能应答「当地天气城市」：设备级，城市表里的 id；与屏显模板 {sys.weather.*} 解耦。
             localWeatherCity: typeof machine.localWeatherCity === 'string'
                 ? machine.localWeatherCity.slice(0, 24) : '',
@@ -2487,6 +2530,87 @@ function attachAdmin(app, options = {}) {
         jsonFail,
         log: (msg) => console.log(msg),
     });
+
+    // ---- 语音通话通讯录 + 呼叫辅助 ----
+    // 号码固定 3 位；目标两类：wechat（企微通知接收人 → 对方打开 H5 接听）/ host（另一台 ESP 主机互拨）。
+    const contactsFile = path.join(adminDir, 'contacts.json');
+    function normalizeContacts(value) {
+        if (!Array.isArray(value)) return [];
+        const out = [];
+        const seen = new Set();
+        for (const raw of value) {
+            if (!raw || typeof raw !== 'object') continue;
+            const number = String(raw.number || '').trim();
+            if (!/^\d{3}$/.test(number) || seen.has(number)) continue;
+            const name = String(raw.name || '').trim().replace(/[|\r\n]/g, ' ').slice(0, 20);
+            if (!name) continue;
+            const type = raw.type === 'host' ? 'host' : (raw.type === 'wechat' ? 'wechat' : '');
+            if (!type) continue;
+            const recipientId = type === 'wechat' ? String(raw.recipientId || '').trim().slice(0, 40) : '';
+            const deviceId = type === 'host' ? String(raw.deviceId || '').trim().slice(0, 64) : '';
+            if (type === 'wechat' && !recipientId) continue;
+            if (type === 'host' && !deviceId) continue;
+            seen.add(number);
+            out.push({ number, name, type, recipientId, deviceId });
+            if (out.length >= 100) break;
+        }
+        return out;
+    }
+    function readContacts() {
+        return normalizeContacts(readJson(contactsFile, []));
+    }
+    app.get('/api/admin/contacts', requireAdmin, (req, res) => {
+        return jsonOk(res, { items: readContacts() });
+    });
+    app.put('/api/admin/contacts', requireAdmin, (req, res) => {
+        const body = req.body || {};
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        if (rawItems.length > 100) return jsonFail(res, '通讯录最多 100 条');
+        const seenNumbers = new Set();
+        for (const raw of rawItems) {
+            const num = String((raw && raw.number) || '').trim();
+            if (!/^\d{3}$/.test(num)) return jsonFail(res, '号码必须是 3 位数字');
+            if (seenNumbers.has(num)) return jsonFail(res, `号码 ${num} 重复`);
+            seenNumbers.add(num);
+        }
+        const items = normalizeContacts(rawItems);
+        const cfg = wecomPush && typeof wecomPush.read === 'function' ? (wecomPush.read() || {}) : {};
+        const recipients = new Set((Array.isArray(cfg.recipients) ? cfg.recipients : []).map((r) => r && r.id));
+        const machines = readMachines();
+        for (const item of items) {
+            if (item.type === 'wechat' && !recipients.has(item.recipientId))
+                return jsonFail(res, `号码 ${item.number} 的微信接收人不存在`);
+            if (item.type === 'host') {
+                const m = machines[item.deviceId];
+                if (!m || !/^esp/i.test(item.deviceId) || (m.role || (m.espCfg || {}).role) === 'slave')
+                    return jsonFail(res, `号码 ${item.number} 的目标主机无效`);
+            }
+        }
+        writeJson(contactsFile, items);
+        return jsonOk(res, { items }, '已保存');
+    });
+    function h5CallerNameFor(deviceId) {
+        try {
+            const cfg = wecomPush && typeof wecomPush.read === 'function' ? (wecomPush.read() || {}) : {};
+            const rid = (cfg.targets || {})[deviceId];
+            const rec = (Array.isArray(cfg.recipients) ? cfg.recipients : []).find((r) => r && r.id === rid);
+            if (rec && rec.name) return rec.name;
+        } catch (_) { /* 读不到配置时回落 */ }
+        return '家人';
+    }
+    function espRingtoneUrlFor(deviceId) {
+        const m = readMachines()[deviceId];
+        const trackId = m && /^[A-Za-z0-9_-]{1,40}$/.test(String(m.espRingtone || '')) ? m.espRingtone : '';
+        if (!trackId) return '';
+        try {
+            if (!fs.existsSync(path.join(adminDir, 'music', trackId + '.mp3'))) return '';
+        } catch (_) { return ''; }
+        return '/api/device/esp/ringtone/file?deviceId=' + encodeURIComponent(deviceId);
+    }
+    function espDeviceNameOf(id) {
+        const m = readMachines()[id];
+        return (m && (m.displayName || m.name)) || id;
+    }
     const aiReplyUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
     const aiReply = attachAiReply(app, {
         playbackScheduler,
@@ -2637,13 +2761,30 @@ function attachAdmin(app, options = {}) {
         onTalkEnd: (deviceId, sessionId, reason, state) => app.locals.espControl?.push(deviceId, 'talk_end', {
             sessionId, reason, state,
         }),
-        // oled-12.05：来电立刻经控制 WS 推送 token，设备秒接听（不再等 20 秒一次的心跳）
+        // 通话中收到新来电被拒（忙）：推给被叫设备显示「有来电但被拒绝（通话中忙）」。
+        onCallNotice: (deviceId, text) => app.locals.espControl?.push(deviceId, 'call_notice', {
+            text: String(text || ''),
+        }),
+        // oled-12.05/12.11：来电/外呼立刻经控制 WS 推送；mode=incoming 进来电页响铃，
+        // mode=outgoing 表示对方已接听、设备直接领取 token 开播。
         onTalkStart: (deviceId, info) => app.locals.espControl?.push(deviceId, 'talk_start', {
             token: info && info.token ? info.token : '',
             sessionId: info && info.sessionId ? info.sessionId : '',
             aec: !!(info && info.aec),
             delayMs: Number(info && info.delayMs) || 0,
+            mode: info && info.mode === 'outgoing' ? 'outgoing' : 'incoming',
+            number: info && info.number ? String(info.number) : '',
+            name: info && info.name ? String(info.name) : '',
+            ringUrl: info && info.ringUrl ? String(info.ringUrl) : '',
         }),
+        contactsOf: () => readContacts(),
+        deviceForCode: (code) => wecomPush.deviceForCode(code),
+        codeForDevice: (deviceId) => wecomPush.codeForDevice(deviceId),
+        wecomPush,
+        ringUrlFor: (deviceId) => espRingtoneUrlFor(deviceId),
+        deviceNameOf: (id) => espDeviceNameOf(id),
+        h5CallerNameFor: (deviceId) => h5CallerNameFor(deviceId),
+        wecomBase: process.env.WECOM_PUBLIC_BASE || 'https://www.potatokid.cn',
         log: (msg) => console.log(msg),
     });
 
@@ -5243,7 +5384,38 @@ function attachAdmin(app, options = {}) {
     const ESP_FIRMWARE_SYS_KEYS = new Set([
         'sys.online', 'sys.wifi', 'sys.rssi', 'sys.present', 'sys.occupied',
         'sys.ip', 'sys.page', 'sys.total', 'sys.pageof', 'sys.batt', 'sys.volt',
+        // 来电页/拨号页的实时值由固件本地替换（来电号码/昵称/剩余秒数、拨号输入/状态）。
+        'sys.call.number', 'sys.call.name', 'sys.call.input', 'sys.call.left', 'sys.call.status',
     ]);
+
+    /** 特殊页默认模板：后台没配来电页/拨号页时的兜底（按钮槽位 1..8）。 */
+    function defaultEspSpecialPage(kind) {
+        const raw = kind === 'incoming'
+            ? {
+                id: 'incoming', name: '来电', special: 'incoming',
+                buttons: [
+                    { id: 'inc_answer', name: '接听', slot: 1, kind: 'talk', action: 'answer' },
+                    { id: 'inc_hangup', name: '挂断', slot: 2, kind: 'talk', action: 'hangup' },
+                ],
+            }
+            : {
+                id: 'dial', name: '拨号', special: 'dial',
+                buttons: [
+                    ...['1', '2', '3', '4', '5', '6'].map((d, i) => ({
+                        id: 'dial_' + d, name: '数字' + d, slot: i + 1, kind: 'talk', action: d,
+                    })),
+                    { id: 'dial_back', name: '删除', slot: 7, kind: 'talk', action: 'backspace' },
+                    { id: 'dial_ok', name: '确定拨号', slot: 8, kind: 'talk', action: 'confirm' },
+                ],
+            };
+        return normalizeEspPage(raw, 0, new Set());
+    }
+    /** 取某台设备的特殊页：优先后台配置，没有则用默认兜底页。 */
+    function espSpecialPageOf(machine, kind) {
+        if (kind !== 'incoming' && kind !== 'dial') return null;
+        const all = (machine && machine.espPages) || [];
+        return all.find((p) => p.special === kind) || defaultEspSpecialPage(kind);
+    }
 
     /**
      * 抽出模板里的实体令牌（含可选第三段属性），供取状态与渲染共用。
@@ -5473,10 +5645,15 @@ function attachAdmin(app, options = {}) {
         const id = safeDeviceId(req.query.deviceId);
         const machine = espMachineOrFail(req, res, id);
         if (!machine) return undefined;
-        const pages = machine.espPages;
+        const allPages = machine.espPages || [];
+        const pages = allPages.filter((p) => !p.special);
+        const specialReq = String(req.query.special || '').trim();
+        const pageReqText = String(req.query.page == null ? '' : req.query.page).trim();
+        const specialKind = specialReq === 'incoming' || specialReq === 'dial' ? specialReq
+            : (pageReqText === 'incoming' || pageReqText === 'dial' ? pageReqText : '');
         const pageTotal = Math.max(1, pages.length);
-        const page = clampEspPage(req.query.page, pageTotal);
-        const pageObj = pages[page - 1] || null;
+        const page = specialKind ? 0 : clampEspPage(req.query.page, pageTotal);
+        const pageObj = specialKind ? espSpecialPageOf(machine, specialKind) : (pages[page - 1] || null);
         const actions = pageObj ? pageObj.buttons.filter((item) => item.enabled) : [];
 
         // 按页内模板里写的实体读 HA 状态，解析屏幕四行文本。
@@ -5680,6 +5857,12 @@ function attachAdmin(app, options = {}) {
             if (tplLine3) display.line3 = renderEspTemplate(tplLine3, ctx);
             if (tplLine4) display.line4 = renderEspTemplate(tplLine4, ctx);
         }
+        // 特殊页没配模板时给默认行（{sys.call.*} 由固件绘制时替换为实时号码/昵称/输入/倒计时）。
+        if (specialKind && pageObj) {
+            if (!pageObj.tplMain) display.main = specialKind === 'incoming' ? '{sys.call.name}' : '已输入 {sys.call.input}';
+            if (!pageObj.tplSub) display.sub = specialKind === 'incoming' ? '号码 {sys.call.number}' : '{sys.call.status}';
+            if (specialKind === 'incoming' && !pageObj.tplLine3 && line3On) display.line3 = '{sys.call.left}秒后超时';
+        }
         // 没有值就留空：`--` / `-- · --` 只在后台预览里提示「未绑定」，
         // 不上屏，避免 128×64 上多出两行噪音。
         display.main = cleanEspDisplayLine(display.main);
@@ -5705,7 +5888,9 @@ function attachAdmin(app, options = {}) {
         // → 每行一个按键 slot|名称|名称|entityId|action|id
         //   （第 2 段保留旧固件的 label 字段，值与完整名称一致）。
         if (String(req.query.format || '') === 'text') {
-            const pageLine = ['PAGE', page, pageTotal, pageObj && pageObj.loop === false ? '0' : '1', (pageObj && pageObj.idle) || 0].join('|');
+            const pageLine = specialKind
+                ? ['PAGE', 0, 0, '1', '0'].join('|')
+                : ['PAGE', page, pageTotal, pageObj && pageObj.loop === false ? '0' : '1', (pageObj && pageObj.idle) || 0].join('|');
             // 熄屏秒数（设备级）：固件据此在人离开后熄屏，0 = 常亮。
             const screenLine = ['SCREEN', normalizeEspScreen(machine.espScreen).onSeconds].join('|');
             // 每页状态栏配置（v0.5）：enabled/showPage/showTime/showWifiIcon/showRssi/showIp/showBatt/showVolt → 0/1。
@@ -5737,13 +5922,17 @@ function attachAdmin(app, options = {}) {
             // 只下发物理槽位；433 遥控键（slot 为 rfN）由 /esp/rf 触发，固件不需要。
             const lines = actions
                 .filter((item) => typeof item.slot === 'number' && item.slot >= 1)
-                .map((item) => [item.slot, item.label, item.name, item.entityId, item.action + (item.param ? `(${item.param})` : ''), item.id].join('|'));
+                .map((item) => [item.slot, item.label, item.name, item.entityId,
+                    item.kind === 'talk' ? espTalkActionText(item.action)
+                        : (item.action + (item.param ? `(${item.param})` : '')), item.id].join('|'));
             // 三手势：G|slot|单击|双击|长按|单击动作|双击动作|长按动作（各 0/1）。
             // 动作段只用于固件判断本地翻页/录音，实体动作仍由 /esp/press 按 gesture 解析。
             // 老固件按 fieldAt(0).toInt() 解析，'G' → 0，直接跳过这一行。
             const gestureText = (g) => {
                 if (!g || !g.action) return '';
-                return `${g.action}${g.param ? `(${g.param})` : ''}`.replace(/[|\r\n]/g, ' ');
+                const act = g.kind === 'talk' ? espTalkActionText(g.action)
+                    : `${g.action}${g.param ? `(${g.param})` : ''}`;
+                return act.replace(/[|\r\n]/g, ' ');
             };
             const gestureLine = (g) => (g && g.on === true ? 1 : 0);
             const gestureLines = actions
@@ -5784,7 +5973,7 @@ function attachAdmin(app, options = {}) {
                 [pageLine, screenLine, barLine, timeLine, displayLine, rowsLine]
                     .concat(extra, gestureLines, rfGestureLines, lines).join('\n'));
         }
-        return jsonOk(res, { deviceId: id, page, pageTotal, actions, display, wrapperProblems });
+        return jsonOk(res, { deviceId: id, page, pageTotal, special: specialKind, actions, display, wrapperProblems });
     });
 
     // ------------------------------------------------------------ ESP 长按录音
@@ -7625,6 +7814,20 @@ function attachAdmin(app, options = {}) {
             console.log(`[esp] ${id} ${source} → 录音键`);
             return { ok: true, msg: '录音由设备本地处理', data: { name: action.name, rec: true, page: pageNo } };
         }
+        // 语音通话键（接听/挂断/拨号/删除/确定拨号/数字）：正常由固件本地拦截执行；
+        // 后台网页「测试」/语音词表/433 触发时经控制 WS 推 call_action 给设备执行。
+        if (action.kind === 'talk') {
+            const act = String(action.action || '');
+            if (!ESP_TALK_ACTIONS.has(act)) return { ok: false, msg: '语音通话动作无效' };
+            app.locals.espControl?.push(id, 'call_action', { action: act });
+            console.log(`[esp] ${id} ${source} → 语音通话 ${act}`);
+            return {
+                ok: true,
+                sys: espTalkActionText(act),
+                msg: '已执行',
+                data: { name: action.name, talk: act, page: pageNo },
+            };
+        }
 
         // 按键联动：只有物理槽位有槽位号；433 遥控键不参与按键触发场景。
         // 按下即触发，不依赖该按键自己的动作是否成功
@@ -7784,26 +7987,33 @@ function attachAdmin(app, options = {}) {
         const id = safeDeviceId(body.deviceId);
         const machine = espMachineOrFail(req, res, id);
         if (!machine) return undefined;
-        const pages = machine.espPages;
+        const allPages = machine.espPages || [];
+        const pages = allPages.filter((p) => !p.special);
         let action = null;
         let pageNo = 1;
         let pageObj = null;
         if (body.actionId) {
             // 网页「测试」按 actionId 直取，不受页码影响。
-            for (let i = 0; i < pages.length; i += 1) {
-                const found = pages[i].buttons.find((item) => item.enabled && item.id === String(body.actionId));
+            for (let i = 0; i < allPages.length; i += 1) {
+                const found = allPages[i].buttons.find((item) => item.enabled && item.id === String(body.actionId));
                 if (found) {
                     action = found;
-                    pageNo = i + 1;
-                    pageObj = pages[i];
+                    pageNo = allPages[i].special ? 0 : pages.indexOf(allPages[i]) + 1;
+                    pageObj = allPages[i];
                     break;
                 }
             }
         } else {
             const slot = Number(body.slot == null ? body.button : body.slot);
             if (!Number.isInteger(slot) || slot < 1) return jsonFail(res, 'slot 无效');
-            pageNo = clampEspPage(body.page, Math.max(1, pages.length));
-            pageObj = pages[pageNo - 1] || null;
+            const specialKey = String(body.special || (typeof body.page === 'string' ? body.page : '')).trim();
+            if (specialKey === 'incoming' || specialKey === 'dial') {
+                pageNo = 0;
+                pageObj = espSpecialPageOf(machine, specialKey);
+            } else {
+                pageNo = clampEspPage(body.page, Math.max(1, pages.length));
+                pageObj = pages[pageNo - 1] || null;
+            }
             action = pageObj
                 ? pageObj.buttons.find((item) => item.enabled && item.slot === slot) || null
                 : null;
@@ -7849,6 +8059,7 @@ function attachAdmin(app, options = {}) {
         const action = { ...found.action, name };
         if (action.kind === 'sys') return send(`sys|${action.action}`);
         if (action.kind === 'rec') return send(`local|${action.action}`);
+        if (action.kind === 'talk') return send(`talk|${action.action}`);
         if (action.kind === 'ha' && !action.entityId) return send('fail|还没选实体');
 
         const result = await runEspAction(id, null, 0, action, `语音「${name}」`);
@@ -7906,7 +8117,7 @@ function attachAdmin(app, options = {}) {
             console.log(`[esp] ${id} 433 ${code} 未学习`);
             return send('none');
         }
-        const pages = machine.espPages;
+        const pages = (machine.espPages || []).filter((p) => !p.special);
         const pageNo = clampEspPage(q.page, Math.max(1, pages.length));
         const pageObj = pages[pageNo - 1] || null;
         const action = pageObj
@@ -7927,6 +8138,8 @@ function attachAdmin(app, options = {}) {
         // 录音类按键由设备本地执行：把动作名回给固件，让它在本地打开列表/切条/播放。
         // 这样 433 遥控键和物理槽位一样可以自由绑定录音动作。
         if (runAction.kind === 'rec') return send(`rec|${runAction.action}`);
+        // 语音通话键同样由固件本地执行（接听/挂断/拨号/数字）。
+        if (runAction.kind === 'talk') return send(`talk|${runAction.action}`);
         const result = await runEspAction(id, pageObj, pageNo, runAction,
             `第${pageNo}页 遥控${key.name}`);
         // 失败原因跟着 fail| 回给固件，直接显示在屏幕上（去掉换行和分隔符）。
@@ -8161,6 +8374,8 @@ function attachAdmin(app, options = {}) {
             // 音乐歌词页标题行模板：留空表示沿用全局兜底 {name}（与电台模板独立）。
             musicTitleTpl: espMusicTitle.normalizeMusicTitleTemplate(machine.espMusicTitleTpl),
             musicTitleDefault: espMusicTitle.DEFAULT_MUSIC_TITLE_TPL,
+            // 来电铃声（设备级）：后台音乐库曲目 id，空串 = 固件本地提示音。
+            ringtone: machine.espRingtone || '',
             // 供后台预览按同一服务时区渲染（与设备实际显示一致）。
             espTimezone: Number.isFinite(Number(machine.espTimezone)) ? Number(machine.espTimezone) : 480,
             // 语音播放音量（0~100）。
@@ -8215,6 +8430,11 @@ function attachAdmin(app, options = {}) {
         // 音乐歌词页标题行模板（设备级覆盖，与电台独立）；没传时保留原值，传空串 = 回到全局兜底。
         if (body.musicTitleTpl !== undefined) {
             machines[id].espMusicTitleTpl = espMusicTitle.normalizeMusicTitleTemplate(body.musicTitleTpl);
+        }
+        // 来电铃声（设备级）：后台音乐库曲目 id；没传时保留原值，传空串 = 本地提示音。
+        if (body.ringtone !== undefined) {
+            const rid = String(body.ringtone || '').trim();
+            machines[id].espRingtone = /^[A-Za-z0-9_-]{1,40}$/.test(rid) ? rid : '';
         }
         // 语音音量（设备级）；没传时保留原值。
         // oled-8.14：只有真的改过才换时间戳——每次保存都换的话，设备本地调的音量
@@ -9147,7 +9367,7 @@ function attachAdmin(app, options = {}) {
             const espState = isEsp ? {
                 roleCode: machine.role === 'slave' ? 'slave' : 'master',
                 roleText: machine.role === 'slave' ? '从机' : '主机',
-                pageCount: (machine.espPages || []).length,
+                pageCount: (machine.espPages || []).filter((p) => !p.special).length,
                 // 人体感应原始态（仅供后台/明细，卡片不直接用它判在线）。
                 pirCode: espPresence ? (espPresence.present ? 'present' : 'absent') : 'unknown',
                 pirText: espPresence ? (espPresence.present ? '有人' : '无人') : '未接',
@@ -9520,11 +9740,20 @@ function attachAdmin(app, options = {}) {
                 name: String(item.name || '语音留言'),
                 url: inboxAudioUrl(id, item),
             }));
+        const ver = /^oled-(\d+)\.(\d+)$/.exec(String(machine.appVersion || ''));
+        const callCapable = !!ver && (Number(ver[1]) > 12 || (Number(ver[1]) === 12 && Number(ver[2]) >= 11));
+        const online = !!machine.lastSeen && nowMs() - Number(machine.lastSeen) <= 90000;
+        const isMaster = (machine.role || (machine.espCfg || {}).role) !== 'slave';
         return jsonOk(res, {
             deviceId: id,
             deviceName: machine.displayName || machine.name || id,
             recordings,
             inbox,
+            // 留言板「呼叫」按钮：手机以绑定该设备的企微接收人昵称呼叫主机。
+            callerName: h5CallerNameFor(id),
+            canCall: isMaster && callCapable && online,
+            callHint: !isMaster ? '从机不支持通话'
+                : (!callCapable ? '设备版本过旧，请先升级固件' : (!online ? '设备不在线' : '')),
         }, 'ok');
     });
     /** 微信侧（留言板 H5 / 企微会话回复）统一写入设备持久收件箱。 */

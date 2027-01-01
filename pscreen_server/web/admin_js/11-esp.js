@@ -245,6 +245,20 @@
     ['quick', '立即发送录音'],
   ];
 
+  // 语音通话动作：与服务端 ESP_TALK_ACTIONS 一致，下发固件统一带 talk_ 前缀。
+  // 来电页 / 拨号页与普通页「拨号」键共用这一组动作。
+  const ESP_TALK_ACTIONS = [
+    ['answer', '接听'], ['hangup', '挂断'], ['dial', '拨号'],
+    ['backspace', '删除'], ['confirm', '确定拨号'],
+    ...Array.from({ length: 10 }, (_, i) => [String(i), `数字 ${i}`]),
+  ];
+  const ESP_TALK_NAME = Object.fromEntries(ESP_TALK_ACTIONS);
+  const ESP_SPECIAL_LABELS = { incoming: '来电页', dial: '拨号页' };
+  const ESP_SPECIAL_TIPS = {
+    incoming: '特殊页：来电时自动跳转，普通状态下无法进入。显示来电号码与昵称（来自通讯录），响铃 60 秒；铃声按设备从「我的音乐」选择。用下方按键配置接听 / 挂断。',
+    dial: '特殊页：在普通页按「拨号」键进入，普通状态下无法直接进入。数字键 0~9 自由配置（每页最多 8 个槽位），「删除」退格，「确定拨号」发出 3 位号码；拨出后该键变为挂断。20 秒无新操作自动退出，按「挂断」立即挂断并退出。',
+  };
+
   // 三手势：单击是按键固有能力（不可关闭），双击 / 长按各自独立开关 + 独立动作。
   // 双击 / 长按未勾选即不执行，即使动作字段里还留着上次配置的内容。
   // 勾了双击，单击要等约 500ms 判定；双击 / 长按都不勾时按下即触发单击。
@@ -304,6 +318,7 @@
   function espGestureSummary(spec) {
     if (spec && spec.kind === 'music') return musicActionSummary(spec.param);
     if (spec && spec.kind === 'talkcode') return '配对码 · 屏幕显示8位数字';
+    if (spec && spec.kind === 'talk') return `语音通话 · ${ESP_TALK_NAME[spec.action] || spec.action || '未选择'}`;
     if (!spec) return '未配置';
     if (spec.kind === 'rec') {
       const pair = ESP_REC_MODE_LABELS.find(([value]) => value === (spec.recMode || 'record'));
@@ -331,6 +346,7 @@
     const s = spec || espEmptyGesture();
     if (s.kind === 'music') return { on: s.on === true, kind: 'music', action: 'music', param: s.param || '{}', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
     if (s.kind === 'talkcode') return { on: s.on === true, kind: 'talkcode', action: 'talkcode', param: '', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
+    if (s.kind === 'talk') return { on: s.on === true, kind: 'talk', action: s.action || 'answer', param: '', entityId: '', sceneId: '', remoteTarget: '', recMode: '' };
     return {
       on: s.on === true,
       kind: s.kind === 'sys' ? 'sys' : s.kind === 'remote' ? 'remote'
@@ -387,11 +403,12 @@
     };
   }
 
-  function newEspPage(index) {
+  function newEspPage(index, special = '') {
     return {
-      id: espUid('p'),
-      name: `页面 ${index + 1}`,
+      id: special || espUid('p'),
+      name: ESP_SPECIAL_LABELS[special] || `页面 ${index + 1}`,
       icon: '',
+      special,
       deviceType: '',
       bindings: { main: '', s1: '', s2: '' },
       // 自定义显示模板 + 值替换（留空 = 走设备类型字典）
@@ -411,6 +428,23 @@
       statusBar: espStatusBarOf(null),
       image: { data: '', invert: false, enabled: false },
     };
+  }
+
+  /** 特殊页默认按键：与服务端 defaultEspSpecialPage 保持一致。 */
+  function espDefaultSpecialPage(kind) {
+    const page = newEspPage(0, kind);
+    const btn = (id, name, action, slot) => ({
+      id, name, label: name, kind: 'talk', action, param: '',
+      entityId: '', sceneId: '', remoteTarget: '', recMode: '', slot, enabled: true,
+    });
+    page.buttons = kind === 'incoming'
+      ? [btn('inc_answer', '接听', 'answer', 1), btn('inc_hangup', '挂断', 'hangup', 2)]
+      : [
+        ...['1', '2', '3', '4', '5', '6'].map((d, i) => btn('dial_' + d, d, d, i + 1)),
+        btn('dial_back', '删除', 'backspace', 7),
+        btn('dial_ok', '确定拨号', 'confirm', 8),
+      ];
+    return page;
   }
 
   /**
@@ -975,6 +1009,12 @@
       'sys.play': '播放中',
       'sys.playType': '电台',
       'sys.playName': '珠江经济台',
+      // 来电页/拨号页的实时值示例（真机由固件替换）。
+      'sys.call.number': '101',
+      'sys.call.name': '妈妈',
+      'sys.call.input': '10_',
+      'sys.call.left': '58',
+      'sys.call.status': '输入 3 位号码',
     };
     for (const t of sysTokens) {
       const key = t.slice(1, -1);
@@ -1070,7 +1110,10 @@
     let sx = 3;
     ctx.font = '8px monospace';
     if (hasBar) {
-      if (sb.showPage !== false) { ctx.fillText(`${index}/${espDevDraft.pages.length}`, sx, 9); sx += 26; }
+      if (sb.showPage !== false) {
+        ctx.fillText(page.special ? ESP_SPECIAL_LABELS[page.special] : `${index}/${espDevDraft.pages.length}`, sx, 9);
+        sx += 26;
+      }
       if (sb.showTime !== false) {
         const d0 = new Date();
         ctx.fillText(`${String(d0.getHours()).padStart(2, '0')}:${String(d0.getMinutes()).padStart(2, '0')}`, sx, 9);
@@ -1136,7 +1179,7 @@
 
     const buttonCount = (page.buttons || []).filter((item) => item.enabled !== false).length;
     $('espdev-preview-meta').innerHTML =
-      `页面 <b>${index}/${espDevDraft.pages.length}</b> · ${buttonCount} 个按键 · ${lines.rows.length} 行显示`
+      `页面 <b>${page.special ? ESP_SPECIAL_LABELS[page.special] : `${index}/${espDevDraft.pages.length}`}</b> · ${buttonCount} 个按键 · ${lines.rows.length} 行显示`
       + `<br>状态栏：${hasBar ? '显示' : '隐藏（内容上移）'} · 图片：${hasImg ? '显示' : '关闭'} · 超宽文字按节拍滚动`;
   }
 
@@ -1145,19 +1188,44 @@
     if (!box) return;
     if (!espDevDraft) { box.innerHTML = ''; return; }
     const pages = espDevDraft.pages;
-    $('espdev-pagecount').textContent = `${pages.length} 页`;
-    box.innerHTML = pages.map((page, index) => `
+    const normal = pages.filter((p) => !p.special);
+    const specialChips = ['incoming', 'dial'].map((kind) => {
+      const page = pages.find((p) => p.special === kind);
+      const active = page && page.id === espDevDraft.activePageId ? ' active' : '';
+      return `<div class="esp-page-chip special${active}" data-special="${kind}" style="border-style:dashed" title="${esc(ESP_SPECIAL_TIPS[kind])}">
+        <span class="nm">${esc(ESP_SPECIAL_LABELS[kind])}</span>
+        <span class="num">${page ? '已配' : '默认'}</span>
+      </div>`;
+    }).join('');
+    $('espdev-pagecount').textContent = `${normal.length} 普通页 + 2 特殊页`;
+    box.innerHTML = normal.map((page, index) => `
       <div class="esp-page-chip${page.id === espDevDraft.activePageId ? ' active' : ''}" data-page="${esc(page.id)}">
         <span class="nm">${esc(page.name || '未命名')}</span>
         <span class="num">${index + 1}</span>
         <button class="x" type="button" data-del="${esc(page.id)}" title="删除这一页">×</button>
       </div>`).join('')
-      + '<button class="esp-page-add" type="button" id="espdev-addpage">＋ 添加页面</button>';
+      + '<button class="esp-page-add" type="button" id="espdev-addpage">＋ 添加页面</button>'
+      + '<span class="hint" style="width:100%;margin-top:6px">特殊页（仅通话状态自动跳转，普通状态下不能进入）：</span>'
+      + specialChips;
 
     box.querySelectorAll('[data-page]').forEach((el) => {
       el.addEventListener('click', (event) => {
         if (event.target.closest('[data-del]')) return;
         espDevDraft.activePageId = el.dataset.page;
+        renderEspPages();
+        renderEspPageEditor();
+      });
+    });
+    box.querySelectorAll('[data-special]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const kind = el.dataset.special;
+        let page = espDevDraft.pages.find((p) => p.special === kind);
+        if (!page) {
+          page = espDefaultSpecialPage(kind);
+          espDevDraft.pages.push(page);
+          toast(`已载入${ESP_SPECIAL_LABELS[kind]}默认配置，可修改后保存`, 'success');
+        }
+        espDevDraft.activePageId = page.id;
         renderEspPages();
         renderEspPageEditor();
       });
@@ -1169,8 +1237,8 @@
         if (!page) return;
         if (!confirm(`删除页面「${page.name || '未命名'}」？该页的显示与按键配置会一起删除。`)) return;
         espDevDraft.pages = espDevDraft.pages.filter((p) => p.id !== page.id);
-        if (!espDevDraft.pages.length) espDevDraft.pages.push(newEspPage(0));
-        espDevDraft.activePageId = espDevDraft.pages[0].id;
+        if (!espDevDraft.pages.some((p) => !p.special)) espDevDraft.pages.unshift(newEspPage(0));
+        espDevDraft.activePageId = espDevDraft.pages.find((p) => !p.special).id;
         renderEspPages();
         renderEspPageEditor();
       });
@@ -1282,6 +1350,7 @@
       const isRec = button.kind === 'rec';
       const isMusic = button.kind === 'music';
       const isTalkCode = button.kind === 'talkcode';
+      const isTalk = button.kind === 'talk';
       const recLongLocked = espRecLongLocked(button);
       const sceneObj = isScene ? espSceneOf(button.sceneId) : null;
       const pin = pinOf(button.slot);
@@ -1349,13 +1418,14 @@
         <td><input data-f="name" maxlength="40" value="${esc(button.name || button.label || '')}" placeholder="屏幕显示名称"></td>
         <td><div class="esp-action-cell">
           <select data-f="kind">
-            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec && !isMusic && !isTalkCode ? 'selected' : ''}>HA 动作</option>
+            <option value="ha" ${!isSys && !isRemote && !isScene && !isRec && !isMusic && !isTalkCode && !isTalk ? 'selected' : ''}>HA 动作</option>
             <option value="remote" ${isRemote ? 'selected' : ''}>设备遥控</option>
             <option value="sys" ${isSys ? 'selected' : ''}>系统动作</option>
             <option value="scene" ${isScene ? 'selected' : ''}>手动控制</option>
             <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
             <option value="music" ${isMusic ? 'selected' : ''}>音乐播放</option>
             <option value="talkcode" ${isTalkCode ? 'selected' : ''}>语音配对码</option>
+            <option value="talk" ${isTalk ? 'selected' : ''}>语音通话</option>
           </select>
           ${isRemote ? `<select class="esp-remote-target" data-f="remoteTarget" title="${esc(remoteDev ? `本按键控制：${remoteDev.name}` : '本按键要控制的中控/电视')}"><option value="">选择目标设备…</option>${remoteDevOptsFor(btnTarget)}</select>` : ''}
           ${isMusic ? `<button class="btn small" type="button" data-music-edit="${esc(button.id)}">${esc(musicActionSummary(button.param))}</button>` : isRec ? `<div class="esp-rec-cell"><select data-f="recMode" title="语音键的功能">${ESP_REC_MODE_GROUPS.map(([group, values]) =>
@@ -1365,9 +1435,11 @@
               return `<option value="${value}" ${(button.recMode || 'record') === value ? 'selected' : ''}${rfOff ? ' disabled title="433 遥控键不支持录音，请绑到物理槽位"' : ''}>${pair[1]}${rfOff ? '（433 不支持）' : ''}</option>`;
             }).join('')}</optgroup>`).join('')}</select>
             <span class="esp-rec-hint" title="${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}（点击展开/收起）">${esc(ESP_REC_MODE_HINT[button.recMode || 'record'] || '')}</span></div>`
-            : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
-              : isTalkCode ? '<span class="esp-scene-hint" title="按下后屏幕显示8位数字配对码，手机在 /pair 输入配对">屏幕显示8位配对码</span>'
-                : `<select data-f="action">${actionOpts}</select>`}
+                : isScene ? '<span class="esp-scene-hint" title="动作组在「智能」页维护，这里只选执行哪一个">执行所选场景</span>'
+                  : isTalkCode ? '<span class="esp-scene-hint" title="按下后屏幕显示8位数字配对码，手机在 /pair 输入配对">屏幕显示8位配对码</span>'
+                    : isTalk ? `<select data-f="talkAction" title="语音通话动作">${ESP_TALK_ACTIONS.map(([value, label]) =>
+                      `<option value="${value}" ${button.action === value ? 'selected' : ''}>${label}</option>`).join('')}</select>`
+                      : `<select data-f="action">${actionOpts}</select>`}
           ${needsHaParam ? `<input data-f="param" class="esp-ha-param" value="${esc(button.param || '')}"
             placeholder="参数：+0.5 / -0.5 / 制冷"
             title="该动作必须填参数，否则 HA 会拒绝"
@@ -1387,7 +1459,7 @@
             <span class="esp-gest-sum" title="${esc(gestSummary)}">${esc(gestSummary)}</span>
           </div>
         </div></td>
-        <td><div class="esp-ent-cell">${isRemote ? paramCell : isScene ? espSceneCell(button, sceneObj) : isSys ? '<span class="hint">无需参数</span>' : isRec || isMusic ? '<span class="hint">无需实体</span>' : `
+        <td><div class="esp-ent-cell">${isRemote ? paramCell : isScene ? espSceneCell(button, sceneObj) : isSys ? '<span class="hint">无需参数</span>' : isRec || isMusic || isTalk || isTalkCode ? '<span class="hint">无需实体</span>' : `
           <input data-f="entity" value="${esc(button.entityId || '')}" placeholder="entity_id" autocomplete="off">
           <button class="btn small" type="button" data-pickbtn="${esc(button.id)}">选择</button>`}
         </div></td>
@@ -1433,10 +1505,19 @@
       return `<option value="${esc(dev.deviceId)}" ${dev.deviceId === current ? 'selected' : ''}>${esc(label)}${dev.online ? '' : ' · 离线'}</option>`;
     }).join('');
 
+    const ringtoneOptions = (espDevDraft.musicTracks || []).map((t) =>
+      `<option value="${esc(t.id)}" ${t.id === espDevDraft.ringtone ? 'selected' : ''}>${esc(t.name || t.id)}</option>`).join('');
+    const ringtoneRow = `<div class="esp-field-row"><label>来电铃声</label>
+      <select id="esp-ringtone">
+        <option value="" ${!espDevDraft.ringtone ? 'selected' : ''}>本地提示音（未选音乐库曲目）</option>
+        ${ringtoneOptions}
+      </select>
+    </div>`;
     const rowVis = espRowVisibility(page);
     host.innerHTML = `
       <div class="esp-section">
         <h4>① 页面属性</h4>
+        ${page.special ? `<div class="esp-warn" style="margin-bottom:8px">${esc(ESP_SPECIAL_TIPS[page.special])}</div>` : ''}
         <div class="esp-field-row"><label>页面名称</label><input id="esp-page-name" maxlength="20" value="${esc(page.name)}"></div>
         <div class="esp-field-row"><label>屏幕行显示</label>
           <div class="esp-field-inline">
@@ -1618,6 +1699,7 @@
             <option value="30" ${recSecVal === 30 ? 'selected' : ''}>最长 30 秒</option>
           </select>
         </div>
+        ${ringtoneRow}
         <div class="esp-field-row"><label>麦克风固定增益倍数</label>
           <input type="range" id="esp-audio-gain" min="1" max="32" step="0.5" value="${audioGainVal}" style="flex:1">
           <span class="hint" id="esp-audio-gain-val">${audioGainVal}×</span>
@@ -1638,6 +1720,7 @@
           <div class="esp-voice-parents">${voiceParentFields}</div>
         </div>
         ${localCitySelect}
+        <p class="hint">来电铃声按设备独立设置：从「我的音乐」曲库选一首，来电 60 秒响铃期间循环播放；未选则使用固件本地提示音。曲目在「我的音乐」页维护。</p>
         <p class="hint">语音家长：勾选后，家长端「语音留言」会列出本设备，可按住说话发过来，也能试听本机录音。未勾选则互不可见。录音时长只影响新录音，已有录音不受影响。</p>
         <p class="hint">当地天气城市：智能应答时用户没点名城市（如「今天热不热」），就按这里的城市回答天气；点名了城市表里其它城市则以问题里的为准。城市表在「ESP 设备分类 → 天气城市表」维护。</p>
         <p class="hint">麦克风固定增益倍数：唤醒识别、智能提问、录音留言、训练采集共用这一档固定倍数（不再自动调节）。
@@ -1738,6 +1821,10 @@
     });
     $('esp-music-title-pick')?.addEventListener('click', () => espPickMusicTitleToken(musicTitleInput));
     refreshMusicTitlePreview();
+    // 来电铃声（设备级）：按设备从音乐库选曲。
+    $('esp-ringtone')?.addEventListener('change', (event) => {
+      espDevDraft.ringtone = event.target.value;
+    });
     // 状态栏：每页独立。关掉总开关时子项只读，隐藏后正文在预览里上移。
     if (!page.statusBar) page.statusBar = espStatusBarOf(null);
     $('esp-sb-enabled').addEventListener('change', (event) => {
@@ -2016,7 +2103,7 @@
           } else if (field === 'kind') {
             const kind = el.value === 'sys' ? 'sys' : el.value === 'remote' ? 'remote'
               : el.value === 'scene' ? 'scene' : el.value === 'rec' ? 'rec' : el.value === 'music' ? 'music'
-                : el.value === 'talkcode' ? 'talkcode' : 'ha';
+                : el.value === 'talkcode' ? 'talkcode' : el.value === 'talk' ? 'talk' : 'ha';
             button.kind = kind;
             button.param = '';
             button.entityId = '';
@@ -2040,6 +2127,9 @@
             } else if (kind === 'talkcode') {
               button.action = 'talkcode';
               if (!button.name) button.name = '语音配对';
+            } else if (kind === 'talk') {
+              button.action = 'answer';
+              if (!button.name || button.name === '切换') button.name = '接听';
             } else if (kind === 'remote') {
               const dev = espRemoteDeviceOf(button.remoteTarget || page.remoteTarget || '');
               const cap = dev && (dev.capabilities || [])[0];
@@ -2067,6 +2157,12 @@
               if (isSys) button.entityId = '';
               if (!button.name && el.selectedIndex >= 0) button.name = el.options[el.selectedIndex].text;
             }
+          } else if (field === 'talkAction') {
+            button.kind = 'talk';
+            button.action = el.value;
+            button.param = '';
+            button.entityId = '';
+            button.name = /^\d$/.test(el.value) ? el.value : (ESP_TALK_NAME[el.value] || button.name);
           } else if (field === 'recMode') {
             button.recMode = el.value;
             button.action = el.value;
@@ -2078,7 +2174,7 @@
           drawEspPreview();
           // 换目标设备后命令表变了，必须重绘整行：否则命令下拉还停在选设备前的空态，
           // 看着像「没拉到数据」，其实 button.action 已经被设成第一条命令了。
-          if (field === 'kind' || field === 'action' || field === 'sceneId' || field === 'remoteTarget' || field === 'recMode') renderEspPageEditor();
+          if (field === 'kind' || field === 'action' || field === 'talkAction' || field === 'sceneId' || field === 'remoteTarget' || field === 'recMode') renderEspPageEditor();
         };
         el.addEventListener('change', commit);
         if (field === 'name' || field === 'entity' || field === 'param') el.addEventListener('input', commit);
@@ -2757,6 +2853,12 @@
     }
     // 遥控设备目录（中控/电视）同理：加载失败时不显示遥控选项，不影响 HA 配置。
     try { await loadEspRemoteDevices(true); } catch (_) { /* 忽略 */ }
+    // 音乐库曲目（来电铃声按设备从曲库选）：加载失败不影响页面配置。
+    let musicTracks = [];
+    try {
+      const lib = await api('/api/admin/music');
+      musicTracks = Array.isArray(lib && lib.tracks) ? lib.tracks : [];
+    } catch (_) { /* 忽略 */ }
     let cfg;
     try {
       cfg = await api(`/api/admin/machines/${encodeURIComponent(id)}/pages`);
@@ -2770,6 +2872,7 @@
       id: page.id,
       name: page.name,
       icon: page.icon || '',
+      special: page.special === 'incoming' || page.special === 'dial' ? page.special : '',
       deviceType: page.deviceType || '',
       bindings: Object.assign({ main: '', s1: '', s2: '' }, page.bindings || {}),
       tplMain: page.tplMain || '',
@@ -2820,6 +2923,9 @@
       radioTitleTpl: String(cfg.radioTitleTpl || ''),
       // 音乐歌词页标题行模板（设备级覆盖；空串 = 全局兜底 {name}，与电台独立）。
       musicTitleTpl: String(cfg.musicTitleTpl || ''),
+      // 来电铃声（设备级）：音乐库曲目 id；空串 = 固件本地提示音。
+      ringtone: String(cfg.ringtone || ''),
+      musicTracks,
       espTimezone: cfg.espTimezone,
       // 语音播放音量（设备级）：0~100，随心跳下发。
       volume: Number.isFinite(Number(cfg.volume)) ? Number(cfg.volume) : 70,
@@ -2935,6 +3041,7 @@
       else if (kind === 'scene') { spec.action = 'run'; spec.sceneId = (firstManualScene() || {}).id || ''; }
       else if (kind === 'rec') { spec.action = 'record'; spec.recMode = 'record'; }
       else if (kind === 'talkcode') { spec.action = 'talkcode'; }
+      else if (kind === 'talk') { spec.action = 'answer'; }
       else if (kind === 'music') { spec.action = 'music'; spec.param = JSON.stringify({ op: 'stop' }); }
       else if (kind === 'remote') {
         const dev = remoteDevices()[0];
@@ -2983,6 +3090,7 @@
       const isScene = kind === 'scene';
       const isRemote = kind === 'remote';
       const isTalkCode = kind === 'talkcode';
+      const isTalk = kind === 'talk';
       const remoteDev = isRemote ? espRemoteDeviceOf(spec.remoteTarget || '') : null;
       const remoteSpec = isRemote && remoteDev
         ? (remoteDev.capabilities || []).find((item) => item.cmd === spec.action) : null;
@@ -2995,6 +3103,7 @@
         <option value="rec" ${isRec ? 'selected' : ''}>录音 / 语音</option>
         <option value="music" ${kind === 'music' ? 'selected' : ''}>音乐播放</option>
         <option value="talkcode" ${isTalkCode ? 'selected' : ''}>语音配对码</option>
+        <option value="talk" ${isTalk ? 'selected' : ''}>语音通话</option>
       </select>`;
       if (kind === 'music') return `<div class="esp-gest-fields">${kindSel}<button class="btn small" type="button" data-g-music="${key}">${esc(musicActionSummary(spec.param))}</button></div>`;
       if (isRec) {
@@ -3022,6 +3131,10 @@
       }
       if (isTalkCode) {
         return `<div class="esp-gest-fields">${kindSel}<span class="hint">按下后屏幕显示 8 位配对码，手机在 /pair 页面输入即可配对。</span></div>`;
+      }
+      if (isTalk) {
+        return `<div class="esp-gest-fields">${kindSel}<select data-g-action="${key}">${ESP_TALK_ACTIONS.map(([value, label]) =>
+          `<option value="${esc(value)}" ${spec.action === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></div>`;
       }
       if (isRemote) {
         const devOpts = remoteDevices().map((dev) => {
@@ -3204,6 +3317,8 @@
       radioTitleTpl: String(espDevDraft.radioTitleTpl || ''),
       // 音乐歌词页标题行模板（设备级覆盖；空串 = 全局默认，与电台独立）。
       musicTitleTpl: String(espDevDraft.musicTitleTpl || ''),
+      // 来电铃声（设备级）：音乐库曲目 id；空串 = 本地提示音。
+      ringtone: String(espDevDraft.ringtone || ''),
       // 语音音量（设备级）：随心跳下发。
       volume: Number.isFinite(Number(espDevDraft.volume)) ? Number(espDevDraft.volume) : 70,
       // 单条录音上限（设备级）：10/20/30 秒。
@@ -3219,6 +3334,7 @@
         id: page.id,
         name: page.name,
         icon: page.icon,
+        special: page.special || '',
         deviceType: page.deviceType,
         bindings: page.bindings,
         tplMain: page.tplMain || '',
@@ -3245,7 +3361,7 @@
           label: button.name || button.label || '',
           kind: button.kind === 'sys' ? 'sys' : button.kind === 'remote' ? 'remote'
             : button.kind === 'scene' ? 'scene' : button.kind === 'rec' ? 'rec' : button.kind === 'music' ? 'music'
-              : button.kind === 'talkcode' ? 'talkcode' : 'ha',
+              : button.kind === 'talkcode' ? 'talkcode' : button.kind === 'talk' ? 'talk' : 'ha',
           sceneId: button.kind === 'scene' ? (button.sceneId || '') : '',
           remoteTarget: button.kind === 'remote' ? (button.remoteTarget || '') : '',
           action: button.kind === 'music' ? 'music' : button.kind === 'rec' ? (button.recMode || 'record')
@@ -3253,7 +3369,8 @@
               : button.kind === 'sys' ? button.action
                 : button.kind === 'scene' ? 'run'
                   : button.kind === 'talkcode' ? 'talkcode'
-                    : `${button.action}${button.param ? `(${button.param})` : ''}`,
+                    : button.kind === 'talk' ? button.action
+                      : `${button.action}${button.param ? `(${button.param})` : ''}`,
           recMode: button.kind === 'rec' ? (button.recMode || 'record') : '',
           param: button.param || '',
           entityId: button.kind === 'ha' ? (button.entityId || '') : '',

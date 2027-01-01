@@ -2225,11 +2225,14 @@ httpServer.keepAliveTimeout = 90000;
 httpServer.headersTimeout = 95000;
 // oled-9.94：全双工对讲浏览器上行 WS（与 /ws 网关同端口、按路径分流，互不干扰）。
 const TALK_WS_PATH = '/api/admin/esp/talk/ws-up';
+// H5 留言板通话上行 WS：不走 admin cookie，由 esp_talk 按短码 + 通话 id 鉴权。
+const H5_TALK_WS_PATH = '/api/m/talk/ws-up';
 if (typeof adminHandle.attachEspTalkWs === 'function') {
     adminHandle.attachEspTalkWs(httpServer, TALK_WS_PATH);
 }
 realtimeHandle = attachRealtime(httpServer, {
     ignoreUpgradePath: (pathname) => pathname === TALK_WS_PATH
+        || pathname === H5_TALK_WS_PATH
         || pathname === '/api/device/esp/talk/audio'
         || pathname === '/api/device/esp/control',
     path: config.realtime.path,

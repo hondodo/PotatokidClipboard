@@ -906,6 +906,17 @@ function attachMusic(app, opts) {
         res.on('close', () => stream.destroy());
         stream.pipe(res);
     }));
+    // 来电铃声（设备级）：后台音乐库曲目 → 设备来电页响铃时下载播放。
+    app.get('/api/device/esp/ringtone/file', (req, res) => {
+        const id = String(req.query.deviceId || '');
+        const m = id ? machineOf(id) : null;
+        const trackId = m && /^[A-Za-z0-9_-]{1,40}$/.test(String(m.espRingtone || '')) ? m.espRingtone : '';
+        if (!trackId) return res.status(404).end();
+        const filePath = path.join(root, trackId + '.mp3');
+        if (!fs.existsSync(filePath)) return res.status(404).end();
+        res.setHeader('Cache-Control', 'no-store');
+        return res.sendFile(filePath);
+    });
     app.post('/api/device/esp/inbox/voice-done', wrap((req, res) => {
         const id = String(req.body.deviceId || '');
         if (!machineOf(id) || !opts.inboxVoice) throw new Error('主机或留言功能不可用');

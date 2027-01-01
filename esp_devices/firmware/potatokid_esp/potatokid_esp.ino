@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.10";
+static const char *APP_VER             = "oled-12.11";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -581,6 +581,41 @@ char callTalkWakeToken[49] = {0};
 volatile bool callTalkWakePending = false;
 char callTestWakeToken[49] = {0};
 volatile bool callTestWakePending = false;
+// oled-12.11：语音通话（来电页 / 拨号页）。控制 WS 事件只写固定邮箱，主循环消费。
+portMUX_TYPE callEvMux = portMUX_INITIALIZER_UNLOCKED;
+char callEvMode[16] = {0};
+char callEvToken[49] = {0};
+char callEvNumber[16] = {0};
+char callEvName[32] = {0};
+char callEvRingUrl[256] = {0};
+char callEvNotice[160] = {0};
+volatile bool callEvStartPending = false;
+volatile bool callEvNoticePending = false;
+uint8_t callMode = 0;              // 0=空闲 1=来电页 2=拨号页
+String callIncomingToken, callIncomingNumber, callIncomingName, callRingUrl;
+uint32_t callRingUntil = 0;
+String callDialBuf, callDialStatus;
+uint32_t callDialAt = 0;           // 20 秒无新操作自动退出拨号页
+String callNoticeText;
+uint32_t callNoticeUntil = 0;
+char callRingDownloadUrl[256] = {0};
+volatile bool callRingDownloadPending = false;
+volatile bool callRingDownloadDone = false;
+uint8_t *callRingWav = nullptr;
+size_t callRingWavLen = 0;
+bool callRingQueued = false;
+// 特殊页快照：0=来电页 1=拨号页（普通状态下不能进入，由通话状态自动跳转）
+struct CallSpecialPage {
+  uint8_t bar = 15;
+  uint8_t rowCount = 0;
+  String rows[4];
+  String time;
+  String action[MAX_BTN + 1];
+  String name[MAX_BTN + 1];
+  bool valid = false;
+  uint32_t fetchedAt = 0;
+};
+CallSpecialPage callSp[2];
 volatile bool controlWsConnected = false;
 volatile bool controlWsStarted = false;
 uint32_t controlWsLastConnectAt = 0;
@@ -923,6 +958,11 @@ void aiTick();                // 主循环：纯文字句自动推进
 void drawThinking();          // 「思考中…」占屏（drawMain 也走它）
 void drawTalkCode();          // oled-9.23 现场配对码覆盖屏（onButtonPress 也走它）
 void drawMain();              // oled-9.24 onButtonPress 退出配对码屏时需立即重绘常规页
+void drawCallSpecial(int idx); // oled-12.11 来电页 / 拨号页渲染
+static void handleTalkAction(const String &act); // oled-12.11 语音通话按键动作
+static void ampStopPlay();
+static void recWriteWavHeader(uint8_t *p, uint32_t dataLen);
+static void callTalkFinish(const char *reason);
 
 // 留言「打开即播全部未读」：队列存列表索引，按旧→新排列（服务端倒序返回，索引递减）。
 // count=0 表示没有连播在跑；用户按任何其它语音键立即中断，已播的已读、没播的保持未读。
@@ -2151,6 +2191,12 @@ String resolveLocalSys(String s) {
   s.replace("{sys.page}",     String(pageIndex).c_str());
   s.replace("{sys.total}",    String(pageCount).c_str());
   s.replace("{sys.pageOf}",   (String(pageIndex) + "/" + String(pageCount)).c_str());
+  // oled-12.11：来电页 / 拨号页实时值（固件本地替换，服务端原样保留 token）
+  s.replace("{sys.call.number}", callIncomingNumber.c_str());
+  s.replace("{sys.call.name}",   callIncomingName.c_str());
+  s.replace("{sys.call.input}",  (callDialBuf.length() ? callDialBuf : "_").c_str());
+  s.replace("{sys.call.left}",   (callRingUntil > millis() ? String((callRingUntil - millis() + 999) / 1000) : String(0)).c_str());
+  s.replace("{sys.call.status}", callDialStatus.c_str());
   return s;
 }
 
@@ -3016,7 +3062,7 @@ size_t base64Decode(const String &src, uint8_t *out, size_t outLen) {
  * 拉取某页的显示与按键，解析进快照（不碰共享全局变量）。
  * 返回 true 表示本次 HTTP 成功；失败时快照保持 invalid，调用方不会覆盖旧内容。
  */
-bool fetchActionsInto(int page, NetSnapshot &snap) {
+bool fetchActionsInto(int page, NetSnapshot &snap, const char *special = nullptr) {
   snap.hasDisplay = false;
   snap.pageCount = 1;
   snap.pageIndex = 1;
@@ -3038,7 +3084,10 @@ bool fetchActionsInto(int page, NetSnapshot &snap) {
   if (WiFi.status() != WL_CONNECTED) return false;
   if (deviceId.isEmpty()) buildDeviceId();
   String text;
-  if (!getText("/api/device/esp/actions?format=text&deviceId=" + deviceId + "&page=" + String(page), text)) return false;
+  String url = "/api/device/esp/actions?format=text&deviceId=" + deviceId;
+  if (special && special[0]) url += "&special=" + String(special);
+  else url += "&page=" + String(page);
+  if (!getText(url, text)) return false;
   int start = 0;
   bool gotDisplay = false;
   while (start < (int)text.length()) {
@@ -3058,9 +3107,9 @@ bool fetchActionsInto(int page, NetSnapshot &snap) {
       if (tot < 1) tot = 1;
       if (cur < 1) cur = 1;
       if (cur > tot) cur = tot;
-      snap.pageCount = tot;
-      snap.pageIndex = cur;
-      snap.currentPage = cur;  // 服务端会按实际页数收敛，避免页被删后卡在空页
+      snap.pageCount = special && special[0] ? 1 : tot;
+      snap.pageIndex = special && special[0] ? 0 : cur;
+      snap.currentPage = special && special[0] ? 0 : cur;  // 服务端会按实际页数收敛，避免页被删后卡在空页
       snap.pageLoop = loopText != "0";
       if (idleText.length()) snap.idleSeconds = idleText.toInt();
       continue;
@@ -4072,11 +4121,16 @@ bool applySysActionLocal(const String &act) {
 
 // 当前槽位是否开了任一新手势；全关 = 旧行为（按下即单击，零延迟）。
 static bool btnGestureActive(int slot) {
+  if (callMode) return false;   // 来电页/拨号页按下立即生效，不等待双击判定
   return btnGSingle[slot] || btnGDouble[slot] || btnGLong[slot];
 }
 
 // 取某手势对应的动作；单击没配时回落到旧的顶层动作（兼容旧配置）。
 static String gestureActionOf(int slot, const char *gesture) {
+  // oled-12.11：来电页/拨号页使用特殊页自己的按键表（talk_ 前缀）。
+  if (callMode == CALL_INCOMING || callMode == CALL_DIAL) {
+    return callSp[callMode == CALL_INCOMING ? 0 : 1].action[slot];
+  }
   if (gesture && strcmp(gesture, "double") == 0) return btnGDoubleAct[slot];
   if (gesture && strcmp(gesture, "long") == 0) return btnGLongAct[slot];
   return btnGSingleAct[slot].length() ? btnGSingleAct[slot] : btnAction[slot];
@@ -4115,6 +4169,207 @@ static bool isVolumeAction(const String &act) {
       || act == "mute_on" || act == "mute_off" || act.startsWith("vol_set:");
 }
 
+// ------------------------------------------------------------ oled-12.11 语音通话
+// 呼叫权限最高：接听/拨号可打断电台、音乐、AI 应答、留言播放与录音采集。
+
+/** 抢占音频与语音状态（不结束本机会话，由调用方决定通话/铃声）。 */
+static void callPreemptAudio() {
+  ampStopPlay();
+  streamAbort = true;
+  streamActive = false;
+  streamEof = false;
+  streamFail = false;
+  aiAbort();
+  aiPendingUntil = 0;
+  voiceListMode = 0;
+  talkCodeUntil = 0;
+  toastUntil = 0;
+  talkWakeHit = false;
+}
+
+/** 生成 16k/mono/16bit 提示 WAV（PSRAM）：onMs 响 / offMs 停，循环 cycles 次。 */
+static uint8_t *callToneWav(int freq, uint32_t onMs, uint32_t offMs, int cycles, float amp, size_t *outLen) {
+  uint32_t onFrames = (uint32_t)REC_RATE * onMs / 1000;
+  uint32_t offFrames = (uint32_t)REC_RATE * offMs / 1000;
+  uint32_t frames = (onFrames + offFrames) * (uint32_t)cycles;
+  if (frames == 0 || frames > (uint32_t)REC_RATE * 8) return nullptr;
+  size_t len = 44 + (size_t)frames * 2;
+  uint8_t *wav = (uint8_t *)ps_malloc(len);
+  if (!wav) return nullptr;
+  recWriteWavHeader(wav, frames * 2);
+  int16_t *pcm = (int16_t *)(wav + 44);
+  for (int c = 0; c < cycles; c++) {
+    for (uint32_t i = 0; i < onFrames; i++) {
+      float env = 1.0f;
+      if (i < 80) env = (float)i / 80.0f;
+      else if (i + 80 > onFrames) env = (float)(onFrames - i) / 80.0f;
+      pcm[c * (onFrames + offFrames) + i] = (int16_t)(amp * env * sinf(2.0f * PI * freq * i / REC_RATE));
+    }
+  }
+  *outLen = len;
+  return wav;
+}
+
+/** 把 WAV 投递到功放整段队列（所有权移交 ampDonePush）。 */
+static bool callPlayWav(uint8_t *wav, size_t len, const char *id) {
+  if (!wav || len <= 44) { free(wav); return false; }
+  AmpJob j;
+  j.type = AMPREQ_DOWNLOAD;
+  j.kind = AMP_BEEP;
+  j.wav = wav;
+  j.len = len;
+  strncpy(j.id, id, sizeof(j.id) - 1);
+  if (!ampDonePush(j)) { free(wav); return false; }
+  return true;
+}
+
+/** 忙音：450Hz 0.35s 响 / 0.35s 停 ×3，同时停掉当前播放。 */
+static void callBusyTone() {
+  ampStopPlay();
+  size_t len = 0;
+  uint8_t *wav = callToneWav(450, 350, 350, 3, 12000, &len);
+  callPlayWav(wav, len, "busy");
+}
+
+/** 退出特殊页并清理铃声资源。 */
+static void callExit(bool stopAudio) {
+  callRingQueued = false;
+  portENTER_CRITICAL(&callEvMux);
+  callRingDownloadPending = false;
+  callRingDownloadDone = false;
+  callRingDownloadUrl[0] = 0;
+  portEXIT_CRITICAL(&callEvMux);
+  callMode = CALL_NONE;
+  callIncomingToken = "";
+  callIncomingNumber = "";
+  callIncomingName = "";
+  callRingUrl = "";
+  callRingUntil = 0;
+  callDialBuf = "";
+  callDialStatus = "";
+  callDialAt = 0;
+  callNoticeUntil = 0;
+  if (stopAudio) ampStopPlay();
+  // callRingWav 由 netTask 分配/释放，主循环不跨核 free，避免接听瞬间撞上下载。
+}
+
+/** 来电/拨号页的按键动作（服务端下发 talk_<action> 前缀，433 遥控也走这里）。 */
+static void handleTalkAction(const String &act) {
+  if (act.length() == 0) return;
+  if (deviceRole == "slave") {
+    oledToast("语音通话", "从机不支持", "", 3000);
+    return;
+  }
+  if (act == "answer") {
+    if (callMode == CALL_INCOMING) {
+      callTalkSeen = "";
+      callTalkToken = callIncomingToken;   // 主循环按现有 claim 链领取并开局
+      callExit(false);
+      drawMain();
+    } else if (!callTalkActive) {
+      oledToast("语音通话", "当前没有来电", "", 2500);
+    }
+    return;
+  }
+  if (act == "hangup") {
+    if (callMode == CALL_INCOMING) {
+      String tok = callIncomingToken;
+      callExit(true);
+      postJson("/api/device/esp/talk/end",
+               "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + tok + "\",\"reason\":\"reject\"}");
+      drawMain();
+    } else if (callMode == CALL_DIAL) {
+      callExit(true);
+      drawMain();
+    } else if (callTalkActive) {
+      callTalkFinish("hangup");
+      drawMain();
+    } else {
+      String resp;
+      wsCall("POST", "/api/device/esp/call/hangup", "{\"deviceId\":\"" + deviceId + "\"}", resp, 5000);
+      oledToast("语音通话", "已挂断", "", 2000);
+    }
+    return;
+  }
+  if (act == "dial") {
+    if (callTalkActive || callMode == CALL_INCOMING) {
+      callBusyTone();
+      callNoticeText = "有来电但被拒绝（通话中忙）";
+      callNoticeUntil = millis() + 5000;
+      drawMain();
+      return;
+    }
+    if (callMode == CALL_DIAL) { handleTalkAction("confirm"); return; }
+    callPreemptAudio();
+    callExit(false);
+    callMode = CALL_DIAL;
+    callDialBuf = "";
+    callDialStatus = "输入 3 位号码";
+    callDialAt = millis();
+    callSp[1].fetchedAt = 0;
+    drawMain();
+    return;
+  }
+  if (act == "backspace") {
+    if (callMode == CALL_DIAL) {
+      if (callDialBuf.length()) callDialBuf.remove(callDialBuf.length() - 1);
+      callDialAt = millis();
+      callDialStatus = "输入 3 位号码";
+      drawMain();
+    }
+    return;
+  }
+  if (act == "confirm") {
+    if (callTalkActive) { callTalkFinish("hangup"); drawMain(); return; }
+    if (callMode != CALL_DIAL) return;
+    callDialAt = millis();
+    if (callDialBuf.length() < 3) {
+      callDialStatus = "号码需 3 位";
+      drawMain();
+      return;
+    }
+    callDialStatus = "拨号中…";
+    drawMain();
+    String resp;
+    if (!wsCall("POST", "/api/device/esp/call/dial",
+                "{\"deviceId\":\"" + deviceId + "\",\"number\":\"" + callDialBuf + "\"}", resp, 8000)) {
+      resp = "fail|网络不可用";
+    }
+    resp.trim();
+    if (resp.startsWith("ok|")) {
+      int p = resp.indexOf('|', 3);
+      String tok = p > 3 ? resp.substring(3, p) : resp.substring(3);
+      if (tok.length() == 48) {
+        callTalkSeen = "";
+        callTalkToken = tok;
+        callMode = CALL_NONE;
+        callDialBuf = "";
+        drawMain();
+        return;
+      }
+    }
+    const bool busy = resp.startsWith("busy|");
+    String reason = (busy || resp.startsWith("fail|")) ? resp.substring(5) : "拨号失败";
+    callMode = CALL_NONE;
+    callDialBuf = "";
+    if (busy) callBusyTone();
+    oledToast(busy ? "呼叫忙" : "拨号失败", reason, "", 4000);
+    drawMain();
+    return;
+  }
+  if (act.length() == 1 && act[0] >= '0' && act[0] <= '9') {
+    if (callMode == CALL_DIAL) {
+      if (callDialBuf.length() < 3) {
+        callDialBuf += act[0];
+        callDialStatus = callDialBuf.length() == 3 ? "已输 3 位，按拨号" : "输入 3 位号码";
+      }
+      callDialAt = millis();
+      drawMain();
+    }
+    return;
+  }
+}
+
 void onButtonPress(int slot, const char *gesture = "single") {
   const String act = gestureActionOf(slot, gesture);
   // 闹钟响铃时先判停止，避免按键被当成翻页/HA 动作执行。
@@ -4132,6 +4387,15 @@ void onButtonPress(int slot, const char *gesture = "single") {
     lastPresenceAt = millis();
     wakeScreen();
     applySysActionLocal(act);
+    return;
+  }
+  // oled-12.11：语音通话按键（talk_ 前缀）本地拦截执行，不落服务端 /press。
+  if (act.startsWith("talk_")) {
+    lastActionAt = millis();
+    lastActivityAt = millis();
+    lastPresenceAt = millis();
+    wakeScreen();
+    handleTalkAction(act.substring(5));
     return;
   }
   aiFollowAt = 0; aiFollowMax = 0;
@@ -4373,6 +4637,11 @@ static void handleRfCode(uint32_t code, const char *gesture = "") {
     // oled-7.44：433 点按也能录音/采集（toggle），不再要求长按物理键。
     if (handleRecAction(act)) return;
     oledToast("433 遥控", String("0x") + hex, "动作无效");
+    return;
+  }
+  // oled-12.11：433 遥控也能绑语音通话动作（talk|answer / talk|0 …）。
+  if (resp.startsWith("talk|")) {
+    handleTalkAction(resp.substring(5));
     return;
   }
   if (resp == "none" || resp.length() == 0) {
@@ -6703,6 +6972,7 @@ static void ampFinishPlay(bool ok) {
     musicBaseMs = 0;
     musicFlags &= (uint8_t)~MF_PAUSED_UI;
   }
+  if (String(j.id) == "ring") callRingQueued = false;  // oled-12.11：来电铃声循环重排队
   if (j.kind == AMP_SPEECH) speechJobQueued = false;
   // oled-7.61：当前条已结束（成功/失败），挂起的预取若还没放行就补放行，
   // 避免它永远卡在 pending（后续 releasePrefetchIfReady 不会再被调用）。
@@ -8534,8 +8804,55 @@ void drawTalkCode() {
   u8g2.sendBuffer();
 }
 
+// oled-12.11：特殊页（来电页 / 拨号页）渲染。
+// 配置与按键表来自服务端 /api/device/esp/actions?special=incoming|dial，
+// 与后台页面编辑同构；实时值由 resolveLocalSys 替换。
+void drawCallSpecial(int idx) {
+  static uint32_t spUiAt = 0;
+  if (millis() - spUiAt < 250) return;
+  spUiAt = millis();
+  CallSpecialPage &sp = callSp[idx];
+  const uint8_t savedBar = curStatusBar;
+  const String savedTime = barTime;
+  if (sp.valid) {
+    curStatusBar = sp.bar;
+    if (sp.time.length()) barTime = sp.time;
+  }
+  String lines[4];
+  if (sp.valid && sp.rowCount > 0) {
+    for (int i = 0; i < 4; i++) lines[i] = sp.rows[i];
+  } else if (idx == 0) {
+    lines[0] = "来电";
+    lines[1] = callIncomingName.length() ? callIncomingName : "未知来电";
+    lines[2] = "号码 " + callIncomingNumber;
+    lines[3] = String(callRingUntil > millis() ? (callRingUntil - millis() + 999) / 1000 : 0) + "秒后超时";
+  } else {
+    lines[0] = "拨号";
+    lines[1] = "已输入 " + callDialBuf + "_";
+    lines[2] = callDialStatus.length() ? callDialStatus : "输入 3 位号码";
+    lines[3] = "20秒无操作退出";
+  }
+  drawScreen(lines[0], lines[1], lines[2], lines[3], false, true);
+  curStatusBar = savedBar;
+  barTime = savedTime;
+}
+
 void drawMain() {
   if (screenOff) return;   // 熄屏期间不往面板写数据，等感应到人再恢复
+  // oled-12.11：通话忙提示（主叫听到忙音、被叫看到拒绝提示），短暂占屏
+  if (callNoticeUntil && (int32_t)(callNoticeUntil - millis()) > 0) {
+    static uint32_t noticeUiAt = 0;
+    if (millis() - noticeUiAt >= 250) {
+      noticeUiAt = millis();
+      oledShow("来电忙", callNoticeText, "通话中忙", "");
+    }
+    return;
+  }
+  // oled-12.11：来电页 / 拨号页优先于一切状态（通话权限最高）
+  if (callMode == CALL_INCOMING || callMode == CALL_DIAL) {
+    drawCallSpecial(callMode == CALL_INCOMING ? 0 : 1);
+    return;
+  }
   // oled-9.23 现场配对码覆盖屏：2 分钟内独占，显示 8 位数字；超时自动清除回前一页。
   if (talkCodeUntil && (int32_t)(talkCodeUntil - millis()) > 0) {
     drawTalkCode();
@@ -10220,6 +10537,13 @@ static bool ctrlEvJsonString(const String &raw, const char *key, String &out, si
   return false;
 }
 
+// 从事件 data 对象里读字符串字段（避开顶层 "name":"talk_start" 事件名）。
+static bool ctrlEvDataString(const String &raw, const char *key, String &out, size_t maxLen) {
+  int d = raw.indexOf("\"data\":{");
+  if (d < 0) return false;
+  return ctrlEvJsonString(raw.substring(d + 7), key, out, maxLen);
+}
+
 static void controlWsConsumeEvent() {
   for (;;) {
     String raw;
@@ -10278,13 +10602,48 @@ static void controlWsConsumeEvent() {
     if (name == "talk_start") {
       char tok[49] = {0};
       bool ok = ctrlEvToken(raw, tok);
-      if (ok) {
+      String mode, number, callerName, ringUrl;
+      ctrlEvDataString(raw, "mode", mode, 24);
+      ctrlEvDataString(raw, "number", number, 16);
+      ctrlEvDataString(raw, "name", callerName, 32);
+      ctrlEvDataString(raw, "ringUrl", ringUrl, 256);
+      if (ok && mode == "incoming") {
+        // oled-12.11：来电页不自动领取 token，等设备按「接听」键才领取。
+        portENTER_CRITICAL(&callEvMux);
+        strncpy(callEvMode, "incoming", sizeof(callEvMode) - 1);
+        callEvMode[sizeof(callEvMode) - 1] = 0;
+        memcpy(callEvToken, tok, 49);
+        strncpy(callEvNumber, number.c_str(), sizeof(callEvNumber) - 1);
+        callEvNumber[sizeof(callEvNumber) - 1] = 0;
+        strncpy(callEvName, callerName.c_str(), sizeof(callEvName) - 1);
+        callEvName[sizeof(callEvName) - 1] = 0;
+        strncpy(callEvRingUrl, ringUrl.c_str(), sizeof(callEvRingUrl) - 1);
+        callEvRingUrl[sizeof(callEvRingUrl) - 1] = 0;
+        callEvStartPending = true;
+        portEXIT_CRITICAL(&callEvMux);
+        espEvent("[control-ws] talk_start incoming num=%s name=%s ring=%d",
+                 callEvNumber, callEvName, ringUrl.length() ? 1 : 0);
+      } else if (ok) {
         portENTER_CRITICAL(&ctrlWakeMux);
         memcpy(callTalkWakeToken, tok, 49);
         callTalkWakePending = true;
         portEXIT_CRITICAL(&ctrlWakeMux);
+        espEvent("[control-ws] talk_start outgoing token=1");
+      } else {
+        espEvent("[control-ws] talk_start token=0 mode=%s", mode.c_str());
       }
-      espEvent("[control-ws] talk_start token=%d", ok ? 1 : 0);
+      continue;
+    }
+    if (name == "call_notice") {
+      String text;
+      if (ctrlEvDataString(raw, "text", text, 160) && text.length()) {
+        portENTER_CRITICAL(&callEvMux);
+        strncpy(callEvNotice, text.c_str(), sizeof(callEvNotice) - 1);
+        callEvNotice[sizeof(callEvNotice) - 1] = 0;
+        callEvNoticePending = true;
+        portEXIT_CRITICAL(&callEvMux);
+      }
+      espEvent("[control-ws] call_notice len=%u", (unsigned)text.length());
       continue;
     }
     if (name == "call_test") {
@@ -10897,6 +11256,41 @@ void netTask(void *) {
     serviceAmpRequests();
     aiSubtitleNet();
     kwsDiagNetService();
+    // oled-12.11：按设备独立铃声下载（事件只带 URL，HTTP 在 netTask 做）
+    if (callRingDownloadPending) {
+      portENTER_CRITICAL(&callEvMux);
+      char url[256] = {0};
+      strncpy(url, callRingDownloadUrl, sizeof(url) - 1);
+      callRingDownloadPending = false;
+      portEXIT_CRITICAL(&callEvMux);
+      if (callRingWav) { free(callRingWav); callRingWav = nullptr; }
+      callRingWavLen = 0;
+      int len = 0;
+      uint8_t *wav = url[0] ? ampDownload(String(url), &len) : nullptr;
+      if (wav && len > 44) { callRingWav = wav; callRingWavLen = (size_t)len; }
+      callRingDownloadDone = true;
+      espEvent("[call] ring download %s len=%d", wav ? "ok" : "fail", len);
+    }
+    // oled-12.11：来电页 / 拨号页配置（特殊页），通话态强制刷新
+    int spIdx = callMode == CALL_INCOMING ? 0 : (callMode == CALL_DIAL ? 1 : -1);
+    if (spIdx >= 0 && millis() - callSp[spIdx].fetchedAt >= 1500) {
+      NetSnapshot spSnap;
+      if (fetchActionsInto(0, spSnap, spIdx == 0 ? "incoming" : "dial")) {
+        CallSpecialPage &sp = callSp[spIdx];
+        sp.bar = spSnap.statusBar;
+        sp.time = spSnap.time;
+        sp.rowCount = spSnap.rowCount;
+        for (int i = 0; i < 4; i++) sp.rows[i] = spSnap.rows[i];
+        for (int i = 0; i <= MAX_BTN; i++) {
+          sp.action[i] = spSnap.action[i];
+          sp.name[i] = spSnap.name[i];
+        }
+        sp.valid = true;
+        sp.fetchedAt = millis();
+      } else {
+        sp.fetchedAt = millis() + 1000;
+      }
+    }
     // oled-12.07：控制 WS 由独立 wsTask 驱动；netTask 只消费事件队列。
     controlWsConsumeEvent();
     callTestNetService();   // oled-9.79：回声消除测试双轨 WAV 非阻塞分片回传
@@ -10913,12 +11307,12 @@ void netTask(void *) {
     // 语音播放：独立于 60 秒心跳，每 5 秒问一次，点播延迟更短。
     if (millis() - lastSpeechPoll >= AMP_POLL_MS) {
       lastSpeechPoll = millis();
-      if (netEnabled && !callTalkActive) pollSpeechPlayback();
+      if (netEnabled && !callTalkActive && !callMode) pollSpeechPlayback();
     }
     if (speechPollNow) {
       // oled-9.10：主循环已暂停音乐/腾出通道，立刻重取语音任务，不用等 8s 轮询
       speechPollNow = false;
-      if (netEnabled && !callTalkActive) pollSpeechPlayback();
+      if (netEnabled && !callTalkActive && !callMode) pollSpeechPlayback();
     }
     // oled-12.07：AI 应答由控制 WS ai_reply 事件直推（见 controlWsConsumeEvent），
     // 已彻底移除 /ai-reply/pending 的 500ms 轮询；断线期间的事件靠重连 resume 补发。
@@ -10927,7 +11321,7 @@ void netTask(void *) {
     const bool musicWake = musicWakeNow;
     musicWakeNow = false;
     if (netEnabled && !otaInProgress && !recBusy && !aiPendingUntil && !deviceId.isEmpty()
-        && WiFi.status() == WL_CONNECTED && !callTalkActive
+        && WiFi.status() == WL_CONNECTED && !callTalkActive && !callMode
         && (musicWake || millis() - lastMusicPoll >= 1200)) {
       lastMusicPoll = millis();
       String musicBody;
@@ -11011,7 +11405,7 @@ void netTask(void *) {
       // 屏灭期间只保心跳（后台在线判定 90 秒），不拉页面：
       // 感应到人时 wakeScreen() 会排队一次立即刷新，醒来后内容照样是最新的。
       // 单纯上报感应状态时也不必拉页面。
-      if (!screenOff && (refresh || heartbeatDue) && !callTalkActive) snap.valid = fetchActionsInto(page, snap);
+      if (!screenOff && (refresh || heartbeatDue) && !callTalkActive && !callMode) snap.valid = fetchActionsInto(page, snap);
       // 固件版本检查不影响显示，按 5 分钟自己走，不搭每次刷新的便车。
       if (millis() - lastFwCheck >= FW_CHECK_MS) {
         snap.fwKnown = readFirmwareInto(snap);
@@ -11023,7 +11417,7 @@ void netTask(void *) {
     // oled-12.09：对讲期间 4ms（原 20ms 与下行 20ms 帧间隔持平，加上每轮其它耗时会让
     // 设备消费慢于服务端产出，TCP 积压、streamRing 欠载 13% 断音）；4ms 下 loop() 阻塞
     // 等待下一帧保持锁步，积压时每轮立即返回快速追赶。平时仍 200ms 省电。
-    vTaskDelay(pdMS_TO_TICKS(callTalkActive ? 4 : 200));
+    vTaskDelay(pdMS_TO_TICKS(callTalkActive ? 4 : (callMode || callRingDownloadPending ? 50 : 200)));
   }
 }
 
@@ -12609,6 +13003,85 @@ void loop() {
       }
     } else espEvent("[ai-remote] cancelled expired-consumed-or-network");
   }
+  // oled-12.11：来电 / 忙提示事件邮箱（控制 WS 事件只写邮箱，主循环消费）
+  if (callEvNoticePending) {
+    char notice[160] = {0};
+    portENTER_CRITICAL(&callEvMux);
+    strncpy(notice, callEvNotice, sizeof(notice) - 1);
+    callEvNotice[0] = 0;
+    callEvNoticePending = false;
+    portEXIT_CRITICAL(&callEvMux);
+    callNoticeText = notice;
+    callNoticeUntil = millis() + 5000;
+    callBusyTone();
+    drawMain();
+  }
+  if (callEvStartPending) {
+    char mode[16] = {0}, tok[49] = {0}, number[16] = {0}, nm[32] = {0}, ring[256] = {0};
+    portENTER_CRITICAL(&callEvMux);
+    strncpy(mode, callEvMode, sizeof(mode) - 1);
+    memcpy(tok, callEvToken, 49);
+    strncpy(number, callEvNumber, sizeof(number) - 1);
+    strncpy(nm, callEvName, sizeof(nm) - 1);
+    strncpy(ring, callEvRingUrl, sizeof(ring) - 1);
+    callEvMode[0] = 0; callEvToken[0] = 0; callEvNotice[0] = 0;
+    callEvStartPending = false;
+    portEXIT_CRITICAL(&callEvMux);
+    if (strcmp(mode, "incoming") == 0 && tok[0]) {
+      if (callMode != CALL_NONE || callTalkActive || callTestActive) {
+        // 设备正忙（拨号页/通话中/回声测试）：直接拒接，让主叫听忙音
+        postJson("/api/device/esp/talk/end",
+                 "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + String(tok) + "\",\"reason\":\"设备正忙\"}");
+      } else {
+        callPreemptAudio();
+        callExit(false);
+        callMode = CALL_INCOMING;
+        callIncomingToken = tok;
+        callIncomingNumber = number;
+        callIncomingName = nm;
+        callRingUrl = ring;
+        callRingUntil = millis() + 60000UL;   // 响铃 60 秒
+        callSp[0].fetchedAt = 0;              // 立即拉来电页配置
+        if (ring[0]) {
+          portENTER_CRITICAL(&callEvMux);
+          strncpy(callRingDownloadUrl, ring, sizeof(callRingDownloadUrl) - 1);
+          callRingDownloadUrl[sizeof(callRingDownloadUrl) - 1] = 0;
+          callRingDownloadPending = true;
+          callRingDownloadDone = false;
+          portEXIT_CRITICAL(&callEvMux);
+        } else {
+          callRingDownloadDone = true;        // 未配音乐库铃声 → 本地提示音
+        }
+        espEvent("[call] incoming num=%s name=%s ring=%.64s", number, nm, ring);
+        drawMain();
+      }
+    }
+  }
+  // 来电 60 秒超时 / 铃声循环（按设备独立铃声）
+  if (callMode == CALL_INCOMING) {
+    if (millis() >= callRingUntil) {
+      String tok = callIncomingToken;
+      callExit(true);
+      postJson("/api/device/esp/talk/end",
+               "{\"deviceId\":\"" + deviceId + "\",\"token\":\"" + tok + "\",\"reason\":\"超时未接听\"}");
+      drawMain();
+    } else if (!callRingQueued && !callTalkActive && !recBusy && recPhase == REC_IDLE) {
+      uint8_t *wav = nullptr;
+      size_t len = 0;
+      if (callRingWav && callRingWavLen > 44) {
+        wav = (uint8_t *)ps_malloc(callRingWavLen);
+        if (wav) { memcpy(wav, callRingWav, callRingWavLen); len = callRingWavLen; }
+      } else if (callRingUrl.length() == 0 || callRingDownloadDone) {
+        wav = callToneWav(660, 500, 500, 2, 9000, &len);
+      }
+      if (wav && callPlayWav(wav, len, "ring")) callRingQueued = true;
+    }
+  }
+  // 拨号页 20 秒无新操作自动退出
+  if (callMode == CALL_DIAL && callDialAt && millis() - callDialAt >= 20000UL) {
+    callExit(true);
+    drawMain();
+  }
   // oled-9.79：回声消除远程拨打测试领取（与 ai_reply 远程测试完全独立）。
   if (callTestWakePending) {
     char t[49] = {0};
@@ -12675,14 +13148,18 @@ void loop() {
         uint32_t delayMs = (uint32_t)strtoul(claim.substring(p0 + 1, p1).c_str(), nullptr, 10);
         bool useAec = claim.substring(p1 + 1, p2) == "1";
         String sid = claim.substring(p2 + 1);
-        if (deviceRole == "slave" || recBusy || recPhase != REC_IDLE || aiPendingUntil
-            || voiceListMode || ampUiState || streamActive || ampBusy() || otaInProgress
+        // oled-12.11：呼叫权限最高，可打断电台/音乐/AI应答/留言播放与录音采集。
+        if (deviceRole == "slave" || otaInProgress
             || callTestActive || callTestUploading || callTalkActive
             || PIN_I2S_MIC_BCLK < 0 || PIN_I2S_MIC_SD < 0 || PIN_I2S_AMP_BCLK < 0) {
           espEvent("[talk] rejected busy-or-no-audio sid=%s", sid.c_str());
           callTalkFailReason = "设备正忙或音频硬件不可用";
-        } else if (!callTalkStart(delayMs, useAec, sid.c_str())) {
-          espEvent("[talk] start rejected sid=%s", sid.c_str());
+        } else {
+          callPreemptAudio();
+          if (recBusy || recPhase != REC_IDLE) recDiscard(true);
+          if (!callTalkStart(delayMs, useAec, sid.c_str())) {
+            espEvent("[talk] start rejected sid=%s", sid.c_str());
+          }
         }
       } else espEvent("[talk] claim malformed head=%.80s", claim.c_str());
     } else espEvent("[talk] claim expired-or-network");
