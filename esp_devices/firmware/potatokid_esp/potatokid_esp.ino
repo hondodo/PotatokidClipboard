@@ -4180,6 +4180,14 @@ static bool isVolumeAction(const String &act) {
 /** 抢占音频与语音状态（不结束本机会话，由调用方决定通话/铃声）。 */
 static void callPreemptAudio() {
   ampStopPlay();
+  // oled-12.12：清掉在途音乐/语音指令邮箱，避免来电瞬间残留的 play/resume
+  // 在铃声「嘟嘟」间隙把刚才的音乐重新拉起来。
+  portENTER_CRITICAL(&musicMailboxMux);
+  musicMailbox[0] = 0;
+  musicPendingHit = false;
+  portEXIT_CRITICAL(&musicMailboxMux);
+  speechPreemptHit = false;
+  musicWakeNow = false;
   streamAbort = true;
   streamActive = false;
   streamEof = false;
@@ -12726,7 +12734,7 @@ void loop() {
   // 语音播完后服务端的 pending 会下发 resume，自动从断点续播音乐。
   // oled-9.10：音乐播放中来新留言/闹钟/提醒 → 先暂停音乐（上报断点），再由 netTask
   // 立刻重新取 /speech 正常投递；语音播完后服务端的 pending 会下发 resume 自动续播音乐。
-  if (speechPreemptHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
+  if (speechPreemptHit && !callMode && !callTalkActive && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
     speechPreemptHit = false;
     if (musicOwnsAmp) {
       ampStopPlay();       // 打断音乐：上报 paused(posMs)，稍后自动续播
@@ -12737,7 +12745,7 @@ void loop() {
       speechPollNow = true;
     }
   }
-  if (musicPendingHit && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
+  if (musicPendingHit && !callMode && !callTalkActive && !recBusy && recPhase == REC_IDLE && !aiPendingUntil && !otaInProgress) {
     char musicRaw[512];
     portENTER_CRITICAL(&musicMailboxMux);
     memcpy(musicRaw, musicMailbox, sizeof(musicRaw));
