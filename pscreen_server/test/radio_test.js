@@ -198,3 +198,32 @@ test('job 必须 24 位 hex（固件 p==24，禁用 13 位时间戳）', () => {
     assert.throws(() => svc.open('esp1', String(Date.now()), ID), /任务编号无效/);
     assert.throws(() => svc.open('esp1', '12345678901234567890123', ID), /任务编号无效/); // 23 位
 });
+
+test('设备匀速整形：HLS 7 秒突发块摊成恒定细流，不留空窗', async () => {
+    let captured;
+    const spawnFn = () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.killed = false;
+        child.kill = () => true; captured = child; return child;
+    };
+    const cats = { [ID]: { url: 'http://example.com/live.mp3', enabled: true } };
+    const svc = radio.createRadioStreamService({ stationOf: id => cats[id] || null, spawnFn, log: () => {} });
+    const s = svc.open('esp1', ID, ID);
+    const got = [];
+    const r = new EventEmitter();
+    r.destroyed = false; r.write = buf => { got.push(buf); return true; };
+    s.subscribe(r, null, true);
+    const bytes = () => got.reduce((n, b) => n + b.length, 0);
+    captured.stdout.emit('data', Buffer.alloc(84000, 0x41));  // 模拟 7 秒 HLS 分片突发
+    await new Promise(res => setTimeout(res, 20));
+    assert.ok(bytes() > 0 && bytes() < 1000, '不一次性突发吐完');
+    await new Promise(res => setTimeout(res, 400));
+    const a = bytes();
+    assert.ok(a > 3000 && a < 8000, `400ms 匀速约 5000B，实际 ${a}`);
+    await new Promise(res => setTimeout(res, 400));
+    const b = bytes() - a;
+    assert.ok(b > 3000 && b < 8000, `下个 400ms 仍匀速，实际 ${b}`);
+    captured.stdout.emit('data', Buffer.alloc(84000, 0x42));  // 下一分片到达
+    r.emit('close');
+    svc.closeAll();
+});

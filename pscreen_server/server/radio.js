@@ -65,6 +65,15 @@ function createRadioStreamService({
 }) {
     // key = 源站 URL。同台（同 URL）复用一路 ffmpeg；每台设备只是这条流的一个 subscriber。
     const sessions = new Map();
+    // HLS 源（如 7 秒一分片）经 ffmpeg 转码后是「每 7 秒突发 ~84KB、中间 6~7 秒零字节」，
+    // 而设备 PCM 环形缓冲按 44.1k/单声道播放速率恰好等于平均码率，没有余量建立水位，
+    // 一遇抖动就抽空（ring=0、underrun 飙高、播几秒停几秒）。
+    // 设备订阅走匀速整形：把突发块按 96kbps 恒定速率写给设备，消除空窗；
+    // 浏览器试听/源诊断保留原直通扇出（浏览器缓冲大，且诊断 trace 依赖原字节时序）。
+    const PACE_TICK_MS = 20;
+    const PACE_BPS = 12500;                              // 96kbps + 4% 余量，稳态不积压
+    const PACE_BYTES_PER_TICK = Math.round(PACE_BPS * PACE_TICK_MS / 1000); // 250B
+    const PACE_MAX_QUEUE = 192 * 1024;                   // 积压 >15s 时 2x 追赶，防延迟无限增大
     // 电台 id → 源 URL：字幕查询不能每次重算节目快照（linked 台要读一堆文件），只记打开过的台。
     const stationUrls = new Map();
     const subtitleEngine = createSubtitleEngine({
@@ -82,6 +91,7 @@ function createRadioStreamService({
     // 一路 ffmpeg → 多个 HTTP response。stdout data 扇出，背压超限的慢客户端直接结束（直播流允许落后客户端掉线重连）。
     function makeSession(key, sourceUrl) {
         const subscribers = new Set();
+        const pacedSubscribers = new Set();
         let child = null, recycle = null, ended = false, stderrTail = '';
         let firstByteTimer = null;
         const sessionId = crypto.randomBytes(6).toString('hex');
@@ -116,7 +126,7 @@ function createRadioStreamService({
         function clearRecycle() { if (recycle) { clearTimeout(recycle); recycle = null; } }
         function scheduleRecycle() {
             clearRecycle();
-            if (subscribers.size === 0 && !ended) {
+            if (subscribers.size === 0 && pacedSubscribers.size === 0 && !ended) {
                 recycle = setTimeout(() => { log('[radio] recycle ' + key.slice(0, 80)); destroy(); }, idleMs);
                 if (recycle.unref) recycle.unref();
             }
@@ -130,6 +140,14 @@ function createRadioStreamService({
                 } catch (_) {}
             }
             subscribers.clear();
+            for (const p of pacedSubscribers) {
+                p.stop();
+                try {
+                    if (firstOutputMs === null && !p.res.headersSent) p.res.status(503).end();
+                    else p.res.end();
+                } catch (_) {}
+            }
+            pacedSubscribers.clear();
         }
         function destroy() {
             if (ended) return;
@@ -165,6 +183,52 @@ function createRadioStreamService({
             destroy();
         }, FIRST_BYTE_MS);
         if (firstByteTimer.unref) firstByteTimer.unref();
+        // 设备订阅的匀速整形器：把 HLS 7 秒突发块摊成 96kbps 恒定细流，
+        // 让设备 PCM 环形缓冲始终有稳定水位，不再出现 6~7 秒空窗。
+        function makePacer(res) {
+            const p = {
+                res, queue: [], bytes: 0, paused: false, bp: 0, timer: null, closed: false,
+                stop() {
+                    p.closed = true;
+                    if (p.timer) { clearInterval(p.timer); p.timer = null; }
+                    p.queue.length = 0; p.bytes = 0;
+                },
+                drop() {
+                    p.stop(); pacedSubscribers.delete(p);
+                    try { res.destroy(); } catch (_) {}
+                    scheduleRecycle();
+                },
+                push(buf) {
+                    if (p.closed || res.destroyed || res.writableEnded) return;
+                    p.queue.push(buf); p.bytes += buf.length;
+                    if (!p.timer) {
+                        p.timer = setInterval(() => p.tick(), PACE_TICK_MS);
+                        if (p.timer.unref) p.timer.unref();
+                    }
+                },
+                tick() {
+                    if (p.closed || res.destroyed || res.writableEnded) { p.drop(); return; }
+                    if (p.paused) return;
+                    let allow = PACE_BYTES_PER_TICK;
+                    if (p.bytes > PACE_MAX_QUEUE) allow *= 2;   // 积压过深时追赶直播边缘
+                    while (allow > 0 && p.queue.length) {
+                        const head = p.queue[0];
+                        const slice = head.length <= allow ? head : head.subarray(0, allow);
+                        const ok = res.write(slice);
+                        p.bytes -= slice.length;
+                        if (slice.length === head.length) p.queue.shift();
+                        else p.queue[0] = head.subarray(slice.length);
+                        allow -= slice.length;
+                        if (!ok) {
+                            p.paused = true; p.bp++;
+                            res.once('drain', () => { p.paused = false; });
+                        }
+                        if (p.bp > 40) { p.drop(); return; }
+                    }
+                },
+            };
+            return p;
+        }
         child.stdout.on('data', buf => {
             if (subtitleTap) subtitleTap.feed(buf);
             if (firstOutputMs === null) {
@@ -181,23 +245,31 @@ function createRadioStreamService({
                     if (res._radioBackpressure > 40) { subscribers.delete(res); try { res.destroy(); } catch (_) {} scheduleRecycle(); }
                 } else res._radioBackpressure = 0;
             }
+            for (const p of Array.from(pacedSubscribers)) p.push(buf);
         });
         return {
-            subscribe(res, diagnostic) {
+            subscribe(res, diagnostic, pace = false) {
                 if (diagnostic) {
                     diagnostics.add(diagnostic);
                     diagnostic('subscribe', { sessionId, sessionAgeMs: Math.round(performance.now() - born), firstOutputMs });
                     res.on('close', () => diagnostics.delete(diagnostic));
                 }
                 if (ended) throw new Error('电台转码已退出，请重试');
-                clearRecycle(); subscribers.add(res);
+                clearRecycle();
+                if (pace) {
+                    const p = makePacer(res);
+                    pacedSubscribers.add(p);
+                    res.on('close', () => { p.stop(); pacedSubscribers.delete(p); scheduleRecycle(); });
+                    return () => { p.stop(); pacedSubscribers.delete(p); };
+                }
+                subscribers.add(res);
                 res._radioBackpressure = 0;
                 res.on('close', () => { subscribers.delete(res); scheduleRecycle(); });
                 return () => subscribers.delete(res);
             },
             destroy,
             get ended() { return ended; },
-            get size() { return subscribers.size; },
+            get size() { return subscribers.size + pacedSubscribers.size; },
             // 只有设备带 sub=1 轮询时才会走到这里；返回值给 /music/pending 拼第二行。
             // bufms = 设备当前缓冲的毫秒数（固件上报），用于闭环对齐字幕与真实播放位置。
             subtitlePage(bufms) {
@@ -393,7 +465,7 @@ function attachRadio(app, opts) {
             res.setHeader('Content-Type', 'audio/mpeg');
             res.setHeader('Cache-Control', 'no-store, no-transform');
             res.setHeader('X-Accel-Buffering', 'no');   // 禁反向代理缓冲，保证直播边缘低延时
-            st.subscribe(res);
+            st.subscribe(res, null, true);              // oled-12.16：设备匀速整形消费 7 秒 HLS 突发
         } catch (e) { if (!res.headersSent) res.status(400).end(); else res.end(); }
     });
     // 后台电台目录 CRUD。试听走 /api/device/esp/radio/stream 需 job，管理员试听另给预览端点。
