@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.15";
+static const char *APP_VER             = "oled-12.16";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -1103,7 +1103,12 @@ I2SClass i2sAmp;
 // 背景：原 ampDownload 整段下载到 PSRAM，1.5MB 上限；长音乐/渲染曲放不下。
 // 流式后体积与音频总长无关，只占固定缓冲。streamTask 专职 HTTP（不阻塞 netTask 心跳），
 // 主循环从环形缓冲取 PCM 写 I2S（保持 I2S 仲裁，不与录音试听叠音）。
-static const uint32_t STREAM_CAP = 256 * 1024;       // 环形缓冲容量（16k 单声道 ≈ 8 秒）
+// oled-12.16：HLS 电台源（如南方生活广播 live.xmcdn.com）每 7 秒一个分片，
+// 服务端 ffmpeg 转 96kbps/44.1k 单声道后也是每 7 秒突发 ~84KB MP3，解码成 PCM 约 617KB。
+// 原 256KB 缓冲在 44.1k 单声道只够 2.9 秒，必然「播几秒停几秒」+ underrun 飙高。
+// 扩到 1MB（44.1k 单声道 ≈ 11.6 秒）一次吃下整片并留足抖动余量；PSRAM 空闲 ~7.8MB。
+// 2^32 是 2^20 的整数倍，streamHead/Tail 单调递增回绕对 1MB 取模仍安全。
+static const uint32_t STREAM_CAP = 1024 * 1024;      // 环形缓冲容量（44.1k 单声道 ≈ 11.6 秒）
 static const uint32_t STREAM_PREFILL = 64 * 1024;    // 开播前预缓冲（44.1k 单声道≈0.74秒），吸收网络抖动；7.48 从 32KB 提升
 static uint8_t  *streamRing = nullptr;               // PSRAM，setup 里分配，全局复用
 static volatile uint32_t streamHead = 0, streamTail = 0;  // 单调递增计数，head-tail=已用字节
