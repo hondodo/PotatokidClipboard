@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.16";
+static const char *APP_VER             = "oled-12.17";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -4703,6 +4703,26 @@ static bool     rfSegLongFired = false; // 本段长按已触发
 static uint32_t rfTapCode = 0;          // 已结算、等第二下的那一击
 static uint32_t rfTapAt   = 0;          // 那一击的最后一帧时间
 
+// oled-12.17：冷启动「按好几次才灵」的两个补丁状态。
+// 现象：刚上电/久不按的时候，接收板出码很稀（实测碎片帧间隔 121~183ms，而当时的
+// 段边界只有 60ms），每帧都被切成独立一段、times=1，然后被「times<2 丢弃」整段扔掉；
+// 热起来后一次按下能出 11~17 帧、间隔 40~50ms，才一次到位。
+// ① 待定桶：1 帧段不再立即丢，先进桶；RF_PEND_MS 内还有同码碎片就累计帧数，到期结算。
+// ② 相位残码：同一段里能同时收到 0xADB981 的 >>3(0x15B730) 与 <<2(0xB6E604)，
+//    说明串口采样相偏把整码移位了，见 rfFixPhase()。
+static const uint32_t RF_PEND_MS        = 300;   // 碎片合并窗口（碎片间隔实测 ≤183ms）
+static const uint32_t RF_FRAG_GUARD_MS  = 700;   // 结算后同码碎片的静默期（同一次按住的尾巴）
+static uint32_t rfPendCode   = 0;       // 待定桶里的编码（0 = 空桶）
+static uint32_t rfPendFirst  = 0;       // 桶内第一帧时间（段长/长按起点）
+static uint32_t rfPendAt     = 0;       // 桶内最后一帧时间（到期判据）
+static uint32_t rfPendMaxGap = 0;       // 桶内最大碎片间隔（诊断）
+static uint16_t rfPendFrames = 0;       // 桶内累计帧数
+static uint32_t rfFiredCode  = 0;       // 上次已结算（或挂起待双击）的编码
+static uint32_t rfFiredAt    = 0;       // 上次结算时间
+static bool     rfFiredByFrag = false;  // 上次结算来自碎片合并（用于挡住紧随其后的健康段）
+static uint32_t rfFixLogCode = 0;       // 相位纠正日志限流
+static uint32_t rfFixLogAt   = 0;
+
 // oled-7.82：段边界 = 帧间隔均值 ×2.5，夹在 60~150ms。
 // 按住时帧间隔通常 25~50ms → 边界 60~125ms，人手双击的松开间隔一般 ≥60ms，
 // 因此两下能分开；帧率偏慢的遥控会自动放宽边界，不会把一次按住切碎。
@@ -4793,6 +4813,76 @@ static void rfTallyPush(uint32_t code) {
   }
 }
 
+/** oled-12.17：字节相位纠正。
+ *  串口按 3 字节一组取码，一帧 24bit；上电采样相偏会让整码整体左/右移 1~3 位，
+ *  解出来的码既学不到也匹配不上（1204 房间实测 0x15B730 / 0xB6E604 都是 0xADB981 的残码）。
+ *  规则：本身已学过的码不动；1~3 位位移里必须唯一命中一个已学习编码才采信，有歧义就不改。 */
+static uint32_t rfFixPhase(uint32_t code) {
+  if (!code || rfGestureFind(code)) return code;
+  uint32_t hit = 0;
+  for (int i = 0; i < rfGestureCount; i++) {
+    uint32_t l = rfGestures[i].code;
+    if (!l) continue;
+    for (uint8_t s = 1; s <= 3; s++) {
+      if (code == (l >> s) || code == ((l << s) & 0xFFFFFFu)) {
+        if (hit && hit != l) return code;   // 命中两个以上：无法确定，保持原样
+        hit = l;
+        break;
+      }
+    }
+  }
+  return hit ? hit : code;
+}
+
+/** oled-12.17：待定桶到期结算。
+ *  累计 ≥2 帧 = 一次真实按下；只有 1 帧时仅放行已学习编码（冷启动第一按往往只有 1 帧）。 */
+static void rfPendFlush() {
+  if (!rfPendCode) return;
+  uint32_t code   = rfPendCode;
+  uint32_t first  = rfPendFirst;
+  uint32_t end    = rfPendAt;
+  uint32_t frames = rfPendFrames;
+  uint32_t maxgap = rfPendMaxGap;
+  rfPendCode = 0;
+  rfPendFrames = 0;
+  rfPendMaxGap = 0;
+  uint32_t now = millis();
+  // 刚结算过同码：这一帧是同一次按住继续在冒碎片，不能再来一次动作。
+  if (rfFiredCode == code && now - rfFiredAt < RF_FRAG_GUARD_MS) {
+    rfFiredAt = now;
+    rfFiredByFrag = true;
+    espEvent("[key] rf=0x%06lX g=merge frames=%u", (unsigned long)code, (unsigned)frames);
+    return;
+  }
+  if (frames < 2 && !rfGestureFind(code)) {
+    espEvent("[key] rf=0x%06lX g=drop times=%u 未学习", (unsigned long)code, (unsigned)frames);
+    return;
+  }
+  rfFiredCode = code;
+  rfFiredAt = now;
+  rfFiredByFrag = true;
+  rfSettleTap(code, first, end, frames, maxgap);
+}
+
+/** oled-12.17：1 帧碎片段入桶。换编码说明上一次按下已结束，先把旧桶结掉。 */
+static void rfPendPush(uint32_t code, uint32_t segFirst, uint32_t segEnd,
+                       uint32_t frames, uint32_t maxgap) {
+  if (rfPendCode && rfPendCode != code) rfPendFlush();
+  if (!rfPendCode) {
+    rfPendCode   = code;
+    rfPendFirst  = segFirst;
+    rfPendFrames = 0;
+    rfPendMaxGap = 0;
+  }
+  if (rfPendFrames) {
+    uint32_t d = (segFirst >= rfPendAt) ? (segFirst - rfPendAt) : 0;
+    if (d > rfPendMaxGap) rfPendMaxGap = d;
+  }
+  if (maxgap > rfPendMaxGap) rfPendMaxGap = maxgap;
+  rfPendFrames = (uint16_t)(rfPendFrames + frames);
+  rfPendAt = segEnd;
+}
+
 static void pollRf() {
   if (PIN_RF433_DATA < 0) return;
   while (rfSerial.available() > 0) {
@@ -4810,6 +4900,18 @@ static void pollRf() {
       rfLen = 0;
       uint32_t code = ((uint32_t)rfBuf[0] << 16) | ((uint32_t)rfBuf[1] << 8) | rfBuf[2];
       if (code != 0) {
+        // oled-12.17：先做相位纠正再进统计，否则同一段里各帧位移量不同，
+        // 会被多数投票投成好几个编码，永远凑不够 times≥2。
+        uint32_t raw = code;
+        code = rfFixPhase(code);
+        if (code != raw) {
+          if (raw != rfFixLogCode || now - rfFixLogAt > 3000) {
+            rfFixLogCode = raw;
+            rfFixLogAt = now;
+            espEvent("[key] rf=0x%06lX 相位纠正 -> 0x%06lX",
+                     (unsigned long)raw, (unsigned long)code);
+          }
+        }
         // oled-7.82：段内统计。段边界留到主循环末尾按实测帧间隔判定，
         // 这里只累计帧数、首帧时间和最大帧间隔（诊断 + 长按计时）。
         if (rfSegFrames == 0) {
@@ -4842,6 +4944,9 @@ static void pollRf() {
       if (g && g->lng && now - rfSegFirst >= BTN_LONG_MS) {
         rfSegLongFired = true;
         rfTapCode = 0;                      // 长按作废单击/双击候选
+        rfFiredCode = code;
+        rfFiredAt = now;
+        rfFiredByFrag = false;
         espEvent("[key] rf=0x%06lX g=long span=%ums frames=%u maxgap=%u gap=%u",
                  (unsigned long)code, (unsigned)(now - rfSegFirst),
                  (unsigned)rfSegFrames, (unsigned)rfSegMaxGap, (unsigned)gapMs);
@@ -4866,17 +4971,31 @@ static void pollRf() {
     rfSegFrames = 0;
     rfSegLongFired = false;
     if (!rfStuck) {
-      if (code == 0 || times < 2) {
-        // 帧太少解不出可信编码：留证据（「按了完全没反应」多半走到这里）。
-        if (code) {
-          espEvent("[key] rf=0x%06lX g=drop times=%u gap=%u",
-                   (unsigned long)code, (unsigned)times, (unsigned)gapMs);
+      if (code == 0) {
+        // 全 0 帧，没有任何信息。
+      } else if (times >= 2) {
+        // 健康段：与旧版一致。紧跟在同码碎片结算之后的健康段属于同一次按住，
+        // 直接并掉（只挡「碎片→健康」这一种，健康→健康的双击判定完全不受影响）。
+        if (rfPendCode == code) { rfPendCode = 0; rfPendFrames = 0; }
+        if (rfFiredByFrag && rfFiredCode == code && now - rfFiredAt < RF_FRAG_GUARD_MS) {
+          rfFiredAt = now;                  // 同一次按住还在继续，续期
+          espEvent("[key] rf=0x%06lX g=merge frames=%u（碎片后接健康段）",
+                   (unsigned long)code, (unsigned)frames);
+        } else if (!longFired) {
+          rfFiredCode = code;
+          rfFiredAt = now;
+          rfFiredByFrag = false;
+          rfSettleTap(code, segFirst, segEnd, frames, maxgap);
         }
-      } else if (!longFired) {
-        rfSettleTap(code, segFirst, segEnd, frames, maxgap);
+      } else {
+        // oled-12.17：单帧碎片不再当场丢弃，进待定桶等合并（冷启动主要走这里）。
+        rfPendPush(code, segFirst, segEnd, frames, maxgap);
       }
     }
   }
+
+  // oled-12.17：待定桶到期（RF_PEND_MS 内没有同码新碎片），按累计帧数结算。
+  if (rfPendCode && now - rfPendAt >= RF_PEND_MS) rfPendFlush();
 
   // 双击等待超时：没等到第二下，按单击补发（只开双击则不触发）。
   // 段还在接收时（rfTallyLen > 0）不能补发，否则会先单击又双击。
@@ -4884,7 +5003,12 @@ static void pollRf() {
     uint32_t code = rfTapCode;
     rfTapCode = 0;
     RfGestureCfg *g = rfGestureFind(code);
-    if (g && g->single) handleRfCode(code, "single");
+    if (g && g->single) {
+      rfFiredCode = code;
+      rfFiredAt = now;
+      rfFiredByFrag = false;
+      handleRfCode(code, "single");
+    }
   }
 }
 
