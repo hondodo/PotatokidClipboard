@@ -525,7 +525,7 @@ static const char *DEVICE_NAME         = CHIP_NAME;
 //           ASCII 6px 计宽，折行与跑马灯量宽跟实际绘制一致。
 #include "http_audio_body.h"
 #include "trad_font.h"   // 繁体回退点阵（GB2312 之外的 Big5/HKSCS 汉字，由 trad_font_gen.py 生成）
-static const char *APP_VER             = "oled-12.17";
+static const char *APP_VER             = "oled-12.18";
 static const uint32_t REPORT_MS        = 20000;
 static const uint32_t CONTROL_WS_PING_MS = 20000;
 static const uint32_t CONTROL_WS_RETRY_MS = 5000;  // 心跳间隔（兼作隧道保活）
@@ -4564,6 +4564,17 @@ static uint32_t rfLastByteAt = 0;
 static uint32_t rfLastCode = 0;
 static uint32_t rfLastAt = 0;
 static const uint32_t RF_REPEAT_MS = 700;   // 长按时重复帧的去重窗口
+// oled-12.18：串口 RX 缓冲（默认 256 = 266ms 容错）。见 rfBegin()。
+static const int RF_RX_BUF = 2048;
+// oled-12.18：接收诊断。设备日志环只有 32 条，播放时 [sub] 绘图每秒好几条会把它冲刷掉，
+// 「按了没反应」到底是没收到字节、还是收到了但字节流被截断成残码，必须靠聚合计数说清。
+static uint32_t rfDiagBytesSnap = 0; // 上次输出时的累计字节数（复用 rfByteCount 求增量）
+static uint32_t rfDiagFrames = 0;   // 拼成的完整 3 字节帧
+static uint32_t rfDiagBad = 0;      // 既非已学习码、相位也纠正不出来的残码帧
+static uint32_t rfDiagAt = 0;       // 上次输出时刻（10 秒窗口）
+static uint32_t rfDiagIdleAt = 0;   // 上次强制输出时刻（60 秒，全 0 也打一条）
+static uint32_t rfLoopMax = 0;      // 本窗口内主循环最长间隔（ms）
+static uint32_t rfLoopLast = 0;     // 上一轮 loop 时刻
 // oled-7.82：段边界改为按实测帧间隔自适应（见 rfSegGap()）。
 // 7.74 的固定 250ms「同一次按住」窗口是个死结：它同时承担「续帧合并」和
 // 「长按计时续接」两件事，于是快速双击的两下被合并成一次按住 ——
@@ -4579,8 +4590,13 @@ static uint8_t  rfActCount = 0;
 
 static void rfBegin() {
   if (PIN_RF433_DATA < 0) return;
+  // oled-12.18：9600bps 下默认 256 字节 RX 缓冲只够 266ms。主循环一轮被常驻 KWS
+  // 推理 / MP3 软解 / 流下载 / 绘图拖过 266ms，串口就丢字节，解出来的码变成位移残码
+  // （实测 0x56DCC0=0xADB981>>1、0x056DCC=0x56DCC0>>4），表现为遥控时灵时不灵、
+  // 播放音乐时几乎必失灵。放到 2048 字节 → 容错窗口 2.1 秒。
+  rfSerial.setRxBufferSize(RF_RX_BUF);
   rfSerial.begin(9600, SERIAL_8N1, PIN_RF433_DATA, -1);
-  Serial.printf("[rf] uart ready: GPIO%d @9600\n", PIN_RF433_DATA);
+  Serial.printf("[rf] uart ready: GPIO%d @9600 rxbuf=%d\n", PIN_RF433_DATA, (int)RF_RX_BUF);
 }
 
 static bool postRfCode(const String &hex, String &out, const char *gesture = "") {
@@ -4885,6 +4901,30 @@ static void rfPendPush(uint32_t code, uint32_t segFirst, uint32_t segEnd,
 
 static void pollRf() {
   if (PIN_RF433_DATA < 0) return;
+  // oled-12.18：主循环节拍统计。pollRf 已提到 loop 最前，这个间隔≈一轮 loop 耗时。
+  uint32_t loopNow = millis();
+  if (rfLoopLast) {
+    uint32_t d = loopNow - rfLoopLast;
+    if (d > rfLoopMax) rfLoopMax = d;
+  }
+  rfLoopLast = loopNow;
+  // oled-12.18：聚合诊断。10 秒窗口内「收到字节 / 拼成帧 / 残码」任一非零就报一条，
+  // 完全空闲则 60 秒报一条（证明链路还活着）。这样不会被 [sub] 绘图日志冲掉。
+  if (loopNow - rfDiagAt >= 10000) {
+    uint32_t dBytes = rfByteCount - rfDiagBytesSnap;
+    bool busy = dBytes || rfDiagFrames || rfDiagBad || rfLoopMax >= 250;
+    if (busy || loopNow - rfDiagIdleAt >= 60000) {
+      espEvent("[rf] rxB=%u frames=%u bad=%u maxLoop=%ums",
+               (unsigned)dBytes, (unsigned)rfDiagFrames, (unsigned)rfDiagBad,
+               (unsigned)rfLoopMax);
+      rfDiagIdleAt = loopNow;
+      rfDiagBytesSnap = rfByteCount;
+      rfDiagFrames = 0;
+      rfDiagBad = 0;
+      rfLoopMax = 0;
+    }
+    rfDiagAt = loopNow;
+  }
   while (rfSerial.available() > 0) {
     uint8_t ch = (uint8_t)rfSerial.read();
     uint32_t now = millis();
@@ -4904,6 +4944,8 @@ static void pollRf() {
         // 会被多数投票投成好几个编码，永远凑不够 times≥2。
         uint32_t raw = code;
         code = rfFixPhase(code);
+        rfDiagFrames++;
+        if (code == raw && !rfGestureFind(code)) rfDiagBad++;   // 陌生码或纠正不出来的残码
         if (code != raw) {
           if (raw != rfFixLogCode || now - rfFixLogAt > 3000) {
             rfFixLogCode = raw;
@@ -12763,6 +12805,10 @@ void loop() {
     return;
   }
 
+  // oled-12.18：433 接收提到 WiFi 判定之前。下面 wifiDown 分支会直接 return，
+  // 假连接（状态显示已连接、心跳却连续失败）期间遥控和物理键会被整体饿死，
+  // 表现为「日志照常上报、按遥控却毫无反应」，这个坑必须堵死。
+  pollRf();
   // 只开射频模式：本来就没打算关联 AP，不能走「WiFi 掉线 → 重连 / 开热点」。
   // oled-7.67：双判据——真断线 或 心跳连续失败（路由器断电后 status 可能假连接）。
   // 主机（常供电）持续重连、永不自动进配网；从机（电池）保留 60s 转配网。
@@ -12816,7 +12862,6 @@ void loop() {
     wifiRetryAt = 0;
   }
   pollButtons();
-  pollRf();
   kwsStepCapture();     // 点按录音：非阻塞分块读 I2S
   serviceRecSession();
   aiTick();               // 智能应答：纯文字句停留到点自动推进下一句
